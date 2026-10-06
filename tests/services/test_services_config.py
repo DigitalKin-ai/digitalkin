@@ -41,7 +41,7 @@ class TestSingletonStrategies:
         """All stateless strategies are singletons."""
         config = ServicesConfig(mode=ServicesMode.LOCAL)
 
-        for name in ("registry", "communication"):
+        for name in ("registry", "communication", "knowledge"):
             first = config.init_strategy(name, "m1", "s1", "v1")
             second = config.init_strategy(name, "m2", "s2", "v2")
             assert first is second, f"{name} should be a singleton"
@@ -148,6 +148,7 @@ class TestBorrowedCleanup:
             cost=cost,
             filesystem=AsyncMock(),
             identity=AsyncMock(),
+            knowledge=AsyncMock(),
             registry=reg,
             secret=AsyncMock(),
             storage=AsyncMock(),
@@ -178,6 +179,7 @@ class TestBorrowedCleanup:
             cost=AsyncMock(),
             filesystem=AsyncMock(),
             identity=AsyncMock(),
+            knowledge=AsyncMock(),
             registry=reg,
             secret=AsyncMock(),
             storage=AsyncMock(),

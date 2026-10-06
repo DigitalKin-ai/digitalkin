@@ -8,6 +8,7 @@ from agno.agent import Agent
 from agno.team import Team
 
 from digitalkin.community.agno.toolkits.chat_history import ChatHistoryTools
+from digitalkin.community.agno.toolkits.knowledge import KnowledgeTools
 from digitalkin.community.agno.toolkits.registry.kins.kit import KinsManager
 from digitalkin.community.agno.toolkits.registry.loader.kit import LoadManager
 from digitalkin.community.agno.toolkits.registry.services.kit import ServicesManager
@@ -21,7 +22,7 @@ if TYPE_CHECKING:
 
 
 class DefaultToolkits:
-    """Assemble the default DigitalKin toolkits (chat history, user profile, registry).
+    """Assemble the default DigitalKin toolkits (chat history, user profile, knowledge, registry).
 
     Two-phase usage — ChatHistoryTools and LoadManager need the constructed Agent/Team::
 
@@ -43,10 +44,10 @@ class DefaultToolkits:
     ) -> list[Any]:
         """Build the default toolkits from a module context.
 
-        ``UserProfileTools`` is added only when ``context.user_profile`` is wired, the three
-        registry managers (Tools / Services / Kins) only when ``context.setup`` is. LoadManager
-        is always added last and bound to the returned list so dynamically-loaded tools land in
-        the exact list the agent's factory splats.
+        ``UserProfileTools`` is added only when ``context.user_profile`` is wired, ``KnowledgeTools``
+        only when ``context.knowledge`` is, the three registry managers (Tools / Services / Kins)
+        only when ``context.setup`` is. LoadManager is always added last and bound to the returned
+        list so dynamically-loaded tools land in the exact list the agent's factory splats.
 
         Args:
             context: The module context carrying the services and (optional) setup service.
@@ -56,14 +57,16 @@ class DefaultToolkits:
                 no session of their own to read.
 
         Returns:
-            [*tools, ChatHistoryTools?, UserProfileTools?, (ToolsManager, ServicesManager,
-             KinsManager)?, LoadManager].
+            [*tools, ChatHistoryTools?, UserProfileTools?, KnowledgeTools?, (ToolsManager,
+             ServicesManager, KinsManager)?, LoadManager].
         """
         toolkits = [] if tools is None else tools
         if chat_history:
             toolkits.append(ChatHistoryTools(session_id=session_id, context=context))
         if context.user_profile is not None:
             toolkits.append(UserProfileTools(context.user_profile, context=context))
+        if context.knowledge is not None:
+            toolkits.append(KnowledgeTools(context.knowledge, context=context))
         if context.setup is not None:
             toolkits.extend((
                 ToolsManager(context.setup, context.registry, context=context),

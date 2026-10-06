@@ -10,20 +10,23 @@ from digitalkin.community.agno.toolkits import (
     ChatHistoryTools,
     DefaultToolkits,
     KinsManager,
+    KnowledgeTools,
     LoadManager,
     ServicesManager,
     ToolsManager,
     UserProfileTools,
 )
+from digitalkin.services.knowledge import DefaultKnowledge
 from digitalkin.services.registry import DefaultRegistry
 from digitalkin.services.setup.default_setup import DefaultSetup
 from digitalkin.services.user_profile import DefaultUserProfile
 
 
 def _context(setup: Any = None) -> SimpleNamespace:
-    """Fake ModuleContext — build() touches user_profile, registry and setup."""
+    """Fake ModuleContext — build() touches user_profile, knowledge, registry and setup."""
     return SimpleNamespace(
         user_profile=DefaultUserProfile("missions:m1", "", ""),
+        knowledge=DefaultKnowledge("missions:m1", "", ""),
         registry=DefaultRegistry("", "", ""),
         setup=setup,
     )
@@ -31,7 +34,7 @@ def _context(setup: Any = None) -> SimpleNamespace:
 
 def test_build_without_setup_omits_registry_managers() -> None:
     tools = DefaultToolkits.build(_context(), session_id="s1")  # type: ignore[arg-type]
-    assert [type(t) for t in tools] == [ChatHistoryTools, UserProfileTools, LoadManager]
+    assert [type(t) for t in tools] == [ChatHistoryTools, UserProfileTools, KnowledgeTools, LoadManager]
 
 
 def test_build_with_setup_includes_three_managers_before_loader() -> None:
@@ -39,6 +42,7 @@ def test_build_with_setup_includes_three_managers_before_loader() -> None:
     assert [type(t) for t in tools] == [
         ChatHistoryTools,
         UserProfileTools,
+        KnowledgeTools,
         ToolsManager,
         ServicesManager,
         KinsManager,
@@ -67,7 +71,7 @@ def test_build_appends_to_the_given_list_in_place() -> None:
     tools = DefaultToolkits.build(_context(), session_id="s1", tools=given)  # type: ignore[arg-type]
     assert tools is given
     assert tools[0] is own
-    assert [type(t) for t in tools[1:]] == [ChatHistoryTools, UserProfileTools, LoadManager]
+    assert [type(t) for t in tools[1:]] == [ChatHistoryTools, UserProfileTools, KnowledgeTools, LoadManager]
     assert tools[-1]._base_tools is given  # type: ignore[union-attr]
 
 
@@ -81,7 +85,14 @@ def test_build_skips_profile_when_no_user_profile_is_wired() -> None:
     context = _context()
     context.user_profile = None
     tools = DefaultToolkits.build(context, session_id="s1")  # type: ignore[arg-type]
-    assert [type(t) for t in tools] == [ChatHistoryTools, LoadManager]
+    assert [type(t) for t in tools] == [ChatHistoryTools, KnowledgeTools, LoadManager]
+
+
+def test_build_skips_knowledge_when_no_knowledge_is_wired() -> None:
+    context = _context()
+    context.knowledge = None
+    tools = DefaultToolkits.build(context, session_id="s1")  # type: ignore[arg-type]
+    assert [type(t) for t in tools] == [ChatHistoryTools, UserProfileTools, LoadManager]
 
 
 def test_bind_host_rebinds_the_loader_to_a_sub_agents_own_list() -> None:
