@@ -114,9 +114,50 @@ class TestWrapperKeepsLastFrames:
         assert body["output"] == {"root": {"protocol": "search", "results": [2]}}
         assert "input_kwargs" not in body["metadata"]
 
+    def test_custom_event_after_the_output_is_not_the_result(self):
+        """A tool that announces its result to the front after sending it keeps its output."""
+        output = {"root": {"protocol": "search", "results": [1]}}
+        frames = [output, _custom_event_message("custom_app_updated"), {"root": {"protocol": "stream.end"}}]
+        body = json.loads(asyncio.run(_wrapper(frames)()))
+        assert body["output"] == output
+
+    def test_custom_event_before_the_output_is_not_the_result(self):
+        output = {"root": {"protocol": "search", "results": [1]}}
+        body = json.loads(asyncio.run(_wrapper([_custom_event_message(), output])()))
+        assert body["output"] == output
+
+    def test_sources_snapshot_after_the_output_is_not_the_result(self):
+        """Citations usually follow the results: the snapshot is relayed, the results stay the output."""
+        output = {"root": {"protocol": "search", "results": [1]}}
+        snapshot = {
+            "root": {
+                "protocol": "agui_activity_snapshot",
+                "event": {"type": "ACTIVITY_SNAPSHOT", "activityType": "sources", "content": {"sources": []}},
+            }
+        }
+        body = json.loads(asyncio.run(_wrapper([output, snapshot, {"root": {"protocol": "stream.end"}}])()))
+        assert body["output"] == output
+
+    def test_error_after_a_custom_event_fails_the_call(self):
+        """A relayed event is not a result: the agent reads the tool's error, not a success."""
+        frames = [_custom_event_message(), {"root": {"protocol": "stream.error", "code": "X", "message": "boom"}}]
+        body = _failure(frames)
+        assert body["error"] == "[X] boom"
+
+    def test_custom_event_alone_is_the_result(self):
+        """A tool that only streams a custom event still succeeds, as before."""
+        event = _custom_event_message()
+        body = json.loads(asyncio.run(_wrapper([event, {"root": {"protocol": "stream.end"}}])()))
+        assert body["output"] == event
+
     def test_body_is_compact_json(self):
         result = asyncio.run(_wrapper([{"root": {"protocol": "search", "results": [1]}}])())
         assert "\n" not in result
+
+    def test_a_failure_carries_its_error_once(self):
+        body = _failure([{"root": {"protocol": "stream.error", "code": "X", "message": "boom"}}])
+        assert body["error"] == "[X] boom"
+        assert set(body["metadata"]) == {"module_id", "success", "duration_ms"}
 
     def test_sentinel_only_stream_is_a_failure(self):
         frames = [
@@ -145,6 +186,18 @@ class TestWrapperKeepsLastFrames:
         body = _failure(frames)
         assert body["error"] == "[X] boom"
 
+    def test_raising_tool_reaches_the_agent_with_its_message(self):
+        frames = [
+            {"code": "MODULE_FAILED", "message": "rate limit, retry in 30 s", "retryable": True},
+            {"root": {"protocol": "stream.end"}},
+        ]
+        body = _failure(frames)
+        assert body["error"] == "[MODULE_FAILED] rate limit, retry in 30 s Retrying may succeed."
+
+    def test_module_failure_outranks_a_later_bare_error_field(self):
+        body = _failure([{"code": "PERMISSION_DENIED", "message": "denied"}, {"error": "later"}])
+        assert body["error"] == "[PERMISSION_DENIED] denied"
+
     def test_frames_without_root_fall_back_to_error_field(self):
         body = _failure([{"annotations": {}}, {"error": "quota exceeded"}])
         assert body["error"] == "quota exceeded"
@@ -164,6 +217,16 @@ class TestExtractErrorMessage:
     def test_stream_cancelled_surfaces_reason(self):
         frame = {"root": {"protocol": "stream.cancelled", "reason": "user_stop"}}
         assert ModuleToolkit._extract_error_message(frame) == "[CANCELLED] user_stop"
+
+    def test_module_failure_carries_the_no_retry_hint(self):
+        frame = {"code": "MODULE_FAILED", "message": "unknown ticker", "retryable": False}
+        assert ModuleToolkit._extract_error_message(frame) == (
+            "[MODULE_FAILED] unknown ticker Retrying the same call fails again."
+        )
+
+    def test_module_failure_without_message_uses_its_short_description(self):
+        frame = {"code": "MODULE_INIT_FAILED", "short_description": "Error initializing module"}
+        assert ModuleToolkit._extract_error_message(frame) == "[MODULE_INIT_FAILED] Error initializing module"
 
     def test_domain_error_field_fallback(self):
         frame = {"root": {"protocol": "stream.end", "error": "quota exceeded"}}
@@ -452,8 +515,20 @@ class TestRelaySources:
         from digitalkin.mixins.agui_mixin import AgUiRunState
 
         send = AsyncMock()
-        agent = SimpleNamespace(callbacks=SimpleNamespace(send_message=send), agui_run=AgUiRunState(), session=SimpleNamespace(current_ids=dict))
-        frame = {"root": {"protocol": "agui_activity_snapshot", "event": {"activityType": "sources", "content": {"sources": [{"url": "nope"}, {"url": "https://ok.io/"}]}}}}
+        agent = SimpleNamespace(
+            callbacks=SimpleNamespace(send_message=send),
+            agui_run=AgUiRunState(),
+            session=SimpleNamespace(current_ids=dict),
+        )
+        frame = {
+            "root": {
+                "protocol": "agui_activity_snapshot",
+                "event": {
+                    "activityType": "sources",
+                    "content": {"sources": [{"url": "nope"}, {"url": "https://ok.io/"}]},
+                },
+            }
+        }
 
         await ModuleToolkit._relay_custom_event(agent, frame)  # type: ignore[arg-type]
 
@@ -505,3 +580,127 @@ class TestDisplayLabels:
         for function in toolkit.functions.values():
             assert "title" not in function.to_dict()
             assert "Search documents" not in json.dumps(function.to_dict())
+
+
+class TestFailureLogging:
+    """One tool failure is one SDK warning, and agno's traceback of it is dropped."""
+
+    def test_the_filter_drops_only_an_error_record_of_a_tool_call_error(self) -> None:
+        import logging
+        import sys
+
+        from digitalkin.community.agno.module_toolkit import ReportedToolFailureFilter
+
+        def record(error: Exception | None, level: int = logging.ERROR) -> logging.LogRecord:
+            exc_info = None
+            if error is not None:
+                try:
+                    raise error
+                except type(error):
+                    exc_info = sys.exc_info()
+            return logging.LogRecord("agno", level, __file__, 1, "msg", None, exc_info)
+
+        keep = ReportedToolFailureFilter().filter
+        assert keep(record(ToolCallError("reported"))) is False
+        assert keep(record(ToolCallError("reported"), logging.WARNING)) is True
+        assert keep(record(ValueError("unexpected"))) is True
+        assert keep(record(None)) is True
+
+    def test_the_filter_reads_the_handled_error_when_the_record_has_none(self) -> None:
+        """An agno ``log_error`` carries no exc_info unless tracebacks are on; the error is the one being handled."""
+        import logging
+
+        from digitalkin.community.agno.module_toolkit import ReportedToolFailureFilter
+
+        keep = ReportedToolFailureFilter().filter
+        error_record = logging.LogRecord("agno", logging.ERROR, __file__, 1, "msg", None, None)
+        error = ToolCallError("reported")
+        try:
+            raise error
+        except ToolCallError:
+            assert keep(error_record) is False
+        assert keep(error_record) is True
+
+    @pytest.mark.regression
+    @pytest.mark.parametrize("tracebacks", [False, True])
+    async def test_agno_logs_one_warning_and_no_error_for_a_tool_call_error(
+        self, tracebacks: bool, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A real agno FunctionCall raising ToolCallError: its warning stays, even with a traceback; its error goes."""
+        import logging
+
+        from agno.tools.function import Function, FunctionCall
+        from agno.utils import log as agno_log
+        from agno.utils.log import agent_logger, set_log_tracebacks
+
+        from digitalkin.community.agno.module_toolkit import ReportedToolFailureFilter
+
+        async def search() -> str:
+            await asyncio.sleep(0)
+            raise ToolCallError(json.dumps({"error": "[MODULE_FAILED] rate limit"}))
+
+        records: list[logging.LogRecord] = []
+        handler = logging.Handler()
+        handler.emit = records.append  # type: ignore[method-assign]
+        log_filter = ReportedToolFailureFilter()
+        monkeypatch.setattr(agno_log, "logger", agent_logger)
+        monkeypatch.setattr(agent_logger, "disabled", False)
+        previous, level = agno_log.log_tracebacks, agent_logger.level
+        agent_logger.setLevel(logging.WARNING)
+        set_log_tracebacks(tracebacks)
+        agent_logger.addHandler(handler)
+        agent_logger.addFilter(log_filter)
+        try:
+            result = await FunctionCall(function=Function.from_callable(search), arguments={}).aexecute()
+        finally:
+            agent_logger.removeHandler(handler)
+            agent_logger.removeFilter(log_filter)
+            set_log_tracebacks(previous)
+            agent_logger.setLevel(level)
+
+        assert result.status == "failure"
+        assert [r.levelno for r in records if r.levelno >= logging.WARNING] == [logging.WARNING]
+        assert "[MODULE_FAILED] rate limit" in records[-1].getMessage()
+
+    def test_a_failing_call_logs_one_sdk_warning_without_traceback(self, caplog: pytest.LogCaptureFixture) -> None:
+        async def fn(**_kwargs: object) -> AsyncGenerator[dict, None]:
+            await asyncio.sleep(0)
+            raise ToolCallError("[MODULE_FAILED] rate limit")
+            yield {}
+
+        toolkit = _toolkit()
+        toolkit._timeout = 5
+        toolkit._tool_module_info.slug = "slug"
+        tool_def = _tool_def()
+        tool_def.name = "search"
+        wrapper = toolkit._create_tool_wrapper(tool_def, fn)
+
+        with caplog.at_level("WARNING"), pytest.raises(ToolCallError) as exc:
+            asyncio.run(wrapper())
+
+        warnings = [r for r in caplog.records if r.levelname == "WARNING"]
+        assert len(warnings) == 1
+        assert warnings[0].exc_info is None
+        assert exc.value.__suppress_context__ is True
+        assert "[MODULE_FAILED] rate limit" in json.loads(str(exc.value))["error"]
+
+    def test_toolkit_installs_the_filter_on_every_agno_logger_once(self) -> None:
+        from agno.utils.log import agent_logger, team_logger, workflow_logger
+
+        from digitalkin.community.agno.module_toolkit import ReportedToolFailureFilter
+
+        info = ToolModuleInfo(
+            module_id="m",
+            module_type=RegistryModuleType.TOOL_MODULE,
+            address="h",
+            port=1,
+            version="1",
+            module_name="M",
+            setup_id="s",
+            tools=[ToolDefinition(name="search", description="d")],
+        )
+        context = MagicMock()
+        ModuleToolkit(context, info)
+        ModuleToolkit(context, info)
+        for agno_logger in (agent_logger, team_logger, workflow_logger):
+            assert sum(isinstance(f, ReportedToolFailureFilter) for f in agno_logger.filters) == 1

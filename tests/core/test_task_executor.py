@@ -9,16 +9,23 @@ separate signal listener task is gone.
 import asyncio
 import contextlib
 import time
-from typing import NoReturn
+from typing import Any, ClassVar, Literal, NoReturn
 from unittest.mock import AsyncMock, Mock
 
 import pytest
 import pytest_asyncio
+from pydantic import BaseModel
 
 from digitalkin.core.task_manager.task_executor import TaskExecutor
 from digitalkin.core.task_manager.task_session import TaskSession
+from digitalkin.models.core.task_monitor import CancellationReason
+from digitalkin.models.events import RunErrorCode
+from digitalkin.models.module.module import ModuleCodeModel, ModuleStatus
+from digitalkin.models.module.module_types import DataModel, DataTrigger, SetupModel
+from digitalkin.modules import ToolError
 from digitalkin.modules._base_module import BaseModule
 from digitalkin.services.task_manager.task_manager_strategy import TaskManagerStrategy
+from digitalkin.utils.package_discover import ModuleDiscoverer
 
 # Set timeout for all tests in this file (30 seconds)
 pytestmark = pytest.mark.timeout(30)
@@ -101,6 +108,99 @@ class TestMainTaskCompletion:
         assert "main_end" in execution_log
         assert session.started_at is not None
         assert session.completed_at is not None
+
+    @pytest.mark.asyncio
+    async def test_a_module_that_failed_ends_its_task_as_failed(
+        self,
+        task_executor: TaskExecutor,
+        mock_base_module: Mock,
+    ) -> None:
+        """_run_lifecycle reports MODULE_FAILED and returns: the task is failed, not completed."""
+        mock_base_module.status = ModuleStatus.FAILED
+        session = TaskSession("module_failed", "missions:test", mock_base_module)
+
+        async def main_coro() -> None:
+            await asyncio.sleep(0)
+
+        await (await task_executor.execute_task("module_failed", "missions:test", main_coro(), session))
+
+        assert session.status == "failed"
+        assert session.cancellation_reason != CancellationReason.COMPLETED
+
+    @pytest.mark.asyncio
+    async def test_a_real_module_whose_run_fails_ends_its_task_as_failed(
+        self,
+        task_executor: TaskExecutor,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """module.start catches the run's ToolError and returns: the executor reads FAILED, not a completion."""
+
+        class _Trigger(DataTrigger):
+            protocol: Literal["exec_test"] = "exec_test"
+
+        class _Data(DataModel[_Trigger]):
+            pass
+
+        class _FailingModule(BaseModule[_Data, _Data, SetupModel, BaseModel]):
+            name = "executor_test"
+            description = "Fails in run"
+            setup_format = SetupModel
+            input_format = _Data
+            output_format = _Data
+            secret_format = BaseModel
+            metadata: ClassVar[dict[str, Any]] = {"module_id": "executor_test_id"}
+            triggers_discoverer = ModuleDiscoverer([])
+            services_config_strategies: ClassVar[dict] = {}
+            services_config_params: ClassVar[dict] = {}
+
+            async def initialize(self, context: Any, setup_data: Any) -> None:
+                pass
+
+            async def run(self, input_data: Any, setup_data: Any) -> None:
+                await asyncio.sleep(0)
+                msg = "upstream refused"
+                raise ToolError(msg, retryable=False)
+
+            async def cleanup(self) -> None:
+                pass
+
+        config = Mock()
+        config.valid_strategy_names.return_value = {
+            "communication",
+            "cost",
+            "filesystem",
+            "identity",
+            "registry",
+            "secret",
+            "storage",
+            "user_profile",
+        }
+        config.init_strategy.side_effect = lambda *_a, **_kw: Mock()
+        config._stateless_strategies = frozenset()
+        _FailingModule.services_config = config
+        module = _FailingModule(
+            job_id="failing", mission_id="missions:test", setup_id="setup-1", setup_version_id="sv-1"
+        )
+        module.context.task_manager = Mock(spec=TaskManagerStrategy)
+        module.context.agui_run = None
+        callback = AsyncMock()
+        module.context.callbacks.send_message = callback
+        session = TaskSession("failing", "missions:test", module)
+
+        with caplog.at_level("INFO", logger="digitalkin"):
+            await (
+                await task_executor.execute_task(
+                    "failing", "missions:test", module.start(_Data(root=_Trigger()), SetupModel(), callback), session
+                )
+            )
+
+        assert module.status == ModuleStatus.FAILED
+        assert session.status == "failed"
+        assert "[VALIDATE TASK-STATUS-MODULE-FAILED]" in caplog.text
+        codes = [call.args[0] for call in callback.await_args_list if isinstance(call.args[0], ModuleCodeModel)]
+        assert [(c.code, c.message, c.retryable) for c in codes] == [
+            (RunErrorCode.MODULE_FAILED, "upstream refused", False)
+        ]
 
     @pytest.mark.asyncio
     async def test_main_task_completion_timing_accuracy(

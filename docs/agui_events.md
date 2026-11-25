@@ -190,12 +190,13 @@ The 1.x client's compatibility shims for 0.x producers expire on the dates liste
 
 | Protocol | Meaning | Front usage |
 |---|---|---|
-| `stream.start` | Stream opened | — |
+| `stream.start` | Stream opened (`task_id`, `mission_id`, `setup_id`, `started_at`) | — |
 | `stream.heartbeat` | Task alive but silent, with no AG-UI run open | Ignore |
-| `stream.warn` | Recoverable issue | Optional notice |
-| `stream.error` | `code`, `message`, `fatal` | Fatal without a prior `RUN_ERROR`: treat as a run error |
+| `stream.error` | `code`, `message`, `fatal` (always `true`) | Without a prior `RUN_ERROR`: treat as a run error |
 | `stream.cancelled` | Task cancelled (`reason`: `signal_service_cancel`, `signal_service_stop`, `shutdown`, `timeout`, …) | Arrives after the cancelled `RUN_FINISHED` or the `RUN_ERROR RUN_INTERRUPTED` |
 | `stream.end` | Always the last frame | Close the stream |
+| `stream.init` | Dial-back handshake, before the query | Reply with the query |
+| `stream.resume` | Re-dial handshake | Reply with the last `seq` received |
 
 See [`gateway_protocol.md`](gateway_protocol.md) for the sentinel rules.
 

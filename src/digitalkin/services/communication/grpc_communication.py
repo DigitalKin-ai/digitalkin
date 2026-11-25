@@ -20,6 +20,7 @@ from digitalkin.grpc_servers.utils.validators import GatewayValidator
 from digitalkin.logger import logger
 from digitalkin.models.grpc_servers.circuit_breaker import CBState
 from digitalkin.models.grpc_servers.models import ClientConfig
+from digitalkin.models.module.utility import StreamErrorOutput, StreamFrame, StreamHeartbeatOutput
 from digitalkin.models.settings.gateway import get_gateway_settings
 from digitalkin.services.base_strategy import BaseStrategy
 from digitalkin.services.communication.communication_strategy import CommunicationStrategy
@@ -62,46 +63,6 @@ class GrpcCommunication(CommunicationStrategy, GrpcClientWrapper, GrpcErrorHandl
     def set_m2m_call_registry(cls, registry: M2MCallRegistry | None) -> None:
         """Register the process-singleton ``M2MCallRegistry`` for ``call_module``."""
         cls._shared_m2m_calls = registry
-
-    @staticmethod
-    def _protocol_name(data: struct_pb2.Struct) -> str:
-        """Return ``data.root.protocol`` or ``""``.
-
-        Args:
-            data: A wire Struct from the gateway stream.
-
-        Returns:
-            The protocol sentinel string, or empty if absent.
-        """
-        root = data.fields.get("root")
-        if root is None:
-            return ""
-        proto = root.struct_value.fields.get("protocol")
-        return proto.string_value if proto is not None else ""
-
-    @staticmethod
-    def stream_error(data: struct_pb2.Struct) -> tuple[str, str] | None:
-        """Decode a ``stream.error`` Struct from :meth:`call_module`.
-
-        Args:
-            data: A Struct yielded by ``call_module``.
-
-        Returns:
-            ``(code, message)`` if ``data`` is a ``stream.error``, else ``None``.
-        """
-        root = data.fields.get("root")
-        if root is None:
-            return None
-        fields = root.struct_value.fields
-        proto = fields.get("protocol")
-        if proto is None or proto.string_value != "stream.error":
-            return None
-        code_v = fields.get("code")
-        msg_v = fields.get("message")
-        return (
-            code_v.string_value if code_v is not None else "",
-            msg_v.string_value if msg_v is not None else "",
-        )
 
     def __init__(
         self,
@@ -514,10 +475,8 @@ class GrpcCommunication(CommunicationStrategy, GrpcClientWrapper, GrpcErrorHandl
                     if item is None:
                         break
 
-                    root_field = item.fields.get("root") if item.fields else None
-                    proto_field = root_field.struct_value.fields.get("protocol") if root_field is not None else None
-                    protocol_value = proto_field.string_value if proto_field is not None else ""
-                    if protocol_value == "stream.heartbeat":
+                    kind = StreamFrame.classify(item)
+                    if isinstance(kind, StreamHeartbeatOutput):
                         # Liveness only: it already re-armed the wait above; callers and metrics never see it.
                         continue
 
@@ -533,10 +492,8 @@ class GrpcCommunication(CommunicationStrategy, GrpcClientWrapper, GrpcErrorHandl
                         gaps_ns.append(now_ns - last_chunk_ns)
                     last_chunk_ns = now_ns
 
-                    if protocol_value == "stream.error" and root_field is not None:
-                        fatal_field = root_field.struct_value.fields.get("fatal")
-                        if fatal_field is not None and fatal_field.bool_value:
-                            error_observed = True
+                    if isinstance(kind, StreamErrorOutput) and kind.fatal:
+                        error_observed = True
                     if callback:
                         await callback(item)
                     yield item

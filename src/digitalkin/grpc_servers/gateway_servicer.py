@@ -7,12 +7,10 @@ import contextlib
 import json
 import random
 import time
-from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
 
 import grpc
 from agentic_mesh_protocol.gateway.v1 import gateway_dto_pb2, gateway_enums_pb2, gateway_messages_pb2
-from google.protobuf import struct_pb2
 from grpc._cython.cygrpc import UsageError as _GrpcUsageError  # ruff: ignore[import-private-name]
 from redis.exceptions import RedisError
 
@@ -30,6 +28,15 @@ from digitalkin.grpc_servers.utils.validators import GatewayValidator
 from digitalkin.logger import logger
 from digitalkin.models.core.redis import ClaimResult
 from digitalkin.models.grpc_servers.stream_error_codes import StreamErrorCode
+from digitalkin.models.module.utility import (
+    EndOfStreamOutput,
+    StreamErrorOutput,
+    StreamFrame,
+    StreamInitHandshake,
+    StreamResumeHandshake,
+    StreamStartOutput,
+    UtilityProtocol,
+)
 from digitalkin.models.settings.gateway import get_gateway_settings
 from digitalkin.services.communication.exceptions import InvalidConsumerAddressError
 from digitalkin.services.communication.grpc_communication import GrpcCommunication
@@ -48,7 +55,7 @@ class GatewayServicer:
     _redis_client: RedisClient
 
     @staticmethod
-    def _sentinel(seq: int, task_id: str, protocol: str, **fields: Any) -> Any:
+    def _sentinel(seq: int, task_id: str, sentinel: UtilityProtocol) -> Any:
         """Build a StreamResponse carrying a control sentinel.
 
         ``seq=0`` marks gateway-emitted control entries; Redis-replayed
@@ -57,36 +64,26 @@ class GatewayServicer:
         Args:
             seq: Sequence number; 0 for gateway control entries.
             task_id: Task ID echoed on the wire.
-            protocol: Sentinel protocol name (``stream.*``).
-            fields: Additional Struct fields under ``data.root``.
+            sentinel: The ``stream.*`` sentinel model.
 
         Returns:
             StreamResponse proto.
         """
-        s = struct_pb2.Struct()
-        s.update({"root": {"protocol": protocol, **fields}})
-        return gateway_messages_pb2.StreamResponse(seq=seq, task_id=task_id, data=s)
+        return gateway_messages_pb2.StreamResponse(seq=seq, task_id=task_id, data=sentinel.to_struct())
 
-    async def _fatal_close(self, task_id: str, code: str, message: str) -> AsyncGenerator:
+    async def _fatal_close(self, task_id: str, code: StreamErrorCode, message: str) -> AsyncGenerator:
         """Yield ``stream.error(fatal=true)`` then ``stream.end``.
 
         Args:
             task_id: Task ID.
-            code: Status code name (``INVALID_ARGUMENT``, ``NOT_FOUND``, ...).
+            code: Stable error code.
             message: Human-readable detail.
 
         Yields:
             StreamResponse sentinels.
         """
-        yield self._sentinel(
-            0,
-            task_id,
-            "stream.error",
-            code=code,
-            message=message,
-            fatal=True,
-        )
-        yield self._sentinel(0, task_id, "stream.end")
+        yield self._sentinel(0, task_id, StreamErrorOutput(code=code, message=message))
+        yield self._sentinel(0, task_id, EndOfStreamOutput())
 
     def __init__(
         self,
@@ -245,16 +242,9 @@ class GatewayServicer:
             return gateway_dto_pb2.StartStreamResponse(accepted=False, task_id=task_id)
 
         # Seed stream.start so the consumer's first XREAD finds data immediately.
-        start_info = struct_pb2.Struct()
-        start_info.update({
-            "root": {
-                "protocol": "stream.start",
-                "task_id": task_id,
-                "mission_id": request.mission_id,
-                "setup_id": request.setup_id,
-                "started_at": datetime.now(tz=timezone.utc).isoformat(),
-            },
-        })
+        start_info = StreamStartOutput(
+            task_id=task_id, mission_id=request.mission_id, setup_id=request.setup_id
+        ).to_struct()
         timer.mark("build_start_info")
         stream_key = f"task:{task_id}:stream"
         # A fresh claim owns the task: drop any stream/cursor left by a released failed dial so a
@@ -313,7 +303,7 @@ class GatewayServicer:
     async def _emit_fatal_to_redis(
         self,
         task_id: str,
-        code: str,
+        code: StreamErrorCode,
         message: str,
         *,
         log_extra: dict[str, str],
@@ -329,15 +319,8 @@ class GatewayServicer:
             message: Human-readable detail.
             log_extra: ``{task_id, setup_id, mission_id}`` for log correlation.
         """
-        error_struct = struct_pb2.Struct()
-        error_struct.update({
-            "root": {
-                "protocol": "stream.error",
-                "code": code,
-                "message": message,
-                "fatal": True,
-            },
-        })
+        error = StreamErrorOutput(code=code, message=message)
+        error_struct = error.to_struct()
         stream_key = f"task:{task_id}:stream"
         ttl = get_gateway_settings().stream.redis_stream_ttl
         try:
@@ -351,7 +334,7 @@ class GatewayServicer:
         except RedisError:
             logger.exception(
                 "Could not emit stream.error to Redis (Redis is also down): code=%s message=%s",
-                code,
+                error.code.value,
                 message,
                 extra=log_extra,
             )
@@ -359,7 +342,7 @@ class GatewayServicer:
             logger.info("idem TTL shortened to %ds after fatal EOS", ttl, extra=log_extra)
             logger.error(
                 "stream.error emitted: code=%s message=%s",
-                code,
+                error.code.value,
                 message,
                 extra=log_extra,
             )
@@ -391,31 +374,28 @@ class GatewayServicer:
         from_seq = first_msg.from_seq
 
         if GatewayValidator.validate_id(task_id, "task_id") is not None:
-            async for out in self._fatal_close(task_id, "INVALID_ARGUMENT", "invalid task_id"):
+            async for out in self._fatal_close(task_id, StreamErrorCode.INVALID_ARGUMENT, "invalid task_id"):
                 yield out
             return
 
         # Dial-back-receive: remote gateway delivering outputs for an
         # outbound call we initiated. Marked by ``stream.init`` + known task_id.
-        root_field = first_msg.data.fields.get("root") if first_msg.data else None
-        if root_field is not None:
-            protocol_field = root_field.struct_value.fields.get("protocol")
-            if protocol_field is not None and protocol_field.string_value == "stream.init":
-                if not self._m2m.has(task_id):
-                    logger.warning("[m2m-dialback] no outbound entry for task_id=%s", task_id)
-                    async for out in self._fatal_close(
-                        task_id,
-                        StreamErrorCode.DIAL_BACK_INTERNAL.value,
-                        "unknown outbound task_id",
-                    ):
-                        yield out
-                    return
-                async for out in self._m2m.handle_dial_back_receive(task_id, request_iterator):
+        if isinstance(StreamFrame.classify(first_msg.data), StreamInitHandshake):
+            if not self._m2m.has(task_id):
+                logger.warning("[m2m-dialback] no outbound entry for task_id=%s", task_id)
+                async for out in self._fatal_close(
+                    task_id,
+                    StreamErrorCode.DIAL_BACK_INTERNAL,
+                    "unknown outbound task_id",
+                ):
                     yield out
                 return
+            async for out in self._m2m.handle_dial_back_receive(task_id, request_iterator):
+                yield out
+            return
 
         if from_seq > get_gateway_settings().stream.from_seq_limit:
-            async for out in self._fatal_close(task_id, "INVALID_ARGUMENT", "seq out of range"):
+            async for out in self._fatal_close(task_id, StreamErrorCode.INVALID_ARGUMENT, "seq out of range"):
                 yield out
             return
 
@@ -426,16 +406,14 @@ class GatewayServicer:
             try:
                 stream_len = await self._redis_client.xlen(f"task:{task_id}:stream")
             except RedisError:
-                async for out in self._fatal_close(
-                    task_id, StreamErrorCode.REDIS_UNAVAILABLE.value, "redis unavailable"
-                ):
+                async for out in self._fatal_close(task_id, StreamErrorCode.REDIS_UNAVAILABLE, "redis unavailable"):
                     yield out
                 return
             if stream_len > 0:
                 async for resp in self._consume_guarded(task_id, from_seq):
                     yield resp
                 return
-            async for out in self._fatal_close(task_id, "NOT_FOUND", "task not found"):
+            async for out in self._fatal_close(task_id, StreamErrorCode.NOT_FOUND, "task not found"):
                 yield out
             return
 
@@ -701,7 +679,7 @@ class GatewayServicer:
 
         # Reader EOS — emit an explicit stream.end so every stream ends uniformly.
         seq = reader._last_seq + 2 if resume else seq + 1  # ruff: ignore[private-member-access]
-        yield self._sentinel(seq, task_id, "stream.end")
+        yield self._sentinel(seq, task_id, EndOfStreamOutput())
 
     async def _consume_guarded(
         self,
@@ -735,12 +713,12 @@ class GatewayServicer:
                 yield self._sentinel(
                     0,
                     task_id,
-                    "stream.error",
-                    code=StreamErrorCode.STREAM_IDLE_TIMEOUT.value,
-                    message=f"no stream output or EOS within {idle:.0f}s",
-                    fatal=True,
+                    StreamErrorOutput(
+                        code=StreamErrorCode.STREAM_IDLE_TIMEOUT,
+                        message=f"no stream output or EOS within {idle:.0f}s",
+                    ),
                 )
-                yield self._sentinel(0, task_id, "stream.end")
+                yield self._sentinel(0, task_id, EndOfStreamOutput())
                 return
             except RedisError as exc:
                 # RedisError spans ConnectionError/TimeoutError/OutOfMemoryError and this branch
@@ -755,12 +733,12 @@ class GatewayServicer:
                 yield self._sentinel(
                     0,
                     task_id,
-                    "stream.error",
-                    code=StreamErrorCode.REDIS_UNAVAILABLE.value,
-                    message=f"redis unavailable during stream read: {type(exc).__name__}: {exc}",
-                    fatal=True,
+                    StreamErrorOutput(
+                        code=StreamErrorCode.REDIS_UNAVAILABLE,
+                        message=f"redis unavailable during stream read: {type(exc).__name__}: {exc}",
+                    ),
                 )
-                yield self._sentinel(0, task_id, "stream.end")
+                yield self._sentinel(0, task_id, EndOfStreamOutput())
                 return
             yield resp
 
@@ -885,7 +863,7 @@ class GatewayServicer:
         """
         log_extra = {"task_id": task_id, "setup_id": setup_id, "mission_id": mission_id}
 
-        async def _fail(code: str, message: str) -> None:
+        async def _fail(code: StreamErrorCode, message: str) -> None:
             """Emit a fatal to Redis (fresh dial) or log only (resume).
 
             In resume mode the durable stream is authoritative and still being
@@ -895,7 +873,7 @@ class GatewayServicer:
             if resume:
                 logger.warning(
                     "resume-dial failed (stream left intact for retry): %s %s",
-                    code,
+                    code.value,
                     message,
                     extra=log_extra,
                 )
@@ -906,7 +884,7 @@ class GatewayServicer:
         if cfg is None:
             logger.error("Dial-back unavailable: no client_config configured", extra=log_extra)
             await _fail(
-                StreamErrorCode.DIAL_BACK_INTERNAL.value,
+                StreamErrorCode.DIAL_BACK_INTERNAL,
                 "gateway has no client_config to dial back with",
             )
             return False
@@ -928,14 +906,14 @@ class GatewayServicer:
             # Defence-in-depth — StartStream's validate_address should have caught this.
             logger.exception("dial_consumer: invalid address %r", address, extra=log_extra)
             await _fail(
-                StreamErrorCode.DIAL_BACK_UNREACHABLE.value,
+                StreamErrorCode.DIAL_BACK_UNREACHABLE,
                 f"dial-back channel build failed: {exc}",
             )
             return False
         except OSError as exc:
             logger.exception("dial_consumer: channel build failed addr=%s", address, extra=log_extra)
             await _fail(
-                StreamErrorCode.DIAL_BACK_UNREACHABLE.value,
+                StreamErrorCode.DIAL_BACK_UNREACHABLE,
                 f"dial-back channel build failed: {type(exc).__name__}: {exc}",
             )
             return False
@@ -964,10 +942,8 @@ class GatewayServicer:
 
         # Dialing out, this gateway is the gRPC client: outbound is StreamRequest, inbound
         # StreamResponse — both share field tags so re-wrapping ``_consume_from_redis`` output is a rename.
-        handshake = "stream.resume" if resume else "stream.init"
-        init_struct = struct_pb2.Struct()
-        init_struct.update({"root": {"protocol": handshake}})
-        init_request = gateway_messages_pb2.StreamRequest(from_seq=0, task_id=task_id, data=init_struct)
+        handshake = StreamResumeHandshake() if resume else StreamInitHandshake()
+        init_request = gateway_messages_pb2.StreamRequest(from_seq=0, task_id=task_id, data=handshake.to_struct())
 
         # Gate the output drain on the consumer's first reply (query, or cursor on resume).
         output_started = asyncio.Event()
@@ -984,7 +960,7 @@ class GatewayServicer:
                 yield init_request
                 logger.info(
                     "→ %s sent, waiting for consumer reply before draining outputs",
-                    handshake,
+                    handshake.protocol,
                     extra={"task_id": task_id, "mission_id": mission_id, "setup_id": setup_id},
                 )
                 await output_started.wait()
@@ -1009,7 +985,7 @@ class GatewayServicer:
                             extra=log_extra,
                         )
                         await _fail(
-                            StreamErrorCode.DIAL_BACK_IDLE_TIMEOUT.value,
+                            StreamErrorCode.DIAL_BACK_IDLE_TIMEOUT,
                             f"dial-back idle timeout: no module output in {idle_timeout:.0f}s",
                         )
                         return
@@ -1026,12 +1002,12 @@ class GatewayServicer:
                             self._sentinel(
                                 0,
                                 task_id,
-                                "stream.error",
-                                code=StreamErrorCode.REDIS_UNAVAILABLE.value,
-                                message=f"redis unavailable during stream read: {type(exc).__name__}: {exc}",
-                                fatal=True,
+                                StreamErrorOutput(
+                                    code=StreamErrorCode.REDIS_UNAVAILABLE,
+                                    message=f"redis unavailable during stream read: {type(exc).__name__}: {exc}",
+                                ),
                             ),
-                            self._sentinel(0, task_id, "stream.end"),
+                            self._sentinel(0, task_id, EndOfStreamOutput()),
                         ):
                             yield gateway_messages_pb2.StreamRequest(task_id=task_id, from_seq=sc.seq, data=sc.data)
                         return
@@ -1043,7 +1019,7 @@ class GatewayServicer:
             finally:
                 outgoing_done.set()
 
-        async def _runner_fatal(code: str, message: str) -> None:
+        async def _runner_fatal(code: StreamErrorCode, message: str) -> None:
             await self._emit_fatal_to_redis(task_id, code=code, message=message, log_extra=log_extra)
 
         retriable = False
@@ -1108,7 +1084,7 @@ class GatewayServicer:
                     )
                     if self._module_runner is None:
                         await _fail(
-                            StreamErrorCode.DIAL_BACK_INTERNAL.value,
+                            StreamErrorCode.DIAL_BACK_INTERNAL,
                             "gateway has no ModuleRunner configured",
                         )
                         output_started.set()
@@ -1153,7 +1129,7 @@ class GatewayServicer:
             )
             if not output_started.is_set():
                 await _fail(
-                    StreamErrorCode.DIAL_BACK_RPC_ERROR.value,
+                    StreamErrorCode.DIAL_BACK_RPC_ERROR,
                     f"dial-back BiDi failed: [{code_name}] {details}",
                 )
                 # Suppress DIAL_BACK_NO_QUERY in finally — RPC error already emitted.
@@ -1172,7 +1148,7 @@ class GatewayServicer:
             )
             if not output_started.is_set():
                 await _fail(
-                    StreamErrorCode.DIAL_BACK_RPC_ERROR.value,
+                    StreamErrorCode.DIAL_BACK_RPC_ERROR,
                     "dial-back channel closed before BiDi could start",
                 )
                 output_started.set()
@@ -1181,7 +1157,7 @@ class GatewayServicer:
             logger.exception("dial_consumer unexpected error", extra=log_extra)
             if not output_started.is_set():
                 await _fail(
-                    StreamErrorCode.DIAL_BACK_INTERNAL.value,
+                    StreamErrorCode.DIAL_BACK_INTERNAL,
                     "dial-back internal error (see gateway logs)",
                 )
                 output_started.set()
@@ -1193,7 +1169,7 @@ class GatewayServicer:
                     extra=log_extra,
                 )
                 await _fail(
-                    StreamErrorCode.DIAL_BACK_NO_QUERY.value,
+                    StreamErrorCode.DIAL_BACK_NO_QUERY,
                     "consumer never replied (dial-back BiDi closed without reply)",
                 )
             # Unblock _outgoing if consumer never replied.

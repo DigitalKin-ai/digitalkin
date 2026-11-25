@@ -113,17 +113,23 @@ data = { "root": { "protocol": "stream.<verb>", ... } }
 
 Domain output from the module uses **non-prefixed** protocols (`text_chunk`, `tool_call`, `agui_<event>` such as `agui_tool_call_start`, …) — they cannot collide with control sentinels. AG-UI frames and the pipeline state are catalogued in [`agui_events.md`](agui_events.md).
 
-| `protocol` | Fields | Meaning |
-|---|---|---|
-| `stream.start` | `task_id, mission_id, setup_id, started_at` | First entry on every stream. Seeded by the gateway. |
-| `stream.end` | `task_id` | **Last** entry on every stream. Always present, no exceptions. |
-| `stream.error` | `code, message, fatal, task_id` | Failure event. If `fatal=true`, immediately followed by `stream.end`. |
-| `stream.cancelled` | `reason` | The task was cancelled (`SendSignal(CANCEL)`, server shutdown, …). Emitted by the module, immediately followed by `stream.end`. |
-| `stream.heartbeat` | — | The task is alive but has been silent for `DIGITALKIN_MODULE_HEARTBEAT_INTERVAL_S` (30s). Keeps the idle guards from closing the stream; **ignore it**. A task with an open AG-UI run beats as a `STATE_DELTA` on `/run/heartbeatAt` instead. Never forwarded to M2M callers. |
+| `protocol` | Model | Fields | Meaning |
+|---|---|---|---|
+| `stream.start` | `StreamStartOutput` | `task_id, mission_id, setup_id, started_at` | First entry on every stream. Seeded by the gateway. |
+| `stream.end` | `EndOfStreamOutput` | — | **Last** entry on every stream. Always present, no exceptions. |
+| `stream.error` | `StreamErrorOutput` | `code, message, fatal` | Failure event. Always emitted with `fatal=true`, immediately followed by `stream.end`. |
+| `stream.cancelled` | `StreamCancelledOutput` | `reason` | The task was cancelled (`SendSignal(CANCEL)`, server shutdown, …). Emitted by the module, immediately followed by `stream.end`. |
+| `stream.heartbeat` | `StreamHeartbeatOutput` | — | The task is alive but has been silent for `DIGITALKIN_MODULE_HEARTBEAT_INTERVAL_S` (30s). Keeps the idle guards from closing the stream; **ignore it**. A task with an open AG-UI run beats as a `STATE_DELTA` on `/run/heartbeatAt` instead. Never forwarded to M2M callers. |
+| `stream.init` | `StreamInitHandshake` | — | First `StreamRequest` of a dial-back: the consumer answers with its query. |
+| `stream.resume` | `StreamResumeHandshake` | — | First `StreamRequest` of a re-dial: the consumer answers with its cursor in `seq`. |
+
+Models live in `models/module/utility.py`; `StreamFrame.classify(dict | Struct)` is the one parser every SDK reader uses. Gateway-built sentinels carry only the listed fields; the module-emitted ones (`stream.cancelled`, `stream.heartbeat`) also carry `created_at` and a sibling `annotations`.
+
+A module failure frame has no `root`: `{code, message, short_description, retryable}` (`ModuleCodeModel`, `models/module/module.py`). `code` is the module's own string; the frame reaches callers as a failed tool call.
 
 **Invariant:** every stream ends with exactly one `stream.end`. Fatal errors are *two* writes — `stream.error(fatal=true)` then `stream.end` — because the diagnostic event and the structural terminator have separate jobs.
 
-`stream.error` `code` values come from `StreamErrorCode` (`models/grpc_servers/stream_error_codes.py`): `DIAL_BACK_UNREACHABLE`, `STREAM_IDLE_TIMEOUT`, `REDIS_UNAVAILABLE`, `MODULE_RUNTIME_ERROR`, `INPUT_VALIDATION_ERROR`, …
+`stream.error` `code` values come from `StreamErrorCode` (`models/grpc_servers/stream_error_codes.py`, append-only): `DIAL_BACK_UNREACHABLE`, `STREAM_IDLE_TIMEOUT`, `REDIS_UNAVAILABLE`, `MODULE_RUNTIME_ERROR`, `INPUT_VALIDATION_ERROR`, `INVALID_ARGUMENT`, `NOT_FOUND`, … A code the reader does not know is kept as a string, never dropped.
 
 ---
 
@@ -250,7 +256,14 @@ class ConsumerCallback(gateway_service_pb2_grpc.GatewayServiceServicer):
 
         # 2. Send the query as the first StreamResponse reply.
         query = struct_pb2.Struct()
-        query.update({"protocol": "agui_stream", "messages": [...]})
+        query.update({
+            "root": {
+                "protocol": "agui_stream",
+                "thread_id": "thread-1",
+                "run_id": "run-1",
+                "messages": [{"id": "msg-1", "role": "user", "content": "Hello"}],
+            },
+        })
         yield gateway_messages_pb2.StreamResponse(seq=0, task_id=first.task_id, data=query)
 
         # 3. Read pushed outputs.
@@ -396,10 +409,6 @@ of setups/tools after a configuration change.
 ### Errors are NOT `aio.AioRpcError`
 
 A misbehaving `Stream` call **does not** raise `aio.AioRpcError` from the call iterator on common failures — it yields a `stream.error` Struct, then `stream.end`, then closes cleanly. Treat your RPC iteration as data-only; reserve gRPC-level exception handling for transport faults (channel down, deadline exceeded).
-
-### Recoverable errors
-
-`stream.error(fatal=false)` keeps the stream open. Log them; don't tear down on every error event.
 
 ### Timing
 

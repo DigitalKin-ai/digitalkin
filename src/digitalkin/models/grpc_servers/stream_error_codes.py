@@ -11,7 +11,7 @@ from enum import Enum
 
 
 class StreamErrorCode(str, Enum):
-    """Codes carried in ``stream.error.code`` for the dial-back path."""
+    """Codes carried in ``stream.error.code``; append-only."""
 
     DIAL_BACK_UNREACHABLE = "DIAL_BACK_UNREACHABLE"
     DIAL_BACK_RPC_ERROR = "DIAL_BACK_RPC_ERROR"
@@ -25,3 +25,5 @@ class StreamErrorCode(str, Enum):
     SETUP_VALIDATION_ERROR = "SETUP_VALIDATION_ERROR"
     BACKPRESSURE_TIMEOUT = "BACKPRESSURE_TIMEOUT"
     SETUP_ACCESS_DENIED = "SETUP_ACCESS_DENIED"
+    INVALID_ARGUMENT = "INVALID_ARGUMENT"
+    NOT_FOUND = "NOT_FOUND"

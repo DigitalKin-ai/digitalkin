@@ -11,6 +11,18 @@ class ModuleCodeModel(BaseModel):
     code: str = Field(...)
     message: str | None = Field(default=None)
     short_description: str | None = Field(default=None)
+    retryable: bool | None = Field(default=None)
+
+    def failure_text(self) -> str:
+        """Agent-facing text of a module failure frame read from a stream.
+
+        Returns:
+            ``[CODE] message`` with the retry hint.
+        """
+        hint = " Retrying may succeed." if self.retryable is True else ""
+        if self.retryable is False:
+            hint = " Retrying the same call fails again."
+        return f"[{self.code}] {self.message or self.short_description or 'module failed'}{hint}"
 
 
 class ModuleStatus(Enum):

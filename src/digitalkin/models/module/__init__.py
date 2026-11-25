@@ -30,6 +30,8 @@ from digitalkin.models.module.tool_reference import (
 from digitalkin.models.module.utility import (
     EndOfStreamOutput,
     StreamCancelledOutput,
+    StreamErrorOutput,
+    StreamFrame,
     UtilityProtocol,
     UtilityRegistry,
 )
@@ -47,6 +49,8 @@ __all__ = [
     "SelectSchema",
     "SetupModel",
     "StreamCancelledOutput",
+    "StreamErrorOutput",
+    "StreamFrame",
     "ToolCache",
     "ToolDefinition",
     "ToolModuleInfo",

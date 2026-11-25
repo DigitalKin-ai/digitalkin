@@ -465,6 +465,39 @@ class TestMixinPipelineState:
             {"op": "replace", "path": "/tools/call_1/error", "value": "[X] boom"},
         ]
 
+    async def test_a_module_tool_error_is_sent_once_wrapped(self) -> None:
+        """A module tool's failure is already ``{"error", "metadata"}`` JSON: re-wrapping it nested JSON in a string."""
+        ctx, mixin = _ctx(), AgUiMixin()
+        await _started(mixin, ctx)
+        await mixin._handle_tool_call_started(
+            ctx,
+            ToolCallStartedEvent(event=AgentRunEvent.TOOL_CALL_STARTED, tool=_tool(), timestamp=None, metadata=None),
+        )
+        body = json.dumps({"error": "[X] boom", "metadata": {"module_id": "m", "success": False, "duration_ms": 1.0}})
+
+        await mixin._handle_tool_call_error(
+            ctx,
+            ToolCallErrorEvent(
+                event=AgentRunEvent.TOOL_CALL_ERROR, tool=_tool(), error_message=body, timestamp=None, metadata=None
+            ),
+        )
+
+        assert _roots(ctx)[-2].event.content == body
+        assert _deltas(ctx)[-1][-1] == {"op": "replace", "path": "/tools/call_1/error", "value": "[X] boom"}
+
+    async def test_a_brace_error_that_is_not_json_is_wrapped(self) -> None:
+        ctx, mixin = _ctx(), AgUiMixin()
+        await _started(mixin, ctx)
+
+        await mixin._handle_tool_call_error(
+            ctx,
+            ToolCallErrorEvent(
+                event=AgentRunEvent.TOOL_CALL_ERROR, tool=_tool(), error_message="{bad", timestamp=None, metadata=None
+            ),
+        )
+
+        assert json.loads(_roots(ctx)[-1].event.content) == {"error": "{bad"}
+
     async def test_subagent_error_marks_it_failed_without_closing_run(self) -> None:
         ctx, mixin = _ctx(), AgUiMixin()
         await _started(mixin, ctx)

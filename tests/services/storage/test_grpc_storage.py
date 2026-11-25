@@ -11,6 +11,7 @@ import asyncio
 import logging
 from collections.abc import Iterator
 from concurrent import futures
+from datetime import datetime, timezone
 from unittest.mock import AsyncMock, Mock, patch
 
 import grpc
@@ -30,18 +31,19 @@ from google.protobuf.struct_pb2 import Struct
 from hypothesis import given
 from hypothesis import strategies as st
 from pydantic import BaseModel, Field
+from tests.fixtures.grpc_fixtures import AsyncStubWrapper, FakeContext
+from tests.services.storage.mock_storage_servicer import MockStorageServicer
 
 from digitalkin.grpc_servers.exceptions import CircuitOpenError, PermissionDeniedError, ServerError
 from digitalkin.grpc_servers.utils.circuit_breaker import CircuitBreaker
 from digitalkin.models.grpc_servers.circuit_breaker import CBState
 from digitalkin.models.grpc_servers.models import ClientConfig
+from digitalkin.models.services.filesystem import FileType
 from digitalkin.models.services.services import Context
 from digitalkin.models.services.storage import DataType, Visibility
 from digitalkin.models.settings.client.client import get_client_settings
 from digitalkin.services.storage.exceptions import StorageServiceError
 from digitalkin.services.storage.grpc_storage import GrpcStorage
-from tests.fixtures.grpc_fixtures import AsyncStubWrapper, FakeContext
-from tests.services.storage.mock_storage_servicer import MockStorageServicer
 
 # Set timeout for all tests in this file (20 seconds)
 pytestmark = pytest.mark.timeout(20)
@@ -1455,6 +1457,78 @@ class TestUpsertRoundTrips:
 
         assert record.record_id == "r1"
         assert [c.args[0] for c in client.exec_grpc_query.await_args_list] == ["UpdateRecord", "CreateRecord"]
+
+
+class FileHistoryModel(BaseModel):
+    """Payload holding an enum and a datetime, as the file history does."""
+
+    name: str
+    file_type: FileType
+    seen_at: datetime
+
+
+class TestNonJsonPayload:
+    """A payload with an enum or datetime reaches the wire as JSON (file history was never saved)."""
+
+    @pytest.fixture
+    def files_client(self, dummy_client_config: ClientConfig) -> GrpcStorage:
+        return GrpcStorage(MISSION_ID, SETUP_ID, SETUP_VERSION_ID, {"files": FileHistoryModel}, dummy_client_config)
+
+    @staticmethod
+    def _stored(request: storage_dto_pb2.CreateRecordRequest | storage_dto_pb2.UpdateRecordRequest) -> Mock:
+        return Mock(
+            result=storage_messages_pb2.StorageResult(
+                identifier="f1",
+                record=storage_messages_pb2.StorageRecord(
+                    context=MISSION_ID,
+                    collection="files",
+                    record_id="f1",
+                    data=request.data,
+                    data_type=storage_enums_pb2.OUTPUT,
+                ),
+            )
+        )
+
+    def test_a_python_dump_with_an_enum_is_rejected_by_struct(self) -> None:
+        payload = FileHistoryModel(
+            name="a.png", file_type=FileType.IMAGE, seen_at=datetime(2026, 1, 1, tzinfo=timezone.utc)
+        )
+
+        with pytest.raises(ValueError, match="Unexpected type"):
+            Struct().update(payload.model_dump())
+
+    @pytest.mark.regression
+    async def test_store_sends_an_enum_payload_as_json_and_reads_it_back(self, files_client: GrpcStorage) -> None:
+        files_client.exec_grpc_query = AsyncMock(  # type: ignore[method-assign]
+            side_effect=lambda _method, request: self._stored(request)
+        )
+        seen_at = datetime(2026, 1, 1, tzinfo=timezone.utc)
+
+        record = await files_client.store(
+            "files", "f1", {"name": "a.png", "file_type": FileType.IMAGE, "seen_at": seen_at}
+        )
+
+        sent = files_client.exec_grpc_query.await_args.args[1]
+        assert sent.data["file_type"] == "FILE_TYPE_IMAGE"
+        assert sent.data["seen_at"] == "2026-01-01T00:00:00Z"
+        assert record.data.file_type is FileType.IMAGE
+        assert record.data.seen_at == seen_at
+
+    @pytest.mark.regression
+    async def test_update_sends_an_enum_payload_as_json(self, files_client: GrpcStorage) -> None:
+        files_client.exec_grpc_query = AsyncMock(  # type: ignore[method-assign]
+            side_effect=lambda _method, request: self._stored(request)
+        )
+
+        record = await files_client.update(
+            "files",
+            "f1",
+            {"name": "a.png", "file_type": FileType.CODE, "seen_at": datetime(2026, 1, 1, tzinfo=timezone.utc)},
+        )
+
+        assert files_client.exec_grpc_query.await_args.args[1].data["file_type"] == "FILE_TYPE_CODE"
+        assert record is not None
+        assert record.data.file_type is FileType.CODE
 
 
 class TestStorageEdgeCases:

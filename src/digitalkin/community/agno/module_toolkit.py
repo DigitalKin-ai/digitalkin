@@ -10,6 +10,8 @@ Requires the optional ``agno`` dependency (``pip install digitalkin[agno]``).
 
 import asyncio
 import json
+import logging
+import sys
 import time
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from typing import Any
@@ -18,7 +20,9 @@ from ag_ui.core.events import ActivitySnapshotEvent
 from ag_ui.core.events import CustomEvent as AgUiCustomEvent
 from agno.media import Image
 from agno.tools.function import Function, ToolResult
+from agno.utils.log import agent_logger, team_logger, workflow_logger
 from pydantic import ValidationError
+from typing_extensions import override
 
 from digitalkin.community.agno.models import ToolCallMetadata, ToolOutputMetadata
 from digitalkin.community.agno.toolkits.base import DkToolkit
@@ -27,7 +31,9 @@ from digitalkin.logger import logger
 from digitalkin.models.events import SourceCitation, ToolInfo
 from digitalkin.models.module import ModuleContext
 from digitalkin.models.module.ag_ui import AgUiActivitySnapshotOutput, AgUiCustomEventOutput, AgUiOutput
+from digitalkin.models.module.module import ModuleCodeModel
 from digitalkin.models.module.tool_cache import ToolDefinition, ToolModuleInfo
+from digitalkin.models.module.utility import StreamCancelledOutput, StreamErrorOutput, StreamFrame, UtilityProtocol
 from digitalkin.services.communication.exceptions import ToolCallError
 
 # A ceiling for a tool still alive but stuck, as on an await that never returns. A dead tool is
@@ -42,6 +48,35 @@ TOOL_CONTENT_PROTOCOL = "tool_content"
 # Protocol of an AG-UI custom event. A called tool streams its events on its own
 # job, which the frontend never reads; we relay these onto the agent's stream.
 AGUI_CUSTOM_PROTOCOL = "agui_custom"
+
+
+class ReportedToolFailureFilter(logging.Filter):
+    """Drop agno's traceback of a tool failure the toolkit already logged and returned to the model.
+
+    agno logs any exception a tool raises as unexpected: a one-line warning, then an error with its traceback. A
+    ``ToolCallError`` is the toolkit's own report of a failed call, logged once by ``_handle_failure``.
+    """
+
+    @override
+    def filter(self, record: logging.LogRecord) -> bool:
+        """Keep every record but an error record of a ``ToolCallError``.
+
+        The error is the record's ``exc_info``, else the exception being handled while it is logged.
+
+        Args:
+            record: A record of an agno logger.
+
+        Returns:
+            False for an ERROR or higher record of a ``ToolCallError``.
+        """
+        if record.levelno < logging.ERROR:
+            return True
+        error = record.exc_info[1] if record.exc_info else sys.exc_info()[1]
+        if not isinstance(error, ToolCallError):
+            return True
+        # TODO(validate): TOOL-FAILURE-ONE-LOG a failed tool call logs agno's warning and no agno error
+        logger.debug("[VALIDATE TOOL-FAILURE-ONE-LOG] agno error record of a reported tool failure dropped: %s", error)
+        return False
 
 
 class ModuleToolkit(DkToolkit):
@@ -94,6 +129,9 @@ class ModuleToolkit(DkToolkit):
         self._context = context
         self._tool_module_info = tool_module_info
         self._timeout = timeout_seconds
+        for agno_logger in (agent_logger, team_logger, workflow_logger):
+            if not any(isinstance(f, ReportedToolFailureFilter) for f in agno_logger.filters):
+                agno_logger.addFilter(ReportedToolFailureFilter())
 
         sdk_tool_names = sorted(t.name for t in tool_module_info.tools)
         logger.info(
@@ -403,7 +441,6 @@ class ModuleToolkit(DkToolkit):
             module_id=self.module_id,
             success=False,
             duration_ms=duration_ms,
-            error=error_msg,
         )
         logger.warning(
             "Tool '%s' failed in %.2fms: %s setup_id=%s task_id=%s",
@@ -413,6 +450,8 @@ class ModuleToolkit(DkToolkit):
             self._tool_module_info.setup_id,
             self._context.session.job_id,
         )
+        # TODO(validate): TOOL-ERROR-ONCE a failed tool's answer carries its error once, outside the metadata
+        logger.debug("[VALIDATE TOOL-ERROR-ONCE] Tool '%s' error answered without a metadata copy", tool_name)
         return json.dumps({"error": error_msg, "metadata": metadata.to_error_dict()})
 
     @staticmethod
@@ -431,20 +470,18 @@ class ModuleToolkit(DkToolkit):
         default_error = "No successful response received from module"
         if frame is None:
             return default_error
+        kind = StreamFrame.classify(frame)
+        if isinstance(kind, ModuleCodeModel):
+            failure = kind.failure_text()
+            # TODO(validate): TOOL-FAILURE-TEXT the calling agent reads a raising tool's message, not the default
+            logger.info("[VALIDATE TOOL-FAILURE-TEXT] tool failure reaches the agent: %s", failure)
+            return failure
+        if isinstance(kind, (StreamErrorOutput, StreamCancelledOutput)):
+            return kind.failure_text()
         root = frame.get("root")
-        if isinstance(root, dict):
-            protocol = root.get("protocol")
-            if protocol == "stream.cancelled":
-                return f"[CANCELLED] {root.get('reason') or 'cancelled'}"
-            if protocol == "stream.error":
-                code = root.get("code", "")
-                message = root.get("message", "") or default_error
-                return f"[{code}] {message}" if code else str(message)
-            if root.get("error"):
-                return str(root["error"])
-        if isinstance(frame.get("error"), str):
-            return str(frame["error"])
-        return default_error
+        if isinstance(root, dict) and root.get("error"):
+            return str(root["error"])
+        return str(frame["error"]) if isinstance(frame.get("error"), str) else default_error
 
     @staticmethod
     async def _drain(
@@ -454,8 +491,10 @@ class ModuleToolkit(DkToolkit):
         """Drain a tool stream, keeping only the last domain frame and the last error frame.
 
         Each frame is the ``MessageToDict`` of one output Struct (``{"root": {"protocol": ...}}``).
-        Custom events are relayed as they arrive. A ``stream.error``/``stream.cancelled``
-        outranks a bare ``error`` field.
+        Custom events and activity snapshots are relayed as they arrive and are never the result
+        of a tool that streams a domain frame or an error: the first one is the result only when
+        the tool streams nothing else. A ``stream.error``/``stream.cancelled`` outranks a bare
+        ``error`` field.
 
         Args:
             context: The agent's module context, for relaying custom events.
@@ -466,23 +505,35 @@ class ModuleToolkit(DkToolkit):
         """
         last_success: dict[str, Any] | None = None
         last_error: dict[str, Any] | None = None
+        relayed: dict[str, Any] | None = None
         sentinel_error_seen = False
         frames = 0
         async for response in stream:
             frames += 1
             await ModuleToolkit._relay_custom_event(context, response)
+            kind = StreamFrame.classify(response)
             root = response.get("root")
-            protocol = root.get("protocol", "") if isinstance(root, dict) else ""
-            if protocol in {"stream.error", "stream.cancelled"}:
+            if isinstance(kind, (StreamErrorOutput, StreamCancelledOutput, ModuleCodeModel)):
                 last_error = response
                 sentinel_error_seen = True
-            elif isinstance(root, dict) and protocol not in {"stream.start", "stream.end", "stream.init"}:
+            elif isinstance(kind, UtilityProtocol):
+                continue
+            elif isinstance(root, dict) and root.get("protocol") in {"agui_custom", "agui_activity_snapshot"}:
+                # Already relayed to the front: the result only if the tool sends nothing else.
+                relayed = relayed or response
+            elif isinstance(root, dict):
                 last_success = response
             elif not sentinel_error_seen and (
                 isinstance(response.get("error"), str) or (isinstance(root, dict) and root.get("error"))
             ):
                 last_error = response
-        return last_success, last_error, frames
+        if relayed is not None and (last_success is not None or last_error is not None):
+            # TODO(validate): RELAYED-NOT-RESULT a tool's output or error reaches the agent, not its relayed event
+            logger.info(
+                "[VALIDATE RELAYED-NOT-RESULT] Relayed %s kept out of the tool result",
+                relayed["root"].get("protocol"),
+            )
+        return last_success or (relayed if last_error is None else None), last_error, frames
 
     @staticmethod
     def _unwrap_kwargs(
@@ -576,15 +627,15 @@ class ModuleToolkit(DkToolkit):
                 outcome = "timeout"
                 duration_ms = round((time.perf_counter() - start_time) * 1000, 2)
                 error_msg = f"Tool '{tool_name}' timed out after {timeout}s"
-                logger.warning("%s task_id=%s", error_msg, task_id)
-                raise ToolCallError(handle_failure(tool_name, error_msg, duration_ms))
+                raise ToolCallError(handle_failure(tool_name, error_msg, duration_ms)) from None
 
             except Exception as e:
                 outcome = "error"
                 duration_ms = round((time.perf_counter() - start_time) * 1000, 2)
                 error_msg = f"Failed to call tool '{tool_name}': {e!s}"
-                logger.warning("%s task_id=%s", error_msg, task_id, exc_info=True)
-                raise ToolCallError(handle_failure(tool_name, error_msg, duration_ms))
+                if not isinstance(e, ToolCallError):
+                    logger.warning("%s task_id=%s", error_msg, task_id, exc_info=True)
+                raise ToolCallError(handle_failure(tool_name, error_msg, duration_ms)) from None
 
             else:
                 call_timer.mark("gen_consume")
