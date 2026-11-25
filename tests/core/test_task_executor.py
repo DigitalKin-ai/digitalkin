@@ -17,6 +17,8 @@ import pytest_asyncio
 
 from digitalkin.core.task_manager.task_executor import TaskExecutor
 from digitalkin.core.task_manager.task_session import TaskSession
+from digitalkin.models.core.task_monitor import CancellationReason
+from digitalkin.models.module.module import ModuleStatus
 from digitalkin.modules._base_module import BaseModule
 from digitalkin.services.task_manager.task_manager_strategy import TaskManagerStrategy
 
@@ -101,6 +103,24 @@ class TestMainTaskCompletion:
         assert "main_end" in execution_log
         assert session.started_at is not None
         assert session.completed_at is not None
+
+    @pytest.mark.asyncio
+    async def test_a_module_that_failed_ends_its_task_as_failed(
+        self,
+        task_executor: TaskExecutor,
+        mock_base_module: Mock,
+    ) -> None:
+        """_run_lifecycle reports MODULE_FAILED and returns: the task is failed, not completed."""
+        mock_base_module.status = ModuleStatus.FAILED
+        session = TaskSession("module_failed", "missions:test", mock_base_module)
+
+        async def main_coro() -> None:
+            await asyncio.sleep(0)
+
+        await (await task_executor.execute_task("module_failed", "missions:test", main_coro(), session))
+
+        assert session.status == "failed"
+        assert session.cancellation_reason != CancellationReason.COMPLETED
 
     @pytest.mark.asyncio
     async def test_main_task_completion_timing_accuracy(

@@ -1373,7 +1373,7 @@ wheels = [
 
 [[package]]
 name = "digitalkin"
-version = "1.0.7.dev3"
+version = "1.0.7.dev6"
 source = { editable = "." }
 dependencies = [
     { name = "ag-ui-protocol" },
@@ -1518,8 +1518,8 @@ requires-dist = [
     { name = "grpcio-health-checking", specifier = "==1.82.1" },
     { name = "grpcio-reflection", specifier = "==1.82.1" },
     { name = "grpcio-status", specifier = "==1.82.1" },
-    { name = "httpx", extras = ["http2"], specifier = ">=0.28.1" },
-    { name = "httpx", extras = ["http2"], marker = "extra == 'litellm'", specifier = ">=0.28.1" },
+    { name = "httpx", extras = ["http2"], specifier = ">=0.28.1,<1" },
+    { name = "httpx", extras = ["http2"], marker = "extra == 'litellm'", specifier = ">=0.28.1,<1" },
     { name = "langfuse", marker = "extra == 'langfuse'", specifier = ">=4.11.0" },
     { name = "litellm", extras = ["proxy"], marker = "extra == 'litellm'", specifier = ">=1.85.0" },
     { name = "openinference-instrumentation-agno", marker = "extra == 'langfuse'", specifier = ">=1.0.15" },
@@ -1545,7 +1545,7 @@ dev = [
     { name = "build", specifier = ">=1.5.0" },
     { name = "bump-my-version", specifier = ">=1.3.0" },
     { name = "cryptography", specifier = ">=48.0.0" },
-    { name = "httpx", extras = ["http2"], specifier = ">=0.28.1" },
+    { name = "httpx", extras = ["http2"], specifier = ">=0.28.1,<1" },
     { name = "langfuse", specifier = ">=4.11.0" },
     { name = "litellm", extras = ["proxy"], specifier = ">=1.85.0" },
     { name = "mypy", specifier = ">=2.1.0" },
@@ -1595,7 +1595,7 @@ tests = [
     { name = "freezegun", specifier = ">=1.5.5" },
     { name = "grpcio-testing", specifier = ">=1.81.0" },
     { name = "hdrhistogram", specifier = ">=0.10.3" },
-    { name = "httpx", extras = ["http2"], specifier = ">=0.28.1" },
+    { name = "httpx", extras = ["http2"], specifier = ">=0.28.1,<1" },
     { name = "hypothesis", specifier = ">=6.152.8" },
     { name = "langfuse", specifier = ">=4.11.0" },
     { name = "litellm", extras = ["proxy"], specifier = ">=1.85.0" },

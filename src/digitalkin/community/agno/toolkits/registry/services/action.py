@@ -129,6 +129,35 @@ class LiteralEscapes(BaseModel):
         return data
 
 
+class DescribedContent(BaseModel):
+    """Check that every ``structure`` key of a call carrying a whole configuration names an element of it."""
+
+    if TYPE_CHECKING:
+        content: dict[str, Any]
+        structure: dict[str, str]
+
+    @model_validator(mode="after")
+    def _structure_keys_resolve(self) -> DescribedContent:
+        """Write each ``structure`` key in the bracket form and refuse one that names nothing in ``content``.
+
+        Returns:
+            The call, its ``structure`` keys canonical.
+
+        Raises:
+            ValueError: A described path is not in the configuration; nothing is written.
+        """
+        structure = {JsonStructure.canonical(self.content, path): text for path, text in self.structure.items()}
+        unknown = [path for path in structure if path not in JsonStructure.resolve(self.content, list(structure))]
+        if unknown:
+            msg = (
+                f"{len(unknown)} structure keys are not in the configuration: {unknown[:20]}; describe paths "
+                "copied from the content you send; nothing was written"
+            )
+            raise ValueError(msg)
+        self.structure = structure
+        return self
+
+
 class GetServiceAction(GetAction):
     """Fetch one service by id, with its current version, status and visibility, without its configuration."""
 
@@ -172,7 +201,7 @@ class GetServiceAction(GetAction):
         return data
 
 
-class CreateServiceAction(RegistryAction, LiteralEscapes):
+class CreateServiceAction(RegistryAction, LiteralEscapes, DescribedContent):
     """Create a shareable service other kins can discover.
 
     Only a name and the configuration JSON are needed — owner, organisation and kind
@@ -225,7 +254,7 @@ class CreateServiceAction(RegistryAction, LiteralEscapes):
             self.name,
             self.content,
             documentation=self.documentation,
-            structure={JsonStructure.canonical(self.content, path): text for path, text in self.structure.items()},
+            structure=self.structure,
         )
         return ServiceReceipt.of(setup, "", self.content)
 
@@ -479,7 +508,7 @@ class LoadServiceAction(RegistryAction):
         raise ValueError(msg)
 
 
-class UpdateServiceAction(UpdateAction, LiteralEscapes):
+class UpdateServiceAction(UpdateAction, LiteralEscapes, DescribedContent):
     """Update a service, refreshing the key map alongside the configuration.
 
     The map belongs to the content it describes, and an update rewrites all of it, so the call
@@ -503,9 +532,7 @@ class UpdateServiceAction(UpdateAction, LiteralEscapes):
         Returns:
             The ``structure`` entry for the update payload, list indices in the bracket form.
         """
-        return {
-            "structure": {JsonStructure.canonical(self.content, path): text for path, text in self.structure.items()}
-        }
+        return {"structure": self.structure}
 
     async def execute(self, ctx: RegistryActionCtx) -> Any:
         """Cut the new version under the service's lock, then describe it instead of echoing it.

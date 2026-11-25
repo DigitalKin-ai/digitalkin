@@ -1224,17 +1224,22 @@ class TestAuthoredStructure:
 
         assert setup.setups[env["output"]["setup_id"]].current_setup_version.structure == authored
 
-    async def test_a_map_is_stored_unjudged(self) -> None:
-        """An entry naming a key the content lacks is still stored — we do not vet the map."""
-        setup, registry = _stores()
-        svc = ServicesManager(setup, registry)
-        authored = {"region": "where it runs", "llm.provider": "not in this document"}
+    async def test_a_map_entry_naming_nothing_is_refused(self) -> None:
+        """An entry naming a key the content lacks would point search at nothing: create refuses it, as edits do."""
+        with pytest.raises(ValidationError, match=r"structure keys are not in the configuration: \['llm.provider'\]"):
+            CreateServiceAction(
+                name="N",
+                content={"region": "eu-west"},
+                structure={"region": "where it runs", "llm.provider": "not in this document"},
+            )
 
-        env = _env(
-            await svc.services_manager(CreateServiceAction(name="N", content={"region": "eu-west"}, structure=authored))
-        )
+    async def test_update_refuses_a_map_entry_naming_nothing(self) -> None:
+        with pytest.raises(ValidationError, match=r"structure keys are not in the configuration: \['ghost'\]"):
+            UpdateServiceAction(setup_id="setups:1", name="N", content={"x": 1}, structure={"ghost": "nope"})
 
-        assert setup.setups[env["output"]["setup_id"]].current_setup_version.structure == authored
+    async def test_a_dotted_list_index_in_the_map_is_stored_in_the_bracket_form(self) -> None:
+        action = CreateServiceAction(name="N", content={"items": [{"title": "a"}]}, structure={"items.0.title": "t"})
+        assert action.structure == {"items[0].title": "t"}
 
     async def test_update_replaces_the_map_with_the_one_supplied(self) -> None:
         setup, registry = _stores()
@@ -3245,7 +3250,11 @@ class TestGenerate:
             manager.bind_writer(writer)  # type: ignore[arg-type]
         created = _env(
             await manager.services_manager(
-                CreateServiceAction(name="Shop", content=content or {"title": "x"}, structure={"title": "the name"})
+                CreateServiceAction(
+                    name="Shop",
+                    content=content or {"title": "x"},
+                    structure={"title": "the name"} if "title" in (content or {"title": "x"}) else {},
+                )
             )
         )
         return manager, setup, created["output"]["setup_id"]

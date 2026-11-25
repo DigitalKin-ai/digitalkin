@@ -1,6 +1,6 @@
 """Integration tests for SetupModel with dynamic schema support."""
 
-from typing import Annotated
+from typing import Annotated, ClassVar
 
 import pytest
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
@@ -12,6 +12,46 @@ from digitalkin.utils.dynamic_schema import DynamicSchemaResolver
 
 
 class TestSetupModelGetCleanModel:
+    """get_clean_model filters fields and keeps the setup class's own behaviour."""
+
+    async def test_the_clean_model_keeps_methods_properties_and_class_attributes(self) -> None:
+        """tool-storage's setup.check_write() raised AttributeError on the clean model (1.0.7.dev4)."""
+
+        class StorageSetup(SetupModel):
+            RESERVED: ClassVar[frozenset[str]] = frozenset({"mission"})
+            write_collections: list[str] = Field(default_factory=list)
+            secret: str = Field(default="s", json_schema_extra={"config": True})
+
+            def check_write(self, collection: str) -> bool:
+                return collection in self.write_collections and collection not in self.RESERVED
+
+            @property
+            def writable(self) -> int:
+                return len(self.write_collections)
+
+            @classmethod
+            def label(cls) -> str:
+                return cls.__name__
+
+        for config_fields in (True, False):
+            clean = await StorageSetup.get_clean_model(config_fields=config_fields, hidden_fields=True, force=True)
+            setup = clean(write_collections=["notes", "mission"])
+            assert setup.check_write("notes") is True
+            assert setup.check_write("mission") is False
+            assert setup.writable == 2
+            assert clean.label() == "StorageSetup"
+            assert ("secret" in clean.model_fields) is config_fields
+
+    async def test_an_override_of_a_setup_model_method_still_wins(self) -> None:
+        class Custom(SetupModel):
+            x: int = 1
+
+            def model_dump_summary(self) -> str:
+                return f"x={self.x}"
+
+        clean = await Custom.get_clean_model(config_fields=True, hidden_fields=True, force=True)
+        assert clean(x=3).model_dump_summary() == "x=3"
+
     """Tests for SetupModel.get_clean_model() with force parameter."""
 
     @pytest.mark.asyncio

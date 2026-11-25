@@ -18,6 +18,7 @@ from digitalkin.core.task_manager.redis.redis_signal import SharedRedisListener
 from digitalkin.core.task_manager.task_session import TaskSession
 from digitalkin.logger import logger
 from digitalkin.models.core.task_monitor import CancellationReason
+from digitalkin.models.module.module import ModuleStatus
 
 
 class TaskExecutor:
@@ -80,13 +81,19 @@ class TaskExecutor:
             nonlocal started
             started = True
             session.started_at = dt.datetime.now(dt.timezone.utc)
-            try:
+            try:  # ruff: ignore[too-many-statements-in-try-clause]  # a status write failing is a failed task
                 await session.set_status("running")
                 await coro
 
-                await session.set_status("completed")
-                session.cancellation_reason = CancellationReason.COMPLETED
-                logger.info("Task completed", extra=ids)
+                if session.module.status == ModuleStatus.FAILED:
+                    # The module reported its own failure (MODULE_FAILED) instead of raising: the task failed.
+                    # TODO(validate): TASK-STATUS-MODULE-FAILED a module that failed ends its task as failed
+                    await session.set_status("failed")
+                    logger.info("[VALIDATE TASK-STATUS-MODULE-FAILED] Task failed: the module failed", extra=ids)
+                else:
+                    await session.set_status("completed")
+                    session.cancellation_reason = CancellationReason.COMPLETED
+                    logger.info("Task completed", extra=ids)
 
             except asyncio.CancelledError:
                 await _cancelled()

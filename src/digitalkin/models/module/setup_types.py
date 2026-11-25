@@ -90,7 +90,7 @@ class SetupModel(BaseModel, Generic[SetupModelT]):
         root_extra = cls.model_config.get("json_schema_extra", {})
 
         extra_bases = tuple(b for b in cls.__bases__ if b is not SetupModel)
-        base: type | tuple[type, ...] = (SetupModel, *extra_bases) if extra_bases else SetupModel
+        base: tuple[type, ...] = (cls._own_members(), SetupModel, *extra_bases)
 
         validators = cls._own_validators(clean_fields)
 
@@ -113,6 +113,50 @@ class SetupModel(BaseModel, Generic[SetupModelT]):
             cls._clean_model_cache[cache_key] = m
 
         return cast("type[SetupModelT]", m)
+
+    @classmethod
+    def _own_members(cls) -> type:
+        """Carry the setup class's methods, properties and class attributes into its clean model.
+
+        The clean model is rebuilt from ``SetupModel``, not from the setup class, so without this a module's
+        setup loses every method it defines (``setup.check_write()`` raised ``AttributeError``). Fields,
+        private attributes and pydantic decorators are left out: the clean model declares its own fields, and
+        ``_own_validators`` re-applies the validators.
+
+        Returns:
+            A plain mixin holding those members, placed before ``SetupModel`` so an override still wins.
+        """
+        decorators = cls.__pydantic_decorators__
+        decorated = {
+            name
+            for group in (
+                decorators.validators,
+                decorators.field_validators,
+                decorators.root_validators,
+                decorators.field_serializers,
+                decorators.model_serializers,
+                decorators.model_validators,
+                decorators.computed_fields,
+            )
+            for name in group
+        }
+        skipped = (
+            decorated
+            | set(cls.model_fields)
+            | set(cls.__private_attributes__)
+            | {"model_config", "model_fields", "model_computed_fields", "model_post_init"}
+        )
+        members: dict[str, Any] = {}
+        for klass in reversed(cls.__mro__[: cls.__mro__.index(SetupModel)]):
+            members.update({
+                name: value
+                for name, value in vars(klass).items()
+                if not name.startswith(("__", "_abc")) and name not in skipped
+            })
+        if members:
+            # TODO(validate): SETUP-METHODS-KEPT a module's setup methods (tool-storage check_write) survive
+            logger.debug("[VALIDATE SETUP-METHODS-KEPT] %s clean model keeps %s", cls.__name__, sorted(members))
+        return type(f"{cls.__name__}Members", (), members)
 
     @classmethod
     def _own_validators(cls, clean_fields: dict[str, Any]) -> dict[str, Any]:

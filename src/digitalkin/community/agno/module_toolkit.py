@@ -10,6 +10,7 @@ Requires the optional ``agno`` dependency (``pip install digitalkin[agno]``).
 
 import asyncio
 import json
+import logging
 import time
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from typing import Any
@@ -18,7 +19,9 @@ from ag_ui.core.events import ActivitySnapshotEvent
 from ag_ui.core.events import CustomEvent as AgUiCustomEvent
 from agno.media import Image
 from agno.tools.function import Function, ToolResult
+from agno.utils.log import agent_logger, team_logger, workflow_logger
 from pydantic import ValidationError
+from typing_extensions import override
 
 from digitalkin.community.agno.models import ToolCallMetadata, ToolOutputMetadata
 from digitalkin.community.agno.toolkits.base import DkToolkit
@@ -43,6 +46,26 @@ TOOL_CONTENT_PROTOCOL = "tool_content"
 # Protocol of an AG-UI custom event. A called tool streams its events on its own
 # job, which the frontend never reads; we relay these onto the agent's stream.
 AGUI_CUSTOM_PROTOCOL = "agui_custom"
+
+
+class ReportedToolFailureFilter(logging.Filter):
+    """Drop agno's traceback of a tool failure the toolkit already logged and returned to the model.
+
+    agno logs any exception a tool raises as unexpected: a warning, then an error with its traceback. A
+    ``ToolCallError`` is the toolkit's own report of a failed call, logged once by ``_handle_failure``.
+    """
+
+    @override
+    def filter(self, record: logging.LogRecord) -> bool:
+        """Keep every record but the traceback of a ``ToolCallError``.
+
+        Args:
+            record: A record of an agno logger.
+
+        Returns:
+            False for the error record carrying a ``ToolCallError``.
+        """
+        return not (record.exc_info and isinstance(record.exc_info[1], ToolCallError))
 
 
 class ModuleToolkit(DkToolkit):
@@ -95,6 +118,9 @@ class ModuleToolkit(DkToolkit):
         self._context = context
         self._tool_module_info = tool_module_info
         self._timeout = timeout_seconds
+        for agno_logger in (agent_logger, team_logger, workflow_logger):
+            if not any(isinstance(f, ReportedToolFailureFilter) for f in agno_logger.filters):
+                agno_logger.addFilter(ReportedToolFailureFilter())
 
         sdk_tool_names = sorted(t.name for t in tool_module_info.tools)
         logger.info(
@@ -594,15 +620,15 @@ class ModuleToolkit(DkToolkit):
                 outcome = "timeout"
                 duration_ms = round((time.perf_counter() - start_time) * 1000, 2)
                 error_msg = f"Tool '{tool_name}' timed out after {timeout}s"
-                logger.warning("%s task_id=%s", error_msg, task_id)
-                raise ToolCallError(handle_failure(tool_name, error_msg, duration_ms))
+                raise ToolCallError(handle_failure(tool_name, error_msg, duration_ms)) from None
 
             except Exception as e:
                 outcome = "error"
                 duration_ms = round((time.perf_counter() - start_time) * 1000, 2)
                 error_msg = f"Failed to call tool '{tool_name}': {e!s}"
-                logger.warning("%s task_id=%s", error_msg, task_id, exc_info=True)
-                raise ToolCallError(handle_failure(tool_name, error_msg, duration_ms))
+                if not isinstance(e, ToolCallError):
+                    logger.warning("%s task_id=%s", error_msg, task_id, exc_info=True)
+                raise ToolCallError(handle_failure(tool_name, error_msg, duration_ms)) from None
 
             else:
                 call_timer.mark("gen_consume")

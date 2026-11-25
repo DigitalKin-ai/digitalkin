@@ -575,3 +575,70 @@ class TestDisplayLabels:
         for function in toolkit.functions.values():
             assert "title" not in function.to_dict()
             assert "Search documents" not in json.dumps(function.to_dict())
+
+
+class TestFailureLogging:
+    """One tool failure is one SDK warning, and agno's traceback of it is dropped."""
+
+    def test_the_filter_drops_only_a_tool_call_error_traceback(self) -> None:
+        import logging
+        import sys
+
+        from digitalkin.community.agno.module_toolkit import ReportedToolFailureFilter
+
+        def record(error: Exception | None) -> logging.LogRecord:
+            exc_info = None
+            if error is not None:
+                try:
+                    raise error
+                except type(error):
+                    exc_info = sys.exc_info()
+            return logging.LogRecord("agno", logging.ERROR, __file__, 1, "msg", None, exc_info)
+
+        keep = ReportedToolFailureFilter().filter
+        assert keep(record(ToolCallError("reported"))) is False
+        assert keep(record(ValueError("unexpected"))) is True
+        assert keep(record(None)) is True
+
+    def test_a_failing_call_logs_one_sdk_warning_without_traceback(self, caplog: pytest.LogCaptureFixture) -> None:
+        async def fn(**_kwargs: object) -> AsyncGenerator[dict, None]:
+            await asyncio.sleep(0)
+            raise ToolCallError("[MODULE_FAILED] rate limit")
+            yield {}
+
+        toolkit = _toolkit()
+        toolkit._timeout = 5
+        toolkit._tool_module_info.slug = "slug"
+        tool_def = _tool_def()
+        tool_def.name = "search"
+        wrapper = toolkit._create_tool_wrapper(tool_def, fn)
+
+        with caplog.at_level("WARNING"), pytest.raises(ToolCallError) as exc:
+            asyncio.run(wrapper())
+
+        warnings = [r for r in caplog.records if r.levelname == "WARNING"]
+        assert len(warnings) == 1
+        assert warnings[0].exc_info is None
+        assert exc.value.__suppress_context__ is True
+        assert "[MODULE_FAILED] rate limit" in json.loads(str(exc.value))["error"]
+
+    def test_toolkit_installs_the_filter_on_every_agno_logger_once(self) -> None:
+        from agno.utils.log import agent_logger, team_logger, workflow_logger
+
+        from digitalkin.community.agno.module_toolkit import ReportedToolFailureFilter
+
+        info = ToolModuleInfo(
+            module_id="m",
+            module_type=RegistryModuleType.TOOL_MODULE,
+            address="h",
+            port=1,
+            version="1",
+            module_name="M",
+            setup_id="s",
+            tools=[ToolDefinition(name="search", description="d")],
+        )
+        context = MagicMock()
+        ModuleToolkit(context, info)
+        ModuleToolkit(context, info)
+        for agno_logger in (agent_logger, team_logger, workflow_logger):
+            assert sum(isinstance(f, ReportedToolFailureFilter) for f in agno_logger.filters) == 1
