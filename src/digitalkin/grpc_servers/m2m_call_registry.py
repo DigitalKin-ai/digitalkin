@@ -13,6 +13,7 @@ from agentic_mesh_protocol.gateway.v1 import gateway_messages_pb2
 from digitalkin.grpc_servers.exceptions import M2MAtCapacityError
 from digitalkin.grpc_servers.utils.circuit_breaker import CircuitBreaker
 from digitalkin.logger import logger
+from digitalkin.models.module.utility import EndOfStreamOutput, StreamErrorOutput, StreamFrame
 from digitalkin.models.settings.gateway import get_gateway_settings
 from digitalkin.models.settings.server.channel import get_server_channel_settings
 
@@ -196,12 +197,7 @@ class M2MCallRegistry:
                 if not (upstream.data and len(upstream.data.fields) > 0):
                     continue
 
-                root_field = upstream.data.fields.get("root")
-                if root_field is not None:
-                    protocol_field = root_field.struct_value.fields.get("protocol")
-                    protocol = protocol_field.string_value if protocol_field is not None else ""
-                else:
-                    protocol = ""
+                kind = StreamFrame.classify(upstream.data)
 
                 try:
                     handle.output_queue.put_nowait(upstream.data)
@@ -212,14 +208,9 @@ class M2MCallRegistry:
                         extra=log_extra,
                     )
 
-                if protocol == "stream.end":
+                # Breaker outcome is recorded only in call_module.
+                if isinstance(kind, EndOfStreamOutput) or (isinstance(kind, StreamErrorOutput) and kind.fatal):
                     return
-                if protocol == "stream.error":
-                    fatal_field = root_field.struct_value.fields.get("fatal")
-                    is_fatal = fatal_field is not None and fatal_field.bool_value
-                    if is_fatal:
-                        # M2: breaker outcome recorded only in call_module (was double-counted here).
-                        return
         finally:
             with contextlib.suppress(asyncio.QueueFull):
                 handle.output_queue.put_nowait(None)

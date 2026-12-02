@@ -242,7 +242,9 @@ class GrpcStorage(StorageStrategy, GrpcClientWrapper, GrpcErrorHandlerMixin):
         """
         logger.debug("debug:_store collection=%s id=%s", record.collection, record.record_id)
         data_struct = Struct()
-        data_struct.update(record.data.model_dump())
+        # TODO(validate): FILE-HISTORY-SAVED a payload holding an enum (FileType) or datetime is stored, not rejected
+        data_struct.update(record.data.model_dump(mode="json"))
+        logger.debug("[VALIDATE FILE-HISTORY-SAVED] %s:%s payload dumped as JSON", record.collection, record.record_id)
         req = storage_dto_pb2.CreateRecordRequest(
             data=data_struct,
             context=self._context_enum(record.context),
@@ -331,7 +333,9 @@ class GrpcStorage(StorageStrategy, GrpcClientWrapper, GrpcErrorHandlerMixin):
         """
         logger.debug("debug:_update context=%s collection=%s id=%s", context, collection, record_id)
         struct = Struct()
-        struct.update(data.model_dump())
+        # TODO(validate): FILE-HISTORY-SAVED a payload holding an enum (FileType) or datetime is stored, not rejected
+        struct.update(data.model_dump(mode="json"))
+        logger.debug("[VALIDATE FILE-HISTORY-SAVED] %s:%s payload dumped as JSON", collection, record_id)
         req = storage_dto_pb2.UpdateRecordRequest(
             data=struct,
             context=self._context_enum(context),

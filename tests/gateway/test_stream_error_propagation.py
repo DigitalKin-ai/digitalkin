@@ -398,36 +398,3 @@ class TestValidationErrorPhases:
             assert fatal.await_args.args[0] == StreamErrorCode.INPUT_VALIDATION_ERROR.value
         finally:
             await redis.close()
-
-
-# ===========================================================================
-# GrpcCommunication.stream_error helper
-# ===========================================================================
-
-
-class TestStreamErrorHelper:
-    @staticmethod
-    def _build_error(code: str, message: str) -> struct_pb2.Struct:
-        s = struct_pb2.Struct()
-        s.update({"root": {"protocol": "stream.error", "code": code, "message": message, "fatal": True}})
-        return s
-
-    @staticmethod
-    def _build_other(protocol: str) -> struct_pb2.Struct:
-        s = struct_pb2.Struct()
-        s.update({"root": {"protocol": protocol}})
-        return s
-
-    def test_decodes_stream_error(self) -> None:
-        from digitalkin.services.communication import GrpcCommunication
-
-        data = self._build_error("DIAL_BACK_RPC_ERROR", "boom")
-        result = GrpcCommunication.stream_error(data)
-        assert result == ("DIAL_BACK_RPC_ERROR", "boom")
-
-    def test_returns_none_for_non_error(self) -> None:
-        from digitalkin.services.communication import GrpcCommunication
-
-        assert GrpcCommunication.stream_error(self._build_other("stream.start")) is None
-        assert GrpcCommunication.stream_error(self._build_other("agui_stream")) is None
-        assert GrpcCommunication.stream_error(struct_pb2.Struct()) is None

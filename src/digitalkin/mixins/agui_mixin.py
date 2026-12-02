@@ -1036,7 +1036,8 @@ class AgUiMixin:
         """Handle tool call error event - emit AG-UI ToolCallEnd + an error ToolCallResult, mark it failed.
 
         ``TOOL_CALL_RESULT`` has no error flag, so the failure is carried by its
-        ``{"error": ...}`` content and by ``tools/<id>/status = failed`` in state.
+        ``{"error": ...}`` content and by ``tools/<id>/status = failed`` in state. A module tool's
+        failure already arrives as that JSON and is sent as is.
         """
         tool = event.tool
         if not tool:
@@ -1046,13 +1047,27 @@ class AgUiMixin:
             self._unidentified(context, event)
             return
         error_msg = event.error_message or "Tool call failed"
+        content = json.dumps({"error": error_msg})
+        if error_msg.startswith("{"):
+            try:
+                body = json.loads(error_msg)
+            except ValueError:
+                body = None
+            if isinstance(body, dict) and "error" in body:
+                content, error_msg = error_msg, str(body["error"])
+                # TODO(validate): AGUI-TOOL-ERROR-ONE-WRAP a failed module tool's result is its JSON, not JSON in JSON
+                logger.debug(
+                    "[VALIDATE AGUI-TOOL-ERROR-ONE-WRAP] tool %s error result sent unwrapped",
+                    tool_call_id,
+                    extra=context.session.current_ids(),
+                )
         output = AgUiToolCallEndOutput(event=AgUiToolCallEndEvent(tool_call_id=tool_call_id, **self._authored(event)))
         await self._send_agui(context, output)
         result_output = AgUiToolCallResultOutput(
             event=AgUiToolCallResultEvent(
                 message_id=str(uuid.uuid4()),
                 tool_call_id=tool_call_id,
-                content=json.dumps({"error": error_msg}),
+                content=content,
                 role="tool",
                 **self._authored(event),
             )

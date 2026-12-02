@@ -205,7 +205,10 @@ class SharedRedisListener:
 
         task = self._task_refs.get(task_id)
         session = self._task_sessions.get(task_id)
-        if task is None or session is None or task.done():
+        if task is None or session is None:
+            logger.debug("[signal] dispatch_skipped: action=%s reason=not_local task_id=%s", action, task_id)
+            return False
+        if task.done():
             logger.info(
                 "[signal] dispatch_skipped: action=%s reason=task_already_done task_id=%s",
                 action,

@@ -1,9 +1,18 @@
 """Integration tests for SetupModel with dynamic schema support."""
 
-from typing import Annotated
+from typing import Annotated, ClassVar
 
 import pytest
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    computed_field,
+    field_serializer,
+    field_validator,
+    model_validator,
+)
 
 from digitalkin.models.module.module_types import SetupModel
 from digitalkin.models.module.tool_reference import tool_reference_input
@@ -12,6 +21,153 @@ from digitalkin.utils.dynamic_schema import DynamicSchemaResolver
 
 
 class TestSetupModelGetCleanModel:
+    """get_clean_model filters fields and keeps the setup class's own behaviour."""
+
+    async def test_the_clean_model_keeps_methods_properties_and_class_attributes(self) -> None:
+        """tool-storage's setup.check_write() raised AttributeError on the clean model (1.0.7.dev4)."""
+
+        class StorageSetup(SetupModel):
+            RESERVED: ClassVar[frozenset[str]] = frozenset({"mission"})
+            write_collections: list[str] = Field(default_factory=list)
+            secret: str = Field(default="s", json_schema_extra={"config": True})
+
+            def check_write(self, collection: str) -> bool:
+                return collection in self.write_collections and collection not in self.RESERVED
+
+            @property
+            def writable(self) -> int:
+                return len(self.write_collections)
+
+            @classmethod
+            def label(cls) -> str:
+                return cls.__name__
+
+        for config_fields in (True, False):
+            clean = await StorageSetup.get_clean_model(config_fields=config_fields, hidden_fields=True, force=True)
+            setup = clean(write_collections=["notes", "mission"])
+            assert setup.check_write("notes") is True
+            assert setup.check_write("mission") is False
+            assert setup.writable == 2
+            assert clean.label() == "StorageSetup"
+            assert ("secret" in clean.model_json_schema()["properties"]) is config_fields
+
+    async def test_an_override_of_a_setup_model_method_still_wins(self) -> None:
+        class Custom(SetupModel):
+            x: int = 1
+
+            def model_dump_summary(self) -> str:
+                return f"x={self.x}"
+
+        clean = await Custom.get_clean_model(config_fields=True, hidden_fields=True, force=True)
+        assert clean(x=3).model_dump_summary() == "x=3"
+
+    async def test_zero_arg_super_in_a_setup_method_works_on_the_clean_model(self) -> None:
+        class Base(SetupModel):
+            x: int = 1
+
+            def describe(self) -> str:
+                return f"x={self.x}"
+
+        class Child(Base):
+            secret: str = Field(default="s", json_schema_extra={"config": True})
+
+            def describe(self) -> str:
+                return "child " + super().describe()
+
+        clean = await Child.get_clean_model(config_fields=False, hidden_fields=True, force=True)
+
+        assert issubclass(clean, Child)
+        assert clean(x=2).describe() == "child x=2"
+
+    @pytest.mark.regression
+    async def test_a_two_level_setup_hierarchy_builds_its_clean_model(self) -> None:
+        """Child(Base(SetupModel)) raised an MRO TypeError: SetupModel was placed before Base."""
+
+        class Base(SetupModel):
+            mode: str = "local"
+            token: str = Field(default="t", json_schema_extra={"config": True})
+
+            @field_validator("mode", mode="before")
+            @classmethod
+            def _legacy_mode(cls, value: object) -> object:
+                return "local" if value == "rest" else value
+
+            def is_local(self) -> bool:
+                return self.mode == "local"
+
+        class Child(Base):
+            limit: int = 3
+            hidden: int = Field(default=0, json_schema_extra={"ui:widget": "hidden"})
+
+        for config_fields, hidden_fields in ((True, True), (False, True), (True, False), (False, False)):
+            clean = await Child.get_clean_model(config_fields=config_fields, hidden_fields=hidden_fields, force=True)
+            setup = clean(mode="rest", limit=5)
+            assert setup.is_local() is True
+            assert setup.limit == 5
+            props = clean.model_json_schema()["properties"]
+            assert ("token" in props) is config_fields
+            assert ("hidden" in props) is hidden_fields
+
+    async def test_a_validator_shared_with_an_excluded_field_still_runs_on_the_kept_one(self) -> None:
+        class Setup(SetupModel):
+            name: str = "a"
+            label: str = Field(default="s", json_schema_extra={"config": True})
+
+            @field_validator("name", "label")
+            @classmethod
+            def _upper(cls, value: str) -> str:
+                return value.upper()
+
+        clean = await Setup.get_clean_model(config_fields=False, hidden_fields=True, force=True)
+
+        assert "label" not in clean.model_json_schema()["properties"]
+        assert clean(name="bob").name == "BOB"
+        assert Setup(label="x").label == "X"
+
+    async def test_a_serializer_of_an_excluded_field_is_dropped(self) -> None:
+        class Setup(SetupModel):
+            name: str = "a"
+            secret: str = Field(default="s", json_schema_extra={"config": True})
+
+            @field_serializer("secret")
+            def _mask(self, value: str) -> str:
+                return "***"
+
+        clean = await Setup.get_clean_model(config_fields=False, hidden_fields=True, force=True)
+
+        assert clean(name="b").model_dump() == {"name": "b"}
+        assert Setup().model_dump()["secret"] == "***"
+
+    async def test_the_clean_model_json_schema_is_unchanged(self) -> None:
+        """Snapshot of the schema the pre-subclass clean model produced for the same setup."""
+
+        class Doc(SetupModel):
+            """Documented setup."""
+
+            model_config = ConfigDict(json_schema_extra={"ui:order": ["name", "secret"]})
+            name: str = Field(default="x", title="Name", description="d")
+            secret: str = Field(default="s", json_schema_extra={"config": True})
+            hid: int = Field(default=1, json_schema_extra={"ui:widget": "hidden"})
+            pick: Annotated[str, Dynamic(enum=lambda: ["a", "b"])] = Field(default="a")
+
+            @field_validator("secret")
+            @classmethod
+            def _up(cls, value: str) -> str:
+                return value.upper()
+
+        clean = await Doc.get_clean_model(config_fields=False, hidden_fields=False, force=True)
+
+        assert clean.model_json_schema() == {
+            "properties": {
+                "name": {"default": "x", "description": "d", "title": "Name", "type": "string"},
+                "pick": {"default": "a", "enum": ["a", "b"], "title": "Pick", "type": "string"},
+            },
+            "title": "Doc",
+            "type": "object",
+            "ui:order": ["name", "secret"],
+        }
+        assert list(clean.model_json_schema()["properties"]) == ["name", "pick"]
+
     """Tests for SetupModel.get_clean_model() with force parameter."""
 
     @pytest.mark.asyncio
@@ -41,7 +197,8 @@ class TestSetupModelGetCleanModel:
         # Without config_fields=True, config field should be excluded
         model = await TestSetup.get_clean_model(config_fields=False, hidden_fields=True)
         assert "normal_field" in model.model_fields
-        assert "config_field" not in model.model_fields
+        assert "config_field" not in model.model_json_schema()["properties"]
+        assert "config_field" not in model().model_dump()
 
         # With config_fields=True, config field should be included
         model_with_config = await TestSetup.get_clean_model(config_fields=True, hidden_fields=False)
@@ -61,7 +218,8 @@ class TestSetupModelGetCleanModel:
         # hidden_fields=False excludes hidden fields
         model = await TestSetup.get_clean_model(config_fields=True, hidden_fields=False)
         assert "visible_field" in model.model_fields
-        assert "hidden_field" not in model.model_fields
+        assert "hidden_field" not in model.model_json_schema()["properties"]
+        assert "hidden_field" not in model().model_dump()
 
         # hidden_fields=True includes hidden fields
         model_with_hidden = await TestSetup.get_clean_model(config_fields=False, hidden_fields=True)
@@ -100,7 +258,7 @@ class TestSetupModelGetCleanModel:
     async def test_get_clean_model_with_force_async_fetcher(self) -> None:
         """Test that force=True calls async fetcher."""
 
-        async def async_fetcher() -> list[str]:
+        async def async_fetcher() -> list[str]:  # ruff: ignore[unused-async]
             return ["async_opt1", "async_opt2"]
 
         class TestSetup(SetupModel):
@@ -267,21 +425,57 @@ class TestCleanModelKeepsValidators:
             model(low=5, high=1)
 
     @pytest.mark.edge_case
-    async def test_validator_of_an_excluded_field_is_dropped_and_logged(self, caplog: pytest.LogCaptureFixture) -> None:
-        """A validator whose fields are all filtered out cannot apply; it must not break the model build."""
-        setup = self._setup_class()
+    async def test_an_excluded_field_keeps_its_validator_without_running_it_on_the_default(self) -> None:
+        """A filtered-out field stays declared (hidden): its validator runs on a stored value, not on the default."""
+        model = await self._setup_class().get_clean_model(config_fields=False, hidden_fields=True, force=True)
 
-        with caplog.at_level("INFO"):
-            model = await setup.get_clean_model(config_fields=False, hidden_fields=True, force=True)
-
-        assert "secret" not in model.model_fields
+        assert "secret" not in model.model_json_schema()["properties"]
         assert model(mode="rest").mode == "local"
-        assert "_upper_secret" in caplog.text
+        assert model(secret="abc").secret == "ABC"  # ruff: ignore[hardcoded-password-func-arg]
 
     async def test_validator_of_a_kept_config_field_runs(self) -> None:
         model = await self._setup_class().get_clean_model(config_fields=True, hidden_fields=True)
 
-        assert model(secret="abc").secret == "ABC"
+        assert model(secret="abc").secret == "ABC"  # ruff: ignore[hardcoded-password-func-arg]
+
+
+class TestCleanModelAcceptsStoredPayloads:
+    """A stored setup payload carries every field; the runtime clean model must still accept it."""
+
+    async def test_a_forbid_setup_validates_its_full_stored_payload(self) -> None:
+        class Strict(SetupModel):
+            model_config = ConfigDict(extra="forbid")
+            name: str = "a"
+            api_base: str = Field(default="https://x", json_schema_extra={"config": True})
+
+        clean = await Strict.get_clean_model(config_fields=False, hidden_fields=True, force=True)
+
+        setup = clean(name="b", api_base="https://y", resolved_tools={})
+        assert setup.name == "b"
+        assert "api_base" not in clean.model_json_schema()["properties"]
+        assert "api_base" not in setup.model_dump()
+        with pytest.raises(ValidationError):
+            clean(name="b", unknown=1)
+
+    async def test_computed_field_and_post_init_reading_an_excluded_field_work(self) -> None:
+        class Derived(SetupModel):
+            name: str = "a"
+            region: str = Field(default="eu", json_schema_extra={"config": True})
+            _seen: str = ""
+
+            @computed_field  # type: ignore[prop-decorator]
+            @property
+            def endpoint(self) -> str:
+                return f"{self.region}.api"
+
+            def model_post_init(self, context: object, /) -> None:
+                self._seen = self.region or "none"
+
+        clean = await Derived.get_clean_model(config_fields=False, hidden_fields=True, force=True)
+
+        stored = clean(name="b", region="us")
+        assert (stored.endpoint, stored._seen) == ("us.api", "us")
+        assert clean(name="b").endpoint == "eu.api"
 
 
 class TestSetupModelSchema:

@@ -12,8 +12,10 @@ from google.protobuf import json_format
 from digitalkin.grpc_servers.exceptions import PermissionDeniedError
 from digitalkin.logger import logger
 from digitalkin.models.module.loaded_tools import LoadedToolStore
+from digitalkin.models.module.module import ModuleCodeModel
 from digitalkin.models.module.request_metadata import RequestMetadata
 from digitalkin.models.module.tool_cache import ToolCache, ToolDefinition, ToolModuleInfo
+from digitalkin.models.module.utility import StreamCancelledOutput, StreamErrorOutput, StreamFrame
 from digitalkin.models.settings.module import get_module_settings
 from digitalkin.services.communication.communication_strategy import CommunicationStrategy
 from digitalkin.services.communication.exceptions import ToolCallError
@@ -539,21 +541,21 @@ class ModuleContext:
                 metadata=grpc_metadata,
             ):
                 frame = json_format.MessageToDict(output_proto)
-                root = frame.get("root")
+                kind = StreamFrame.classify(frame)
+                if isinstance(kind, ModuleCodeModel):
+                    raise ToolCallError(kind.failure_text())
                 # A fatal stream.error (e.g. SETUP_ACCESS_DENIED) must abort the tool call,
                 # not surface as a benign result — otherwise the parent run never terminates.
-                if isinstance(root, dict) and root.get("protocol") == "stream.error" and root.get("fatal"):
-                    msg = f"[{root.get('code', '')}] {root.get('message', '')}"
-                    raise ToolCallError(msg)
-                if isinstance(root, dict) and root.get("protocol") == "stream.cancelled":
+                if isinstance(kind, StreamErrorOutput) and kind.fatal:
+                    raise ToolCallError(kind.failure_text())
+                if isinstance(kind, StreamCancelledOutput):
                     logger.info(
                         "tool '%s' was cancelled: %s",
                         tool_function.__name__,
-                        root.get("reason", ""),
+                        kind.reason,
                         extra=session.current_ids(),
                     )
-                    msg = f"[CANCELLED] {root.get('reason') or 'cancelled'}"
-                    raise ToolCallError(msg)
+                    raise ToolCallError(kind.failure_text())
                 yield frame
 
         tool_function.__name__ = tool_module_info.slug + "__" + tool_def.name

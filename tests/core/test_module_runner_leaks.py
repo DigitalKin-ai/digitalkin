@@ -15,6 +15,7 @@ from google.protobuf import struct_pb2
 
 from digitalkin.core.job_manager.single_job_manager import SingleJobManager
 from digitalkin.core.task_manager.module_runner import ModuleRunner
+from digitalkin.models.grpc_servers.stream_error_codes import StreamErrorCode
 from digitalkin.models.module.base_types import DataModel
 from digitalkin.models.module.module import ModuleStatus
 from digitalkin.models.module.utility import EndOfStreamOutput
@@ -32,8 +33,8 @@ def _module(order: list[str]) -> MagicMock:
 
 
 async def _run(runner: ModuleRunner, order: list[str]) -> None:
-    async def _on_fatal(code: str, message: str) -> None:  # noqa: RUF029
-        order.append(f"fatal:{code}:{message}")
+    async def _on_fatal(code: StreamErrorCode, message: str) -> None:  # noqa: RUF029
+        order.append(f"fatal:{code.value}:{message}")
 
     with patch("digitalkin.core.task_manager.module_runner.TaskProfiler"):
         await runner.run(

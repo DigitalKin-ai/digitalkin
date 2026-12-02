@@ -24,7 +24,12 @@ from digitalkin.models.grpc_servers.stream_error_codes import StreamErrorCode
 from digitalkin.models.module.ag_ui import AgUiOutput, AgUiRunErrorOutput
 from digitalkin.models.module.base_types import DataModel
 from digitalkin.models.module.module import ModuleStatus
-from digitalkin.models.module.utility import EndOfStreamOutput, StreamCancelledOutput, StreamHeartbeatOutput
+from digitalkin.models.module.utility import (
+    EndOfStreamOutput,
+    StreamCancelledOutput,
+    StreamFrame,
+    StreamHeartbeatOutput,
+)
 from digitalkin.models.services.storage import BaseRole
 from digitalkin.models.settings.gateway import get_gateway_settings
 from digitalkin.models.settings.module import get_module_settings
@@ -61,7 +66,7 @@ class ModuleRunner:
         task_id: str,
         setup_id: str,
         mission_id: str,
-        on_fatal: Callable[[str, str], Awaitable[None]],
+        on_fatal: Callable[[StreamErrorCode, str], Awaitable[None]],
     ) -> None:
         """Execute one module task to completion.
 
@@ -134,7 +139,7 @@ class ModuleRunner:
                 )
                 missing_summary = f" missing_fields={missing_paths}" if missing_paths else ""
                 await on_fatal(
-                    StreamErrorCode.SETUP_VALIDATION_ERROR.value,
+                    StreamErrorCode.SETUP_VALIDATION_ERROR,
                     f"setup validation failed for {setup_id}:{missing_summary or ' see logs'}",
                 )
                 return
@@ -153,7 +158,7 @@ class ModuleRunner:
                 nonlocal first_logged, seq, eos_written, last_write_ns
                 last_write_ns = time.monotonic_ns()
                 data = output_data.model_dump(mode="json")
-                if data.get("root", {}).get("protocol") == "stream.end":
+                if isinstance(StreamFrame.classify(data), EndOfStreamOutput):
                     if eos_written:
                         logger.info("duplicate stream.end skipped", extra=log_extra)
                         return
@@ -295,7 +300,7 @@ class ModuleRunner:
             if not created:
                 logger.warning("runner cancelled before the task started", extra=log_extra)
                 await on_fatal(
-                    StreamErrorCode.MODULE_RUNTIME_ERROR.value,
+                    StreamErrorCode.MODULE_RUNTIME_ERROR,
                     "module runner cancelled before the task started",
                 )
             raise
@@ -341,24 +346,24 @@ class ModuleRunner:
                 )
             missing_summary = f" missing_fields={missing_paths}" if missing_paths else ""
             await on_fatal(
-                StreamErrorCode.INPUT_VALIDATION_ERROR.value,
+                StreamErrorCode.INPUT_VALIDATION_ERROR,
                 f"input validation failed for {model_name}: top_keys={top_level_keys}{missing_summary}",
             )
         except BackpressureTimeoutError as exc:
             logger.exception("ModuleRunner: backpressure timeout", extra=log_extra)
-            await on_fatal(StreamErrorCode.BACKPRESSURE_TIMEOUT.value, str(exc))
+            await on_fatal(StreamErrorCode.BACKPRESSURE_TIMEOUT, str(exc))
         except RedisError as exc:
             await on_fatal(
-                StreamErrorCode.REDIS_UNAVAILABLE.value,
+                StreamErrorCode.REDIS_UNAVAILABLE,
                 f"redis unavailable: {type(exc).__name__}: {exc}",
             )
         except PermissionDeniedError as exc:
             logger.warning("ModuleRunner: setup access denied: %s", exc, extra=log_extra)
-            await on_fatal(StreamErrorCode.SETUP_ACCESS_DENIED.value, str(exc))
+            await on_fatal(StreamErrorCode.SETUP_ACCESS_DENIED, str(exc))
         except Exception as exc:
             logger.exception("ModuleRunner: module job failed", extra=log_extra)
             await on_fatal(
-                StreamErrorCode.MODULE_RUNTIME_ERROR.value,
+                StreamErrorCode.MODULE_RUNTIME_ERROR,
                 f"module execution failed: {type(exc).__name__}: {exc}",
             )
         finally:

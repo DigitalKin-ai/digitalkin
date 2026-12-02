@@ -16,10 +16,21 @@ logger = logging.getLogger(__name__)
 class AgUiRunInput(Protocol):
     """The ``RunAgentInput`` fields the HITL runner reads; ``ag_ui.core.RunAgentInput`` satisfies it."""
 
-    thread_id: str
-    run_id: str
-    messages: list[AgUiMessage]
-    tools: list[AgUiTool] | None
+    @property
+    def thread_id(self) -> str:
+        """AG-UI thread identifier."""
+
+    @property
+    def run_id(self) -> str:
+        """AG-UI run identifier."""
+
+    @property
+    def messages(self) -> list[AgUiMessage]:
+        """Conversation messages."""
+
+    @property
+    def tools(self) -> list[AgUiTool] | None:
+        """Frontend tools available to the agent."""
 
 
 class AgUiStreamInput(DataTrigger):
@@ -179,12 +190,12 @@ class ToolCallMetadata(BaseModel):
         return self.model_dump(exclude={"error"})
 
     def to_error_dict(self) -> dict[str, Any]:
-        """Convert metadata to dict for error responses.
+        """Convert metadata to dict for error responses; the error itself sits beside it, not in it.
 
         Returns:
             Dictionary with error-relevant fields.
         """
-        return self.model_dump(include={"module_id", "success", "duration_ms", "error"})
+        return self.model_dump(include={"module_id", "success", "duration_ms"})
 
     @staticmethod
     def extract_tool_metadata(output: dict[str, Any]) -> "ToolOutputMetadata | None":

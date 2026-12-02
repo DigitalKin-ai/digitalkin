@@ -34,6 +34,7 @@ from redis.exceptions import RedisError
 from digitalkin.grpc_servers.interceptors.request_ids import RequestContext, RequestIdServerInterceptor
 from digitalkin.grpc_servers.interceptors.validation import ValidationServerInterceptor
 from digitalkin.grpc_servers.stream_session import StreamSession
+from digitalkin.models.grpc_servers.stream_error_codes import StreamErrorCode
 
 pytestmark = [pytest.mark.timeout(15)]
 
@@ -431,18 +432,18 @@ class TestStreamSentinels:
     async def test_fatal_close_helper_yields_error_then_end(self) -> None:
         """_fatal_close yields exactly two sentinels in the prescribed order."""
         servicer = _mock_servicer()
-        outs = [out async for out in servicer._fatal_close("t", "INTERNAL", "boom")]
+        outs = [out async for out in servicer._fatal_close("t", StreamErrorCode.INVALID_ARGUMENT, "boom")]
         assert len(outs) == 2
         assert _protocol_of(outs[0]) == "stream.error"
         assert _root(outs[0]).fields["fatal"].bool_value is True
-        assert _root(outs[0]).fields["code"].string_value == "INTERNAL"
+        assert _root(outs[0]).fields["code"].string_value == "INVALID_ARGUMENT"
         assert _root(outs[0]).fields["message"].string_value == "boom"
         assert _protocol_of(outs[1]) == "stream.end"
 
     async def test_sentinel_helper_seq_zero_for_gateway_control(self) -> None:
         """Gateway control sentinels (validation errors etc.) carry seq=0."""
         servicer = _mock_servicer()
-        outs = [out async for out in servicer._fatal_close("t", "BAD", "x")]
+        outs = [out async for out in servicer._fatal_close("t", StreamErrorCode.NOT_FOUND, "x")]
         # Both control entries are seq=0 — they're not Redis-replayed
         assert outs[0].seq == 0
         assert outs[1].seq == 0
@@ -450,7 +451,7 @@ class TestStreamSentinels:
     async def test_stream_response_carries_task_id_on_wire(self) -> None:
         """Every emitted StreamResponse carries task_id on the wire field."""
         servicer = _mock_servicer()
-        outs = [out async for out in servicer._fatal_close("task_xyz", "INTERNAL", "x")]
+        outs = [out async for out in servicer._fatal_close("task_xyz", StreamErrorCode.NOT_FOUND, "x")]
         assert all(out.task_id == "task_xyz" for out in outs)
 
     async def test_consume_from_redis_yields_stream_end_after_reader_exits(self) -> None:

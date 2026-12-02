@@ -188,6 +188,19 @@ class TestSharedRedisListenerDispatch:
         data = {"action": "cancel", "task_id": "unknown"}
         assert listener.dispatch_signal("unknown", data, json.dumps(data)) is False
 
+    async def test_a_cancel_for_a_task_of_another_process_logs_at_debug(self, caplog: pytest.LogCaptureFixture) -> None:
+        """Every process receives every cancel: the ones not running the task stay quiet at INFO."""
+        from digitalkin.core.task_manager.redis.redis_signal import SharedRedisListener
+
+        listener = SharedRedisListener(_make_mock_client())
+        data = {"action": "cancel", "task_id": "elsewhere"}
+
+        with caplog.at_level("DEBUG", logger="digitalkin"):
+            assert listener.dispatch_signal("elsewhere", data, json.dumps(data)) is False
+
+        skipped = [r for r in caplog.records if "dispatch_skipped" in r.getMessage()]
+        assert [(r.levelname, "reason=not_local" in r.getMessage()) for r in skipped] == [("DEBUG", True)]
+
     async def test_dispatch_unknown_non_critical_task_returns_true(self) -> None:
         from digitalkin.core.task_manager.redis.redis_signal import SharedRedisListener
 

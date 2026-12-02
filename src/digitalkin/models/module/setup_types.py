@@ -6,7 +6,8 @@ import types
 import typing
 from typing import TYPE_CHECKING, Any, ClassVar, Generic, TypeVar, cast, get_args, get_origin
 
-from pydantic import BaseModel, ConfigDict, Field, create_model, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, create_model
+from pydantic.json_schema import SkipJsonSchema
 
 from digitalkin.logger import logger
 from digitalkin.models.module.tool_cache import ToolCache, ToolModuleInfo
@@ -51,7 +52,7 @@ class SetupModel(BaseModel, Generic[SetupModelT]):
             force: Refresh dynamic schema fields by calling providers.
 
         Returns:
-            New BaseModel subclass with filtered fields.
+            Subclass of the setup class without the filtered fields.
         """
         cache_key = (cls, config_fields, hidden_fields)
         if not force and cache_key in cls._clean_model_cache:
@@ -65,11 +66,9 @@ class SetupModel(BaseModel, Generic[SetupModelT]):
             is_config = bool(extra.get("config", False)) if isinstance(extra, dict) else False
             is_hidden = (extra.get("ui:widget") == "hidden") if isinstance(extra, dict) else False
 
-            if is_config and not config_fields:
+            if (is_config and not config_fields) or (is_hidden and not hidden_fields):
                 excluded_fields.add(name)
-                continue
-            if is_hidden and not hidden_fields:
-                excluded_fields.add(name)
+                clean_fields[name] = cls._hidden_field(field_info)
                 continue
 
             current_field_info = field_info
@@ -87,25 +86,9 @@ class SetupModel(BaseModel, Generic[SetupModelT]):
 
             clean_fields[name] = (current_annotation, current_field_info)
 
-        root_extra = cls.model_config.get("json_schema_extra", {})
-
-        extra_bases = tuple(b for b in cls.__bases__ if b is not SetupModel)
-        base: type | tuple[type, ...] = (SetupModel, *extra_bases) if extra_bases else SetupModel
-
-        validators = cls._own_validators(clean_fields)
-
-        m: type[SetupModel] = create_model(
-            f"{cls.__name__}",
-            __base__=base,
-            __config__=ConfigDict(
-                arbitrary_types_allowed=True,
-                json_schema_extra=copy.deepcopy(root_extra) if isinstance(root_extra, dict) else root_extra,
-            ),
-            __validators__=validators or None,
-            **clean_fields,
-        )
-
-        cls._remove_excluded_inherited_fields(m, excluded_fields, clean_fields)
+        m = create_model(cls.__name__, __base__=cls, **clean_fields)
+        # TODO(validate): SETUP-CLEAN-ON-CLASS clean model subclasses the setup (methods, super(), config kept)
+        logger.debug("[VALIDATE SETUP-CLEAN-ON-CLASS] %s clean model hides %s", cls.__name__, sorted(excluded_fields))
 
         if not force:
             if len(cls._clean_model_cache) >= cls._CLEAN_MODEL_CACHE_MAX:
@@ -115,74 +98,28 @@ class SetupModel(BaseModel, Generic[SetupModelT]):
         return cast("type[SetupModelT]", m)
 
     @classmethod
-    def _own_validators(cls, clean_fields: dict[str, Any]) -> dict[str, Any]:
-        """Re-apply the setup class's own validators to the clean model, which does not inherit from it.
-
-        A field validator keeps only the fields that survive the filter; with none left it cannot apply
-        and is dropped (and logged). Validators of the other bases are inherited through ``extra_bases``.
-
-        Args:
-            clean_fields: Fields kept in the clean model.
-
-        Returns:
-            Validators by name, for ``create_model(__validators__=...)``.
-        """
-        own = vars(cls)
-        decorators = cls.__pydantic_decorators__
-        validators: dict[str, Any] = {}
-        for name, field_dec in decorators.field_validators.items():
-            if name not in own:
-                continue
-            kept = tuple(f for f in field_dec.info.fields if f == "*" or f in clean_fields)
-            if not kept:
-                logger.info(
-                    "Setup validator %s.%s dropped from the clean model: its fields %s are filtered out",
-                    cls.__name__,
-                    name,
-                    field_dec.info.fields,
-                )
-                continue
-            validators[name] = field_validator(
-                *kept,
-                mode=field_dec.info.mode,  # type: ignore[arg-type]  # overloads split the modes the info holds
-                check_fields=field_dec.info.check_fields,
-                json_schema_input_type=field_dec.info.json_schema_input_type,
-            )(own[name])
-        for name, model_dec in decorators.model_validators.items():
-            if name in own:
-                validators[name] = model_validator(mode=model_dec.info.mode)(own[name])
-        if validators:
-            # TODO(validate): SETUP-VALIDATORS a setup class's own validators run on the clean (runtime) model
-            logger.debug(
-                "[VALIDATE SETUP-VALIDATORS] %s clean model keeps validators %s", cls.__name__, list(validators)
-            )
-        return validators
-
-    @classmethod
     def clear_clean_model_cache(cls) -> None:
         """Clear the filtered model cache. Called by cache invalidation."""
         cls._clean_model_cache.clear()
 
     @staticmethod
-    def _remove_excluded_inherited_fields(
-        model: type[BaseModel],
-        excluded_fields: set[str],
-        clean_fields: dict[str, Any],
-    ) -> None:
-        """Remove inherited fields that were excluded by the filter.
+    def _hidden_field(field_info: "FieldInfo") -> tuple[Any, Any]:
+        """Keep a filtered-out field, optional, out of the JSON schema and out of ``model_dump``.
+
+        The field stays declared so a stored payload carrying it still validates under ``extra="forbid"``, and
+        computed fields, ``model_post_init`` and validators reading it still find it.
 
         Args:
-            model: The created model class.
-            excluded_fields: Field names that should be excluded.
-            clean_fields: Fields explicitly included in the model.
+            field_info: The setup class's field.
+
+        Returns:
+            The ``(annotation, FieldInfo)`` pair for ``create_model``.
         """
-        removed = False
-        for field_name in excluded_fields:
-            if field_name in model.model_fields and field_name not in clean_fields:
-                del model.model_fields[field_name]
-                removed = True
-        if removed:
-            model.model_rebuild(force=True)
+        if field_info.default_factory is not None:
+            hidden = Field(default_factory=field_info.default_factory, exclude=True)
+        else:
+            hidden = Field(default=None if field_info.is_required() else field_info.default, exclude=True)
+        return cast("Any", SkipJsonSchema)[cast("Any", typing.Optional)[field_info.annotation]], hidden
 
     @classmethod
     def _get_base_model_type(cls, annotation: "type | None") -> "type[BaseModel] | None":

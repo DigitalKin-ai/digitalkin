@@ -15,6 +15,9 @@ Each manager is then a thin subclass declaring its ``module_type`` and a single
 
 from __future__ import annotations
 
+import asyncio
+import time
+import weakref
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar, Generic, TypeVar
@@ -35,9 +38,11 @@ from digitalkin.utils.setup_content_validator import SetupContentValidator
 if TYPE_CHECKING:
     from collections.abc import Awaitable
 
+    from agno.models.base import Model
+
     from digitalkin.models.module import ModuleContext
     from digitalkin.services.registry.registry_strategy import RegistryStrategy
-    from digitalkin.services.setup.setup_strategy import SetupData, SetupStrategy
+    from digitalkin.services.setup.setup_strategy import SetupData, SetupStrategy, SetupVersionData
 
 
 class BaseActionCtx:
@@ -87,12 +92,76 @@ class RegistryActionCtx(BaseActionCtx):
         module_type: The manager's object type, used to filter searches and tag creates.
         context: Module context; enables pre-write ``content`` validation against the module's
             config schema. ``None`` outside a running job — validation is then skipped.
+        writer: The model that writes ``generate`` sections; ``None`` until the toolkit is bound to a host.
+        locks: One lock per setup id, shared by every manager of the process; an entry lives as
+            long as a write holds or awaits it.
+        kinds: The type of each module resolved in this process, with when it was read: a module
+            never changes type, so the entry only ages out (10 min) to drop a removed module.
     """
+
+    locks: ClassVar[weakref.WeakValueDictionary[str, asyncio.Lock]] = weakref.WeakValueDictionary()
+    kinds: ClassVar[dict[str, tuple[RegistryModuleType, float]]] = {}
 
     setup: SetupStrategy
     registry: RegistryStrategy
     module_type: RegistryModuleType
     context: ModuleContext | None = None
+    writer: Model | None = None
+
+    @classmethod
+    def lock(cls, setup_id: str) -> asyncio.Lock:
+        """Return the lock that serializes the read-modify-writes of one setup in this process.
+
+        Args:
+            setup_id: The setup a write is about to read and rewrite.
+
+        Returns:
+            The setup's lock, created on first use.
+        """
+        lock = cls.locks.get(setup_id)
+        if lock is None:
+            lock = cls.locks[setup_id] = asyncio.Lock()
+        elif lock.locked():
+            # TODO(validate): SERVICE-WRITE-LOCK two parallel edits of one service both land
+            logger.info("[VALIDATE SERVICE-WRITE-LOCK] Write on %s waits for another", setup_id)
+        return lock
+
+    async def written_version(self, saved: SetupData, *, current: bool) -> SetupVersionData:
+        """Return the version a revision cut: the one ``saved`` serves, or, staged, the newest one.
+
+        Call it under the setup's lock, so no other write of this process lands in between.
+
+        Args:
+            saved: The setup ``update_setup`` returned.
+            current: Whether the revision was activated (``set_as_current``).
+
+        Returns:
+            The version the revision cut.
+
+        Raises:
+            SetupServiceError: A staged revision that the version history does not show; the write
+                itself is saved.
+        """
+        if current:
+            return saved.current_setup_version
+        versions = (await self.setup.list_setup_versions({"setup_id": saved.id, "limit": 1})).setup_versions
+        if not versions or versions[0].id == saved.current_setup_version.id:
+            logger.error(
+                "Staged revision of %s not found in its history (newest: %s, serving: %s)",
+                saved.id,
+                versions[0].id if versions else None,
+                saved.current_setup_version.id,
+            )
+            msg = f"the staged version of {saved.id} was saved but could not be identified: find it with list_versions"
+            raise SetupServiceError(msg)
+        # TODO(validate): STAGED-RECEIPT a staged write answers the version it cut, which set_version activates
+        logger.info(
+            "[VALIDATE STAGED-RECEIPT] Staged %s of %s (serving %s)",
+            versions[0].id,
+            saved.id,
+            saved.current_setup_version.id,
+        )
+        return versions[0]
 
     async def validate_content(self, module_id: str, content: dict[str, Any]) -> None:
         """Validate ``content`` against the module's config schema before a write (best-effort).
@@ -119,63 +188,56 @@ class RegistryActionCtx(BaseActionCtx):
             return
         SetupContentValidator.validate(content, schema)
 
-    async def ensure_kind(self, setup_id: str, *, orphan_ok: bool = False) -> SetupData:
-        """Resolve a setup by id and assert its backing module is this manager's type.
+    async def ensure_kind(self, setup_id: str, *, orphan_ok: bool = False, key: str | None = None) -> SetupData:
+        """Read a setup by id and assert its backing module is this manager's type.
 
         The three managers share one ``SetupService`` backend, so an id resolves whatever
         its kind — a raw ``get``/``update``/``delete`` would let ``kins_manager`` read a
-        tool or ``tools_manager`` delete a service. This gate reads the setup
-        (immediately consistent, and the backend excludes deleted ids — so it doubles as
-        the guard that refuses writes on a deleted resource), then resolves the
-        backing module's type and refuses on mismatch. Id-targeting actions call it before
-        acting; read actions reuse the returned setup instead of fetching twice.
+        tool or ``tools_manager`` delete a service. The read is the one the action needs (``key``
+        narrows it to one part, carrying the setup's ``module_id`` all the same) and refuses a
+        deleted id; the module's type comes from :attr:`kinds` or the registry.
 
         Args:
             setup_id: The setup id the action targets.
             orphan_ok: Accept a setup whose backing module the registry cannot resolve at all.
                 Only ``delete`` sets this — see below.
+            key: Read only this structure key of the configuration.
 
         Returns:
-            The resolved setup.
+            The resolved setup, its content narrowed to ``{key: part}`` when ``key`` is given.
 
         Raises:
             ValueError: The setup's backing module is not of this manager's type.
             RegistryModuleNotFoundError: The backing module cannot be resolved and ``orphan_ok``
                 is not set.
         """
-        setup = await self.setup.get_setup({"setup_id": setup_id})
-        try:
-            module = await self.registry.discover_by_id(setup.module_id)
-        except RegistryModuleNotFoundError:
-            # A setup can outlive its module (a create that resolved to a module the registry never
-            # had, a module since removed). Its kind is then unknowable, so every manager refuses it
-            # — including delete, which leaves a permanently unremovable record. An orphan belongs to
-            # no type, so there is nothing to confuse it with: let delete through, and only delete.
-            # Caught by class, not by message: a transient registry outage raises the plain
-            # RegistryServiceError and still fails closed, so a reachable setup of another type is
-            # never destroyed because the registry blinked.
-            if not orphan_ok:
-                raise
-            logger.warning("%s: %s has no resolvable module; allowing delete", type(self).__name__, setup_id)
-            return setup
-        if module.module_type != self.module_type:
+        setup = await self.setup.get_setup({"setup_id": setup_id, "structure_key": key or ""})
+        now = time.monotonic()
+        cached = self.kinds.get(setup.module_id)
+        if cached is not None and now - cached[1] < 600:  # ruff: ignore[magic-value-comparison] - one use: a removed module ages out
+            module_type = cached[0]
+        else:
+            try:
+                module_type = (await self.registry.discover_by_id(setup.module_id)).module_type
+            except RegistryModuleNotFoundError:
+                # A setup can outlive its module (a create that resolved to a module the registry never
+                # had, a module since removed). Its kind is then unknowable, so every manager refuses it
+                # — including delete, which leaves a permanently unremovable record. An orphan belongs to
+                # no type, so there is nothing to confuse it with: let delete through, and only delete.
+                # Caught by class, not by message: a transient registry outage raises the plain
+                # RegistryServiceError and still fails closed, so a reachable setup of another type is
+                # never destroyed because the registry blinked.
+                if not orphan_ok:
+                    raise
+                logger.warning("%s: %s has no resolvable module; allowing delete", type(self).__name__, setup_id)
+                return setup
+            if len(self.kinds) >= 512:  # ruff: ignore[magic-value-comparison] - one use: bound the process cache
+                del self.kinds[next(iter(self.kinds))]
+            self.kinds[setup.module_id] = (module_type, now)
+        if module_type != self.module_type:
             msg = f"{setup_id} is not a {self.module_type.value} setup (kind mismatch); refused"
             raise ValueError(msg)
         return setup
-
-    async def structure_of(self, setup_id: str) -> dict[str, str]:
-        """Read a setup's stored key map from the registry search.
-
-        Like every search, it follows the index, which may briefly lag right after a write.
-
-        Args:
-            setup_id: The setup whose map to read.
-
-        Returns:
-            The map, or ``{}`` when the search summary carries none.
-        """
-        found = await self.registry.search_setups(setup_ids=[setup_id], module_types=[self.module_type], limit=1)
-        return found[0].structure if found else {}
 
 
 class RegistryAction(BaseAction[RegistryActionCtx], ABC):
@@ -331,7 +393,18 @@ class RegistryObjectToolKit(DkToolkit):
                 else self._adapter.validate_python(payload)
             )
         except ValidationError as error:
-            detail = "; ".join(f"{'.'.join(str(p) for p in item['loc'])}: {item['msg']}" for item in error.errors())
+            errors = error.errors()
+            if all(item["type"] == "value_error" for item in errors):
+                reason = "; ".join(
+                    f"{'.'.join(str(p) for p in item['loc'][1:])}: {item['msg'].removeprefix('Value error, ')}"
+                    if len(item["loc"]) > 1
+                    else item["msg"].removeprefix("Value error, ")
+                    for item in errors
+                )
+                # TODO(validate): REFUSAL-CLEAN-REASON a refused action answers "refused: <reason>"
+                logger.info("[VALIDATE REFUSAL-CLEAN-REASON] %s refused: %s", self._name, reason)
+                return self._fail(f"refused: {reason}", tool=self._name)
+            detail = "; ".join(f"{'.'.join(str(p) for p in item['loc'])}: {item['msg']}" for item in errors)
             return self._fail(f"invalid action: {detail}", tool=self._name)
         return await self._dispatch(parsed)
 
