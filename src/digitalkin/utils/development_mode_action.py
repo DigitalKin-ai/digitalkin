@@ -1,4 +1,4 @@
-"""ArgParser and Action classes to ease command lines arguments settings."""
+"""Argparse action of the ``-d/--dev-mode`` flag."""
 
 import logging
 from argparse import Action, ArgumentParser, Namespace
@@ -32,7 +32,7 @@ class DevelopmentModeMappingAction(Action):
         values: str | Sequence[Any] | None,
         option_string: str | None = None,  # argparse Action.__call__ signature # ruff: ignore[unused-method-argument]
     ) -> None:
-        """Set the attribute to the corresponding class.
+        """Store the ``ServicesMode`` the flag names; the parser's ``LOCAL``/``REMOTE`` choices refuse any other case.
 
         Raises:
             TypeError: if the value is not a string.

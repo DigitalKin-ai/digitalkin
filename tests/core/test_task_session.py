@@ -80,7 +80,7 @@ class TestIdentity:
         )
         TaskSession("other", "missions:alpha", other)
 
-        session = TaskSession("task-7", "missions:beta", module, queue_maxsize=3)
+        session = TaskSession("task-7", "missions:beta", module)
 
         assert module.task_session is session
         assert other.task_session is not session
@@ -89,8 +89,8 @@ class TestIdentity:
         assert session.session_ids == module.context.session.current_ids()
         assert session.session_ids["mission_id"] == "missions:beta"
         assert session.session_ids["setup_version_id"] == "setup_versions:beta-9"
-        assert session.queue.maxsize == 3
-        assert (session.status, session.cancelled, session.stream_closed) == ("pending", False, False)
+        assert session.queue.maxsize == 1000
+        assert (session.status, session.cancelled, session.completed_at) == ("pending", False, None)
         assert session.cancellation_reason == CancellationReason.UNKNOWN
 
     async def test_a_config_setup_module_gives_a_session_without_signals(self, rig: Rig) -> None:
@@ -172,7 +172,8 @@ class TestHandleCancel:
     """``_handle_cancel``: the first reason is final."""
 
     async def test_the_first_reason_sticks_and_the_signal_stamp_is_consumed_once(self, rig: Rig) -> None:
-        session = TaskSession("t", "missions:alpha", rig.module("t"))
+        module = rig.module("t")
+        session = TaskSession("t", "missions:alpha", module)
         session.last_signal_published_ns = 1_765_000_000_000_000_000
 
         await session._handle_cancel(CancellationReason.SIGNAL_SERVICE_STOP)
@@ -187,9 +188,10 @@ class TestHandleCancel:
         assert session.cancellation_reason == CancellationReason.SIGNAL_SERVICE_STOP
         assert session.status == "cancelled"
         assert session.last_signal_published_ns == 42
-        # Cancelling acknowledges nothing on the signal channel, and does not close the stream by itself.
+        # Cancelling acknowledges nothing on the signal channel, and neither ends the task nor stops its module.
         assert rig.signals() == []
-        assert not session.stream_closed
+        assert session.completed_at is None
+        assert module.calls == []
 
 
 @pytest.mark.lifecycle

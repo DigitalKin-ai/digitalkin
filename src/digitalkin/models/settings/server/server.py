@@ -20,9 +20,9 @@ class ServerSettings(BaseSettings):
         grpc (GrpcServerSettings): Settings for the gRPC server.
         profiling (ProfilingSettings): Profiling and debugging configuration.
         reflection (bool): Whether to enable reflection for the server.
-        max_concurrent_rpcs (NonNegativeInt): Maximum number of RPCs handled in parallel by the server.
-        max_workers (NonNegativeInt): Maximum number of workers for sync mode.
-        thread_pool_workers (NonNegativeInt): Number of workers in the server thread pool.
+        max_concurrent_rpcs (NonNegativeInt): Maximum number of RPCs handled in parallel by the server; at least 1.
+        max_workers (NonNegativeInt): Maximum number of workers for sync mode; at least 1.
+        thread_pool_workers (NonNegativeInt): Number of workers in the server thread pool; at least 1.
 
     """
 
@@ -37,13 +37,19 @@ class ServerSettings(BaseSettings):
     reflection: bool = Field(default=True, description="Enable reflection for the server")
     max_concurrent_rpcs: NonNegativeInt = Field(
         (os.cpu_count() or 1) * 200,
-        description="Maximum number of RPCs handled in parallel by the server. Defaults to cpu_count * 200.",
+        description=(
+            "Maximum number of RPCs handled in parallel by the server; more are refused RESOURCE_EXHAUSTED, 0 fails "
+            "server creation. Defaults to os.cpu_count() * 200 (host CPUs, not a container quota)."
+        ),
         json_schema_extra={"env_example": ""},
     )
-    max_workers: NonNegativeInt = Field(default=10, description="Maximum number of workers for sync mode")
+    max_workers: NonNegativeInt = Field(
+        default=10, description="Maximum number of workers for sync mode; 0 fails server creation"
+    )
     thread_pool_workers: NonNegativeInt = Field(
         min(4, os.cpu_count() or 1),
-        description="Number of workers in the server thread pool. Defaults to min(4, cpu_count).",
+        description="Number of workers in the server thread pool; 0 fails server creation. Defaults to min(4, "
+        "os.cpu_count()).",
         json_schema_extra={"env_example": ""},
     )
 

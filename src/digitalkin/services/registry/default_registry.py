@@ -3,6 +3,7 @@
 from typing import Any
 
 from agentic_mesh_protocol.registry.v1 import registry_dto_pb2
+from typing_extensions import deprecated
 
 from digitalkin.logger import logger
 from digitalkin.models.services.registry import (
@@ -19,8 +20,14 @@ from digitalkin.services.registry.exceptions import RegistryModuleNotFoundError,
 from digitalkin.services.registry.registry_strategy import RegistryStrategy
 
 
+@deprecated(
+    "DefaultRegistry is deprecated: the local strategies are no longer kept equal to the services; "
+    "use the remote strategy (GrpcRegistry)"
+)
 class DefaultRegistry(RegistryStrategy):
-    """Default registry strategy using in-memory storage.
+    """Deprecated: no longer kept equal to the registry service; use GrpcRegistry.
+
+    Default registry strategy using in-memory storage.
 
     The catalog is provisioned before any module registers, as the registry's is: rows are placed
     with ``add_module`` and ``add_setup``; ``register`` only updates a row the catalog holds.
@@ -34,11 +41,11 @@ class DefaultRegistry(RegistryStrategy):
         # The modules provisioned with a visibility other than PUBLIC: ``ModuleInfo`` carries none.
         self._unlisted: set[str] = set()
 
-    async def wait_for_ready(self, timeout: float = 1.0) -> bool:  # ruff: ignore[unused-method-argument, no-self-use]
+    async def wait_for_ready(self, deadline: float = 1.0) -> bool:  # ruff: ignore[unused-method-argument, no-self-use]
         """Local registry is always ready (in-memory store).
 
         Args:
-            timeout: Ignored for local registry.
+            deadline: Ignored for the local registry.
 
         Returns:
             Always True — no network dependency.
@@ -185,7 +192,8 @@ class DefaultRegistry(RegistryStrategy):
         Raises:
             RegistryServiceError: If ``address`` or ``version`` is empty, ``port`` is outside 1-65535,
                 ``module_type`` is UNSPECIFIED or a schema is missing, as ``GrpcRegistry`` raises on
-                ``INVALID_ARGUMENT``; the row is left unchanged.
+                ``INVALID_ARGUMENT`` (for UNSPECIFIED it raises ``ValueError`` before the call); the row is
+                left unchanged.
         """
         if not address or not version or not 0 < port < 65536:  # TCP port range # ruff: ignore[magic-value-comparison]
             # TODO(validate): REGISTRY-LOCAL-ENDPOINT-REFUSED a local registration without a usable endpoint is refused

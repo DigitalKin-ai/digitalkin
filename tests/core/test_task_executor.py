@@ -52,7 +52,7 @@ class StatusStoreDown(TaskSession):
 
 
 class Run:
-    """One executor run: the module, its session, the finalizer calls and what the stream looked like then."""
+    """One executor run: the module, its session, the finalizer calls and the session state each one saw."""
 
     def __init__(
         self, rig: Rig, task_id: str, *, signals: bool = True, session_cls: type[TaskSession] = TaskSession
@@ -68,7 +68,7 @@ class Run:
 
     async def finalize(self) -> None:
         """Stands for ``manager._cleanup_task``: records the state it is called in, then cleans the session."""
-        self.finalized.append((self.session.status, self.session.stream_closed))
+        self.finalized.append((self.session.status, self.session.completed_at is not None))
         await self.session.cleanup()
 
     async def start(self, coro: Coroutine[Any, Any, None] | None = None) -> asyncio.Task[None]:
@@ -210,7 +210,7 @@ class TestOutcome:
         await task
 
         assert run.session.status == "completed"
-        assert run.session.stream_closed
+        assert run.session.completed_at is not None
         assert run.session.module is run.module
         assert not run.session._cleanup_done
 

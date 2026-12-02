@@ -357,6 +357,86 @@ class TestBreakerOpens:
                 await asyncio.gather(probe, return_exceptions=True)
 
 
+@pytest.mark.regression
+class TestBreakerEpoch:
+    """``CircuitBreaker``: an outcome of an older epoch is ignored; only the half-open probe closes the circuit."""
+
+    async def test_a_success_landing_after_the_circuit_opened_leaves_it_open_until_the_probe_closes_it(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        env = {"DIGITALKIN_M2M_CALL_BREAKER_FAIL_MAX": "2", "DIGITALKIN_M2M_CALL_BREAKER_RESET_TIMEOUT_S": "1.0"}
+        async with M2MNet(monkeypatch, env) as net:
+            backend = await net.backend()
+            scripts = {"child-1": [A, Step.HANG, END], "child-4": [B, END]}
+            callee = await net.callee(lambda task_id: scripts.get(task_id, [A, FATAL, END]))
+            comm = net.comm(backend)
+            slow = asyncio.create_task(net.drain(comm, callee))
+            await net.until(lambda: callee.sent == {"child-1": 1})
+            await net.drain(comm, callee)
+            await net.drain(comm, callee)
+            opened = time.monotonic()
+            assert net.breaker(callee).state == CBState.OPEN
+
+            callee.hang.set()
+
+            assert await slow == [Frames.struct(A), Frames.struct(END)]
+            assert (net.failures(callee), net.breaker(callee).state) == (2, CBState.OPEN)
+            with pytest.raises(M2MTargetUnavailable):
+                await net.drain(comm, callee)
+            await asyncio.sleep(max(0.0, opened + 1.05 - time.monotonic()))
+            assert await net.drain(comm, callee) == [Frames.struct(B), Frames.struct(END)]
+            assert (net.failures(callee), net.breaker(callee).state) == (0, CBState.CLOSED)
+            assert net.is_clean()
+
+    async def test_a_call_reaped_after_the_circuit_opened_does_not_extend_the_open_window(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        env = {
+            "DIGITALKIN_M2M_CALL_BREAKER_FAIL_MAX": "1",
+            "DIGITALKIN_M2M_CALL_TTL_S": "0.8",
+            "DIGITALKIN_M2M_CALL_SWEEPER_INTERVAL_S": "0.05",
+            "DIGITALKIN_M2M_CALL_TIMEOUT_S": "5",
+        }
+        async with M2MNet(monkeypatch, env) as net:
+            backend = await net.backend()
+            callee = await net.callee(lambda task_id: [A, Step.HANG, END] if task_id == "child-1" else [FATAL, END])
+            comm = net.comm(backend)
+            slow = asyncio.create_task(net.drain(comm, callee))
+            await net.until(lambda: callee.sent == {"child-1": 1})
+            breaker = net.breaker(callee)
+            assert net.registry.get("child-1").breaker_epoch == breaker.epoch
+            await net.drain(comm, callee)
+            opened_at = breaker._last_failure_time
+
+            with pytest.raises((RuntimeError, grpc.aio.AioRpcError)):
+                await slow
+
+            assert (net.failures(callee), breaker._last_failure_time) == (1, opened_at)
+            assert breaker.state == CBState.OPEN
+            assert net.is_clean()
+
+    async def test_a_cancelled_probe_frees_its_slot_for_the_next_call(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        env = {"DIGITALKIN_M2M_CALL_BREAKER_FAIL_MAX": "1", "DIGITALKIN_M2M_CALL_BREAKER_RESET_TIMEOUT_S": "0.3"}
+        async with M2MNet(monkeypatch, env) as net:
+            backend = await net.backend()
+            scripts = {"child-1": [FATAL, END], "child-2": [A, Step.HANG, END]}
+            callee = await net.callee(lambda task_id: scripts.get(task_id, [B, END]))
+            comm = net.comm(backend)
+            await net.drain(comm, callee)
+            await asyncio.sleep(0.35)
+            outputs: list[struct_pb2.Struct] = []
+            probe = asyncio.create_task(net.drain(comm, callee, outputs))
+            await net.until(lambda: len(outputs) == 1)
+
+            probe.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await probe
+
+            assert await net.drain(comm, callee) == [Frames.struct(B), Frames.struct(END)]
+            assert net.breaker(callee).state == CBState.CLOSED
+            assert net.is_clean()
+
+
 @pytest.mark.concurrency
 class TestCapacity:
     async def test_a_call_past_the_cap_fails_without_minting_and_frees_nothing(

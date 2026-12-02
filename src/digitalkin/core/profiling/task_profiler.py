@@ -55,7 +55,7 @@ class TaskProfiler:
         for stale in candidates[keep_n:]:
             try:
                 stale.unlink()
-            except OSError:  # ruff: ignore[try-except-in-loop]
+            except OSError:
                 logger.debug("Profiler rotation: could not delete %s", stale)
             else:
                 # TODO(validate): PROFILER-KEEP-N-ALL-BACKENDS viztracer .json and yappi .pstats stay at KEEP_N files
@@ -112,7 +112,7 @@ class TaskProfiler:
             return
 
         try:  # ruff: ignore[too-many-statements-in-try-clause]
-            timestamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%S%f")
+            timestamp = dt.datetime.now(dt.UTC).strftime("%Y%m%dT%H%M%S%f")
             base = f"{self._task_id}_{timestamp}"
 
             if self._mode == ProfilerMode.VIZTRACER:

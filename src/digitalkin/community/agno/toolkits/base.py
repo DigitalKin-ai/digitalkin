@@ -4,8 +4,8 @@ Codifies the format/return conventions established by
 :class:`~digitalkin.community.agno.module_toolkit.ModuleToolkit`: a canonical
 ``{"output"|"error", "metadata"}`` JSON envelope (:meth:`_ok`/:meth:`_fail`) and
 best-effort AG-UI custom-event notifications on the agent's own stream
-(:meth:`_notify`). Every toolkit returns consistently and never raises into the
-agent loop.
+(:meth:`_notify`). Every toolkit answers with this envelope; ``ModuleToolkit``
+alone raises its failure envelope as ``ToolCallError``, so Agno flags the call failed.
 """
 
 from __future__ import annotations
@@ -31,8 +31,8 @@ class DkToolkit(Toolkit):
     """Base class for DigitalKin agno toolkits.
 
     Subclasses register bound async tool methods and return via :meth:`_ok`/
-    :meth:`_fail` so the agent always receives the same envelope and the tool
-    never raises. Passing a :class:`ModuleContext` enables :meth:`_notify`,
+    :meth:`_fail` so the agent always receives the same envelope (``ModuleToolkit``
+    raises it as ``ToolCallError``). Passing a :class:`ModuleContext` enables :meth:`_notify`,
     which pushes AG-UI custom events onto the caller's gRPC stream.
     """
 

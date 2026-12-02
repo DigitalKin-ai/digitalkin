@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from pydantic import BaseModel
+from typing_extensions import deprecated
 
 from digitalkin.grpc_servers.exceptions import PermissionDeniedError
 from digitalkin.logger import logger
@@ -20,8 +21,14 @@ from digitalkin.services.storage.storage_strategy import (
 )
 
 
+@deprecated(
+    "DefaultStorage is deprecated: the local strategies are no longer kept equal to the services; "
+    "use the remote strategy (GrpcStorage)"
+)
 class DefaultStorage(StorageStrategy):
-    """Persist records in local JSON files for quick local development.
+    """Deprecated: no longer kept equal to the storage service; use GrpcStorage.
+
+    Persist records in local JSON files for quick local development.
 
     Mission records live in `<mission_id>_<name>.json`, setup-version records in
     `<setup_version_id>_<name>.json`, read by every mission of that setup version.
@@ -38,6 +45,7 @@ class DefaultStorage(StorageStrategy):
     keep only the last writer's view. An entry this instance cannot load (another module's
     collection, a payload its schema now refuses) is written back as it was read. A file
     that holds no list of records is moved aside to `<file>.<UTC time>.bak`, never overwritten.
+    A write under the read-only USERS scope is refused, so a USERS listing is empty here.
     """
 
     def _as_stored(self, collection: str, data: BaseModel) -> BaseModel:
@@ -104,7 +112,7 @@ class DefaultStorage(StorageStrategy):
             raw = None
         rows = list(raw.values()) if isinstance(raw, dict) else raw
         if not isinstance(rows, list):
-            backup = path.with_name(f"{path.name}.{dt.datetime.now(dt.timezone.utc):%Y%m%dT%H%M%S%fZ}.bak")
+            backup = path.with_name(f"{path.name}.{dt.datetime.now(dt.UTC):%Y%m%dT%H%M%S%fZ}.bak")
             path.replace(backup)
             # TODO(validate): LOCAL-STORAGE-DAMAGED-FILE a damaged storage file is moved to .bak, never overwritten
             logger.error("[VALIDATE LOCAL-STORAGE-DAMAGED-FILE] %s holds no list of records, moved to %s", path, backup)
@@ -220,7 +228,7 @@ class DefaultStorage(StorageStrategy):
                 "[VALIDATE LOCAL-STORAGE-DEFAULT-SCOPE] %s:%s stored PRIVATE", record.collection, record.record_id
             )
             record.visibility = Visibility.PRIVATE
-        now = dt.datetime.now(dt.timezone.utc)
+        now = dt.datetime.now(dt.UTC)
         replaced = self.storage.get(key)
         if replaced is None:
             record.creation_date = now
@@ -287,7 +295,7 @@ class DefaultStorage(StorageStrategy):
         record.data = self._as_stored(collection, data)
         if visibility is not Visibility.UNSPECIFIED:
             record.visibility = visibility
-        record.update_date = dt.datetime.now(dt.timezone.utc)
+        record.update_date = dt.datetime.now(dt.UTC)
         self._save_to_file(context)
         logger.debug("Modified %s", key)
         return record.model_copy(deep=True)

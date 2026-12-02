@@ -1,0 +1,14 @@
+# @id TELOS-PLAYBOOK-OWNER
+# @version 1
+# @kind gate
+# @severity refuse
+# @class local
+# @code PLAYBOOK_NO_OWNER
+# @message A playbook needs an owner.
+PREFIX tl: <http://example.org/telos/>
+SELECT ?focus WHERE {
+  GRAPH {{data}} {
+    $focus a tl:Playbook .
+    FILTER NOT EXISTS { $focus tl:owner ?owner }
+  }
+}

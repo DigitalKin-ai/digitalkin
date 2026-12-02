@@ -47,7 +47,7 @@ class LangfuseTracing:
     def init_tracer_provider(cls) -> None:
         """Install the OTLP tracer provider exporting to Langfuse and instrument agno, once.
 
-        A no-op until both Langfuse keys are set.
+        A no-op for the life of the process when either Langfuse key is empty at the first call.
         """
         if cls._initialized:
             return
