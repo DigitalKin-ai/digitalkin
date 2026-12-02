@@ -1,0 +1,9 @@
+# @id playbooks-of-section
+# @version 1
+# @kind query
+# @message The playbooks of one section, by order.
+# @param section literal xsd:string required
+PREFIX tl: <http://example.org/telos/>
+SELECT ?section ?playbook ?title WHERE {
+  ?playbook a tl:Playbook ; tl:section ?section ; tl:title ?title ; tl:order ?order .
+} ORDER BY ?order

@@ -16,7 +16,7 @@ This architecture enables a plug-and-play approach to building distributed syste
 
 ### Prerequisites
 
-- Python 3.10+
+- Python 3.11+
 - DigitalKin SDK and proto files
 - gRPC tools
 

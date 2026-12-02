@@ -176,23 +176,19 @@ class DynamicSchemaResolver:
         return key, result
 
     @staticmethod
-    async def resolve(
-        fetchers: dict[str, Fetcher[Any]],
-        *,
-        timeout: float | None = None,
-    ) -> dict[str, Any]:
+    async def resolve(fetchers: dict[str, Fetcher[Any]]) -> dict[str, Any]:
         """Resolve all dynamic fetchers to their actual values in parallel.
+
+        To bound the time, wrap the call: ``async with asyncio.timeout(seconds): await resolve(...)``.
 
         Args:
             fetchers: Dict mapping key names to fetcher callables.
-            timeout: Optional timeout in seconds for all fetchers combined.
-                If None (default), no timeout is applied.
 
         Returns:
             Dict mapping key names to resolved values.
 
         Raises:
-            asyncio.TimeoutError: If timeout is exceeded.
+            asyncio.CancelledError: The call was cancelled (e.g. by the caller's ``asyncio.timeout``).
             Exception: If any fetcher raises an exception, it is propagated.
         """
         if not fetchers:
@@ -206,13 +202,10 @@ class DynamicSchemaResolver:
         tasks = list(starmap(DynamicSchemaResolver._resolve_one, fetchers.items()))
 
         try:
-            if timeout is not None:
-                results = await asyncio.wait_for(asyncio.gather(*tasks), timeout=timeout)
-            else:
-                results = await asyncio.gather(*tasks)
-        except asyncio.TimeoutError:
+            results = await asyncio.gather(*tasks)
+        except asyncio.CancelledError:
             elapsed_ms = (time.perf_counter() - start_time) * 1000
-            logger.error("resolve() timed out after %.2fms (timeout=%.2fs)", elapsed_ms, timeout)
+            logger.error("resolve() cancelled after %.2fms (a caller timeout or a task cancel)", elapsed_ms)
             raise
 
         elapsed_ms = (time.perf_counter() - start_time) * 1000
@@ -223,7 +216,7 @@ class DynamicSchemaResolver:
     async def resolve_safe(
         fetchers: dict[str, Fetcher[Any]],
         *,
-        timeout: float | None = None,
+        budget: float | None = None,
     ) -> ResolveResult:
         """Resolve fetchers with structured error handling.
 
@@ -232,8 +225,9 @@ class DynamicSchemaResolver:
 
         Args:
             fetchers: Dict mapping key names to fetcher callables.
-            timeout: Optional timeout in seconds for the whole operation.
-                If None (default), no timeout is applied.
+            budget: Seconds after which the fetchers still running are cancelled and recorded as timed out
+                (a ``TimeoutError`` in ``errors``); the call still returns the partial result, it never raises.
+                ``None`` (default) waits for every fetcher.
 
         Returns:
             ResolveResult with values and any errors that occurred.
@@ -259,20 +253,20 @@ class DynamicSchemaResolver:
         tasks = list(starmap(safe_resolve_one, fetchers.items()))
 
         try:
-            if timeout is not None:
-                await asyncio.wait_for(asyncio.gather(*tasks), timeout=timeout)
+            if budget is not None:
+                await asyncio.wait_for(asyncio.gather(*tasks), timeout=budget)
             else:
                 await asyncio.gather(*tasks)
-        except asyncio.TimeoutError as e:
+        except TimeoutError as e:
             elapsed_ms = (time.perf_counter() - start_time) * 1000
             resolved_keys = set(result.values.keys()) | set(result.errors.keys())
             timed_out_keys = [key for key in fetchers if key not in resolved_keys]
             for key in timed_out_keys:
                 result.errors[key] = e
             logger.error(
-                "resolve_safe() timed out after %.2fms (timeout=%.2fs), %d succeeded, %d failed, %d timed out",
+                "resolve_safe() timed out after %.2fms (budget=%.2fs), %d succeeded, %d failed, %d timed out",
                 elapsed_ms,
-                timeout,
+                budget,
                 len(result.values),
                 len(result.errors) - len(timed_out_keys),
                 len(timed_out_keys),

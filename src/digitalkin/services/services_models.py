@@ -9,6 +9,7 @@ from digitalkin.models.services.services import ServicesMode
 from digitalkin.services.communication import CommunicationStrategy
 from digitalkin.services.cost import CostStrategy
 from digitalkin.services.filesystem import FilesystemStrategy
+from digitalkin.services.graph import GraphStrategy
 from digitalkin.services.identity import IdentityStrategy
 from digitalkin.services.registry import RegistryStrategy
 from digitalkin.services.secret import SecretStrategy
@@ -22,6 +23,7 @@ T = TypeVar(
     bound=CommunicationStrategy
     | CostStrategy
     | FilesystemStrategy
+    | GraphStrategy
     | IdentityStrategy
     | RegistryStrategy
     | SecretStrategy

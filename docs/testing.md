@@ -10,7 +10,7 @@
 | `task env-template-check` | Fails when `.env.exemple` / `.env.minimum` no longer match the settings classes. |
 | `uv run pytest tests/path/test_x.py::test_name` / `-m smoke` | One test or one marker on the host. |
 
-The `tests` service forwards `TEST_SELECTOR` (default `tests/`), `TEST_MARKER` (passed to `-m`) and `PYTEST_ARGS`. Exit code 5 (no test matched the marker) is treated as success. The image installs exactly what `uv.lock` pins; `PYTHON_VERSION` selects the interpreter (default `3.10`).
+The `tests` service forwards `TEST_SELECTOR` (default `tests/`), `TEST_MARKER` (passed to `-m`) and `PYTEST_ARGS`. Exit code 5 (no test matched the marker) is treated as success. The image installs exactly what `uv.lock` pins; `PYTHON_VERSION` selects the interpreter (default `3.11`).
 
 ```bash
 TEST_MARKER=integration TEST_SELECTOR=tests/integration/ docker compose run --rm -T tests
@@ -103,8 +103,8 @@ Tests mirror the component they cover (`.claude/rules/tests.md`).
 
 | Job | Python | Runs |
 |---|---|---|
-| `lint` | 3.10 | `ruff check`, `ruff format --check`, `task env-template-check`, package build |
+| `lint` | 3.11 | `ruff check`, `ruff format --check`, `task env-template-check`, package build |
 | `test-full` (matrix) | 3.12 | `docker compose up --exit-code-from tests`, one leg per marker: Unit (complement above), Smoke, gRPC, Validation, Edge Case, Regression, Integration (`DIGITALKIN_REQUIRE_REDIS=1`) |
-| `test-compat` (matrix) | 3.10, 3.11, 3.13 | Smoke, Validation, Regression |
+| `test-compat` (matrix) | 3.11, 3.13 | Smoke, Validation, Regression |
 | `test-summary` | — | Aggregates the JUnit reports of both matrices |
 | `security-scan` | — | Trivy, TruffleHog |

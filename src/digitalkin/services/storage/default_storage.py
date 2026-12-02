@@ -124,7 +124,7 @@ class DefaultStorage(StorageStrategy):
         if key in self.storage:
             msg = f"Document {key!r} already exists"
             raise ValueError(msg)
-        now = dt.datetime.now(dt.timezone.utc)
+        now = dt.datetime.now(dt.UTC)
         record.creation_date = now
         record.update_date = now
         record.storage_id = f"storage:{uuid.uuid4()}"
@@ -181,7 +181,7 @@ class DefaultStorage(StorageStrategy):
         rec.data = data
         if visibility is not Visibility.UNSPECIFIED:
             rec.visibility = visibility
-        rec.update_date = dt.datetime.now(dt.timezone.utc)
+        rec.update_date = dt.datetime.now(dt.UTC)
         self._save_to_file()
         logger.debug("Modified %s", key)
         return rec

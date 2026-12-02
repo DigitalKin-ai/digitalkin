@@ -709,7 +709,7 @@ class GatewayServicer:
                 resp = await asyncio.wait_for(anext(reader), timeout=idle)
             except StopAsyncIteration:
                 return
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 yield self._sentinel(
                     0,
                     task_id,
@@ -978,7 +978,7 @@ class GatewayServicer:
                     except StopAsyncIteration:
                         delivered_eos = True
                         break
-                    except asyncio.TimeoutError:
+                    except TimeoutError:
                         logger.warning(
                             "Dial-back idle %.0fs exceeded — no module output, closing BiDi",
                             idle_timeout,
@@ -1053,7 +1053,7 @@ class GatewayServicer:
                     upstream = await read
                 except StopAsyncIteration:
                     break
-                except asyncio.TimeoutError:
+                except TimeoutError:
                     logger.info(
                         "Consumer didn't close response stream within %.1fs after stream.end — closing BiDi",
                         grace,

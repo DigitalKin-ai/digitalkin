@@ -464,7 +464,7 @@ class GrpcCommunication(CommunicationStrategy, GrpcClientWrapper, GrpcErrorHandl
                             output_queue.get(),
                             timeout=m2m_settings.call_timeout_s,
                         )
-                    except asyncio.TimeoutError as exc:
+                    except TimeoutError as exc:
                         breaker.record_failure()
                         msg = (
                             f"call_module timed out after {m2m_settings.call_timeout_s}s "
@@ -537,7 +537,7 @@ class GrpcCommunication(CommunicationStrategy, GrpcClientWrapper, GrpcErrorHandl
                             ),
                             timeout=m2m_settings.call_cancel_signal_timeout_s,
                         )
-                    except (asyncio.TimeoutError, grpc.aio.AioRpcError, Exception) as exc:
+                    except (TimeoutError, grpc.aio.AioRpcError, Exception) as exc:
                         sig_failure = type(exc).__name__
                     sig_ms = (time.perf_counter_ns() - sig_t0) / 1e6
                     if not sig_failure:

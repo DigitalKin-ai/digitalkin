@@ -1,9 +1,9 @@
 """Service-strategy execution-mode model."""
 
-from enum import Enum
+from enum import Enum, StrEnum
 
 
-class ServicesMode(str, Enum):
+class ServicesMode(StrEnum):
     """Mode for strategy execution."""
 
     LOCAL = "local"

@@ -1,9 +1,10 @@
 """Client-side permission middleware for gRPC service-data access.
 
-A single cross-cutting interceptor: any unary call a backend rejects with
-``PERMISSION_DENIED`` surfaces as :class:`PermissionDeniedError`, so callers
-never handle permission per service. Attached on every channel, it covers all
-data services and module-to-module calls uniformly.
+Two cross-cutting interceptors, one per call shape (a channel registers an interceptor under the
+first shape it implements): any call a backend rejects with ``PERMISSION_DENIED`` surfaces as
+:class:`PermissionDeniedError`, so callers never handle permission per service. A server-streaming
+call raises it from the response iterator, on the read that meets the status. Attached on every
+channel, they cover all data services and module-to-module calls uniformly.
 
 The interceptor *returns* a terminal denied call rather than raising: raising a
 non-``AioRpcError`` from an aio interceptor leaks into the intercepted call's
@@ -22,7 +23,7 @@ from digitalkin.grpc_servers.exceptions import PermissionDeniedError
 from digitalkin.logger import logger
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import AsyncIterator, Awaitable, Callable
 
 
 class _DeniedUnaryUnaryCall(grpc.aio.UnaryUnaryCall):
@@ -101,3 +102,51 @@ class PermissionClientInterceptor(grpc.aio.UnaryUnaryClientInterceptor):
             logger.warning("permission denied on %s: %s", method_name, details or "")
             return _DeniedUnaryUnaryCall(method_name, details)
         return call
+
+
+class PermissionStreamClientInterceptor(grpc.aio.UnaryStreamClientInterceptor):
+    """Map a ``PERMISSION_DENIED`` status of a server-streaming call to ``PermissionDeniedError``.
+
+    A channel registers an interceptor under the first call shape it implements, so the stream
+    shape is a class of its own.
+    """
+
+    async def intercept_unary_stream(  # ruff: ignore[no-self-use]
+        self,
+        continuation: Callable[[grpc.aio.ClientCallDetails, Any], Awaitable[Any]],
+        client_call_details: grpc.aio.ClientCallDetails,
+        request: Any,
+    ) -> AsyncIterator[Any]:
+        """Re-raise a PERMISSION_DENIED status of the stream as ``PermissionDeniedError``.
+
+        Args:
+            continuation: Downstream call continuation.
+            client_call_details: Original call details.
+            request: Request message.
+
+        Returns:
+            The frames of the downstream call; closing the iterator cancels it.
+
+        Raises:
+            PermissionDeniedError: From the iterator, when the stream ends in PERMISSION_DENIED.
+        """
+        call = await continuation(client_call_details, request)
+
+        async def frames() -> AsyncIterator[Any]:
+            try:
+                async for frame in call:
+                    yield frame
+            except grpc.aio.AioRpcError as e:
+                if e.code() != grpc.StatusCode.PERMISSION_DENIED:
+                    raise
+                method = client_call_details.method
+                method_name = method.decode() if isinstance(method, bytes) else method
+                logger.warning("permission denied on %s: %s", method_name, e.details() or "")
+                # TODO(validate): PERM-STREAM a PERMISSION_DENIED server-stream surfaces as PermissionDeniedError
+                logger.info("[VALIDATE PERM-STREAM] %s stream denied -> PermissionDeniedError", method_name)
+                msg = f"[{method_name}] {e.details() or 'permission denied'}"
+                raise PermissionDeniedError(msg) from e
+            finally:
+                call.cancel()
+
+        return frames()
