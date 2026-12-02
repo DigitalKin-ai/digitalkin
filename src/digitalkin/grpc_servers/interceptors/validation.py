@@ -6,7 +6,6 @@ import asyncio
 import inspect
 from typing import TYPE_CHECKING, Any
 
-import celpy
 import grpc
 import grpc.aio
 import protovalidate
@@ -59,12 +58,22 @@ class ValidationServerInterceptor(grpc.aio.ServerInterceptor):
                 else:
                     protovalidate.validate(request)
             except protovalidate.ValidationError as e:
-                details = "; ".join(
-                    f"{'.'.join(el.field_name for el in v.proto.field.elements) or v.proto.rule_id}: {v.proto.message}"
-                    for v in e.violations[:10]
-                )
+                # A message-level (CEL) rule has no field path: name the violation by its rule id.
+                problems = []
+                for v in e.violations[:10]:
+                    path = ".".join(el.field_name for el in v.proto.field.elements) if v.proto.field else ""
+                    if not path:
+                        # TODO(validate): VALIDATION-MSG-RULE a message-level rule (no field path) is named by rule id
+                        logger.info(
+                            "[VALIDATE VALIDATION-MSG-RULE] %s refused by message-level rule %r: %s",
+                            request.DESCRIPTOR.name,
+                            v.proto.rule_id,
+                            v.proto.message,
+                        )
+                    problems.append(f"{path or v.proto.rule_id or 'rule'}: {v.proto.message}")
+                details = "; ".join(problems)
                 await context.abort(grpc.StatusCode.INVALID_ARGUMENT, f"invalid {request.DESCRIPTOR.name}: {details}")
-            except (protovalidate.CompilationError, celpy.CELEvalError):
+            except (protovalidate.CompilationError, protovalidate.EvaluationError):
                 # A rule that fails to compile or evaluate is a server defect; keep its text out of the reply.
                 logger.exception("Request validation could not run for %s", request.DESCRIPTOR.full_name)
                 await context.abort(grpc.StatusCode.INTERNAL, f"could not validate {request.DESCRIPTOR.name}")

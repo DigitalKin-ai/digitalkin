@@ -3,7 +3,7 @@
 Mark fields as conditional with ``Annotated`` metadata to generate JSON
 Schema with if/then clauses for react-jsonschema-form.
 
-See ``docs/api/conditional_schema.md`` and ``tests/utils/test_conditional_schema.py``.
+See ``docs/module_authoring.md`` and ``tests/utils/test_conditional_schema.py``.
 """
 
 from __future__ import annotations

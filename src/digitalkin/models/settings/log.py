@@ -15,10 +15,19 @@ class LoggingSettings(BaseSettings):
 
     model_config = SettingsConfigDict(env_prefix="DIGITALKIN_LOG_", case_sensitive=False)
 
-    level: str = Field(default="INFO", description="Console log level for the digitalkin logger.")
-    file_level: str = Field(default="DEBUG", description="Log level for the rotating file handler.")
-    dir: str = Field(default="", description="Directory for rotating file logs. Empty disables file logging.")
-    file: str = Field(default="", description="Explicit log file path. Empty derives '<dir>/<logger name>.log'.")
+    level: str = Field(
+        default="INFO", description="Console log level for the digitalkin logger; an unknown name falls back to INFO."
+    )
+    file_level: str = Field(
+        default="DEBUG", description="Log level for the rotating file handler; an unknown name falls back to DEBUG."
+    )
+    dir: str = Field(
+        default="",
+        description="Directory for rotating file logs (10 MB x 5 backups). Empty or missing disables file logging.",
+    )
+    file: str = Field(
+        default="", description="Log file path, read only when dir is set. Empty derives '<dir>/<logger name>.log'."
+    )
     railway_service_name: str | None = Field(
         default=None,
         validation_alias="RAILWAY_SERVICE_NAME",

@@ -126,7 +126,7 @@ class CostBackend(cost_service_pb2_grpc.CostServiceServicer):
             await context.abort(
                 grpc.StatusCode.INVALID_ARGUMENT,
                 "; ".join(
-                    f"{'.'.join(element.field_name for element in violation.proto.field.elements)}:"
+                    f"{'.'.join(element.field_name for element in (violation.proto.field.elements if violation.proto.field else ()))}:"
                     f"{violation.proto.rule_id}"
                     for violation in error.violations
                 ),

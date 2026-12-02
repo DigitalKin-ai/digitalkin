@@ -293,6 +293,7 @@ class Contexts:
             communication=communication,
             cost=None,  # type: ignore[arg-type]
             filesystem=None,  # type: ignore[arg-type]
+            graph=None,  # type: ignore[arg-type]
             identity=None,  # type: ignore[arg-type]
             registry=registry,
             secret=None,  # type: ignore[arg-type]

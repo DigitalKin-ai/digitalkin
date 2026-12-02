@@ -1,6 +1,6 @@
 """Base types for module models."""
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime, timezone
 from typing import TYPE_CHECKING, Any, ClassVar, Generic, TypeVar
 
 from pydantic import BaseModel, Field, GetJsonSchemaHandler
@@ -15,7 +15,9 @@ if TYPE_CHECKING:
 class DataTrigger(BaseModel):
     """Defines the root input/output model exposing the protocol.
 
-    The mandatory protocol is important to define the module beahvior following the user or agent input/output.
+    The mandatory protocol is important to define the module behavior following the user or agent input/output.
+    Declare it as a ``Literal``: the SDK's input and output unions discriminate on it, and ``discover()`` (inputs)
+    or the output schema build raise ``PydanticUserError`` otherwise.
 
     Example:
         class MyInput(DataModel):
@@ -34,7 +36,7 @@ class DataTrigger(BaseModel):
 
     protocol: str
     created_at: str = Field(
-        default_factory=lambda: datetime.now(tz=timezone.utc).isoformat(),
+        default_factory=lambda: datetime.now(tz=UTC).isoformat(),
         title="Created At",
         description="Timestamp when the payload was created.",
     )

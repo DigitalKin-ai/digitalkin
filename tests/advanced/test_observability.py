@@ -138,8 +138,11 @@ class TestBreakerTransitionLog:
             outcomes = await asyncio.gather(*calls, return_exceptions=True)
 
         assert [type(outcome) for outcome in outcomes] == [ServerError] * 5
+        # The two calls admitted before the opening fail in the old epoch: each is logged as ignored, none reopens.
         assert Journal.lines(caplog, "Circuit breaker") == [
             ("WARNING", "Circuit breaker FaultInjectedService: CLOSED -> OPEN (3 consecutive failures)"),
+            ("DEBUG", "Circuit breaker FaultInjectedService: failure of epoch 0 ignored (epoch 1)"),
+            ("DEBUG", "Circuit breaker FaultInjectedService: failure of epoch 0 ignored (epoch 1)"),
         ]
 
 

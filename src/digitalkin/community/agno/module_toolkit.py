@@ -92,10 +92,9 @@ class ModuleToolkit(DkToolkit):
     in this toolkit. The toolkit name is derived from the module name.
 
     Note:
-        Cost metadata is exposed in tool responses and logged via events,
-        but NOT actively tracked via CostStrategy.add(). The LLM can use
-        the cost_budget field in tool inputs to specify cost constraints,
-        and the tool itself will enforce limits before executing.
+        Cost metadata is exposed in tool responses and logged, but NOT booked
+        via CostStrategy.add(). A call is cut after ``timeout_seconds`` and a
+        failure is raised as ``ToolCallError`` carrying the error envelope.
 
     Attributes:
         context: ModuleContext providing SDK access.
@@ -359,7 +358,7 @@ class ModuleToolkit(DkToolkit):
             for source in sources:
                 try:
                     await run.cite(context, SourceCitation.model_validate(source), None)
-                except ValidationError as exc:  # ruff: ignore[try-except-in-loop]
+                except ValidationError as exc:
                     logger.warning("Dropped relayed source %.2000r: %s", source, exc)
                 except Exception:
                     logger.exception("Failed to merge relayed source %.2000r", source)
@@ -623,7 +622,7 @@ class ModuleToolkit(DkToolkit):
                     ModuleToolkit._drain(context, fn(**kwargs)),
                     timeout=timeout,
                 )
-            except asyncio.TimeoutError:  # not the builtin before Python 3.11
+            except TimeoutError:  # not the builtin before Python 3.11
                 outcome = "timeout"
                 duration_ms = round((time.perf_counter() - start_time) * 1000, 2)
                 error_msg = f"Tool '{tool_name}' timed out after {timeout}s"

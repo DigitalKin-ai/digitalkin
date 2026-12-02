@@ -16,10 +16,16 @@ class RedisPoolSettings(BaseSettings):
         description="Redis connection URL. The gateway needs it for stream persistence.",
         json_schema_extra={"env_required": True},
     )
-    pool_size: int = Field(default=2000, gt=0, description="Total Redis connection pool size")
+    pool_size: int = Field(
+        default=2000,
+        gt=0,
+        description="Connections of one Redis client, halved between its two pools; a module server runs two clients",
+    )
     pool_size_default: int = Field(default=0, description="Non-blocking pool size (0 = pool_size // 2)")
     pool_size_blocking: int = Field(default=0, description="Blocking pool size for XREAD (0 = pool_size // 2)")
-    health_check_timeout: float = Field(default=5.0, description="Max seconds to wait for a PING during health check.")
+    health_check_timeout: float = Field(
+        default=5.0, description="Max seconds to wait for the PING at gateway start; a failed PING refuses to start."
+    )
     health_check_interval: int = Field(
         default=15,
         description="Seconds between connection-level PINGs; 0 disables. Catches silently-dead sockets.",
@@ -60,7 +66,9 @@ class RedisSignalSettings(BaseSettings):
 
     model_config = SettingsConfigDict(env_prefix="DIGITALKIN_SIGNAL_", case_sensitive=False)
 
-    max_tasks: int = Field(default=10000, gt=0, description="Max registered signal tasks")
+    max_tasks: int = Field(
+        default=10000, gt=0, description="Max tasks registered with the signal listener; one more raises RuntimeError"
+    )
 
 
 class RedisSettings(BaseSettings):
@@ -70,7 +78,10 @@ class RedisSettings(BaseSettings):
 
     pool: RedisPoolSettings = Field(default_factory=RedisPoolSettings)
     signal: RedisSignalSettings = Field(default_factory=RedisSignalSettings)
-    idem_ttl: int = Field(default=3600, description="Idempotency claim TTL in seconds")
+    idem_ttl: int = Field(
+        default=3600,
+        description="Idempotency claim TTL in seconds, re-armed on every output; at EOS the post-EOS stream TTL",
+    )
     outbox_ttl: int = Field(
         default=604800,
         gt=0,

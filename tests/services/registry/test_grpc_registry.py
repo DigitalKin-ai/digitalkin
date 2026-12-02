@@ -1058,7 +1058,7 @@ class TestReadiness:
         health_pb2_grpc.add_HealthServicer_to_server(reporter, wire.peer.server)
 
         async with wire:
-            assert await wire.client.wait_for_ready(timeout=2.0) is ready
+            assert await wire.client.wait_for_ready(deadline=2.0) is ready
 
     @staticmethod
     async def serving_wire() -> RegistryWire:
@@ -1080,7 +1080,7 @@ class TestReadiness:
 
         async with wire:
             started = time.monotonic()
-            ready = await wire.client.wait_for_ready(timeout=0.3)
+            ready = await wire.client.wait_for_ready(deadline=0.3)
             elapsed = time.monotonic() - started
 
         assert ready is False
@@ -1095,17 +1095,17 @@ class TestReadiness:
         wire = await self.serving_wire()
 
         async with wire:
-            assert await wire.client.wait_for_ready(timeout=2.0) is True
+            assert await wire.client.wait_for_ready(deadline=2.0) is True
             await wire.client.close()
 
-            assert await wire.client.wait_for_ready(timeout=2.0) is False
+            assert await wire.client.wait_for_ready(deadline=2.0) is False
 
     async def test_not_ready_without_a_health_service_or_without_a_server(self, registry_wire: RegistryWire) -> None:
-        assert await registry_wire.client.wait_for_ready(timeout=2.0) is False
+        assert await registry_wire.client.wait_for_ready(deadline=2.0) is False
 
         await registry_wire.peer.server.stop(None)
 
-        assert await registry_wire.client.wait_for_ready(timeout=0.5) is False
+        assert await registry_wire.client.wait_for_ready(deadline=0.5) is False
 
 
 @pytest.mark.unit
