@@ -137,8 +137,9 @@ class TestTombstoneAfterRegistration:
     """Cancel landing between ``run_instance`` and the listener seeing the task."""
 
     @pytest.mark.skipif(
-        sys.version_info < (3, 11),
-        reason="Python 3.10 schedules the task's first step before the third tombstone check: the run completes first",
+        sys.version_info < (3, 12),
+        reason="Before 3.12 a redis-py command yields to the loop, as a real Redis round trip does: the task's first "
+        "step runs before the third tombstone check and the run completes first",
     )
     async def test_task_cancelled_before_its_first_step_still_ends_cancelled(self, stack: RunnerStack) -> None:
         setup = await stack.create_setup("s", {})

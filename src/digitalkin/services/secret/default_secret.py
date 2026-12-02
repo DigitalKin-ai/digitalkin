@@ -2,12 +2,21 @@
 
 from typing import Any
 
+from typing_extensions import deprecated
+
 from digitalkin.logger import logger
 from digitalkin.services.secret.secret_strategy import SecretStrategy
 
 
+@deprecated(
+    "DefaultSecret is deprecated: the local strategies are no longer kept equal to the services; "
+    "use the remote strategy (GrpcSecret)"
+)
 class DefaultSecret(SecretStrategy):
-    """Default secret strategy with in-memory storage."""
+    """Deprecated: no longer kept equal to the secret service; use GrpcSecret.
+
+    Default secret strategy with in-memory storage.
+    """
 
     def __init__(
         self,

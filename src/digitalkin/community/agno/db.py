@@ -128,8 +128,9 @@ class StorageDb(AsyncBaseDb):
 
         Args:
             storage: The module's storage strategy.
-            collection_prefix: Prefix of the collection names.
-            tool_result_chars: Characters an old tool result keeps when a session is saved.
+            collection_prefix: Prefix of the collection names. Defaults to ``agno``.
+            tool_result_chars: Characters a tool result older than the five most recent keeps when a
+                session is saved. Defaults to 50 000.
             max_session_bytes: Largest session stored, in bytes of compact JSON: the storage
                 service's default cap on a record payload (``STORAGE_MAX_DATA_BYTES``, 4 MiB).
             **kwargs: Forwarded to ``AsyncBaseDb``.

@@ -3,7 +3,8 @@
 Measures latency of SDK-specific Redis operations against real Redis.
 Reports p50/p95/p99 and asserts no regression beyond budget.
 
-Requires: real Redis via docker-compose --profile redis up -d
+Requires the test Redis: ``docker compose up -d tests-redis`` (``DIGITALKIN_REDIS_URL`` overrides
+``redis://localhost:6399/0``).
 
 Usage:
     uv run pytest tests/benchmarks/bench_redis_commands.py -v -s
@@ -11,15 +12,21 @@ Usage:
 
 from __future__ import annotations
 
-import os
 import statistics
 import time
+from typing import TYPE_CHECKING
 
 import pytest
 
-pytestmark = [pytest.mark.stress, pytest.mark.integration, pytest.mark.timeout(120)]
+from tests.integration.redis._sdk_stack import RealRedis
 
-REDIS_URL = os.environ.get("DIGITALKIN_REDIS_URL", "redis://localhost:6379/0")
+if TYPE_CHECKING:
+    from collections.abc import AsyncIterator
+
+    from digitalkin.core.task_manager.redis.redis_client import RedisClient
+
+pytestmark = [pytest.mark.comp_core, pytest.mark.performance, pytest.mark.integration, pytest.mark.timeout(120)]
+
 ROUNDS = 200
 WARMUP = 10
 
@@ -46,18 +53,9 @@ def _report(name: str, latencies_ms: list[float]) -> None:
 
 
 @pytest.fixture
-async def redis_client():
-    from digitalkin.core.task_manager.redis.redis_client import RedisClient
-
-    client = RedisClient(REDIS_URL, pool_size=20)
-    reachable = await client.verify(timeout=3.0)
-    if not reachable:
-        await client.close()
-        pytest.skip("Redis not reachable")
-    await client._client.flushdb()
-    yield client
-    await client._client.flushdb()
-    await client.close()
+async def redis_client(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[RedisClient]:
+    async with RealRedis.client(monkeypatch, pool_size=20) as client:
+        yield client
 
 
 class TestStringBenchmarks:

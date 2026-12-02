@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 from collections.abc import AsyncIterator, Iterator
+from typing import ClassVar
 
 import httpx
 import litellm
@@ -16,6 +17,8 @@ from agno.models.litellm import LiteLLM
 from agno.models.message import Message
 from agno.run.agent import RunOutput
 from agno.utils.tokens import count_tokens
+from hypothesis import HealthCheck, given, settings
+from hypothesis import strategies as st
 from litellm.exceptions import MidStreamFallbackError
 from litellm.litellm_core_utils.prompt_templates.factory import anthropic_messages_pt
 from litellm.types.utils import Delta, ModelResponseStream, StreamingChoices
@@ -189,20 +192,19 @@ class TestAnthropicPayload:
 
         assert PLACEHOLDER not in json.dumps(payload)
 
-    def test_stock_model_produces_placeholder_from_assistant_role(self, caplog: pytest.LogCaptureFixture) -> None:
-        """Confirms the empty content reaching litellm comes from assistant messages (task 3).
+    def test_stock_model_empty_assistant_content_is_dropped_by_litellm(self, caplog: pytest.LogCaptureFixture) -> None:
+        """Litellm >= 1.111 drops the empty assistant text itself (older releases injected the placeholder).
 
-        Equivalent of running with litellm.set_verbose: litellm's sanitizer logs the role of every
-        message it rewrites on the "LiteLLM" verbose logger.
+        litellm's sanitizer logs the role of every message it touches on the "LiteLLM" verbose logger.
         """
         formatted = _stock_model()._format_messages(_conversation())
 
         with caplog.at_level(logging.DEBUG, logger="LiteLLM"):
             payload = anthropic_messages_pt(formatted, model="claude-sonnet-4-6", llm_provider="anthropic")
 
-        assert PLACEHOLDER in json.dumps(payload)
-        assert "Replaced empty text content in assistant message" in caplog.text
-        assert "Replaced empty text content in user message" not in caplog.text
+        assert PLACEHOLDER not in json.dumps(payload)
+        assert "Dropped empty text content in assistant message" in caplog.text
+        assert "Dropped empty text content in user message" not in caplog.text
 
 
 @pytest.mark.unit
@@ -396,16 +398,27 @@ class TestToolResultCap:
 
 @pytest.mark.edge_case
 class TestContextWindowTrim:
-    """The trim must see string system content: litellm's trimmer cannot read cache-marked blocks."""
+    """Over the window, the oldest turns leave whole: Gemini refuses a tool result without its call."""
+
+    NOTE: ClassVar[dict] = {"role": "user", "content": "[Earlier messages were omitted to fit the context window.]"}
 
     @pytest.fixture
     def tiny_window(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        import litellm
+        self._window(monkeypatch, 400)
 
-        # litellm's trimmer reads ``max_tokens`` even when ``max_input_tokens`` is set, and the cost
-        # map it downloads at import may lack the key: pin both so the test owns the window.
-        spec = {**litellm.model_cost.get("claude-sonnet-4-6", {}), "max_input_tokens": 400, "max_tokens": 400}
+    @staticmethod
+    def _window(monkeypatch: pytest.MonkeyPatch, tokens: int) -> None:
+        spec = {**litellm.model_cost.get("claude-sonnet-4-6", {}), "max_input_tokens": tokens, "max_tokens": tokens}
         monkeypatch.setitem(litellm.model_cost, "claude-sonnet-4-6", spec)
+
+    @staticmethod
+    def _count_chars(monkeypatch: pytest.MonkeyPatch) -> None:
+        """One token per content character: the budget arithmetic is exact."""
+        monkeypatch.setattr(
+            litellm,
+            "token_counter",
+            lambda model, messages, **_: sum(len(str(m.get("content") or "")) for m in messages),
+        )
 
     @staticmethod
     def _cached_tiny_model() -> SafeLiteLLM:
@@ -418,42 +431,373 @@ class TestContextWindowTrim:
         ]
         return [Message(role="system", content="You are a kin."), *turns]
 
+    @staticmethod
+    def _tool_loop(*, text_on_calls: bool, ends_with_user: bool, turns: int = 6) -> list[Message]:
+        """A run of parallel tool calls as agno replays it: a call message often carries no text."""
+        messages = [Message(role="system", content="You are a kin."), Message(role="user", content="go")]
+        for turn in range(turns):
+            messages += [
+                Message(
+                    role="assistant",
+                    content="thinking " * 30 if text_on_calls else None,
+                    tool_calls=[_tool_call(f"call_{turn}_a"), _tool_call(f"call_{turn}_b")],
+                ),
+                Message(role="tool", content="word " * 40, tool_call_id=f"call_{turn}_a", name="get_weather"),
+                Message(role="tool", content="word " * 40, tool_call_id=f"call_{turn}_b", name="get_weather"),
+            ]
+        return [*messages, Message(role="user", content="done?")] if ends_with_user else messages
+
+    @staticmethod
+    def _last_turn_start(formatted: list[dict]) -> int:
+        """Index of the newest turn: tool results and agno's media follow-up stay with their call."""
+        return max(
+            index
+            for index, message in enumerate(formatted)
+            if message["role"] not in {"system", "developer", "tool"}
+            and not (message["role"] == "user" and formatted[index - 1]["role"] == "tool")
+        )
+
+    @staticmethod
+    def _assert_every_call_answered_in_place(formatted: list[dict]) -> None:
+        """Gemini's rule: N function calls are followed by exactly their N responses, and no other."""
+        index = 0
+        while index < len(formatted):
+            message = formatted[index]
+            assert message["role"] != "tool", f"tool result {message.get('tool_call_id')} sent without its call"
+            calls = [call["id"] for call in message.get("tool_calls") or []]
+            answers = formatted[index + 1 : index + 1 + len(calls)]
+            assert [m.get("tool_call_id") for m in answers] == calls
+            index += 1 + len(calls)
+
+    @pytest.mark.parametrize("ends_with_user", [True, False], ids=["user-last", "tool-last"])
+    @pytest.mark.parametrize("text_on_calls", [False, True], ids=["bare-calls", "calls-with-text"])
+    def test_a_tool_loop_fits_every_window_with_each_call_beside_its_results(
+        self, monkeypatch: pytest.MonkeyPatch, text_on_calls: bool, ends_with_user: bool
+    ) -> None:
+        """Swept so the cut lands on every message of a turn, with litellm's real token counter.
+
+        litellm's ``trim_messages`` failed this: it cut between a call and its results (the Gemini 400
+        "number of function response parts"), and on a call without text it sent the request untrimmed.
+        """
+        messages = self._tool_loop(text_on_calls=text_on_calls, ends_with_user=ends_with_user)
+        full = SafeLiteLLM(id="not-in-the-map", append_trailing_user_message=False)._format_messages(messages)
+        sizes = set()
+        for window in range(150, 900, 7):
+            self._window(monkeypatch, window)
+            formatted = _safe_model()._format_messages(messages)
+
+            self._assert_every_call_answered_in_place(formatted)
+            assert formatted[0] == {"role": "system", "content": "You are a kin."}
+            assert formatted[1]["role"] == "user", "the kept turns open with the user"
+            kept = [m for m in formatted[1:] if m != self.NOTE]
+            assert kept == full[len(full) - len(kept) :], "the newest messages are kept whole, in order, no gap"
+            fits = litellm.token_counter(model="claude-sonnet-4-6", messages=formatted) <= int(window * 0.95)
+            assert fits or len(kept) == len(full) - self._last_turn_start(full), (
+                f"window {window}: over budget with older turns still sent"
+            )
+            sizes.add(len(formatted))
+        assert len(sizes) > 3, "the sweep cut at many places"
+
+    def test_a_request_under_the_window_is_sent_as_is(
+        self, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(logging.getLogger("digitalkin"), "propagate", True)
+        messages = self._tool_loop(text_on_calls=False, ends_with_user=True)
+        full = SafeLiteLLM(id="not-in-the-map", append_trailing_user_message=False)._format_messages(messages)
+
+        with caplog.at_level(logging.WARNING, logger="digitalkin"):
+            formatted = _safe_model()._format_messages(messages)
+
+        assert formatted == full
+        assert _logged(caplog, "Message dropped") == []
+        assert _logged(caplog, "[VALIDATE TRIM-WHOLE-TURNS]") == []
+
+    def test_each_dropped_message_is_logged_by_identity_never_by_content(
+        self, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(logging.getLogger("digitalkin"), "propagate", True)
+        self._count_chars(monkeypatch)
+        self._window(monkeypatch, 100)  # budget 95
+        messages = [
+            Message(role="system", content="kin"),
+            Message(role="user", content="SECRET-ASK" + "q" * 20),
+            Message(role="assistant", content=None, tool_calls=[_tool_call("call_1"), _tool_call("call_2")]),
+            Message(role="tool", content="SECRET-RESULT" + "r" * 27, tool_call_id="call_1", name="get_weather"),
+            Message(role="tool", content="s" * 30, tool_call_id="call_2", name="get_weather"),
+            Message(role="assistant", content="a" * 20),
+            Message(role="user", content="u" * 10),
+        ]
+
+        with caplog.at_level(logging.WARNING, logger="digitalkin"):
+            formatted = _safe_model()._format_messages(messages)
+
+        assert [(m["role"], m.get("content")) for m in formatted] == [
+            ("system", "kin"),
+            ("user", self.NOTE["content"]),
+            ("assistant", "a" * 20),
+            ("user", "u" * 10),
+        ]
+        assert _logged(caplog, "Message dropped") == [
+            "Message dropped to fit the context window (model=claude-sonnet-4-6): user call_ids=[] chars=30",
+            "Message dropped to fit the context window (model=claude-sonnet-4-6): assistant "
+            "call_ids=['call_1', 'call_2'] chars=0",
+            "Message dropped to fit the context window (model=claude-sonnet-4-6): tool call_ids=call_1 chars=40",
+            "Message dropped to fit the context window (model=claude-sonnet-4-6): tool call_ids=call_2 chars=30",
+        ]
+        assert _logged(caplog, "[VALIDATE TRIM-WHOLE-TURNS]") == [
+            "[VALIDATE TRIM-WHOLE-TURNS] Context window trim applied: 7 -> 4 messages, 2 oldest turns dropped, "
+            f"about {3 + len(self.NOTE['content']) + 30} of 95 tokens (model=claude-sonnet-4-6)"
+        ]
+        assert "SECRET" not in caplog.text
+
+    @pytest.mark.parametrize(("last", "dropped"), [(450, False), (451, True)], ids=["at-95%", "one-over"])
+    def test_the_budget_is_95_percent_of_the_input_window(
+        self, monkeypatch: pytest.MonkeyPatch, last: int, dropped: bool
+    ) -> None:
+        self._count_chars(monkeypatch)
+        monkeypatch.setitem(litellm.model_cost, "claude-sonnet-4-6", {"max_input_tokens": 1000})
+        messages = [Message(role="user", content="o" * 500), Message(role="user", content="n" * last)]
+
+        formatted = _safe_model()._format_messages(messages)
+
+        assert [m["content"][0] for m in formatted] == (["n"] if dropped else ["o", "n"])
+
+    def test_the_input_budget_wins_over_the_model_map(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """The proxy model group is unknown to litellm: the budget from the spec drives the trim."""
+        self._count_chars(monkeypatch)
+        monkeypatch.setitem(litellm.model_cost, "claude-sonnet-5", {"max_input_tokens": 1_000_000})
+        model = SafeLiteLLM(id="claude-sonnet-5", append_trailing_user_message=False, input_tokens=1000)
+        messages = [Message(role="user", content="o" * 500), Message(role="user", content="n" * 451)]
+
+        assert [m["content"][0] for m in model._format_messages(messages)] == ["n"]
+
+    def test_window_falls_back_to_max_tokens(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """A map entry without `max_input_tokens` still bounds the prompt."""
+        spec = {k: v for k, v in litellm.model_cost["claude-sonnet-4-6"].items() if k != "max_input_tokens"}
+        monkeypatch.setitem(litellm.model_cost, "claude-sonnet-4-6", {**spec, "max_tokens": 400})
+        assert len(_safe_model()._format_messages(self._long_conversation())) < 21
+
+    def test_unknown_model_is_left_untouched(self) -> None:
+        model = SafeLiteLLM(id="not-in-the-map", append_trailing_user_message=False)
+        assert len(model._format_messages(self._long_conversation())) == 21
+
+    def test_the_newest_turn_is_sent_even_when_it_alone_overflows(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Nothing older is left to drop: the request goes out and the overflow path takes over."""
+        self._count_chars(monkeypatch)
+        self._window(monkeypatch, 100)
+        older = [Message(role="system", content="kin"), Message(role="user", content="old")]
+        huge = Message(role="user", content="h" * 500)
+
+        assert [m["content"] for m in _safe_model()._format_messages([*older, huge])] == ["kin", "h" * 500]
+        assert [m["content"] for m in _safe_model()._format_messages([older[0], huge])] == ["kin", "h" * 500]
+
+    def test_every_leading_system_message_is_kept(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self._count_chars(monkeypatch)
+        self._window(monkeypatch, 100)
+        messages = [
+            Message(role="system", content="kin"),
+            Message(role="system", content="rules"),
+            Message(role="user", content="o" * 80),
+            Message(role="assistant", content="a" * 10),
+        ]
+
+        formatted = _safe_model()._format_messages(messages)
+
+        assert [m["content"] for m in formatted] == ["kin", "rules", self.NOTE["content"], "a" * 10]
+
+    def test_a_developer_system_prompt_is_never_dropped(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """agno's ``system_message_role`` may be ``developer``: it is the system prompt all the same."""
+        self._count_chars(monkeypatch)
+        self._window(monkeypatch, 100)
+        messages = [
+            Message(role="developer", content="rules"),
+            Message(role="user", content="o" * 90),
+            Message(role="assistant", content="a" * 10),
+        ]
+
+        formatted = _safe_model()._format_messages(messages)
+
+        assert [m["content"] for m in formatted] == ["rules", self.NOTE["content"], "a" * 10]
+
+    def test_a_request_without_a_system_prompt_opens_with_the_note(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self._count_chars(monkeypatch)
+        self._window(monkeypatch, 100)
+        messages = [Message(role="user", content="o" * 90), Message(role="assistant", content="a" * 10)]
+
+        assert [m["content"] for m in _safe_model()._format_messages(messages)] == [self.NOTE["content"], "a" * 10]
+
+    def test_a_tool_media_follow_up_leaves_with_the_call_that_made_it(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """agno sends a tool's image as a user message after the results: never kept without the call."""
+        media = "The tool call above generated the attached media."
+        messages = [
+            Message(role="system", content="You are a kin."),
+            Message(role="user", content="draw"),
+            Message(role="assistant", content=None, tool_calls=[_tool_call("call_1")]),
+            Message(role="tool", content="word " * 60, tool_call_id="call_1", name="get_weather"),
+            Message(role="user", content=media, images=[Image(url="https://example.com/a.png")]),
+            Message(role="assistant", content="word " * 60),
+            Message(role="user", content="next"),
+        ]
+        for window in range(100, 600, 5):
+            self._window(monkeypatch, window)
+            formatted = _safe_model()._format_messages(messages)
+
+            self._assert_every_call_answered_in_place(formatted)
+            for index, message in enumerate(formatted):
+                if media in str(message.get("content")):
+                    assert formatted[index - 1]["role"] == "tool", f"window {window}: media sent without its call"
+
+    def test_repeated_call_ids_still_leave_with_their_own_results(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """agno names an id-less call ``call_0`` in every turn: turns are cut by position, not by id."""
+        messages = [Message(role="system", content="You are a kin."), Message(role="user", content="go")]
+        for turn in range(5):
+            messages += [
+                Message(role="assistant", content=f"step {turn}", tool_calls=[_tool_call("call_0")]),
+                Message(role="tool", content=f"result {turn} " + "word " * 40, tool_call_id="call_0", name="t"),
+            ]
+        for window in range(150, 700, 9):
+            self._window(monkeypatch, window)
+            formatted = _safe_model()._format_messages([*messages, Message(role="user", content="done")])
+
+            self._assert_every_call_answered_in_place(formatted)
+            steps = [m["content"].split()[1] for m in formatted if m["role"] == "assistant"]
+            results = [m["content"].split()[1] for m in formatted if m["role"] == "tool"]
+            assert steps == results, f"window {window}: a result kept with another turn's call"
+
+    def test_the_request_is_counted_once_per_turn(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """litellm's trimmer recounted the kept messages for each one added: 77 s at 433k tokens."""
+        counted: list[int] = []
+        real = litellm.token_counter
+
+        def counting(model: str, messages: list[dict], **kwargs: object) -> int:
+            counted.append(len(messages))
+            return real(model=model, messages=messages, **kwargs)
+
+        monkeypatch.setattr(litellm, "token_counter", counting)
+        self._window(monkeypatch, 400)
+        messages = self._tool_loop(text_on_calls=False, ends_with_user=True, turns=12)
+
+        formatted = _safe_model()._format_messages(messages)
+
+        assert len(formatted) < len(messages)
+        assert sum(counted) <= len(messages) + 1, "each message is counted once, plus the note"
+
+    def test_a_history_opening_on_tool_results_is_sent_without_them(
+        self, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A history cut after a call (agno's ``num_history_messages``) must not send its results alone."""
+        monkeypatch.setattr(logging.getLogger("digitalkin"), "propagate", True)
+        messages = [
+            Message(role="system", content="kin"),
+            Message(role="tool", content="SECRET-RESULT", tool_call_id="call_1", name="t", from_history=True),
+            Message(role="tool", content="r" * 7, tool_call_id="call_2", name="t", from_history=True),
+            Message(role="assistant", content="both done", from_history=True),
+            Message(role="user", content="now"),
+        ]
+
+        with caplog.at_level(logging.WARNING, logger="digitalkin"):
+            formatted = _safe_model()._format_messages(messages)
+
+        assert [m["role"] for m in formatted] == ["system", "user", "assistant", "user"]
+        assert formatted[1]["content"].startswith("[Earlier messages of this conversation were omitted")
+        assert _logged(caplog, "[VALIDATE HISTORY-ORPHAN-RESULT]") == [
+            "[VALIDATE HISTORY-ORPHAN-RESULT] History tool result dropped, its call is not in the request: "
+            f"tool_call_id={call_id} chars={chars} (model=claude-sonnet-4-6)"
+            for call_id, chars in (("call_1", 13), ("call_2", 7))
+        ]
+        assert "SECRET" not in caplog.text
+
+    @settings(max_examples=200, deadline=None, suppress_health_check=[HealthCheck.function_scoped_fixture])
+    @given(
+        shape=st.lists(st.sampled_from(["user", "answer", "calls1", "calls3", "media"]), min_size=1, max_size=14),
+        developer=st.booleans(),
+        window=st.integers(min_value=60, max_value=1500),
+        bare=st.booleans(),
+    )
+    def test_any_conversation_keeps_every_rule_at_any_window(
+        self, monkeypatch: pytest.MonkeyPatch, shape: list[str], developer: bool, window: int, bare: bool
+    ) -> None:
+        """Random conversations and windows: pairs whole, system kept, newest suffix, user first, budget met."""
+        messages = [Message(role="developer" if developer else "system", content="You are a kin.")]
+        for index, kind in enumerate(shape):
+            if kind == "user":
+                messages.append(Message(role="user", content=f"ask {index} " + "word " * (index * 7 % 50)))
+            elif kind == "answer":
+                messages.append(Message(role="assistant", content=f"answer {index} " + "word " * (index * 11 % 60)))
+            else:
+                ids = [f"call_{index}_{n}" for n in range(3 if kind == "calls3" else 1)]
+                messages.append(
+                    Message(
+                        role="assistant",
+                        content=None if bare else f"calling {index}",
+                        tool_calls=[_tool_call(call_id) for call_id in ids],
+                    )
+                )
+                messages += [
+                    Message(role="tool", content="word " * (index * 13 % 70), tool_call_id=call_id, name="t")
+                    for call_id in ids
+                ]
+                if kind == "media":
+                    messages.append(
+                        Message(
+                            role="user",
+                            content="The tool call above generated the attached media.",
+                            images=[Image(url="https://example.com/a.png")],
+                        )
+                    )
+        full = SafeLiteLLM(id="not-in-the-map", append_trailing_user_message=False)._format_messages(messages)
+        self._window(monkeypatch, window)
+
+        formatted = _safe_model()._format_messages(messages)
+
+        self._assert_every_call_answered_in_place(formatted)
+        assert formatted[0] == full[0], "the system prompt is kept"
+        kept = formatted[1:]
+        if kept != full[1:]:
+            assert kept[0] == self.NOTE or kept[0]["role"] == "user", "a trimmed request opens with the user"
+            body = [m for m in kept if m != self.NOTE]
+            assert body == full[len(full) - len(body) :], "the newest messages are kept whole, in order"
+            fits = litellm.token_counter(model="claude-sonnet-4-6", messages=formatted) <= int(window * 0.95)
+            assert fits or len(body) == len(full) - self._last_turn_start(full)
+
     @pytest.mark.usefixtures("tiny_window")
     def test_oldest_turns_are_dropped_to_fit_and_each_one_cut_is_logged(
         self, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.setattr(logging.getLogger("digitalkin"), "propagate", True)
-        conversation = self._long_conversation()
 
         with caplog.at_level(logging.WARNING, logger="digitalkin"):
-            formatted = _safe_model()._format_messages(conversation)
+            formatted = _safe_model()._format_messages(self._long_conversation())
 
         assert formatted[0] == {"role": "system", "content": "You are a kin."}
-        kept = [int(m["content"].split()[1]) for m in formatted[1:]]
+        assert formatted[1]["role"] == "user", "the kept turns open with the user"
+        kept = [int(m["content"].split()[1]) for m in formatted[1:] if m != self.NOTE]
         assert 0 < len(kept) < 20
         assert kept == list(range(20 - len(kept), 20)), "the newest turns are kept, in order, with no gap"
-        whole = {m["content"] for m in formatted[1:]}
-        cut = [i for i, message in enumerate(conversation[1:]) if message.content not in whole]
-        logged = [
-            int(message.split("'turn ")[1].split()[0])
-            for message in _logged(caplog, "Message trimmed or shortened in the request")
-        ]
-        assert logged == cut, "every message dropped or shortened is logged with its content"
-        assert _logged(caplog, "Context window trim") == [
-            f"Context window trim applied: 21 -> {len(formatted)} messages (model=claude-sonnet-4-6)"
+        assert len(_logged(caplog, "Message dropped")) == 20 - len(kept)
+        assert len(_logged(caplog, "[VALIDATE TRIM-WHOLE-TURNS]")) == 1
+
+    def test_one_note_opens_a_trimmed_history_that_started_mid_exchange(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self._window(monkeypatch, 400)
+        history = [
+            Message(role="assistant", content=f"answer {i} " + "word " * 60, from_history=True) for i in range(6)
         ]
 
+        formatted = _safe_model()._format_messages([*history, Message(role="user", content="next")])
+
+        notes = [m for m in formatted if m["role"] == "user" and m["content"].startswith("[Earlier messages")]
+        assert formatted[0] in notes
+        assert len(notes) == 1
+
     @pytest.mark.usefixtures("tiny_window")
-    def test_trim_runs_before_cache_marking(self, caplog: pytest.LogCaptureFixture) -> None:
-        with caplog.at_level(logging.ERROR, logger="LiteLLM"):
-            formatted = self._cached_tiny_model()._format_messages(self._long_conversation())
-        assert "token trimming" not in caplog.text
+    def test_trim_runs_before_cache_marking(self) -> None:
+        formatted = self._cached_tiny_model()._format_messages(self._long_conversation())
         assert len(formatted) < 21
         assert formatted[0]["content"][-1]["cache_control"] == CACHE
 
     @pytest.mark.usefixtures("tiny_window")
     def test_stock_trimmer_gives_up_on_cache_marked_system_blocks(self, caplog: pytest.LogCaptureFixture) -> None:
-        """The production failure: trimming after marking logs an error and changes nothing."""
+        """Why litellm's trimmer is not used: on cache-marked blocks it logs an error and changes nothing."""
         from litellm.utils import trim_messages
 
         plain = _stock_model()._format_messages(self._long_conversation())
@@ -463,17 +807,22 @@ class TestContextWindowTrim:
         assert "token trimming" in caplog.text
         assert len(untouched) == len(marked)
 
-    def test_window_falls_back_to_max_tokens(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """A map entry without `max_input_tokens` still bounds the prompt, as litellm's lookup did."""
-        import litellm
+    def test_stock_trimmer_sends_a_tool_loop_untrimmed_when_it_must_shorten_a_bare_call(self) -> None:
+        """Why litellm's trimmer is not used: shortening a call without text raises, and it gives up."""
+        from litellm.utils import trim_messages
 
-        spec = {k: v for k, v in litellm.model_cost["claude-sonnet-4-6"].items() if k != "max_input_tokens"}
-        monkeypatch.setitem(litellm.model_cost, "claude-sonnet-4-6", {**spec, "max_tokens": 400})
-        assert len(_safe_model()._format_messages(self._long_conversation())) < 21
+        messages = self._tool_loop(text_on_calls=False, ends_with_user=True)
+        full = SafeLiteLLM(id="not-in-the-map", append_trailing_user_message=False)._format_messages(messages)
 
-    def test_unknown_model_is_left_untouched(self) -> None:
-        model = SafeLiteLLM(id="not-in-the-map", append_trailing_user_message=False)
-        assert len(model._format_messages(self._long_conversation())) == 21
+        size = litellm.token_counter(model="claude-sonnet-4-6", messages=full)
+
+        gave_up = [
+            budget
+            for budget in range(100, size, 5)
+            if len(trim_messages(full, "claude-sonnet-4-6", max_tokens=budget)) == len(full)
+        ]
+
+        assert gave_up, "litellm sends the request whole at some budgets it is over"
 
 
 @pytest.mark.lifecycle
@@ -1285,42 +1634,6 @@ class TestHistoryCompaction:
             )
         assert compactor.forced == []
 
-    def test_trim_keeps_95_percent_of_the_window(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        import digitalkin.community.agno.safe_litellm as safe_mod
-
-        calls: list[dict] = []
-
-        def fake_trim(messages: list[dict], model: str, **kwargs: object) -> list[dict]:
-            calls.append(kwargs)
-            return messages
-
-        monkeypatch.setattr(safe_mod, "trim_messages", fake_trim)
-        monkeypatch.setitem(safe_mod.litellm.model_cost, "claude-sonnet-4-6", {"max_input_tokens": 1000})
-
-        _safe_model()._format_messages([Message(role="user", content="hi")])
-
-        assert calls == [{"max_tokens": 950}]
-
-    def test_trim_fits_the_input_budget_when_known(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """The proxy model group is unknown to litellm: the budget from the spec drives the trim."""
-        import digitalkin.community.agno.safe_litellm as safe_mod
-
-        calls: list[dict] = []
-
-        def fake_trim(messages: list[dict], model: str, **kwargs: object) -> list[dict]:
-            calls.append(kwargs)
-            return messages[1:]
-
-        monkeypatch.setattr(safe_mod, "trim_messages", fake_trim)
-        # litellm's map knows the id with another window: the spec's budget still decides.
-        monkeypatch.setitem(safe_mod.litellm.model_cost, "claude-sonnet-5", {"max_input_tokens": 1_000_000})
-        model = SafeLiteLLM(id="claude-sonnet-5", append_trailing_user_message=False, input_tokens=136_000)
-
-        formatted = model._format_messages([Message(role="user", content="old"), Message(role="user", content="hi")])
-
-        assert calls == [{"max_tokens": 129_200}]
-        assert formatted == [{"role": "user", "content": "hi"}], "what the trim returns is what is sent"
-
 
 class _SummaryModel:
     """The summarizer's LLM call, the only scripted part of the real compactor below."""
@@ -1828,7 +2141,8 @@ class TestErrorFrameAfterPing:
         return b": ping\n\n" * 3 + f"data: {json.dumps({'error': error})}\n\ndata: [DONE]\n\n".encode()
 
     @staticmethod
-    def _reply(text: str) -> bytes:
+    def _reply(text: str, *, end: bool = True) -> bytes:
+        """One text chunk; with ``end``, the ``finish_reason`` chunk litellm requires before ``[DONE]``."""
         chunk = {
             "id": "chatcmpl-1",
             "object": "chat.completion.chunk",
@@ -1836,7 +2150,9 @@ class TestErrorFrameAfterPing:
             "model": "gpt-5",
             "choices": [{"index": 0, "delta": {"role": "assistant", "content": text}, "finish_reason": None}],
         }
-        return f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n".encode()
+        stop = {**chunk, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}
+        tail = f"data: {json.dumps(stop)}\n\ndata: [DONE]\n\n" if end else ""
+        return f"data: {json.dumps(chunk)}\n\n{tail}".encode()
 
     @pytest.mark.regression
     @pytest.mark.parametrize("code", ["408", "504"])
@@ -1949,9 +2265,7 @@ class TestErrorFrameAfterPing:
     async def test_an_error_frame_after_output_is_raised_not_resent(self) -> None:
         """A resend after the reply started would duplicate the text the user already received."""
         error = {"message": "upstream reset", "type": "server_error", "param": None, "code": "503"}
-        body = self._reply("Début").removesuffix(b"data: [DONE]\n\n") + (
-            f"data: {json.dumps({'error': error})}\n\ndata: [DONE]\n\n".encode()
-        )
+        body = self._reply("Début", end=False) + (f"data: {json.dumps({'error': error})}\n\ndata: [DONE]\n\n".encode())
         proxy = _SseProxy(body, self._reply("Unexpected"))
         received: list[str] = []
 

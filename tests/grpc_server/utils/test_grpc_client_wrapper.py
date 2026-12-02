@@ -12,7 +12,6 @@ import grpc
 import grpc.aio
 import pytest
 
-from digitalkin.core.resilience.bulkhead import Bulkhead
 from digitalkin.grpc_servers.utils.circuit_breaker import CircuitBreaker
 from digitalkin.grpc_servers.utils.grpc_client_wrapper import GrpcClientWrapper
 from digitalkin.models.grpc_servers.models import ClientConfig, ClientCredentials, GrpcCompression
@@ -66,12 +65,10 @@ class _StubB(_StubA):
 
 @pytest.fixture(autouse=True)
 async def _clean_cache() -> AsyncIterator[None]:
-    """Close whatever a test left cached; the caches and the breaker/bulkhead registries are process-wide."""
+    """Close whatever a test left cached; the channel caches are process-wide."""
     await GrpcClientWrapper.close_all_cached_channels()
-    Bulkhead.clear_all()
     yield
     await GrpcClientWrapper.close_all_cached_channels()
-    Bulkhead.clear_all()
 
 
 @pytest.mark.unit
@@ -151,7 +148,7 @@ class TestChannelSharing:
 
 @pytest.mark.lifecycle
 class TestRefCounting:
-    """A shared channel closes with its last holder, and takes that holder's breaker and bulkhead with it."""
+    """A shared channel closes with its last holder, and takes that holder's breaker with it."""
 
     async def test_channel_survives_until_the_last_holder_closes(self) -> None:
         holders = [_Cache.wrapper(_Cache.config()) for _ in range(3)]
@@ -200,31 +197,28 @@ class TestRefCounting:
         assert not _Cache.closed(again._channel)
         assert _Cache.refs() == {"127.0.0.1:50051:insecure:gzip": 1}
 
-    async def test_breaker_and_bulkhead_go_with_the_last_holder_only(self) -> None:
+    async def test_breaker_goes_with_the_last_holder_only(self) -> None:
         early, last = (_Cache.wrapper(_Cache.config(), "StorageService") for _ in range(2))
-        breaker, bulkhead = CircuitBreaker.get_or_create("StorageService"), Bulkhead.for_service("StorageService")
+        breaker = CircuitBreaker.get_or_create("StorageService")
         other_breaker = CircuitBreaker.get_or_create("SetupService")
 
         await early.close_channel()
         assert CircuitBreaker.get_or_create("StorageService") is breaker
-        assert Bulkhead.for_service("StorageService") is bulkhead
 
         await last.close_channel()
 
         assert CircuitBreaker.get_or_create("StorageService") is not breaker
-        assert Bulkhead.for_service("StorageService") is not bulkhead
         assert CircuitBreaker.get_or_create("SetupService") is other_breaker
 
-    async def test_breaker_and_bulkhead_stay_while_another_target_still_serves_the_service(self) -> None:
+    async def test_breaker_stays_while_another_target_still_serves_the_service(self) -> None:
         here = _Cache.wrapper(_Cache.config(port=50051), "StorageService")
         there = _Cache.wrapper(_Cache.config(port=50052), "StorageService")
-        breaker, bulkhead = CircuitBreaker.get_or_create("StorageService"), Bulkhead.for_service("StorageService")
+        breaker = CircuitBreaker.get_or_create("StorageService")
 
         await here.close_channel()
 
         assert not _Cache.closed(there._channel)
         assert CircuitBreaker.get_or_create("StorageService") is breaker
-        assert Bulkhead.for_service("StorageService") is bulkhead
 
     async def test_a_channel_outside_the_cache_is_closed_directly(self) -> None:
         wrapper = GrpcClientWrapper()

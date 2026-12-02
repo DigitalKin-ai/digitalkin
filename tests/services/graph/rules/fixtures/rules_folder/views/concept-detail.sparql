@@ -1,0 +1,11 @@
+# @id concept-detail
+# @version 1
+# @kind view
+# @message A concept with its processes and steps (depth 0, 1, 2), depth-first.
+# @param root iri required
+PREFIX tl: <http://example.org/telos/>
+SELECT ?root ?depth ?title ?summary WHERE {
+  ?node tl:parent* ?root ; tl:title ?title ; tl:path ?path ; tl:level ?depth .
+  OPTIONAL { ?node tl:summary ?s }
+  BIND(COALESCE(?s, "") AS ?summary)
+} ORDER BY ?path

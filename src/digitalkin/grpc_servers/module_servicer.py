@@ -226,9 +226,8 @@ class ModuleServicer(module_service_pb2_grpc.ModuleServiceServicer, ArgParser):
             # Persist regardless of entry count, matching `_setup_cache`'s
             # content-agnostic policy. An empty result (all tool refs
             # NOT_FOUND in a degraded registry) is still a real observation
-            # the agent will act on. On recovery the existing
-            # ``invalidate_tool_cache`` hook (called from setup-update at
-            # ``module_servicer.py:367``) clears the entry.
+            # the agent will act on. On recovery the entry is cleared by
+            # ``ConfigSetupModule`` or a TOOLS / ALL cache invalidation.
             if value is not None:
                 if self._tool_cache_inflight.get(setup_id) is fut:
                     self.set_tool_cache(setup_id, value)
