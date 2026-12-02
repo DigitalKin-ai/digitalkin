@@ -6,6 +6,8 @@ from typing import Any
 from pydantic import BaseModel
 from pydantic.json_schema import GenerateJsonSchema, JsonSchemaValue
 
+from digitalkin.logger import logger
+
 
 class CustomOrderSchema(GenerateJsonSchema):
     """Custom schema generator to sort keys in a specific order."""
@@ -40,6 +42,9 @@ class LlmReadySchema:
     def inline_refs(schema: dict) -> dict:
         """Recursively resolve and inline all $ref in the schema.
 
+        The keys beside a ``$ref`` (a field's ``description``, ``default``) are kept over the
+        definition's. A definition met again inside itself (a recursive model) becomes a plain object.
+
         Args:
             schema: The JSON schema to inline.
 
@@ -49,19 +54,25 @@ class LlmReadySchema:
         schema = copy.deepcopy(schema)
         defs = schema.pop("$defs", {})
 
-        def _resolve(obj: Any) -> Any:
+        def _resolve(obj: Any, seen: frozenset[str]) -> Any:
             if isinstance(obj, dict):
-                if "$ref" in obj:
-                    ref = obj["$ref"]
-                    if ref.startswith("#/$defs/"):
-                        key = ref.split("/")[-1]
-                        return _resolve(defs[key])
-                return {k: _resolve(v) for k, v in obj.items()}
+                ref = obj.get("$ref")
+                if isinstance(ref, str) and ref.startswith("#/$defs/"):
+                    key = ref.split("/")[-1]
+                    siblings = {k: _resolve(v, seen) for k, v in obj.items() if k != "$ref"}
+                    if key in seen:
+                        # TODO(validate): SCHEMA-RECURSIVE-REF a tool whose input model is recursive gets its definition
+                        logger.info("[VALIDATE SCHEMA-RECURSIVE-REF] recursive definition %s inlined as an object", key)
+                        return {"type": "object", **siblings}
+                    # TODO(validate): SCHEMA-REF-SIBLINGS a nested model field keeps its description in a tool schema
+                    logger.debug("[VALIDATE SCHEMA-REF-SIBLINGS] %s inlined with %s", key, sorted(siblings))
+                    return {**_resolve(defs[key], seen | {key}), **siblings}
+                return {k: _resolve(v, seen) for k, v in obj.items()}
             if isinstance(obj, list):
-                return [_resolve(item) for item in obj]
+                return [_resolve(item, seen) for item in obj]
             return obj
 
-        return _resolve(schema)
+        return _resolve(schema, frozenset())
 
     @staticmethod
     def llm_ready_schema(model: type[BaseModel]) -> dict:

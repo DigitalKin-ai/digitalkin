@@ -11,9 +11,9 @@ undeclared key gets a correctable error *before* the write instead of breaking t
 from __future__ import annotations
 
 import re
-from typing import Annotated, Any, ClassVar, Literal
+from typing import Annotated, Any, ClassVar, Literal, Union, get_origin
 
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field, ValidationError, create_model
+from pydantic import AfterValidator, BaseModel, BeforeValidator, ConfigDict, Field, ValidationError, create_model
 
 from digitalkin.logger import logger
 
@@ -50,6 +50,7 @@ class SetupContentValidator:
         "maximum": "le",
         "exclusiveMinimum": "gt",
         "exclusiveMaximum": "lt",
+        "multipleOf": "multiple_of",
     }
     _STRING_CONSTRAINTS: ClassVar[dict[str, str]] = {
         "minLength": "min_length",
@@ -79,6 +80,21 @@ class SetupContentValidator:
         if any(ord(char) < cls._FIRST_PRINTABLE and char not in "\t\n\r" for char in value):
             msg = "string must not contain control characters (e.g. NUL, ANSI escape)"
             raise ValueError(msg)
+        return value
+
+    @classmethod
+    def whole_float_to_int(cls, value: Any) -> Any:
+        """Read a whole float as the integer it stands for; any other value is left to the strict check.
+
+        A module's model accepts ``5.0`` for an integer field, so the check does too.
+
+        Returns:
+            ``int(value)`` for a whole float, else the value unchanged.
+        """
+        if isinstance(value, float) and value.is_integer():
+            # TODO(validate): SETUP-CONTENT-WHOLE-FLOAT an update writing 5.0 in an integer field is accepted
+            logger.debug("[VALIDATE SETUP-CONTENT-WHOLE-FLOAT] %r read as an integer", value)
+            return int(value)
         return value
 
     @classmethod
@@ -261,18 +277,27 @@ class SetupContentValidator:
             return None
         required = set(obj_schema.get("required", []))
         fields: dict[str, Any] = {}
-        for name, prop in properties.items():
-            if not name.isidentifier():  # create_model needs valid identifiers; skip exotic keys.
-                continue
-            fields[name] = cls._field(prop if isinstance(prop, dict) else {}, defs, seen, required=name in required)
-        if not fields:
-            return None
+        for index, (name, prop) in enumerate(properties.items()):
+            # create_model cannot name a key such as ``ui-theme``, ``_private`` or ``model_config``: alias it.
+            plain = name.isidentifier() and not name.startswith(("_", "model_"))
+            if not plain:
+                # TODO(validate): SETUP-CONTENT-ALIASED-KEY a key create_model cannot name is validated, not refused
+                logger.info("[VALIDATE SETUP-CONTENT-ALIASED-KEY] key %r validated through an alias", name)
+            fields[name if plain else f"aliased_{index}"] = cls._field(
+                prop if isinstance(prop, dict) else {},
+                defs,
+                seen,
+                required=name in required,
+                alias=None if plain else name,
+            )
         # Undeclared keys are refused unless the schema explicitly opts in with additionalProperties.
         extra: Literal["forbid", "ignore"] = "ignore" if obj_schema.get("additionalProperties") is True else "forbid"
         return create_model("SetupContent", __config__=ConfigDict(extra=extra), **fields)
 
     @classmethod
-    def _field(cls, prop: dict[str, Any], defs: dict[str, Any], seen: frozenset[str], *, required: bool) -> Any:
+    def _field(
+        cls, prop: dict[str, Any], defs: dict[str, Any], seen: frozenset[str], *, required: bool, alias: str | None
+    ) -> Any:
         """Build one ``create_model`` field spec (annotation + default/constraints) from a property.
 
         Returns:
@@ -286,6 +311,8 @@ class SetupContentValidator:
             annotation |= None
         default: Any = ... if required else None
         constraints = cls._constraints(prop)
+        if alias is not None:
+            constraints["alias"] = alias
         if constraints:
             return (annotation, Field(default, **constraints))
         return (annotation, default)
@@ -299,6 +326,8 @@ class SetupContentValidator:
         """
         if py is str:
             return Annotated[str, Field(strict=True), AfterValidator(cls.reject_control_chars)]
+        if py is int:
+            return Annotated[int, Field(strict=True), BeforeValidator(cls.whole_float_to_int)]
         if py in cls._STRICT_SCALARS:
             return Annotated[py, Field(strict=True)]
         return py
@@ -308,7 +337,7 @@ class SetupContentValidator:
         """Map a JSON-schema property to a ``(python_type, nullable)`` pair.
 
         Resolves ``$ref``, closes ``enum``/``const`` to a ``Literal``, types array elements and
-        nests objects; ``nullable`` is true only when the schema explicitly allows null.
+        nests objects and unions; ``nullable`` is true only when the schema explicitly allows null.
 
         Returns:
             The mapped type and whether null is an accepted value.
@@ -326,12 +355,7 @@ class SetupContentValidator:
         for combinator in ("anyOf", "oneOf"):
             branches = prop.get(combinator)
             if isinstance(branches, list):
-                nullable = any(isinstance(b, dict) and b.get("type") == "null" for b in branches)
-                branch = next((b for b in branches if isinstance(b, dict) and b.get("type") != "null"), None)
-                if branch is None:
-                    return Any, nullable
-                inner, inner_null = cls._py_type(branch, defs, seen)
-                return inner, nullable or inner_null
+                return cls._union_type(prop, branches, defs, seen)
         json_type = prop.get("type")
         nullable = False
         if isinstance(json_type, list):
@@ -344,6 +368,43 @@ class SetupContentValidator:
         else:
             base = cls._JSON_TO_PY.get(json_type, Any) if isinstance(json_type, str) else Any
         return base, nullable
+
+    @classmethod
+    def _union_type(
+        cls, prop: dict[str, Any], branches: list[Any], defs: dict[str, Any], seen: frozenset[str]
+    ) -> tuple[Any, bool]:
+        """Type an ``anyOf``/``oneOf`` by every non-null branch, a ``null`` branch making it nullable.
+
+        With a ``discriminator`` whose tag every branch declares as a ``const``, the content is
+        validated against the branch its tag names only (an unknown or missing tag is refused);
+        otherwise against every branch, the first that fits winning.
+
+        Returns:
+            The branch type (a union when several) and whether null is an accepted value.
+        """
+        typed = [cls._py_type(b, defs, seen) for b in branches if isinstance(b, dict) and b.get("type") != "null"]
+        nullable = any(isinstance(b, dict) and b.get("type") == "null" for b in branches)
+        nullable = nullable or any(inner_null for _, inner_null in typed)
+        if len(typed) <= 1:
+            return (typed[0][0] if typed else Any), nullable
+        members = tuple(cls._decorate(inner) for inner, _ in typed)
+        discriminator = prop.get("discriminator")
+        tag = discriminator.get("propertyName") if isinstance(discriminator, dict) else None
+        tagged = isinstance(tag, str) and all(
+            isinstance(m, type)
+            and issubclass(m, BaseModel)
+            and tag in m.model_fields
+            and get_origin(m.model_fields[tag].annotation) is Literal
+            for m in members
+        )
+        # TODO(validate): SETUP-CONTENT-UNION an update enabling workflow/team passes, a wrong branch is refused
+        logger.info(
+            "[VALIDATE SETUP-CONTENT-UNION] %d-branch union validated %s",
+            len(members),
+            f"by its {tag!r} tag" if tagged else "against every branch",
+        )
+        union = Union[members]  # type: ignore[valid-type]  # ruff: ignore[non-pep604-annotation-union]
+        return (Annotated[union, Field(discriminator=tag)] if tagged else union), nullable
 
     @classmethod
     def _mapping_type(cls, prop: dict[str, Any], defs: dict[str, Any], seen: frozenset[str]) -> Any:
@@ -380,8 +441,10 @@ class SetupContentValidator:
         if not values:
             return None
         nullable = None in values
-        usable = [v for v in values if isinstance(v, (str, int)) and v is not None]  # bool ⊂ int; all hashable.
-        if not usable:
+        # The Struct carrying the schema turns every number into a float: 1.0 stands for 1.
+        usable = [int(v) if isinstance(v, float) and v.is_integer() else v for v in values if v is not None]
+        # Keeping only part of the values would refuse the others: close the choice only when all fit a Literal.
+        if not usable or not all(isinstance(v, (str, int)) for v in usable):  # bool ⊂ int; all hashable.
             return None
         return Literal[tuple(usable)], nullable
 
@@ -420,6 +483,10 @@ class SetupContentValidator:
         length_constraints = {**cls._STRING_CONSTRAINTS, **cls._ARRAY_CONSTRAINTS, **cls._OBJECT_CONSTRAINTS}
         for schema_key, field_key in length_constraints.items():
             value = prop.get(schema_key)
+            if isinstance(value, float) and value.is_integer():
+                # TODO(validate): SETUP-CONTENT-WIRE-BOUNDS a bound shipped as a float (maxItems 1.0) is enforced
+                logger.debug("[VALIDATE SETUP-CONTENT-WIRE-BOUNDS] %s %r read as an integer", schema_key, value)
+                value = int(value)  # the Struct carrying the schema turns every number into a float.
             expected = str if field_key == "pattern" else int
             if isinstance(value, expected) and not isinstance(value, bool):
                 constraints[field_key] = value

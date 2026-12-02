@@ -1,6 +1,6 @@
 """This file define channelBase for grpc config."""
 
-from enum import Enum
+from enum import Enum, StrEnum
 from pathlib import Path
 from typing import Any
 
@@ -11,21 +11,21 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 from digitalkin.grpc_servers.exceptions import ConfigurationError, SecurityError
 
 
-class ControlFlow(str, Enum):
+class ControlFlow(StrEnum):
     """Enum for server operation mode."""
 
     SYNC = "sync"
     ASYNC = "async"
 
 
-class SecurityMode(str, Enum):
+class SecurityMode(StrEnum):
     """Enum for server security mode."""
 
     SECURE = "secure"
     INSECURE = "insecure"
 
 
-class GrpcCompression(str, Enum):
+class GrpcCompression(StrEnum):
     """gRPC compression algorithm.
 
     Attributes:

@@ -1,0 +1,28 @@
+{
+  "limits": {
+    "max_triples_per_graph": 10000000,
+    "max_triples_per_organization": 20000000,
+    "max_graphs_per_scope": 100,
+    "max_operations_per_patch": 1000,
+    "max_request_bytes": 3670016,
+    "max_query_timeout_ms": 30000,
+    "max_query_rows": 100000,
+    "max_query_bytes": 67108864,
+    "max_import_bytes": 268435456,
+    "chunk_bytes": 1048576,
+    "versions_retained": 1000,
+    "max_at_version_triples": 1000000,
+    "max_dataset_graphs": 100,
+    "max_dataset_triples": 10000000
+  },
+  "engine": {"slots": 8, "queue": 32, "overdue_hold_s": 300, "org_places": 3},
+  "gates": {
+    "budget_ms": {"LOCAL": 250, "PATH": 1000, "GLOBAL": 10000},
+    "max_rows_default": 20,
+    "max_rows_cap": 50,
+    "local_batch": {"min": 16, "triples_divisor": 200},
+    "bench_nodes": 50000
+  },
+  "named_query": {"default_budget_ms": 5000},
+  "at_version": {"rebuild_deadline_ms": 10000}
+}

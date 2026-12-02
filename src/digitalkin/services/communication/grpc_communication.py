@@ -20,7 +20,7 @@ from digitalkin.grpc_servers.utils.validators import GatewayValidator
 from digitalkin.logger import logger
 from digitalkin.models.grpc_servers.circuit_breaker import CBState
 from digitalkin.models.grpc_servers.models import ClientConfig
-from digitalkin.models.module.utility import StreamErrorOutput, StreamFrame, StreamHeartbeatOutput
+from digitalkin.models.module.utility import EndOfStreamOutput, StreamErrorOutput, StreamFrame, StreamHeartbeatOutput
 from digitalkin.models.settings.gateway import get_gateway_settings
 from digitalkin.services.base_strategy import BaseStrategy
 from digitalkin.services.communication.communication_strategy import CommunicationStrategy
@@ -458,13 +458,14 @@ class GrpcCommunication(CommunicationStrategy, GrpcClientWrapper, GrpcErrorHandl
 
                 first_seen = False
                 error_observed = False
+                ended = False
                 while True:
                     try:
                         item = await asyncio.wait_for(
                             output_queue.get(),
                             timeout=m2m_settings.call_timeout_s,
                         )
-                    except asyncio.TimeoutError as exc:
+                    except TimeoutError as exc:
                         breaker.record_failure()
                         msg = (
                             f"call_module timed out after {m2m_settings.call_timeout_s}s "
@@ -494,14 +495,26 @@ class GrpcCommunication(CommunicationStrategy, GrpcClientWrapper, GrpcErrorHandl
 
                     if isinstance(kind, StreamErrorOutput) and kind.fatal:
                         error_observed = True
+                    elif isinstance(kind, EndOfStreamOutput):
+                        ended = True
                     if callback:
                         await callback(item)
                     yield item
 
                 if error_observed:
                     breaker.record_failure()
-                else:
+                elif ended:
                     breaker.record_success()
+                else:
+                    # TODO(validate): M2M-STREAM-CUT a dial-back closed or reaped before stream.end counts as a failure
+                    logger.info(
+                        "[VALIDATE M2M-STREAM-CUT] dial-back of %s closed before stream.end after %d chunk(s), counted "
+                        "as a failure",
+                        target_key,
+                        chunks_seen,
+                        extra=log_extra,
+                    )
+                    breaker.record_failure()
                 timer.mark("stream_end")
                 last_mark = "stream_end"
 
@@ -537,7 +550,7 @@ class GrpcCommunication(CommunicationStrategy, GrpcClientWrapper, GrpcErrorHandl
                             ),
                             timeout=m2m_settings.call_cancel_signal_timeout_s,
                         )
-                    except (asyncio.TimeoutError, grpc.aio.AioRpcError, Exception) as exc:
+                    except (TimeoutError, grpc.aio.AioRpcError, Exception) as exc:
                         sig_failure = type(exc).__name__
                     sig_ms = (time.perf_counter_ns() - sig_t0) / 1e6
                     if not sig_failure:

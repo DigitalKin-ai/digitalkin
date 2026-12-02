@@ -7,6 +7,7 @@ then write a single ``eos`` sentinel on ``stream.end``.
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -145,6 +146,49 @@ async def test_every_output_refreshes_stream_and_idem_ttl_in_one_round_trip() ->
     eos_ttl = [("task:t-ttl:stream", stream.redis_stream_ttl), ("idem:t-ttl", stream.redis_stream_ttl)]
     assert redis.expires == refresh * 3 + eos_ttl
     assert redis.executes == 4
+
+
+class _SlowFirstRedis(_RecordingRedis):
+    """The first pipeline stalls like a slow pooled connection, so a later write could land first."""
+
+    stall = True
+
+    def pipeline(self) -> _RecordingPipeline:
+        pipe = _RecordingPipeline(self)
+        if self.stall:
+            self.stall = False
+            first_execute = pipe.execute
+
+            async def _stalled() -> list[Any]:
+                await asyncio.sleep(0.05)
+                return await first_execute()
+
+            pipe.execute = _stalled  # type: ignore[method-assign]
+        return pipe
+
+
+async def test_concurrent_senders_land_in_seq_order() -> None:
+    """A sender beside the run (mission title) waits for the write in flight instead of overtaking it."""
+    get_gateway_settings.cache_clear()
+    redis = _SlowFirstRedis()
+
+    async def _run_instance(*, callback: Any, **_: Any) -> None:
+        await asyncio.gather(
+            callback(_Out({"root": {"protocol": "data", "value": 1}})),
+            callback(_Out({"root": {"protocol": "data", "value": 2}})),
+        )
+        await callback(_Out({"root": {"protocol": "stream.end"}}))
+
+    with patch("digitalkin.core.task_manager.module_runner.logger") as log:
+        await _run_with(redis, _run_instance, "t-order")
+
+    data_xadds = [x for x in redis.xadds if "pb" in x[1]]
+    assert [fields["seq"] for _, fields, _ in data_xadds] == ["1", "2"]
+    values = [struct_pb2.Struct.FromString(fields["pb"])["root"]["value"] for _, fields, _ in data_xadds]
+    assert values == [1, 2]
+    assert redis.xadds[-1][1] == {"eos": b"true"}
+    marks = [c.args[0] for c in log.info.call_args_list if "[VALIDATE STREAM-WRITE-ORDER]" in c.args[0]]
+    assert len(marks) == 1
 
 
 async def test_long_task_logs_ttl_refresh_marker_once(monkeypatch: Any) -> None:

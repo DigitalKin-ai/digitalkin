@@ -6,7 +6,6 @@ import asyncio
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
-import celpy
 import grpc
 import protovalidate
 import pytest
@@ -105,7 +104,7 @@ class TestValidationServerInterceptor:
 
     @pytest.mark.parametrize(
         "error",
-        [protovalidate.CompilationError("secret cel"), celpy.CELEvalError("secret cel")],
+        [protovalidate.CompilationError("secret cel"), protovalidate.EvaluationError("secret cel")],
         ids=["compile", "evaluate"],
     )
     async def test_validator_failure_aborts_with_fixed_internal_message(

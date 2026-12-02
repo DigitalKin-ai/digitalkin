@@ -1,0 +1,19 @@
+@prefix kg: <kin://kg/> .
+@prefix owl: <http://www.w3.org/2002/07/owl#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+
+kg:Project a owl:Class .
+kg:Task a owl:Class .
+
+kg:hasTask a owl:ObjectProperty ;
+    rdfs:domain kg:Project ;
+    rdfs:range kg:Task .
+
+kg:title a owl:DatatypeProperty , owl:FunctionalProperty ;
+    rdfs:domain kg:Task ;
+    rdfs:range xsd:string .
+
+kg:estimateDays a owl:DatatypeProperty , owl:FunctionalProperty ;
+    rdfs:domain kg:Task ;
+    rdfs:range xsd:integer .

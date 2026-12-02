@@ -8,6 +8,8 @@ amplification across the mesh.
 
 import asyncio
 import logging
+import time
+from collections.abc import AsyncGenerator, AsyncIterator, Callable
 from pathlib import Path
 from typing import Any, ClassVar
 
@@ -16,8 +18,16 @@ import grpc.aio
 
 from digitalkin.core.resilience.bulkhead import Bulkhead
 from digitalkin.grpc_servers.exceptions import CircuitOpenError, ServerError
-from digitalkin.grpc_servers.interceptors.permission import PermissionClientInterceptor
-from digitalkin.grpc_servers.interceptors.request_ids import RequestIdClientInterceptor
+from digitalkin.grpc_servers.interceptors.permission import (
+    PermissionClientInterceptor,
+    PermissionStreamClientInterceptor,
+)
+from digitalkin.grpc_servers.interceptors.request_ids import (
+    RequestIdBidiClientInterceptor,
+    RequestIdClientInterceptor,
+    RequestIdClientStreamInterceptor,
+    RequestIdStreamClientInterceptor,
+)
 from digitalkin.grpc_servers.utils.circuit_breaker import CircuitBreaker
 from digitalkin.logger import logger
 from digitalkin.models.grpc_servers.models import ClientConfig
@@ -50,6 +60,10 @@ class GrpcClientWrapper:
         grpc.StatusCode.INTERNAL,
         grpc.StatusCode.DEADLINE_EXCEEDED,
     }
+
+    # True: ``timeout`` is one budget for the whole call (every attempt and backoff included), not a
+    # fresh deadline per attempt. A subclass whose calls must not outlive their deadline sets it.
+    _SHARED_DEADLINE: ClassVar[bool] = False
 
     # Codes that count toward opening the circuit (service-health failures).
     # Application-level codes (NOT_FOUND, INVALID_ARGUMENT, …) mean the service
@@ -117,7 +131,16 @@ class GrpcClientWrapper:
 
         credentials = self._build_channel_credentials(config)
         grpc_compression = config.compression.to_grpc()
-        interceptors = [RequestIdClientInterceptor(), PermissionClientInterceptor()]
+        # TODO(validate): REQID-STREAMS x-task-id/x-mission-id ride on stream-shaped calls (graph Query/Export/Import)
+        logger.info("[VALIDATE REQID-STREAMS] channel %s stamps request ids on every call shape", config.address)
+        interceptors = [
+            RequestIdClientInterceptor(),
+            RequestIdStreamClientInterceptor(),
+            RequestIdClientStreamInterceptor(),
+            RequestIdBidiClientInterceptor(),
+            PermissionClientInterceptor(),
+            PermissionStreamClientInterceptor(),
+        ]
         if credentials is not None:
             channel = grpc.aio.secure_channel(
                 config.address,
@@ -249,11 +272,11 @@ class GrpcClientWrapper:
         cls._stub_cache.clear()
         CircuitBreaker.clear_all()
 
-    async def exec_grpc_query(  # ruff: ignore[too-many-locals]
+    async def exec_grpc_query(  # ruff: ignore[too-many-locals, complex-structure, too-many-branches, too-many-statements]
         self,
         query_endpoint: str,
         request: Any,
-        timeout: float | None = None,
+        timeout: float | None = None,  # ruff: ignore[async-function-with-timeout]  # gRPC deadline, not an asyncio timeout
         metadata: tuple[tuple[str, str], ...] | None = None,
     ) -> Any:
         """Execute a gRPC query with circuit breaker protection and retry.
@@ -288,25 +311,45 @@ class GrpcClientWrapper:
 
         cb = CircuitBreaker.get_or_create(self.service_name)
         try:
-            cb.check()
+            probe = cb.check()
         except CircuitOpenError as e:
             error_msg = f"[gRPC-client:{self.service_name}.{query_endpoint}] {e}"
             raise ServerError(error_msg) from e
+        epoch = cb.epoch
 
         client_settings = get_client_settings()
         eff_timeout = timeout if timeout is not None else client_settings.timeout
         max_retries = client_settings.max_retries
         backoff_base_ms = client_settings.backoff_base_ms
         backoff_delays = tuple(backoff_base_ms / 1000 * (2**i) for i in range(max_retries))
+        deadline = time.monotonic() + eff_timeout if self._SHARED_DEADLINE and eff_timeout is not None else None
         last_error: grpc.RpcError | None = None
 
         try:
             for attempt in range(max_retries + 1):
                 if attempt > 0:
                     await asyncio.sleep(backoff_delays[attempt - 1])
+                attempt_timeout = eff_timeout if deadline is None else deadline - time.monotonic()
+                if attempt_timeout is not None and attempt_timeout <= 0 and last_error is not None:
+                    # TODO(validate): SHARED-DEADLINE timeout is one budget for all attempts; spent budget stops retries
+                    logger.info(
+                        "[VALIDATE SHARED-DEADLINE] %s.%s budget spent before attempt %d",
+                        self.service_name,
+                        query_endpoint,
+                        attempt + 1,
+                    )
+                    # TODO(validate): BREAKER-BUDGET-FAILURE a budget spent mid-retries counts once as a failure
+                    logger.info(
+                        "[VALIDATE BREAKER-BUDGET-FAILURE] %s.%s out of budget after %s, counted in the breaker",
+                        self.service_name,
+                        query_endpoint,
+                        last_error.code().name,
+                    )
+                    cb.record_failure(epoch)
+                    break  # the budget is spent: surface the last transport error
 
                 try:
-                    response = await rpc_method(request, timeout=eff_timeout, metadata=metadata)
+                    response = await rpc_method(request, timeout=attempt_timeout, metadata=metadata)
                 except grpc.RpcError as e:
                     last_error = e
                     if e.code() in self._RETRYABLE_CODES and attempt < max_retries:
@@ -327,12 +370,12 @@ class GrpcClientWrapper:
                             query_endpoint,
                             e.code().name,
                         )
-                        cb.record_failure()
+                        cb.record_failure(epoch)
                     else:
-                        cb.record_success()
+                        cb.record_success(epoch)
                     break
                 else:
-                    cb.record_success()
+                    cb.record_success(epoch)
                     return response
 
             if last_error is None:
@@ -356,5 +399,170 @@ class GrpcClientWrapper:
             error_msg = f"[gRPC-client:{self.service_name}.{query_endpoint}] [{status_code}] {details}{suffix}"
             raise ServerError(error_msg) from last_error
         finally:
-            # Free a half-open probe the loop never resolved (e.g. CancelledError mid-call or backoff).
-            cb.release_probe()
+            # Free the half-open probe this call owns when the loop never resolved it (e.g. CancelledError).
+            if probe:
+                cb.release_probe(epoch)
+
+    async def exec_grpc_stream(  # ruff: ignore[complex-structure, too-many-branches, too-many-statements]
+        self,
+        query_endpoint: str,
+        rpc_method: Callable[..., Any],
+        request: Any,
+        timeout: float | None = None,  # ruff: ignore[async-function-with-timeout]  # gRPC deadline, not an asyncio timeout
+        metadata: tuple[tuple[str, str], ...] | None = None,
+    ) -> AsyncGenerator[Any, None]:
+        """Run a server-streaming RPC with circuit breaker protection and pre-first-frame retry.
+
+        The call is retried on transient errors only while no frame was yielded: once the
+        first frame is out, an error ends the stream with ``ServerError`` (the caller already
+        holds part of the result). The first frame proves the service alive and counts as a
+        success in the breaker; a stream that fails later counts as a failure. The gRPC call is
+        cancelled in ``finally``, so closing the generator (``aclosing``), an error or a task
+        cancel releases it.
+
+        Arguments:
+            query_endpoint: rpc name, for logs and error messages.
+            rpc_method: the stub's server-streaming method.
+            request: gRPC protobuf request object.
+            timeout: Deadline of the whole stream in seconds. ``None`` applies the client default.
+            metadata: Optional gRPC metadata pairs.
+
+        Yields:
+            The response frames, in order.
+
+        Raises:
+            ServerError: Circuit open, or gRPC error with status code and details.
+        """
+        cb = CircuitBreaker.get_or_create(self.service_name)
+        try:
+            probe = cb.check()
+        except CircuitOpenError as e:
+            error_msg = f"[gRPC-client:{self.service_name}.{query_endpoint}] {e}"
+            raise ServerError(error_msg) from e
+        epoch = cb.epoch
+
+        client_settings = get_client_settings()
+        eff_timeout = timeout if timeout is not None else client_settings.timeout
+        max_retries = client_settings.max_retries
+        backoff_base_ms = client_settings.backoff_base_ms
+        deadline = time.monotonic() + eff_timeout if self._SHARED_DEADLINE and eff_timeout is not None else None
+        last_error: grpc.RpcError | None = None
+        try:
+            for attempt in range(max_retries + 1):
+                if attempt > 0:
+                    await asyncio.sleep(backoff_base_ms / 1000 * (2 ** (attempt - 1)))
+                attempt_timeout = eff_timeout if deadline is None else deadline - time.monotonic()
+                if (
+                    attempt_timeout is not None
+                    and deadline is not None
+                    and attempt_timeout <= 0
+                    and last_error is not None
+                ):
+                    # TODO(validate): SHARED-DEADLINE a stream whose shared budget is spent is not retried
+                    logger.info(
+                        "[VALIDATE SHARED-DEADLINE] %s.%s stream budget spent, no retry",
+                        self.service_name,
+                        query_endpoint,
+                    )
+                    # TODO(validate): BREAKER-BUDGET-STREAM a spent stream budget raises the last error, one failure
+                    logger.info(
+                        "[VALIDATE BREAKER-BUDGET-STREAM] %s.%s out of budget after %s, counted in the breaker",
+                        self.service_name,
+                        query_endpoint,
+                        last_error.code().name,
+                    )
+                    cb.record_failure(epoch)
+                    error_msg = (
+                        f"[gRPC-client:{self.service_name}.{query_endpoint}] "
+                        f"[{last_error.code().name}] {last_error.details()}"
+                    )
+                    logger.error("gRPC stream failed: %s", error_msg)
+                    raise ServerError(error_msg) from last_error
+                call = rpc_method(request, timeout=attempt_timeout, metadata=metadata)
+                started = False
+                try:
+                    async for frame in call:
+                        if not started:
+                            cb.record_success(epoch)
+                        started = True
+                        yield frame
+                except grpc.RpcError as e:
+                    last_error = e
+                    if not started and e.code() in self._RETRYABLE_CODES and attempt < max_retries:
+                        logger.warning(
+                            "gRPC transient error on %s.%s [%s] (attempt %d/%d), retrying",
+                            self.service_name,
+                            query_endpoint,
+                            e.code().name,
+                            attempt + 1,
+                            max_retries + 1,
+                        )
+                        continue
+                    if e.code() in self._CIRCUIT_FAILURE_CODES:
+                        cb.record_failure(epoch)
+                    elif not started:
+                        cb.record_success(epoch)
+                    error_msg = f"[gRPC-client:{self.service_name}.{query_endpoint}] [{e.code().name}] {e.details()}"
+                    logger.error("gRPC stream failed: %s", error_msg)
+                    raise ServerError(error_msg) from e
+                finally:
+                    if not call.done():
+                        call.cancel()
+                if not started:
+                    cb.record_success(epoch)
+                return
+        finally:
+            if probe:
+                cb.release_probe(epoch)
+
+    async def exec_grpc_client_stream(
+        self,
+        query_endpoint: str,
+        rpc_method: Callable[..., Any],
+        requests: AsyncIterator[Any],
+        timeout: float | None = None,  # ruff: ignore[async-function-with-timeout]  # gRPC deadline, not an asyncio timeout
+        metadata: tuple[tuple[str, str], ...] | None = None,
+    ) -> Any:
+        """Run a client-streaming RPC with circuit breaker protection and no retry.
+
+        The request iterator is consumed by the first attempt, so a failed upload is never
+        replayed here: the caller restarts it (the idempotency key makes that safe).
+
+        Arguments:
+            query_endpoint: rpc name, for logs and error messages.
+            rpc_method: the stub's client-streaming method.
+            requests: async iterator of request frames.
+            timeout: Deadline of the whole call in seconds. ``None`` applies the client default.
+            metadata: Optional gRPC metadata pairs.
+
+        Returns:
+            gRPC protobuf response object.
+
+        Raises:
+            ServerError: Circuit open, or gRPC error with status code and details.
+        """
+        cb = CircuitBreaker.get_or_create(self.service_name)
+        try:
+            probe = cb.check()
+        except CircuitOpenError as e:
+            error_msg = f"[gRPC-client:{self.service_name}.{query_endpoint}] {e}"
+            raise ServerError(error_msg) from e
+        epoch = cb.epoch
+
+        eff_timeout = timeout if timeout is not None else get_client_settings().timeout
+        try:
+            response = await rpc_method(requests, timeout=eff_timeout, metadata=metadata)
+        except grpc.RpcError as e:
+            if e.code() in self._CIRCUIT_FAILURE_CODES:
+                cb.record_failure(epoch)
+            else:
+                cb.record_success(epoch)
+            error_msg = f"[gRPC-client:{self.service_name}.{query_endpoint}] [{e.code().name}] {e.details()}"
+            logger.error("gRPC client stream failed: %s", error_msg)
+            raise ServerError(error_msg) from e
+        else:
+            cb.record_success(epoch)
+            return response
+        finally:
+            if probe:
+                cb.release_probe(epoch)

@@ -257,7 +257,7 @@ class UpdateAction(RegistryAction):
             The updated setup.
         """
         setup = await ctx.ensure_kind(self.setup_id)
-        await ctx.validate_content(setup.module_id, self.content)
+        await ctx.validate_content(setup.module_id, self.content, setup.current_setup_version.content)
         return await ctx.setup.update_setup({
             "setup_id": self.setup_id,
             "name": self.name,

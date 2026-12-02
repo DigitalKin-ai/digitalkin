@@ -6,7 +6,7 @@ used across different AI frameworks (Agno, LangChain, custom agents, etc.).
 
 from __future__ import annotations
 
-from enum import Enum
+from enum import Enum, StrEnum
 from typing import Any, ClassVar, Literal
 
 from pydantic import BaseModel, Field, HttpUrl
@@ -14,7 +14,7 @@ from pydantic import BaseModel, Field, HttpUrl
 from digitalkin.models.events.run_error_code import RunErrorCode
 
 
-class AgentRunEvent(str, Enum):
+class AgentRunEvent(StrEnum):
     """Agent run event types."""
 
     RUN_STARTED = "run_started"

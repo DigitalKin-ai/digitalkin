@@ -16,7 +16,7 @@ Or using [uv](https://astral.sh/uv):
 uv add digitalkin
 ```
 
-**Requirements**: Python 3.10+
+**Requirements**: Python 3.11+
 
 ## Quick Start: Creating Your First Module
 
