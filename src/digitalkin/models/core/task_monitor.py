@@ -1,13 +1,13 @@
 """Task monitoring models for signaling messages."""
 
-from datetime import datetime, timezone
-from enum import Enum
+from datetime import UTC, datetime, timezone
+from enum import Enum, StrEnum
 from typing import Any
 
 from pydantic import BaseModel, Field
 
 
-class CancellationReason(str, Enum):
+class CancellationReason(StrEnum):
     """Reason for task termination."""
 
     COMPLETED = "completed"
@@ -22,7 +22,7 @@ class CancellationReason(str, Enum):
     UNKNOWN = "unknown"  # Reason not set - investigate code path
 
 
-class SignalType(str, Enum):
+class SignalType(StrEnum):
     """Signal type enumeration."""
 
     START = "start"
@@ -38,7 +38,7 @@ class SignalMessage(BaseModel):
     setup_id: str = Field(default="", description="Identifier for the setup")
     setup_version_id: str = Field(default="", description="Identifier for the setup version")
     action: SignalType = Field(..., description="Type of signal action")
-    timestamp: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    timestamp: datetime = Field(default_factory=lambda: datetime.now(UTC))
     payload: dict[str, Any] = Field(default_factory=dict, description="Optional payload for the signal")
 
     cancellation_reason: CancellationReason | None = Field(

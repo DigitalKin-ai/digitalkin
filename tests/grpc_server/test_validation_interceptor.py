@@ -11,7 +11,6 @@ from __future__ import annotations
 import threading
 from typing import TYPE_CHECKING, Any
 
-import celpy
 import grpc
 import protovalidate
 import pytest
@@ -240,7 +239,7 @@ class TestValidatorDefects:
 
     @pytest.mark.parametrize(
         "error",
-        [protovalidate.CompilationError("secret cel"), celpy.CELEvalError("secret cel")],
+        [protovalidate.CompilationError("secret cel"), protovalidate.EvaluationError("secret cel")],
         ids=["compile", "evaluate"],
     )
     async def test_defect_aborts_internal_with_a_fixed_message(

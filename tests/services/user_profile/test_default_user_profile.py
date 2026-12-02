@@ -11,8 +11,11 @@ from typing import Any
 from unittest.mock import patch
 
 import pytest
+from agentic_mesh_protocol.common.v1 import common_enums_pb2
+from agentic_mesh_protocol.user_profile.v1 import user_profile_messages_pb2
 
 from digitalkin.services.user_profile.default_user_profile import DefaultUserProfile
+from digitalkin.utils.proto_utils import ProtoUtils
 
 pytestmark = [pytest.mark.comp_services, pytest.mark.timeout(10)]
 
@@ -112,6 +115,36 @@ class TestDefaultUserProfile:
             None,
             {"user_id": "users:bob"},
         ]
+
+
+@pytest.mark.unit
+class TestCallerRole:
+    """``caller_role`` reads ``org_role`` once per job; no profile or an unspecified role is a member."""
+
+    @staticmethod
+    def _profile() -> DefaultUserProfile:
+        return DefaultUserProfile("missions:alpha", "setups:alpha", "setup_versions:alpha-1")
+
+    async def test_member_when_no_profile(self) -> None:
+        assert await self._profile().caller_role() == common_enums_pb2.ORG_MEMBER
+
+    async def test_reads_org_role_by_name_and_caches_per_job(self) -> None:
+        profile = self._profile()
+        profile.add_user_profile({"org_role": "ORG_ADMIN"})
+        assert await profile.caller_role() == common_enums_pb2.ORG_ADMIN
+        profile.add_user_profile({"org_role": "ORG_MEMBER"})  # the cached value wins for the rest of the job
+        assert await profile.caller_role() == common_enums_pb2.ORG_ADMIN
+
+    async def test_unspecified_counts_as_member(self) -> None:
+        profile = self._profile()
+        profile.add_user_profile({"org_role": "ORG_ROLE_UNSPECIFIED"})
+        assert await profile.caller_role() == common_enums_pb2.ORG_MEMBER
+
+    async def test_grpc_profile_dict_feeds_caller_role(self) -> None:
+        profile = self._profile()
+        message = user_profile_messages_pb2.UserProfile(user_id="users:a", org_role=common_enums_pb2.ORG_ADMIN)
+        profile.add_user_profile(ProtoUtils.proto_to_dict(message, with_defaults=True))
+        assert await profile.caller_role() == common_enums_pb2.ORG_ADMIN
 
 
 @pytest.mark.parity

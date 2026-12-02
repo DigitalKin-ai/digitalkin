@@ -49,10 +49,12 @@ class SetupModel(BaseModel, Generic[SetupModelT]):
         Args:
             config_fields: Include fields with json_schema_extra["config"] = True.
             hidden_fields: Include fields with json_schema_extra["ui:widget"] = "hidden".
-            force: Refresh dynamic schema fields by calling providers.
+            force: Refresh dynamic schema fields by calling providers, without a time bound; skips the cache
+                and does not fill it. Without it the model is cached, at most 64 entries, the oldest evicted.
 
         Returns:
-            Subclass of the setup class without the filtered fields.
+            Subclass of the setup class; a filtered field stays declared, optional, out of the JSON schema and
+            out of ``model_dump``.
         """
         cache_key = (cls, config_fields, hidden_fields)
         if not force and cache_key in cls._clean_model_cache:

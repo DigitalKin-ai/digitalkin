@@ -63,8 +63,9 @@ class RegistryStrategy(BaseStrategy, ABC):
             descending: Sort direction.
 
         Returns:
-            List of matching modules as trimmed ModuleInfo (address/port are never
-            populated by search — resolve via discover_by_id when wiring communication).
+            List of matching PUBLIC modules (the registry lists no other) as trimmed ModuleInfo
+            (address/port are never populated by search — resolve via discover_by_id when wiring
+            communication).
         """
         ...
 
@@ -190,8 +191,8 @@ class RegistryStrategy(BaseStrategy, ABC):
             setup_ids: Restrict to these setup ids.
             module_ids: Restrict to setups backed by these modules.
             module_types: Filter by backing module type (tool_module, archetype, service).
-            statuses: Filter by setup status. None = no filter; agent-facing callers
-                should pass READY/CONFIGURATION_SUCCEEDED for invocable setups.
+            statuses: Filter by setup status. None = every status but ARCHIVED, which the registry
+                leaves out; agent-facing callers should pass READY/CONFIGURATION_SUCCEEDED for invocable setups.
             visibilities: Filter by visibility.
             tags: Match setups carrying at least one of these tags (case-insensitive).
             sort_by: Sort key; UNSPECIFIED lets the registry choose.
@@ -271,16 +272,16 @@ class RegistryStrategy(BaseStrategy, ABC):
         setup = await self.get_setup(setup_id)
         return setup.config if setup else None
 
-    async def wait_for_ready(self, timeout: float = 1.0) -> bool:  # ruff: ignore[no-self-use]
+    async def wait_for_ready(self, deadline: float = 1.0) -> bool:  # ruff: ignore[no-self-use]
         """Check if the registry backend is reachable.
 
         Args:
-            timeout: Max seconds to wait for connectivity.
+            deadline: Seconds the probe may take (a gRPC deadline in the remote strategy).
 
         Returns:
             True if ready. Default implementation always returns True.
         """
-        _ = timeout
+        _ = deadline
         return True
 
     @abstractmethod

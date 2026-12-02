@@ -1,0 +1,15 @@
+# @id TELOS-ORDER-UNIQUE
+# @version 1
+# @kind gate
+# @severity refuse
+# @class local
+# @code PLAYBOOK_ORDER_DUPLICATE
+# @message Two playbooks of a section cannot share the same order.
+PREFIX tl: <http://example.org/telos/>
+SELECT ?focus WHERE {
+  GRAPH {{data}} {
+    $focus a tl:Playbook ; tl:section ?section ; tl:order ?order .
+    ?other a tl:Playbook ; tl:section ?section ; tl:order ?order .
+    FILTER(?other != $focus)
+  }
+}

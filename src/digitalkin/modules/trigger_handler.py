@@ -12,7 +12,7 @@ class TriggerHandler(ABC, BaseMixin, Generic[InputModelT, SetupModelT, OutputMod
     """Base class for all input-trigger handlers.
 
     Each handler declares:
-      - protocol_key: the Literal value this handler processes
+      - protocol: the Literal value this handler processes
       - handle(): logic to process the validated payload
     """
 
@@ -35,16 +35,13 @@ class TriggerHandler(ABC, BaseMixin, Generic[InputModelT, SetupModelT, OutputMod
         """Asynchronously processes the input data specific to Handler and streams results via the provided callback.
 
         Args:
-            input_data (InputModelT): The input data to be processed by the handler.
+            input_data (InputModelT): The trigger itself (the input's ``root``), not the ``DataModel``.
             setup_data (SetupModelT): The setup or configuration data required for processing.
             context (ModuleContext): The context object containing module-specific information and resources.
 
-        Returns:
-            Any: The result of the processing, if applicable.
-
         Note:
-            self.send_message: callback used to stream results.
-                (Callable[[OutputModelT], Coroutine[Any, Any, None]])
+            context.callbacks.send_message: callback used to stream outputs; ``self.send_message`` is the
+                AG-UI event dispatcher.
 
             The callback must be awaited to ensure results are streamed correctly during processing.
         """

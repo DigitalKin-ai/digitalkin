@@ -12,8 +12,6 @@ from digitalkin.logger import logger
 from digitalkin.models.core.task_monitor import CancellationReason
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator
-
     from digitalkin.modules._base_module import BaseModule
     from digitalkin.services.task_manager.task_manager_strategy import TaskManagerStrategy
 
@@ -25,7 +23,6 @@ class TaskSession:
     module: BaseModule
 
     _status: str
-    signal_queue: AsyncGenerator | None
 
     task_id: str
     mission_id: str
@@ -36,7 +33,6 @@ class TaskSession:
 
     is_cancelled: asyncio.Event
     cancellation_reason: CancellationReason
-    stream_closed_event: asyncio.Event
 
     _last_exception: str | None
     _last_traceback: str | None
@@ -50,7 +46,6 @@ class TaskSession:
         task_id: str,
         mission_id: str,
         module: BaseModule,
-        queue_maxsize: int = 1000,
     ) -> None:
         """Initialize Task Session.
 
@@ -58,7 +53,6 @@ class TaskSession:
             task_id: Unique task identifier
             mission_id: Mission identifier
             module: Module instance
-            queue_maxsize: Maximum size for the queue (0 = unlimited)
         """
         # signal_service is None for config-setup TaskSessions (no signals to dispatch); see
         # SingleJobManager.create_config_setup_instance_job. Real-task sessions get it wired
@@ -68,23 +62,21 @@ class TaskSession:
         module.task_session = self
 
         self._status = "pending"
-        self.queue: asyncio.Queue = asyncio.Queue(maxsize=queue_maxsize)
+        self.queue: asyncio.Queue = asyncio.Queue(maxsize=1000)
 
         self.task_id = task_id
         self.mission_id = mission_id
 
-        self.created_at = dt.datetime.now(dt.timezone.utc)
+        self.created_at = dt.datetime.now(dt.UTC)
         self.started_at = None
         self.completed_at = None
 
         self.is_cancelled = asyncio.Event()
         self.cancellation_reason = CancellationReason.UNKNOWN
-        self.stream_closed_event = asyncio.Event()
 
         self._last_exception = None
         self._last_traceback = None
         self._cleanup_done = False
-        self._write_lock = asyncio.Lock()
         self.pending_signal_action = ""
         self.last_signal_published_ns = 0
 
@@ -110,15 +102,6 @@ class TaskSession:
     def cancelled(self) -> bool:
         """Task cancellation status."""
         return self.is_cancelled.is_set()
-
-    @property
-    def stream_closed(self) -> bool:
-        """Check if stream termination was signaled."""
-        return self.stream_closed_event.is_set()
-
-    def close_stream(self) -> None:
-        """Signal that the stream should terminate."""
-        self.stream_closed_event.set()
 
     @property
     def setup_id(self) -> str:

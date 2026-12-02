@@ -65,8 +65,8 @@ Tests need the docker compose stack (Redis). `uv run pytest` alone will skip or 
 **Service Strategies** (`src/digitalkin/services/`)
 - Strategy pattern with dependency injection
 - `ServicesConfig`: Central configuration for local vs remote service implementations
-- Services in `ServicesConfig`: storage, cost, registry, filesystem, identity, communication, user_profile, secret. `setup` (chosen by `ModuleServicer`) and `task_manager` (`RedisTaskManager`, injected by `SingleJobManager`) live outside it
-- Each service has local (e.g., `DefaultStorage`) and remote (e.g., `GrpcStorage`) implementations
+- Services in `ServicesConfig`: storage, cost, registry, filesystem, identity, communication, user_profile, secret, graph. `setup` (chosen by `ModuleServicer`) and `task_manager` (`RedisTaskManager`, injected by `SingleJobManager`) live outside it
+- Each service has local (e.g., `DefaultStorage`) and remote (e.g., `GrpcStorage`) implementations. The local `Default*` strategies are deprecated (no parity effort), except `DefaultGraph`, the local graph engine kept aligned on the back's graph service
 
 **Models** (`src/digitalkin/models/`)
 - `DataTrigger`: Base for input/output trigger types with protocol-based discriminated union
@@ -80,7 +80,7 @@ Tests need the docker compose stack (Redis). `uv run pytest` alone will skip or 
 2. **Protocol-Based Dispatching**: Input protocol field routes to appropriate TriggerHandler
 3. **Streaming via Callbacks**: Modules stream results through `context.callbacks.send_message()`
 4. **Service Strategy Injection**: Overrides declared on the module class (`services_config_strategies` / `services_config_params`); `BaseJobManager` builds the `ServicesConfig`; instances are passed via ModuleContext
-5. **Lifecycle**: `prepare()` (idempotent) → `start()` → `run` → `stop()`; `ModuleStatus` goes CREATED → STOPPING → STOPPED/FAILED/CANCELLED on the run path (`STARTING` is never set, `RUNNING` only in config setup)
+5. **Lifecycle**: `prepare()` (idempotent) → `start()` → `run` → `stop()`; `ModuleStatus` goes CREATED → STOPPING → STOPPED or FAILED on the run path; a cancel sets CANCELLED, which `stop()` moves to STOPPING → STOPPED (`STARTING` is never set, `RUNNING` only in config setup)
 6. **Discovery and Registration**: Automatic discovery of trigger handlers; registration with the external registry service at server start
 
 ### Data Flow
@@ -224,7 +224,7 @@ Use `pytest.mark.asyncio` for async tests. The `asyncio_mode = "auto"` setting i
 
 ## Examples
 
-See `examples/README.md`: `redis_demo/` (smallest runnable module), `modules/dynamic_setup_module.py`, `bench_module/`, `monitoring/`. The SDK ships no registry server and no client; a consumer hosts its own `GatewayService.Stream` endpoint for the dial-back.
+The README quick start is the only example (the examples folder was removed in 1.1.0). The SDK ships no registry server and no client; a consumer hosts its own `GatewayService.Stream` endpoint for the dial-back.
 
 ## Creating New Modules
 

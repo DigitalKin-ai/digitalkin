@@ -3,7 +3,7 @@
 Contract: a failure before the task starts surfaces as ``stream.error(code, fatal=true)`` then one
 ``stream.end`` (``docs/gateway_protocol.md``, ``docs/architecture.md`` "In-band errors"); the codes are
 ``SETUP_VALIDATION_ERROR``, ``INPUT_VALIDATION_ERROR``, ``SETUP_ACCESS_DENIED``, ``REDIS_UNAVAILABLE`` and
-``MODULE_RUNTIME_ERROR`` for anything else (``BACKPRESSURE_TIMEOUT`` is reserved: nothing raises it). A preloaded instance whose task
+``MODULE_RUNTIME_ERROR`` for anything else. A preloaded instance whose task
 never got created is stopped and released (M1); ``run`` re-raises a cancel after cleanup.
 
 The setup backend and the access backend are the only fakes (a refusal or an outage injected into the

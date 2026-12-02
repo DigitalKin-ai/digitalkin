@@ -37,7 +37,7 @@ class ClientChannelSettings(BaseChannelSettings):
 
     port: NonNegativeInt = Field(
         default=50051,
-        description="Port the client dials (the services provider)",
+        description="Port the client dials (the services provider), 1-65535",
         json_schema_extra={"env_required": True},
     )
 

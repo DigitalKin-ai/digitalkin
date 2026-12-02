@@ -1,6 +1,6 @@
 """Pydantic models for cost service."""
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime, timezone
 from enum import Enum
 from typing import Annotated, Any, Literal
 
@@ -71,7 +71,7 @@ class CostEvent(BaseModel):
     name: str
     usage: float
     amount: float
-    timestamp: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    timestamp: datetime = Field(default_factory=lambda: datetime.now(UTC))
     metadata: dict[str, Any] | None = None
 
 
