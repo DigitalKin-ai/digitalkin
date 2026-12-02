@@ -143,11 +143,11 @@ def grpc_test_server(request: SubRequest) -> grpc_testing.Server:
     Args:
         request: The pytest request object containing module information.
 
-    Raises:
-        RuntimeError: If service_instance or service_name is not defined in the test module.
-
     Returns:
         grpc_testing.Server: Instance of gRPC testing server with the associated service.
+
+    Raises:
+        RuntimeError: If service_instance or service_name is not defined in the test module.
     """
     # Get the service instance from the test module
     service_instance = getattr(request.module, "service_instance", None)
@@ -164,3 +164,40 @@ def grpc_test_server(request: SubRequest) -> grpc_testing.Server:
     # Create and return the gRPC testing server
     servicers = {service_name: service_instance}
     return grpc_testing.server_from_dictionary(servicers, grpc_testing.strict_real_time())
+
+
+def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
+    """Refuse a knowledge-graph test that misses its component marker or a kind marker.
+
+    Raises:
+        pytest.UsageError: Listing every such test.
+    """
+    kinds = {
+        "concurrency",
+        "contract",
+        "edge_case",
+        "idempotency",
+        "integration",
+        "lifecycle",
+        "parity",
+        "performance",
+        "regression",
+        "security",
+        "unit",
+        "validation",
+        "wire",
+    }
+    missing = [
+        item.nodeid
+        for item in items
+        if item.nodeid.startswith((
+            "tests/services/graph/",
+            "tests/benchmarks/graph/",
+            "tests/community/agno/toolkits/test_graph",
+        ))
+        and not ("service_knowledge_graph" in (names := {m.name for m in item.iter_markers()}) and names & kinds)
+    ]
+    if missing:
+        raise pytest.UsageError(
+            "knowledge-graph tests need the service_knowledge_graph marker and a kind marker:\n" + "\n".join(missing)
+        )

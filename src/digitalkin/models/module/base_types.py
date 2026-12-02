@@ -1,6 +1,6 @@
 """Base types for module models."""
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime, timezone
 from typing import TYPE_CHECKING, Any, ClassVar, Generic, TypeVar
 
 from pydantic import BaseModel, Field, GetJsonSchemaHandler
@@ -34,7 +34,7 @@ class DataTrigger(BaseModel):
 
     protocol: str
     created_at: str = Field(
-        default_factory=lambda: datetime.now(tz=timezone.utc).isoformat(),
+        default_factory=lambda: datetime.now(tz=UTC).isoformat(),
         title="Created At",
         description="Timestamp when the payload was created.",
     )

@@ -134,7 +134,7 @@ class ToolReference(BaseModel):
                     ToolReference._resolve_single(entry, registry, communication),
                     timeout=timeout,
                 )
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 logger.warning(
                     "Tool resolve failed: setup_id=%s reason=resolve_timeout timeout_s=%.1f",
                     entry.setup_id,

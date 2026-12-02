@@ -1,0 +1,10 @@
+# @id playbook-list
+# @version 1
+# @kind view
+# @message The playbooks by section, with their owner.
+PREFIX tl: <http://example.org/telos/>
+SELECT ?section ?title ?owner WHERE {
+  ?p a tl:Playbook ; tl:section ?section ; tl:title ?title ; tl:order ?order .
+  OPTIONAL { ?p tl:owner ?o . ?o tl:name ?name }
+  BIND(COALESCE(?name, "unassigned") AS ?owner)
+} ORDER BY ?section ?order

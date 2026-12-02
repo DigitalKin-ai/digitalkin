@@ -151,7 +151,7 @@ class DefaultFilesystem(FilesystemStrategy):
                 uploaded_files.append(file_data)
                 total_uploaded += 1
                 logger.debug("Uploaded file %s", file_data)
-            except Exception as e:  # Exception in loop: per-file error isolation in batch upload # ruff: ignore[try-except-in-loop]
+            except Exception as e:  # Exception in loop: per-file error isolation in batch upload
                 logger.exception("Error uploading file %s: %s", file.name, e)
                 total_failed += 1
                 if len(files) == 1:
