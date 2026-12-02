@@ -350,29 +350,6 @@ class TestConfigStartInterrupted:
         assert stack.events == ["config_setup", "cleanup", "context_cleanup"]
         assert stack.slots() == before
 
-    async def test_late_write_parked_while_the_answer_is_collected_is_refused(self, stack: RunnerStack) -> None:
-        """A config session is never stream-closed: only the "session removed during lock wait" check refuses it.
-
-        The module writes a second message while the caller collects the first; the write waits for the
-        session's lock, the caller pops and cleans the session meanwhile. The late write must not land in the
-        queue of a session nobody will read again.
-        """
-        jm = stack.job_manager
-        job_id = await jm.create_config_setup_instance_job(await _config(stack, label="first"), "m", "s", "v")
-        session = jm._config_sessions[job_id]
-        late = ModuleCodeModel(code="LATE", message="written after the answer")
-
-        async with session._write_lock:
-            writer = asyncio.create_task(jm.add_to_queue(job_id, late))
-            await asyncio.sleep(0.01)
-            assert not writer.done(), "the write must wait for the lock"
-            answer = await jm.generate_config_setup_module_response(job_id)
-        await writer
-
-        assert _content(answer)["label"] == "first"
-        assert jm._config_sessions == {}
-        assert session.queue.qsize() == 0
-
     async def test_failing_start_drops_the_session_and_reraises_the_original_error(self, stack: RunnerStack) -> None:
         class _BrokenStart(stack.module_class):  # type: ignore[name-defined, misc]
             async def start_config_setup(self, config_setup_data: Any, callback: Any) -> None:

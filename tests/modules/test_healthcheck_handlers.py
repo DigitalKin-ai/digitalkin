@@ -212,7 +212,10 @@ class TestServices:
         """
         module = LcHarness.instance(LcHarness.module_cls())
         for name in missing:
-            vars(module.context)[name] = None
+            if name == "graph":
+                module.context.graph.port = None  # type: ignore[assignment]
+            else:
+                vars(module.context)[name] = None
 
         _module, sink = await LcHealth.call("healthcheck_services", module)
 

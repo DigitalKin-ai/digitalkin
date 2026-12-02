@@ -237,6 +237,7 @@ class Rig:
         self.bus = SignalBus()
         self.managers: list[BaseTaskManager] = []
         self.modules: list[ProbeModule] = []
+        self.held: list[asyncio.Event] = []
 
     async def __aenter__(self) -> Self:
         """Start the listen loop and let it park on the PubSub before any task exists."""
@@ -247,15 +248,14 @@ class Rig:
     async def __aexit__(self, *_: object) -> None:
         """Unblock what the test held back, cancel what still runs, then close the bus.
 
-        A failed assertion can leave a session write lock held or a module gate shut; a cleanup waiting on
-        either would hold the teardown forever, so both are released first and the wait is bounded.
+        A failed assertion can leave a cleanup held or a module gate shut; a cleanup waiting on either would
+        hold the teardown forever, so both are released first and the wait is bounded.
         """
         for module in self.modules:
             module.gate.set()
+        for gate in self.held:
+            gate.set()
         for manager in self.managers:
-            for session in list(manager.tasks_sessions.values()):
-                if session._write_lock.locked():
-                    session._write_lock.release()
             leftovers = [task for task in manager.tasks.values() if not task.done()]
             for task in leftovers:
                 task.cancel()
@@ -292,6 +292,20 @@ class Rig:
         module = ProbeModule.build(task_id, self.bus if signals else None, **ids)
         self.modules.append(module)
         return module
+
+    def hold_cleanup(self, manager: BaseTaskManager, *task_ids: str) -> asyncio.Event:
+        """Park the cleanup of ``task_ids`` until the returned event is set: each ended task stays tracked."""
+        gate = asyncio.Event()
+        self.held.append(gate)
+        cleanup = manager._cleanup_task
+
+        async def held(task_id: str, mission_id: str) -> None:
+            if task_id in task_ids:
+                await gate.wait()
+            await cleanup(task_id, mission_id)
+
+        self._monkeypatch.setattr(manager, "_cleanup_task", held)
+        return gate
 
     async def spawn(
         self,

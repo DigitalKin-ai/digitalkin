@@ -3,12 +3,20 @@
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from typing import Any
 
+from typing_extensions import deprecated
+
 from digitalkin.logger import logger
 from digitalkin.services.communication.communication_strategy import CommunicationStrategy
 
 
+@deprecated(
+    "DefaultCommunication is deprecated: the local strategies are no longer kept equal to the services; "
+    "use the remote strategy (GrpcCommunication)"
+)
 class DefaultCommunication(CommunicationStrategy):
-    """Default communication strategy (local implementation).
+    """Deprecated: no longer kept equal to the communication service; use GrpcCommunication.
+
+    Default communication strategy (local implementation).
 
     This implementation is primarily for testing and development.
     For production, use GrpcCommunication to connect to remote modules.

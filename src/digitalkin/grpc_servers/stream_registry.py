@@ -56,7 +56,8 @@ class StreamRegistry:
             session: The stream session to register.
 
         Returns:
-            True if registered, False if at capacity (this instance).
+            True if registered, False if at capacity (this instance): ``DIGITALKIN_GATEWAY_MAX_STREAMS``
+            sessions, defaults to 20000.
         """
         settings = get_gateway_settings()
         if len(self._local_cache) >= settings.max_streams:

@@ -81,6 +81,7 @@ class People:
             "first_name": "Ada",
             "last_name": "Lövelace ✓",
             "locale": "en-GB",
+            "org_role": "ORG_ROLE_UNSPECIFIED",
             "created_at": "2023-11-14T22:13:20.123Z",
             "updated_at": "2023-11-15T22:13:20Z",
             "metadata": {"theme": "dark", "beta": True, "seats": 3.0, "tags": ["a", None], "limits": {"ratio": 0.25}},
@@ -160,6 +161,7 @@ class TestProfileConversion:
             "first_name": "",
             "last_name": "",
             "locale": "",
+            "org_role": "ORG_ROLE_UNSPECIFIED",
             "credits": [],
             "mission_cost": 0.0,
         }

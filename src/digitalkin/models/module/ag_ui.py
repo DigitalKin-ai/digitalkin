@@ -1,5 +1,5 @@
 # pylint: disable=C0301
-"""Output model for the Template module."""
+"""AG-UI 1.0 event outputs: one ``agui_<snake_case type>`` protocol per event type."""
 
 from typing import Annotated, Literal, TypeAlias
 
@@ -45,7 +45,7 @@ class AgUiDataTrigger(DataTrigger):
 
     AG-UI events must be serialized with camelCase field names. Since the SDK
     calls ``model_dump(mode="json")`` without ``by_alias=True``, we define
-    camelCase aliases here and activate them via ``TemplateOutput.model_dump``.
+    camelCase aliases here and activate them via ``AgUiOutput.model_dump``.
     """
 
     model_config = ConfigDict(alias_generator=to_camel, populate_by_name=True)
@@ -291,7 +291,7 @@ AgUiEventOutput: TypeAlias = Annotated[
 
 
 class AgUiOutput(DataModel):
-    """Output model for the Template module with discriminated union."""
+    """Output of an AG-UI module: one AG-UI event, discriminated on ``protocol``."""
 
     def model_dump(self, **kwargs: object) -> dict[str, object]:
         """Serialize with camelCase aliases.

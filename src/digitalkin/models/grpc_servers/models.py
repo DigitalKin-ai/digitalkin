@@ -15,6 +15,8 @@ __all__ = ["ChannelConfig", "ClientConfig", "ClientCredentials", "GrpcCompressio
 class RetryPolicy(BaseModel):
     """gRPC retry policy configuration for resilient connections.
 
+    Applied only when ``CLIENT_GRPC_OPTIONS_ENABLE_RETRIES`` is true (defaults to false).
+
     Attributes:
         max_attempts: Maximum retry attempts including the original call
         initial_backoff: Initial backoff duration (e.g., "0.1s")

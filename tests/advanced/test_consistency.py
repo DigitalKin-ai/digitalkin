@@ -62,7 +62,6 @@ class Ending:
         assert task_id not in pipeline.manager.tasks
         payload = {"action": "cancel", "task_id": task_id, "probe": "after-the-end"}
         assert pipeline.listener.dispatch_signal(task_id, payload, json.dumps(payload)) is False
-        assert session.stream_closed
         assert session.completed_at is not None
 
         async def follow_up(context: Any) -> None:

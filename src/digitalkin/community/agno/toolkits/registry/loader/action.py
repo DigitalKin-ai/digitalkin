@@ -93,9 +93,8 @@ class LoadToolAction(LoadAction):
         Returns:
             An ``already_loaded`` success, a conflict failure, or ``None`` to continue loading.
         """
-        # Imported here, not at module top: ModuleToolkit requires the optional agno dependency at
-        # import time, while this module must stay importable without it (same convention as the
-        # rest of community.agno).
+        # Imported here, not at module top: module_toolkit imports this package (toolkits.base), so a
+        # top-level import would be an import cycle (as in toolkits/module_toolkits.py).
         from digitalkin.community.agno.module_toolkit import ModuleToolkit
 
         loaded = [tool for tool in ctx.base_tools if isinstance(tool, ModuleToolkit)]

@@ -21,6 +21,8 @@ from digitalkin.services.communication.communication_strategy import Communicati
 from digitalkin.services.communication.exceptions import ToolCallError
 from digitalkin.services.cost.cost_strategy import CostStrategy
 from digitalkin.services.filesystem.filesystem_strategy import FilesystemStrategy
+from digitalkin.services.graph.client.knowledge_graph import KnowledgeGraph
+from digitalkin.services.graph.graph_strategy import GraphStrategy
 from digitalkin.services.identity.identity_strategy import IdentityStrategy
 from digitalkin.services.registry.exceptions import RegistryModuleNotFoundError
 from digitalkin.services.registry.registry_strategy import RegistryStrategy
@@ -35,7 +37,7 @@ if TYPE_CHECKING:
 
 
 class Session(SimpleNamespace):
-    """Session data container with mandatory setup_id and mission_id."""
+    """Session data container; job_id, mission_id, setup_id and setup_version_id are mandatory."""
 
     job_id: str
     mission_id: str
@@ -105,6 +107,7 @@ class ModuleContext:
     communication: CommunicationStrategy
     cost: CostStrategy
     filesystem: FilesystemStrategy
+    graph: KnowledgeGraph
     identity: IdentityStrategy
     registry: RegistryStrategy
     secret: SecretStrategy
@@ -128,6 +131,7 @@ class ModuleContext:
         communication: CommunicationStrategy,
         cost: CostStrategy,
         filesystem: FilesystemStrategy,
+        graph: GraphStrategy,
         identity: IdentityStrategy,
         registry: RegistryStrategy,
         secret: SecretStrategy,
@@ -150,6 +154,8 @@ class ModuleContext:
             communication: CommunicationStrategy.
             cost: CostStrategy.
             filesystem: FilesystemStrategy.
+            graph: GraphStrategy, wrapped as ``self.graph``, a ``KnowledgeGraph`` (the strategy stays at
+                ``self.graph.port``).
             identity: IdentityStrategy.
             registry: RegistryStrategy.
             secret: SecretStrategy.
@@ -170,6 +176,9 @@ class ModuleContext:
         self.communication = communication
         self.cost = cost
         self.filesystem = filesystem
+        # TODO(validate): GRAPH-CONTEXT-TYPED context.graph is a KnowledgeGraph; the raw strategy is at .port
+        logger.info("[VALIDATE GRAPH-CONTEXT-TYPED] context.graph wraps %s in a KnowledgeGraph", type(graph).__name__)
+        self.graph = KnowledgeGraph(graph)
         self.identity = identity
         self.registry = registry
         self.secret = secret
@@ -201,7 +210,7 @@ class ModuleContext:
             llm_format: If True, return LLM-optimized schema format.
 
         Returns:
-            Dictionary containing schemas: {"input": ..., "output": ..., "setup": ..., "secret": ...}
+            Dictionary containing schemas: {"input": ..., "output": ..., "setup": ..., "secret": ..., "cost": ...}
         """
         module_info = await self.registry.discover_by_id(module_id)
 
@@ -232,7 +241,10 @@ class ModuleContext:
             llm_format: Return the LLM-friendly schema format.
 
         Returns:
-            The config-setup JSON schema, or ``{}`` when the module can't be reached.
+            The config-setup JSON schema, or ``{}`` when the registry holds no address for the module.
+
+        Raises:
+            RegistryModuleNotFoundError: When the registry does not know ``module_id``.
         """
         module_info = await self.registry.discover_by_id(module_id)
         if not module_info.address:
@@ -247,12 +259,12 @@ class ModuleContext:
     def create_openai_style_tools(self, setup_id: str) -> list[dict[str, Any]]:
         """Create OpenAI-style function calling schemas for a tool module.
 
-        Uses tool cache (fast path) with registry fallback. Returns one schema
+        Reads the tool cache only, without registry fallback. Returns one schema
         per ToolDefinition (protocol) in the module. Includes cost information
         both in the description and as separate metadata.
 
         Args:
-            setup_id: Setup ID to look up (checks cache first, then registry).
+            setup_id: Setup ID to look up in the tool cache.
 
         Returns:
             List of OpenAI-style tool schemas, one per protocol. Empty if not found.
@@ -603,6 +615,7 @@ class ModuleContext:
             ("storage", self.storage),
             ("registry", self.registry),
             ("filesystem", self.filesystem),
+            ("graph", self.graph.port),
             ("user_profile", self.user_profile),
             ("secret", self.secret),
             ("identity", self.identity),

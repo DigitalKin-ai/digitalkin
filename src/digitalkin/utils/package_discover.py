@@ -21,9 +21,8 @@ class ModuleDiscoverer:
     """Encapsulates secure, structured discovery and import of trigger modules.
 
     Attributes:
-        packages: List of Python package paths to scan.
+        packages: Dotted names of the packages to scan.
         file_pattern: Glob pattern to match module filenames.
-        safe_mode: If True, skips unsafe imports.
         max_file_size: Maximum file size allowed for import (bytes).
     """
 
@@ -270,8 +269,8 @@ class ModuleDiscoverer:
 
         Args:
             packages: List of package names to scan.
-            file_pattern: Glob pattern for matching modules.
-            max_file_size: Limit for module file sizes in bytes.
+            file_pattern: Glob pattern for matching modules; must end with ``.py``.
+            max_file_size: Limit for module file sizes in bytes. Defaults to 1 MiB; a larger file is skipped.
         """
         self.packages = packages
         self.file_pattern = file_pattern
@@ -281,10 +280,11 @@ class ModuleDiscoverer:
         """Discover and import matching modules across configured packages.
 
         Returns:
-            results infos
+            Module name to import success; a file skipped or failing to import maps to False.
 
         Raises:
-            DiscoveryError: If initial inputs are invalid.
+            DiscoveryError: If ``packages`` is empty or not a list.
+            UnsafePackageError: If a package name or the file pattern is unsafe.
         """
         self._validate_inputs()
         results: dict[str, bool] = {}
@@ -295,14 +295,14 @@ class ModuleDiscoverer:
     def register_trigger(self, handler_cls: type[TriggerHandler]) -> type[TriggerHandler]:
         """Register a trigger handler class for a specific protocol.
 
+        The registry is shared by every discoverer of the process. Several handlers may serve one protocol:
+        dispatch picks the one whose ``input_format`` matches the trigger.
+
         Args:
             handler_cls: The trigger handler class to register.
 
         Returns:
             The registered trigger handler class.
-
-        Raises:
-            ValueError: If a handler for the protocol is already registered.
         """
         key = handler_cls.protocol
         if key not in self._trigger_handlers_cls:

@@ -3,6 +3,8 @@
 import math
 from typing import Literal
 
+from typing_extensions import deprecated
+
 from digitalkin.logger import logger
 from digitalkin.models.services.cost import AmountLimit, CostType, QuantityLimit
 from digitalkin.services.cost.cost_strategy import (
@@ -13,8 +15,15 @@ from digitalkin.services.cost.cost_strategy import (
 from digitalkin.services.cost.exceptions import CostServiceError
 
 
+@deprecated(
+    "DefaultCost is deprecated: the local strategies are no longer kept equal to the services; "
+    "use the remote strategy (GrpcCost)"
+)
 class DefaultCost(CostStrategy):
-    """Default cost strategy."""
+    """Deprecated: no longer kept equal to the cost service; use GrpcCost.
+
+    Default cost strategy.
+    """
 
     def __init__(self, mission_id: str, setup_id: str, setup_version_id: str, config: dict[str, CostConfig]) -> None:
         """Initialize the strategy.
@@ -83,7 +92,8 @@ class DefaultCost(CostStrategy):
             quantity: The quantity of the cost
 
         Raises:
-            CostServiceError: If the cost data is invalid or if the cost already exists
+            CostServiceError: If the quantity is negative or not finite, the config is unknown, or the
+                mission already holds a cost of that name.
         """
         # The CostService refuses a quantity that is negative or not finite (CreateCostRequest rules).
         if not math.isfinite(quantity) or quantity < 0:

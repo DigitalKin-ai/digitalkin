@@ -67,7 +67,7 @@ class BaseModule(  # Module SDK base class requires many public methods # ruff: 
     _shared: ClassVar[dict[str, Any]] = {}
     _builds_tool_cache: ClassVar[bool] = False
     registry_type: ClassVar[RegistryModuleType] = RegistryModuleType.UNSPECIFIED
-    """Only ArchetypeModule (tool-composing) resolves a tool cache."""
+    """Type sent at registration, set by ``ToolModule`` and ``ArchetypeModule``; ``UNSPECIFIED`` refuses to register."""
 
     @classmethod
     def clear_shared(cls) -> None:
@@ -109,13 +109,8 @@ class BaseModule(  # Module SDK base class requires many public methods # ruff: 
         """Initialize the services configuration.
 
         Returns:
-            dict of services with name: Strategy
-                cost: CostStrategy
-                filesystem: FilesystemStrategy
-                identity: IdentityStrategy
-                registry: RegistryStrategy
-                storage: StorageStrategy
-                user_profile: UserProfileStrategy
+            Strategy per service name: communication, cost, filesystem, graph, identity, registry, secret,
+            storage, user_profile.
         """
         logger.debug("Service initialisation: %s", self.services_config_strategies.keys())
         return {
@@ -186,8 +181,8 @@ class BaseModule(  # Module SDK base class requires many public methods # ruff: 
         """Get the JSON schema of the secret format model.
 
         Args:
-            llm_format: If True, return LLM-optimized schema format with inlined
-                references and simplified structure.
+            llm_format: If True, wrap the schema as ``{"json_schema": ...}`` with its ``ui:*`` keys split out;
+                ``$ref`` and ``$defs`` are kept, not inlined.
 
         Returns:
             The JSON schema of the secret format as a JSON string.
@@ -208,8 +203,8 @@ class BaseModule(  # Module SDK base class requires many public methods # ruff: 
         """Get the JSON schema of the input format model.
 
         Args:
-            llm_format: If True, return LLM-optimized schema format with inlined
-                references and simplified structure.
+            llm_format: If True, wrap the schema as ``{"json_schema": ...}`` with its ``ui:*`` keys split out;
+                ``$ref`` and ``$defs`` are kept, not inlined.
 
         Returns:
             The JSON schema of the input format as a JSON string.
@@ -275,7 +270,7 @@ class BaseModule(  # Module SDK base class requires many public methods # ruff: 
         """Collect the schemas sent at registration, keyed by ``RegisterModuleRequest`` field.
 
         Each is the ``llm_format=True`` form: ``{"json_schema": ...}``, plus ``"ui_schema"`` for the
-        secret and config-setup forms. Covers every schema served by ``ModuleService`` except the
+        secret, config-setup and cost forms. Covers every schema served by ``ModuleService`` except the
         user-info one. The registry requires each of them: a schema the module does not declare,
         or fails to build, is sent as an empty object so registration still goes through.
 
@@ -323,8 +318,8 @@ class BaseModule(  # Module SDK base class requires many public methods # ruff: 
         """Get the JSON schema of the output format model.
 
         Args:
-            llm_format: If True, return LLM-optimized schema format with inlined
-                references and simplified structure.
+            llm_format: If True, wrap the schema as ``{"json_schema": ...}`` with its ``ui:*`` keys split out;
+                ``$ref`` and ``$defs`` are kept, not inlined.
 
         Returns:
             The JSON schema of the output format as a JSON string.
@@ -356,8 +351,8 @@ class BaseModule(  # Module SDK base class requires many public methods # ruff: 
         fresh values are needed.
 
         Args:
-            llm_format: If True, return LLM-optimized schema format with inlined
-                references and simplified structure.
+            llm_format: If True, wrap the schema as ``{"json_schema": ...}`` with its ``ui:*`` keys split out;
+                ``$ref`` and ``$defs`` are kept, not inlined.
 
         Returns:
             The JSON schema of the config setup format as a JSON string.
@@ -386,8 +381,8 @@ class BaseModule(  # Module SDK base class requires many public methods # ruff: 
         fresh values are needed.
 
         Args:
-            llm_format: If True, return LLM-optimized schema format with inlined
-                references and simplified structure.
+            llm_format: If True, wrap the schema as ``{"json_schema": ...}`` with its ``ui:*`` keys split out;
+                ``$ref`` and ``$defs`` are kept, not inlined.
 
         Returns:
             The JSON schema of the setup format as a JSON string.
@@ -412,8 +407,8 @@ class BaseModule(  # Module SDK base class requires many public methods # ruff: 
         and returns as JSON schema.
 
         Args:
-            llm_format: If True, return LLM-optimized schema format with inlined
-                references and simplified structure.
+            llm_format: If True, wrap the schema as ``{"json_schema": ...}`` with its ``ui:*`` keys split out;
+                ``$ref`` and ``$defs`` are kept, not inlined.
 
         Returns:
             The JSON schema of the cost configuration as a JSON string.
@@ -462,6 +457,9 @@ class BaseModule(  # Module SDK base class requires many public methods # ruff: 
         Returns:
             The input model, validated against the extended format that
             includes SDK utility protocols (healthcheck, etc.).
+
+        Raises:
+            ValidationError: When the protocol names no trigger of the extended format or a field is invalid.
         """
         model_cls = cls._extended_input_format or cls.input_format
         return model_cls(**input_data)
@@ -476,10 +474,14 @@ class BaseModule(  # Module SDK base class requires many public methods # ruff: 
 
         Args:
             setup_data: The setup data to create the model from.
-            config_fields: If True, include only fields with json_schema_extra["config"] == True.
+            config_fields: If True, keep the ``json_schema_extra["config"]`` fields besides the unmarked ones;
+                hidden fields are always kept.
 
         Returns:
             An instance of the setup model with the provided data.
+
+        Raises:
+            ValidationError: When ``setup_data`` does not match the setup model.
         """
         model_cls = await cls.setup_format.get_clean_model(config_fields=config_fields, hidden_fields=True)
         return model_cls(**setup_data)
@@ -510,17 +512,19 @@ class BaseModule(  # Module SDK base class requires many public methods # ruff: 
 
     @classmethod
     def discover(cls) -> None:
-        """Discover and register all TriggerHandler subclasses in the specified package or current directory.
+        """Import the trigger files of ``triggers_discoverer.packages`` and register the built-in handlers.
 
-        Dynamically import all Python modules in the specified package or current directory,
-        triggering class registrations for subclasses of TriggerHandler whose names end with 'Trigger'.
-
-        If a package is provided, all .py files within its path are imported; otherwise, the current
-        working directory is searched. For each imported module, any class matching the criteria is
-        registered via cls.register(). Errors during import are logged at debug level.
+        Every file matching ``file_pattern`` (default ``*_trigger.py``) is imported, so the handlers it
+        decorates with ``@Module.register`` register themselves. A file that fails to import, is over
+        ``max_file_size`` or lies outside the package is skipped and logged as an error.
 
         Built-in healthcheck handlers (ping, services, status) are automatically registered
         to provide standard healthcheck functionality for all modules.
+
+        Raises:
+            DiscoveryError: When ``packages`` is empty.
+            UnsafePackageError: When a package name or the file pattern is unsafe.
+            PydanticUserError: When an input trigger's ``protocol`` is not a ``Literal``.
         """
         from digitalkin.models.module.utility import UtilityRegistry
 
@@ -563,7 +567,7 @@ class BaseModule(  # Module SDK base class requires many public methods # ruff: 
             setup_data: Configuration data for the module.
 
         Raises:
-            ValueError: If no handler for the protocol is found.
+            ValueError: If no handler is registered for the protocol or matches the trigger's type.
         """
         model_cls = self._extended_input_format or self.input_format
         input_instance = model_cls.model_validate(input_data)
@@ -598,7 +602,7 @@ class BaseModule(  # Module SDK base class requires many public methods # ruff: 
 
     @abstractmethod
     async def cleanup(self) -> None:
-        """Run the module."""
+        """Release the module's resources; ``stop()`` calls it once and logs what it raises."""
         ...
 
     async def run_config_setup(  # Default implementation; subclasses may use self # ruff: ignore[no-self-use]
@@ -611,8 +615,8 @@ class BaseModule(  # Module SDK base class requires many public methods # ruff: 
         The config setup is used to initialize the setup with configuration data.
         This method is typically used to set up the module with necessary configuration before running it,
         especially for processing data like files.
-        The function needs to save the setup in the storage.
-        The module will be initialize with the setup and not the config setup.
+        The returned setup is sent back by ``ConfigSetupModule`` as the configured setup version; the module
+        does not persist it. The module will be initialize with the setup and not the config setup.
         This method is optional, the config setup and setup can be the same.
 
         Returns:
@@ -774,7 +778,11 @@ class BaseModule(  # Module SDK base class requires many public methods # ruff: 
         callback: Callable[[OutputModelT | ModuleCodeModel | DataModel[UtilityProtocol]], Coroutine[Any, Any, None]],
         done_callback: Callable | None = None,
     ) -> None:
-        """Start the module."""
+        """Start the module: ``prepare()``, the trigger, then ``stop()``, which always ends the stream.
+
+        A failure is sent as a ``MODULE_INIT_FAILED``, ``MODULE_FAILED`` or ``PERMISSION_DENIED`` frame, not raised;
+        a cancellation propagates once ``stop()`` has run.
+        """
         from digitalkin.core.profiling.step_timer import StepTimer
 
         timer = StepTimer()
@@ -992,7 +1000,7 @@ class BaseModule(  # Module SDK base class requires many public methods # ruff: 
         config_setup_data: SetupModelT,
         callback: Callable[[SetupModelT | ModuleCodeModel], Coroutine[Any, Any, None]],
     ) -> None:
-        """Run config setup lifecycle with tool resolution in parallel.
+        """Run config setup lifecycle, tool resolution first; a failure is sent as an ``INTERNAL`` frame.
 
         Args:
             config_setup_data: Initial setup data to configure.
