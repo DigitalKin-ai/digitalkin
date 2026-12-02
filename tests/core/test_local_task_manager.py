@@ -278,7 +278,7 @@ class TestCancellation:
         await asyncio.sleep(0.05)
 
         start = time.time()
-        result = await task_manager.cancel_task(task_id, mission_id, timeout=0.1)
+        result = await task_manager.cancel_task(task_id, mission_id, grace_period=0.1)
         duration = time.time() - start
 
         assert result is True

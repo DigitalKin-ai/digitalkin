@@ -51,11 +51,11 @@ class LiteLLMClient:
         """
         self._config = config
 
-    async def fetch_raw_models(self, timeout: int | None = None) -> list[dict[str, Any]]:
+    async def fetch_raw_models(self, http_timeout: int | None = None) -> list[dict[str, Any]]:
         """Fetch every model entry the proxy serves.
 
         Args:
-            timeout: Timeout override in seconds.
+            http_timeout: httpx timeout override in seconds (connect, read, write, pool).
 
         Returns:
             Raw model entries.
@@ -65,7 +65,7 @@ class LiteLLMClient:
             headers["Authorization"] = f"Bearer {self._config.bearer_token}"
         async with httpx.AsyncClient(
             base_url=self._config.base_url.rstrip("/"),
-            timeout=httpx.Timeout(timeout or self._config.timeout),
+            timeout=httpx.Timeout(http_timeout or self._config.timeout),
             headers=headers,
             http2=True,
         ) as client:
@@ -79,7 +79,7 @@ class LiteLLMClient:
             return data
         return [data]
 
-    async def fetch_model(self, model_name: str, timeout: int | None = None) -> dict[str, Any]:
+    async def fetch_model(self, model_name: str, http_timeout: int | None = None) -> dict[str, Any]:
         """Fetch one model entry.
 
         ``/model/info`` takes no filter, so the whole catalogue is fetched; prefer
@@ -87,7 +87,7 @@ class LiteLLMClient:
 
         Args:
             model_name: Model group name.
-            timeout: Timeout override in seconds.
+            http_timeout: httpx timeout override in seconds.
 
         Returns:
             The raw model entry.
@@ -96,7 +96,7 @@ class LiteLLMClient:
             ValueError: If the proxy does not serve the model.
         """
         logger.info("Fetching model '%s' from LiteLLM", model_name)
-        for model_data in await self.fetch_raw_models(timeout=timeout):
+        for model_data in await self.fetch_raw_models(http_timeout=http_timeout):
             if model_data.get("model_name") == model_name:
                 return model_data
         msg = f"Model '{model_name}' not found in LiteLLM"
@@ -534,7 +534,7 @@ class LiteLLMRegistry:
         """
         model_names = {
             name.strip()
-            for model_data in await self._client.fetch_raw_models(timeout=self.FAST_TIMEOUT)
+            for model_data in await self._client.fetch_raw_models(http_timeout=self.FAST_TIMEOUT)
             if isinstance(name := model_data.get("model_name"), str) and name.strip()
         }
         logger.info("Fetched %d model names from LiteLLM", len(model_names))
@@ -612,7 +612,7 @@ class LiteLLMRegistry:
         variant_rank = {"none": 1, "low": 2, "medium": 3, "high": 4, "xhigh": 5}
         by_creator: dict[str, dict[str, str]] = defaultdict(dict)
         creator_slugs: dict[str, str] = {}
-        for item in await self._client.fetch_raw_models(timeout=self.FAST_TIMEOUT) or []:
+        for item in await self._client.fetch_raw_models(http_timeout=self.FAST_TIMEOUT) or []:
             model_name = (item or {}).get("model_name")
             creator = ((item or {}).get("model_info") or {}).get("metadata", {}).get("model_creator")
             if not model_name or not creator:

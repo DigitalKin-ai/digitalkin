@@ -359,7 +359,7 @@ class ModuleToolkit(DkToolkit):
             for source in sources:
                 try:
                     await run.cite(context, SourceCitation.model_validate(source), None)
-                except ValidationError as exc:  # ruff: ignore[try-except-in-loop]
+                except ValidationError as exc:
                     logger.warning("Dropped relayed source %.2000r: %s", source, exc)
                 except Exception:
                     logger.exception("Failed to merge relayed source %.2000r", source)

@@ -37,7 +37,7 @@ pytestmark = pytest.mark.timeout(30)
 
 
 @pytest_asyncio.fixture
-async def mock_signal_service() -> Mock:  # noqa: RUF029
+async def mock_signal_service() -> Mock:  # ruff: ignore[unused-async]
     """Create a mock TaskManagerStrategy with async methods."""
     svc = Mock(spec=TaskManagerStrategy)
     svc.send_signal = AsyncMock(return_value={})
@@ -46,7 +46,7 @@ async def mock_signal_service() -> Mock:  # noqa: RUF029
 
 
 @pytest_asyncio.fixture
-async def mock_base_module(mock_signal_service: Mock) -> Mock:  # noqa: RUF029
+async def mock_base_module(mock_signal_service: Mock) -> Mock:  # ruff: ignore[unused-async]
     """Mock BaseModule with async stop() method and signal service."""
     module = Mock(spec=BaseModule)
     module.stop = AsyncMock()
@@ -68,7 +68,7 @@ async def mock_base_module(mock_signal_service: Mock) -> Mock:  # noqa: RUF029
 
 
 @pytest_asyncio.fixture
-async def task_executor() -> TaskExecutor:  # noqa: RUF029
+async def task_executor() -> TaskExecutor:  # ruff: ignore[unused-async]
     """Standard TaskExecutor instance."""
     return TaskExecutor()
 
@@ -169,6 +169,7 @@ class TestMainTaskCompletion:
             "communication",
             "cost",
             "filesystem",
+            "graph",
             "identity",
             "registry",
             "secret",
@@ -271,7 +272,7 @@ class TestExceptionHandling:
 
         session = TaskSession(task_id, mission_id, mock_base_module)
 
-        async def failing() -> NoReturn:  # noqa: RUF029
+        async def failing() -> NoReturn:  # ruff: ignore[unused-async]
             msg = "boom"
             raise ValueError(msg)
 
@@ -315,7 +316,7 @@ class TestExceptionHandling:
 
         session = TaskSession(task_id, mission_id, mock_base_module)
 
-        async def failing() -> NoReturn:  # noqa: RUF029
+        async def failing() -> NoReturn:  # ruff: ignore[unused-async]
             msg = "detailed error"
             raise RuntimeError(msg)
 
@@ -551,14 +552,14 @@ class TestCancelBeforeFirstStep:
         session = TaskSession("early", "missions:early", mock_base_module)
         started = False
 
-        async def job() -> None:  # noqa: RUF029
+        async def job() -> None:  # ruff: ignore[unused-async]
             nonlocal started
             started = True
 
         coro = job()
         finalized = asyncio.Event()
 
-        async def on_finalize() -> None:  # noqa: RUF029
+        async def on_finalize() -> None:  # ruff: ignore[unused-async]
             finalized.set()
 
         session.pending_signal_action = "cancel"
@@ -589,7 +590,7 @@ class TestCancelBeforeFirstStep:
         session = TaskSession("normal", "missions:n", mock_base_module)
         calls = 0
 
-        async def on_finalize() -> None:  # noqa: RUF029
+        async def on_finalize() -> None:  # ruff: ignore[unused-async]
             nonlocal calls
             calls += 1
 

@@ -60,6 +60,7 @@ class MockModule(BaseModule):
             "communication": None,
             "cost": None,
             "filesystem": None,
+            "graph": None,
             "identity": None,
             "registry": None,
             "secret": None,

@@ -72,6 +72,7 @@ class MockModule(BaseModule[MockInputModel, MockOutputModel, MockSetupModel, Non
             "communication": None,
             "cost": None,
             "filesystem": None,
+            "graph": None,
             "identity": None,
             "registry": None,
             "secret": None,

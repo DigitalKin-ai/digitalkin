@@ -514,7 +514,7 @@ class TestCancelAllTasks:
             session.cleanup = AsyncMock()
             task_manager.tasks_sessions[f"t{i}"] = session
 
-        results = await task_manager.cancel_all_tasks("missions:test", timeout=0.5)
+        results = await task_manager.cancel_all_tasks("missions:test", grace_period=0.5)
 
         assert len(results) == 3
 

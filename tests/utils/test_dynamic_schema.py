@@ -498,7 +498,8 @@ class TestResolveTimeout:
             await asyncio.sleep(0.01)
             return "fast"
 
-        result = await DynamicSchemaResolver.resolve({"key": fast_fetcher}, timeout=1.0)
+        async with asyncio.timeout(1.0):
+            result = await DynamicSchemaResolver.resolve({"key": fast_fetcher})
         assert result == {"key": "fast"}
 
     @pytest.mark.asyncio
@@ -509,8 +510,9 @@ class TestResolveTimeout:
             await asyncio.sleep(10)
             return "slow"
 
-        with pytest.raises(asyncio.TimeoutError):
-            await DynamicSchemaResolver.resolve({"key": slow_fetcher}, timeout=0.05)
+        with pytest.raises(TimeoutError):
+            async with asyncio.timeout(0.05):
+                await DynamicSchemaResolver.resolve({"key": slow_fetcher})
 
     @pytest.mark.asyncio
     async def test_resolve_safe_timeout_records_error(self) -> None:
@@ -520,7 +522,7 @@ class TestResolveTimeout:
             await asyncio.sleep(10)
             return "slow"
 
-        result = await DynamicSchemaResolver.resolve_safe({"slow": slow_fetcher}, timeout=0.05)
+        result = await DynamicSchemaResolver.resolve_safe({"slow": slow_fetcher}, budget=0.05)
 
         # Timeout should be recorded as error
         assert result.success is False
@@ -540,7 +542,7 @@ class TestResolveTimeout:
             return "slow"
 
         fetchers = {"fast": fast_fetcher, "slow": slow_fetcher}
-        result = await DynamicSchemaResolver.resolve_safe(fetchers, timeout=0.1)
+        result = await DynamicSchemaResolver.resolve_safe(fetchers, budget=0.1)
 
         # Fast one should succeed, slow one should timeout
         assert result.partial is True
@@ -549,12 +551,11 @@ class TestResolveTimeout:
 
     @pytest.mark.asyncio
     async def test_resolve_no_timeout_by_default(self) -> None:
-        """Test that timeout=None allows indefinite execution."""
+        """Without a caller timeout, resolve waits for every fetcher."""
 
         async def fetcher() -> str:
             await asyncio.sleep(0.05)
             return "done"
 
-        # Should not timeout with timeout=None
-        result = await DynamicSchemaResolver.resolve({"key": fetcher}, timeout=None)
+        result = await DynamicSchemaResolver.resolve({"key": fetcher})
         assert result == {"key": "done"}
