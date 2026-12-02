@@ -63,6 +63,7 @@ _SERVICE_NAMES = {
     "communication",
     "cost",
     "filesystem",
+    "graph",
     "identity",
     "registry",
     "secret",

@@ -7,10 +7,10 @@ field; bench/observability tools aggregate by code.
 
 from __future__ import annotations
 
-from enum import Enum
+from enum import Enum, StrEnum
 
 
-class StreamErrorCode(str, Enum):
+class StreamErrorCode(StrEnum):
     """Codes carried in ``stream.error.code`` for the dial-back path."""
 
     DIAL_BACK_UNREACHABLE = "DIAL_BACK_UNREACHABLE"

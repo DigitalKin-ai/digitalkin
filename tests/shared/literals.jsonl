@@ -1,0 +1,70 @@
+{"id": "double-one-1.0", "lexical": "1.0", "datatype": "xsd:double", "canonical": "1.0E0"}
+{"id": "double-one-1.0E0", "lexical": "1.0E0", "datatype": "xsd:double", "canonical": "1.0E0"}
+{"id": "double-one-1e0", "lexical": "1e0", "datatype": "xsd:double", "canonical": "1.0E0"}
+{"id": "double-one-1", "lexical": "1", "datatype": "xsd:double", "canonical": "1.0E0"}
+{"id": "double-one-+1", "lexical": "+1", "datatype": "xsd:double", "canonical": "1.0E0"}
+{"id": "double-one-+1.0e+00", "lexical": "+1.0e+00", "datatype": "xsd:double", "canonical": "1.0E0"}
+{"id": "double-one-01.0E0", "lexical": "01.0E0", "datatype": "xsd:double", "canonical": "1.0E0"}
+{"id": "double-ten", "lexical": "10", "datatype": "xsd:double", "canonical": "1.0E1"}
+{"id": "double-tenth", "lexical": "0.1", "datatype": "xsd:double", "canonical": "1.0E-1"}
+{"id": "double-half-leading-dot", "lexical": ".5", "datatype": "xsd:double", "canonical": "5.0E-1"}
+{"id": "double-trailing-dot", "lexical": "5.", "datatype": "xsd:double", "canonical": "5.0E0"}
+{"id": "double-negative", "lexical": "-2.5", "datatype": "xsd:double", "canonical": "-2.5E0"}
+{"id": "double-large", "lexical": "123456.789", "datatype": "xsd:double", "canonical": "1.23456789E5"}
+{"id": "double-small", "lexical": "1e-7", "datatype": "xsd:double", "canonical": "1.0E-7"}
+{"id": "double-zero", "lexical": "0", "datatype": "xsd:double", "canonical": "0.0E0"}
+{"id": "double-negative-zero", "lexical": "-0.0", "datatype": "xsd:double", "canonical": "-0.0E0", "note": "XSD 1.1 canonical keeps the sign of zero"}
+{"id": "double-shortest-roundtrip", "lexical": "0.30000000000000004", "datatype": "xsd:double", "canonical": "3.0000000000000004E-1", "note": "shortest digits that round-trip"}
+{"id": "double-rounds-above-2^53", "lexical": "9007199254740993", "datatype": "xsd:double", "canonical": "9.007199254740992E15", "note": "2^53+1 is not representable as a double"}
+{"id": "double-inf", "lexical": "INF", "datatype": "xsd:double", "canonical": "INF"}
+{"id": "double-plus-inf", "lexical": "+INF", "datatype": "xsd:double", "canonical": "INF"}
+{"id": "double-minus-inf", "lexical": "-INF", "datatype": "xsd:double", "canonical": "-INF"}
+{"id": "double-nan", "lexical": "NaN", "datatype": "xsd:double", "canonical": "NaN"}
+{"id": "float-tenth", "lexical": "0.1", "datatype": "xsd:float", "canonical": "1.0E-1", "note": "shortest digits of the 32-bit value"}
+{"id": "float-2^24+1", "lexical": "16777217", "datatype": "xsd:float", "canonical": "1.6777216E7"}
+{"id": "float-max", "lexical": "3.4028235E38", "datatype": "xsd:float", "canonical": "3.4028235E38"}
+{"id": "float-overflow", "lexical": "1e39", "datatype": "xsd:float", "canonical": "INF"}
+{"id": "integer-1", "lexical": "1", "datatype": "xsd:integer", "canonical": "1"}
+{"id": "integer-+1", "lexical": "+1", "datatype": "xsd:integer", "canonical": "1"}
+{"id": "integer-007", "lexical": "007", "datatype": "xsd:integer", "canonical": "7"}
+{"id": "integer-00000", "lexical": "00000", "datatype": "xsd:integer", "canonical": "0"}
+{"id": "integer--0", "lexical": "-0", "datatype": "xsd:integer", "canonical": "0"}
+{"id": "integer-0", "lexical": "0", "datatype": "xsd:integer", "canonical": "0"}
+{"id": "integer--007", "lexical": "-007", "datatype": "xsd:integer", "canonical": "-7"}
+{"id": "integer-+0", "lexical": "+0", "datatype": "xsd:integer", "canonical": "0"}
+{"id": "integer-2^53+1", "lexical": "9007199254740993", "datatype": "xsd:integer", "canonical": "9007199254740993", "distinct_from": ["9007199254740992"], "note": "exact, never through a float"}
+{"id": "integer-minus-2^53-1", "lexical": "-9007199254740993", "datatype": "xsd:integer", "canonical": "-9007199254740993", "distinct_from": ["-9007199254740992"]}
+{"id": "integer-huge", "lexical": "+000123456789012345678901234567890", "datatype": "xsd:integer", "canonical": "123456789012345678901234567890"}
+{"id": "int-plus", "lexical": "+5", "datatype": "xsd:int", "canonical": "5"}
+{"id": "long-leading-zeros", "lexical": "0042", "datatype": "xsd:long", "canonical": "42"}
+{"id": "unsignedByte-leading-zeros", "lexical": "007", "datatype": "xsd:unsignedByte", "canonical": "7"}
+{"id": "nonNegativeInteger-plus", "lexical": "+0", "datatype": "xsd:nonNegativeInteger", "canonical": "0"}
+{"id": "decimal-0.1", "lexical": "0.1", "datatype": "xsd:decimal", "canonical": "0.1"}
+{"id": "decimal-0.10", "lexical": "0.10", "datatype": "xsd:decimal", "canonical": "0.1"}
+{"id": "decimal-0.100", "lexical": "0.100", "datatype": "xsd:decimal", "canonical": "0.1"}
+{"id": "decimal-1", "lexical": "1", "datatype": "xsd:decimal", "canonical": "1.0"}
+{"id": "decimal-1.0", "lexical": "1.0", "datatype": "xsd:decimal", "canonical": "1.0"}
+{"id": "decimal-1.00", "lexical": "1.00", "datatype": "xsd:decimal", "canonical": "1.0"}
+{"id": "decimal-+1.50", "lexical": "+1.50", "datatype": "xsd:decimal", "canonical": "1.5"}
+{"id": "decimal-.5", "lexical": ".5", "datatype": "xsd:decimal", "canonical": "0.5"}
+{"id": "decimal-5.", "lexical": "5.", "datatype": "xsd:decimal", "canonical": "5.0"}
+{"id": "decimal--0.0", "lexical": "-0.0", "datatype": "xsd:decimal", "canonical": "0.0"}
+{"id": "decimal-0", "lexical": "0", "datatype": "xsd:decimal", "canonical": "0.0"}
+{"id": "decimal-100", "lexical": "100", "datatype": "xsd:decimal", "canonical": "100.0"}
+{"id": "decimal-000123.4500", "lexical": "000123.4500", "datatype": "xsd:decimal", "canonical": "123.45"}
+{"id": "decimal--.5", "lexical": "-.5", "datatype": "xsd:decimal", "canonical": "-0.5"}
+{"id": "decimal-3.14159265358979323846", "lexical": "3.14159265358979323846", "datatype": "xsd:decimal", "canonical": "3.14159265358979323846"}
+{"id": "decimal-stays-decimal", "lexical": "0.1", "datatype": "xsd:decimal", "canonical": "0.1", "note": "never rewritten as a double: 0.1 decimal is not 1.0E-1 double"}
+{"id": "boolean-true", "lexical": "true", "datatype": "xsd:boolean", "canonical": "true"}
+{"id": "boolean-false", "lexical": "false", "datatype": "xsd:boolean", "canonical": "false"}
+{"id": "boolean-1", "lexical": "1", "datatype": "xsd:boolean", "canonical": "true"}
+{"id": "boolean-0", "lexical": "0", "datatype": "xsd:boolean", "canonical": "false"}
+{"id": "ill-typed-integer", "lexical": "abc", "datatype": "xsd:integer", "canonical": "abc", "note": "an ill-typed literal is left as written"}
+{"id": "ill-typed-integer-fraction", "lexical": "1.0", "datatype": "xsd:integer", "canonical": "1.0"}
+{"id": "ill-typed-double", "lexical": "one", "datatype": "xsd:double", "canonical": "one"}
+{"id": "ill-typed-boolean", "lexical": "yes", "datatype": "xsd:boolean", "canonical": "yes"}
+{"id": "string", "lexical": "1.0", "datatype": "xsd:string", "canonical": "1.0"}
+{"id": "string-spaces", "lexical": "  a b  ", "datatype": "xsd:string", "canonical": "  a b  "}
+{"id": "dateTime-untouched", "lexical": "2020-01-01T00:00:00+00:00", "datatype": "xsd:dateTime", "canonical": "2020-01-01T00:00:00+00:00", "note": "date and time types are not normalized"}
+{"id": "date-untouched", "lexical": "2020-01-01", "datatype": "xsd:date", "canonical": "2020-01-01"}
+{"id": "unknown-datatype-untouched", "lexical": "1.0", "datatype": "http://example.org/dt", "canonical": "1.0", "note": "a datatype outside xsd: is left as written"}

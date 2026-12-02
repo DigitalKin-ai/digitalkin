@@ -79,18 +79,18 @@ class BaseJobManager(abc.ABC, Generic[InputModelT, OutputModelT, SetupModelT]):
         """
         await self._task_manager.create_task(task_id, mission_id, module, coro, **kwargs)
 
-    async def cancel_task(self, task_id: str, mission_id: str, timeout: float | None = None) -> bool:
+    async def cancel_task(self, task_id: str, mission_id: str, grace_period: float | None = None) -> bool:
         """Cancel a task.
 
         Args:
             task_id: Unique identifier for the task.
             mission_id: Mission identifier.
-            timeout: Optional timeout in seconds to wait for the cancellation to complete.
+            grace_period: Seconds the task gets to stop before it is force-cancelled.
 
         Returns:
             bool: True if the task was successfully cancelled, False otherwise.
         """
-        return await self._task_manager.cancel_task(task_id, mission_id, timeout)
+        return await self._task_manager.cancel_task(task_id, mission_id, grace_period)
 
     async def send_signal(self, task_id: str, mission_id: str, signal_type: str, payload: dict) -> bool:
         """Send signal to a task.
@@ -106,9 +106,9 @@ class BaseJobManager(abc.ABC, Generic[InputModelT, OutputModelT, SetupModelT]):
         """
         return await self._task_manager.send_signal(task_id, mission_id, signal_type, payload)
 
-    async def shutdown(self, mission_id: str, timeout: float = 30.0) -> None:
+    async def shutdown(self, mission_id: str, grace_period: float = 30.0) -> None:
         """Shutdown all tasks."""
-        await self._task_manager.shutdown(mission_id, timeout)
+        await self._task_manager.shutdown(mission_id, grace_period)
 
     @abc.abstractmethod
     async def start(self) -> None:

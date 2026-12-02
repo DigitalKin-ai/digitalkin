@@ -1,7 +1,7 @@
 """Agno LiteLLM model carrying the request-shaping fixes neither agno nor the LiteLLM proxy applies.
 
 - Empty content: agno serializes a tool-call-only assistant message with ``content: ""``, which
-  litellm's Anthropic adapter unconditionally rewrites to a ``[System: Empty message content
+  litellm (before 1.111) rewrote to a ``[System: Empty message content
   sanitised ...]`` placeholder that leaks into the conversation. Empty content never reaches litellm.
 - Parameters: the Claude 5 family rejects ``temperature``; Claude Opus/Fable 5 thinking is requested
   summarized (else it streams empty); Anthropic ``cache_control`` breakpoints mark the last tool

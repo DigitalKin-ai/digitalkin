@@ -19,6 +19,8 @@ from digitalkin.services.communication.communication_strategy import Communicati
 from digitalkin.services.communication.exceptions import ToolCallError
 from digitalkin.services.cost.cost_strategy import CostStrategy
 from digitalkin.services.filesystem.filesystem_strategy import FilesystemStrategy
+from digitalkin.services.graph.client.knowledge_graph import KnowledgeGraph
+from digitalkin.services.graph.graph_strategy import GraphStrategy
 from digitalkin.services.identity.identity_strategy import IdentityStrategy
 from digitalkin.services.registry.exceptions import RegistryModuleNotFoundError
 from digitalkin.services.registry.registry_strategy import RegistryStrategy
@@ -103,6 +105,7 @@ class ModuleContext:
     communication: CommunicationStrategy
     cost: CostStrategy
     filesystem: FilesystemStrategy
+    graph: KnowledgeGraph
     identity: IdentityStrategy
     registry: RegistryStrategy
     secret: SecretStrategy
@@ -126,6 +129,7 @@ class ModuleContext:
         communication: CommunicationStrategy,
         cost: CostStrategy,
         filesystem: FilesystemStrategy,
+        graph: GraphStrategy,
         identity: IdentityStrategy,
         registry: RegistryStrategy,
         secret: SecretStrategy,
@@ -148,6 +152,8 @@ class ModuleContext:
             communication: CommunicationStrategy.
             cost: CostStrategy.
             filesystem: FilesystemStrategy.
+            graph: GraphStrategy, wrapped as ``self.graph``, a ``KnowledgeGraph`` (the strategy stays at
+                ``self.graph.port``).
             identity: IdentityStrategy.
             registry: RegistryStrategy.
             secret: SecretStrategy.
@@ -168,6 +174,9 @@ class ModuleContext:
         self.communication = communication
         self.cost = cost
         self.filesystem = filesystem
+        # TODO(validate): GRAPH-CONTEXT-TYPED context.graph is a KnowledgeGraph; the raw strategy is at .port
+        logger.info("[VALIDATE GRAPH-CONTEXT-TYPED] context.graph wraps %s in a KnowledgeGraph", type(graph).__name__)
+        self.graph = KnowledgeGraph(graph)
         self.identity = identity
         self.registry = registry
         self.secret = secret
@@ -577,6 +586,7 @@ class ModuleContext:
             ("storage", self.storage),
             ("registry", self.registry),
             ("filesystem", self.filesystem),
+            ("graph", self.graph.port),
             ("user_profile", self.user_profile),
             ("secret", self.secret),
             ("identity", self.identity),

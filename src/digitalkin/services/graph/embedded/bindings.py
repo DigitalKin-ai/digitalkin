@@ -1,0 +1,359 @@
+"""What a graph binds: pinned ontologies, registered gate sets and named query sets."""
+
+import re
+from collections.abc import Iterable
+from typing import cast
+
+import pyoxigraph as ox
+from agentic_mesh_protocol.graph.v1 import graph_dto_pb2, graph_enums_pb2, graph_messages_pb2
+
+from digitalkin.logger import logger
+from digitalkin.services.graph.canonical import GraphCanonicalizer
+from digitalkin.services.graph.checks import GraphChecks
+from digitalkin.services.graph.digests import GraphDigests
+from digitalkin.services.graph.embedded.bench import GateBench
+from digitalkin.services.graph.embedded.gates import EmbeddedGates
+from digitalkin.services.graph.embedded.journal import JournalMixin
+from digitalkin.services.graph.embedded.limits import EmbeddedLimits
+from digitalkin.services.graph.embedded.rdf import EmbeddedSparql, GraphTerms
+from digitalkin.services.graph.errors import GraphServiceError, GraphUnsupportedError
+from digitalkin.services.graph.rules.function_matrix import FunctionMatrix
+
+
+class BindingsMixin(JournalMixin):  # RPCs are added by the mixins
+    """Ontologies (stored, not compiled), custom gate sets and named queries."""
+
+    def _check_bindings(
+        self, organization_id: str, mode: graph_enums_pb2.SchemaMode, ontology_sha: str | None, gate_set_sha: str | None
+    ) -> None:
+        # ruff: ignore[docstring-missing-exception]  # raised through the GraphServiceError factory
+        """Check the schema mode, ontology and gate set a new graph binds.
+
+        Args:
+            organization_id: The organization the graph is created in.
+            mode: The effective schema mode.
+            ontology_sha: The ontology to bind.
+            gate_set_sha: The gate set to bind.
+
+        Raises:
+            GraphServiceError: ``SCHEMA_MODE_MISMATCH``, ``ONTOLOGY_NOT_PINNED`` or ``GATE_DEFINITION_INVALID``.
+        """
+        if mode == graph_enums_pb2.STRICT and not ontology_sha:
+            raise GraphServiceError.of(graph_enums_pb2.SCHEMA_MODE_MISMATCH, "a STRICT graph needs a pinned ontology")
+        if mode == graph_enums_pb2.OPEN and ontology_sha:
+            raise GraphServiceError.of(
+                graph_enums_pb2.SCHEMA_MODE_MISMATCH, "an ontology cannot be bound to an OPEN graph"
+            )
+        if ontology_sha and (organization_id, ontology_sha) not in self.db.ontologies:
+            raise GraphServiceError.of(
+                graph_enums_pb2.ONTOLOGY_NOT_PINNED, "the ontology is not pinned in the organization"
+            )
+        if gate_set_sha and (organization_id, gate_set_sha) not in self.db.gate_sets:
+            raise GraphServiceError.of(
+                graph_enums_pb2.GATE_DEFINITION_INVALID, "the gate set is not registered in the organization"
+            )
+
+    def _gates_for(
+        self,
+        rec_organization: str,
+        gate_set_sha: str | None,
+        call_gates: Iterable[graph_messages_pb2.GateDefinition],
+        only: Iterable[str] = (),
+    ) -> list[graph_messages_pb2.GateDefinition]:
+        # ruff: ignore[docstring-missing-exception]  # raised through the GraphServiceError factory
+        """Bound gates then call gates, the latter checked for validity and new ids, all described.
+
+        Args:
+            rec_organization: The organization of the graph.
+            gate_set_sha: The gate set bound to the graph.
+            call_gates: The gates of the call.
+            only: Keep these gate ids only (empty = all).
+
+        Returns:
+            The gates to evaluate (registered ones are described already).
+
+        Raises:
+            GraphServiceError: ``GATE_DEFINITION_INVALID``.
+        """
+        gates = list(self.db.gate_sets.get((rec_organization, gate_set_sha or ""), []))
+        ids = {g.gate_id for g in gates}
+        for gate in call_gates:
+            if gate.sparql:
+                FunctionMatrix.check(gate.sparql)
+            EmbeddedSparql.gate_form(gate)
+            if gate.gate_id in ids:
+                raise GraphServiceError.of(
+                    graph_enums_pb2.GATE_DEFINITION_INVALID, f"gate id {gate.gate_id} is not new"
+                )
+            ids.add(gate.gate_id)
+            gates.append(EmbeddedGates.describe(gate))
+        keep = set(only)
+        return [g for g in gates if g.gate_id in keep] if keep else gates
+
+    async def pin_ontology(self, request: graph_dto_pb2.PinOntologyRequest) -> graph_dto_pb2.PinOntologyResult:
+        """Store an ontology, content-addressed by its canonical sha256.
+
+        The OWL profile is not checked and nothing is compiled from it locally.
+
+        Args:
+            request: The request.
+
+        Returns:
+            The pinned ontology.
+        """
+        return await self._offload(self._pin_ontology, self.prepare(request))
+
+    def _pin_ontology(self, request: graph_dto_pb2.PinOntologyRequest) -> graph_dto_pb2.PinOntologyResult:
+        # ruff: ignore[docstring-missing-exception]  # raised through the GraphServiceError factory
+        """Store an ontology (worker thread).
+
+        Args:
+            request: The prepared request.
+
+        Returns:
+            The pinned ontology.
+
+        Raises:
+            GraphUnsupportedError: The ontology is not sent as content.
+        """
+        if request.WhichOneof("source") != "content":
+            msg = "DefaultGraph has no Filesystem: send the ontology as content"
+            # TODO(validate): GRAPH-UNSUPPORTED-TYPED an unsupported local feature raises GraphUnsupportedError
+            logger.info("[VALIDATE GRAPH-UNSUPPORTED-TYPED] %s", msg)
+            raise GraphUnsupportedError(msg)
+        try:
+            triples = {q.triple for q in ox.parse(request.content, format=GraphTerms.rdf_format(request.format))}
+        except (SyntaxError, ValueError) as e:
+            raise GraphServiceError.of(graph_enums_pb2.RDF_PARSE, str(e)) from e
+        GraphTerms.refuse_quoted(triples)
+        sha = GraphCanonicalizer.digest(triples)
+        if request.expected_sha256 != sha:
+            raise GraphServiceError.of(graph_enums_pb2.ONTOLOGY_MISMATCH, f"the content hashes to {sha}")
+        existing = self.db.ontologies.get((self.organization_id, sha))
+        if existing is not None:
+            return graph_dto_pb2.PinOntologyResult(ontology=existing, already_pinned=True)
+        name = ox.NamedNode(f"urn:dk:ontology:{sha}")
+        self.db.store.extend(GraphTerms.quads(triples, name))
+        ref = graph_messages_pb2.OntologyRef(
+            sha256=sha,
+            ontology_iri=name.value,
+            triple_count=len(triples),
+            organization_id=self.organization_id,
+            pinned_at=self._ts(None),
+        )
+        self.db.ontologies[self.organization_id, sha] = ref
+        return graph_dto_pb2.PinOntologyResult(ontology=ref)
+
+    async def get_ontology(self, request: graph_dto_pb2.GetOntologyRequest) -> graph_dto_pb2.OntologyDocument:
+        """Read a pinned ontology.
+
+        Args:
+            request: The request.
+
+        Returns:
+            The ontology, with its serialized content when asked.
+        """
+        return await self._offload(self._get_ontology, self.prepare(request))
+
+    def _get_ontology(self, request: graph_dto_pb2.GetOntologyRequest) -> graph_dto_pb2.OntologyDocument:
+        # ruff: ignore[docstring-missing-exception]  # raised through the GraphServiceError factory
+        """Read a pinned ontology (worker thread).
+
+        Args:
+            request: The prepared request.
+
+        Returns:
+            The ontology, with its serialized content when asked.
+        """
+        ref = self.db.ontologies.get((self.organization_id, request.sha256))
+        if ref is None:
+            raise GraphServiceError.of(
+                graph_enums_pb2.ONTOLOGY_NOT_PINNED, "the ontology is not pinned in the organization"
+            )
+        doc = graph_dto_pb2.OntologyDocument(ontology=ref)
+        if request.include_content:
+            quads = self.db.store.quads_for_pattern(None, None, None, ox.NamedNode(ref.ontology_iri))
+            doc.content = cast(  # type: ignore[misc]  # protobuf stub: __slots__
+                "bytes",
+                ox.serialize(sorted((q.triple for q in quads), key=str), format=GraphTerms.rdf_format(request.format)),
+            )
+        return doc
+
+    def _ontology_pinned(
+        self, request: graph_dto_pb2.RegisterGatesRequest | graph_dto_pb2.RegisterQueriesRequest
+    ) -> None:
+        # ruff: ignore[docstring-missing-exception]  # raised through the GraphServiceError factory
+        """Check the ontology a registration names is pinned in the caller's organization.
+
+        Args:
+            request: A registration request.
+
+        Raises:
+            GraphServiceError: ``ONTOLOGY_NOT_PINNED``.
+        """
+        if (
+            request.HasField("ontology_sha256")
+            and (self.organization_id, request.ontology_sha256) not in self.db.ontologies
+        ):
+            raise GraphServiceError.of(
+                graph_enums_pb2.ONTOLOGY_NOT_PINNED, "the ontology is not pinned in the organization"
+            )
+
+    async def register_gates(self, request: graph_dto_pb2.RegisterGatesRequest) -> graph_dto_pb2.GateSet:
+        """Register a custom gate set (parse, form and pass rule checked; ontology vocabulary is not).
+
+        Args:
+            request: The request.
+
+        Returns:
+            The set with ``sparql_sha256`` and ``scope_class`` filled.
+        """
+        return await self._offload(self._register_gates, self.prepare(request))
+
+    def _register_gates(self, request: graph_dto_pb2.RegisterGatesRequest) -> graph_dto_pb2.GateSet:
+        # ruff: ignore[docstring-missing-exception]  # raised through the GraphServiceError factory
+        """Register a custom gate set (worker thread).
+
+        Args:
+            request: The prepared request.
+
+        Returns:
+            The set with ``sparql_sha256`` and ``scope_class`` filled.
+        """
+        self._ontology_pinned(request)
+        ids: set[str] = set()
+        for gate in request.gates:
+            if gate.HasField("max_rows"):
+                GraphChecks.gate_max_rows(gate.max_rows, EmbeddedLimits().gate_max_rows_cap)
+            if gate.sparql:
+                # Same refusal as the service, before parsing: no function missing from an engine, nothing
+                # irreproducible (pyoxigraph would otherwise fail on an unknown function with a bare error)
+                FunctionMatrix.check(gate.sparql)
+            EmbeddedSparql.gate_form(gate)
+            if gate.gate_id in ids:
+                raise GraphServiceError.of(
+                    graph_enums_pb2.GATE_DEFINITION_INVALID, f"gate id {gate.gate_id} is repeated"
+                )
+            ids.add(gate.gate_id)
+        gates = [EmbeddedGates.describe(g) for g in request.gates]
+        if self.db.measure_gates:
+            GateBench.measure(gates, self.db.clock)
+        sha = EmbeddedGates.set_sha(gates)
+        self.db.gate_sets[self.organization_id, sha] = gates
+        return graph_dto_pb2.GateSet(gates=gates, gate_set_sha256=sha)
+
+    async def list_gates(self, request: graph_dto_pb2.ListGatesRequest) -> graph_dto_pb2.GateSet:
+        """List the gates of a registered set, of a graph, or by verdict sha (no built-ins locally).
+
+        Args:
+            request: The request.
+
+        Returns:
+            One page of gates, ordered by ``gate_id``.
+        """
+        return await self._offload(self._list_gates, self.prepare(request))
+
+    def _list_gates(self, request: graph_dto_pb2.ListGatesRequest) -> graph_dto_pb2.GateSet:
+        # ruff: ignore[docstring-missing-exception]  # raised through the GraphServiceError factory
+        """List gates (worker thread).
+
+        Args:
+            request: The prepared request.
+
+        Returns:
+            One page of gates, ordered by ``gate_id``.
+        """
+        gates: list[graph_messages_pb2.GateDefinition] = []
+        sha = request.gate_set_sha256 if request.HasField("gate_set_sha256") else None
+        if request.HasField("graph"):
+            rec = self._get(request.graph)
+            self._require(rec, graph_enums_pb2.VIEW_CURRENT)
+            sha = rec.gate_set_sha
+        if sha:
+            if (self.organization_id, sha) not in self.db.gate_sets:
+                raise GraphServiceError.of(graph_enums_pb2.GATE_DEFINITION_INVALID, "the gate set is not registered")
+            gates = list(self.db.gate_sets[self.organization_id, sha])
+        if request.sparql_sha256s:
+            wanted = set(request.sparql_sha256s)
+            gates.extend(
+                g
+                for (org, _), gs in self.db.gate_sets.items()
+                if org == self.organization_id
+                for g in gs
+                if g.sparql_sha256 in wanted and g not in gates
+            )
+        if request.stage:
+            gates = [g for g in gates if not g.stages or request.stage in g.stages]
+        page, info = self._page(sorted(gates, key=lambda g: g.gate_id), request.pagination, 50)
+        out = graph_dto_pb2.GateSet(gates=page, pagination=info)
+        if sha:
+            out.gate_set_sha256 = sha  # type: ignore[misc]  # protobuf stub: __slots__
+        return out
+
+    async def register_queries(self, request: graph_dto_pb2.RegisterQueriesRequest) -> graph_dto_pb2.QuerySet:
+        """Register a named query set (guard and parameters checked once, here).
+
+        Args:
+            request: The request.
+
+        Returns:
+            The set with ``form`` and ``sparql_sha256`` filled and its ``query_set_sha256``.
+        """
+        return await self._offload(self._register_queries, self.prepare(request))
+
+    def _register_queries(self, request: graph_dto_pb2.RegisterQueriesRequest) -> graph_dto_pb2.QuerySet:
+        # ruff: ignore[docstring-missing-exception]  # raised through the GraphServiceError factory
+        """Register a named query set (worker thread).
+
+        Args:
+            request: The prepared request.
+
+        Returns:
+            The set with ``form`` and ``sparql_sha256`` filled and its ``query_set_sha256``.
+        """
+        self._ontology_pinned(request)
+        queries = []
+        for query in request.queries:
+            form, _ = EmbeddedSparql.form(query.sparql)
+            GraphChecks.cost_guard(query.sparql)
+            for param in query.parameters:
+                if not re.search(rf"[?$]{re.escape(param.name)}(?!\w)", query.sparql):
+                    raise GraphServiceError.of(
+                        graph_enums_pb2.QUERY_PARAMETER_INVALID,
+                        f"parameter {param.name} is not a variable of {query.query_id}",
+                    )
+            described = graph_messages_pb2.NamedQuery()
+            described.CopyFrom(query)
+            described.form = form  # type: ignore[misc]  # protobuf stub: __slots__
+            described.sparql_sha256 = GraphDigests.sparql(query.sparql)  # type: ignore[misc]  # protobuf stub: __slots__
+            queries.append(described)
+        sha = GraphDigests.query_set(queries)
+        self.db.query_sets[self.organization_id, sha] = queries
+        return graph_dto_pb2.QuerySet(queries=queries, query_set_sha256=sha)
+
+    async def get_query_set(self, request: graph_dto_pb2.GetQuerySetRequest) -> graph_dto_pb2.QuerySet:
+        """Read a registered query set, a page at a time (ordered by ``query_id``).
+
+        Args:
+            request: The request.
+
+        Returns:
+            One page of the set.
+        """
+        return await self._offload(self._get_query_set, self.prepare(request))
+
+    def _get_query_set(self, request: graph_dto_pb2.GetQuerySetRequest) -> graph_dto_pb2.QuerySet:
+        # ruff: ignore[docstring-missing-exception]  # raised through the GraphServiceError factory
+        """Read a registered query set (worker thread).
+
+        Args:
+            request: The prepared request.
+
+        Returns:
+            One page of the set.
+        """
+        queries = self.db.query_sets.get((self.organization_id, request.query_set_sha256))
+        if queries is None:
+            raise GraphServiceError.of(graph_enums_pb2.NAMED_QUERY_NOT_FOUND, "unknown query set")
+        page, info = self._page(sorted(queries, key=lambda q: q.query_id), request.pagination, 50)
+        return graph_dto_pb2.QuerySet(queries=page, query_set_sha256=request.query_set_sha256, pagination=info)

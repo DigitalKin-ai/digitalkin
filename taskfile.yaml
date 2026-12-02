@@ -9,7 +9,7 @@ tasks:
   venv:
     desc: "Install project venv"
     cmds:
-      - test -f .venv/bin/python || uv venv --python 3.10
+      - test -f .venv/bin/python || uv venv --python 3.11
 
   install-deps:
     desc: "Install project dependencies from pyproject.toml"

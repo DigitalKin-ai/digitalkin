@@ -7,7 +7,7 @@ import contextlib
 import json
 import random
 import time
-from datetime import datetime, timezone
+from datetime import UTC, datetime, timezone
 from typing import TYPE_CHECKING, Any
 
 import grpc
@@ -252,7 +252,7 @@ class GatewayServicer:
                 "task_id": task_id,
                 "mission_id": request.mission_id,
                 "setup_id": request.setup_id,
-                "started_at": datetime.now(tz=timezone.utc).isoformat(),
+                "started_at": datetime.now(tz=UTC).isoformat(),
             },
         })
         timer.mark("build_start_info")
@@ -731,7 +731,7 @@ class GatewayServicer:
                 resp = await asyncio.wait_for(anext(reader), timeout=idle)
             except StopAsyncIteration:
                 return
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 yield self._sentinel(
                     0,
                     task_id,
@@ -1002,7 +1002,7 @@ class GatewayServicer:
                     except StopAsyncIteration:
                         delivered_eos = True
                         break
-                    except asyncio.TimeoutError:
+                    except TimeoutError:
                         logger.warning(
                             "Dial-back idle %.0fs exceeded — no module output, closing BiDi",
                             idle_timeout,
@@ -1077,7 +1077,7 @@ class GatewayServicer:
                     upstream = await read
                 except StopAsyncIteration:
                     break
-                except asyncio.TimeoutError:
+                except TimeoutError:
                     logger.info(
                         "Consumer didn't close response stream within %.1fs after stream.end — closing BiDi",
                         grace,

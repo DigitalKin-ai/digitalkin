@@ -144,20 +144,19 @@ class TestAnthropicPayload:
 
         assert PLACEHOLDER not in json.dumps(payload)
 
-    def test_stock_model_produces_placeholder_from_assistant_role(self, caplog: pytest.LogCaptureFixture) -> None:
-        """Confirms the empty content reaching litellm comes from assistant messages (task 3).
+    def test_stock_model_empty_assistant_content_is_dropped_by_litellm(self, caplog: pytest.LogCaptureFixture) -> None:
+        """litellm >= 1.111 drops the empty assistant text itself (older releases injected the placeholder).
 
-        Equivalent of running with litellm.set_verbose: litellm's sanitizer logs the role of every
-        message it rewrites on the "LiteLLM" verbose logger.
+        litellm's sanitizer logs the role of every message it touches on the "LiteLLM" verbose logger.
         """
         formatted = _stock_model()._format_messages(_conversation())
 
         with caplog.at_level(logging.DEBUG, logger="LiteLLM"):
             payload = anthropic_messages_pt(formatted, model="claude-sonnet-4-6", llm_provider="anthropic")
 
-        assert PLACEHOLDER in json.dumps(payload)
-        assert "Replaced empty text content in assistant message" in caplog.text
-        assert "Replaced empty text content in user message" not in caplog.text
+        assert PLACEHOLDER not in json.dumps(payload)
+        assert "Dropped empty text content in assistant message" in caplog.text
+        assert "Dropped empty text content in user message" not in caplog.text
 
 
 class TestTemperatureGate:

@@ -76,11 +76,11 @@ class GrpcRegistry(RegistryStrategy, GrpcClientWrapper, GrpcErrorHandlerMixin):
         """Release this instance's pooled gRPC channel ref."""
         await self.close_channel()
 
-    async def wait_for_ready(self, timeout: float = 1.0) -> bool:
+    async def wait_for_ready(self, deadline: float = 1.0) -> bool:
         """Probe the registry via the standard gRPC Health Check service.
 
         Args:
-            timeout: Max seconds for the round-trip.
+            deadline: gRPC deadline of the health check, in seconds (sent to the server).
 
         Returns:
             True if the server responded SERVING, False otherwise.
@@ -89,9 +89,9 @@ class GrpcRegistry(RegistryStrategy, GrpcClientWrapper, GrpcErrorHandlerMixin):
             return False
         health_stub = health_pb2_grpc.HealthStub(self._channel)
         try:
-            response = await health_stub.Check(  # type: ignore[attr-defined]  # grpc_health generated stub lacks typed Check
+            response = await health_stub.Check(
                 health_pb2.HealthCheckRequest(service=""),
-                timeout=timeout,
+                timeout=deadline,
             )
         except grpc.aio.AioRpcError:
             return False

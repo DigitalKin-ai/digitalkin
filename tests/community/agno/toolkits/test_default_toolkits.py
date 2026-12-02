@@ -9,6 +9,7 @@ from digitalkin.community.agno import AguiTools
 from digitalkin.community.agno.toolkits import (
     ChatHistoryTools,
     DefaultToolkits,
+    GraphTools,
     KinsManager,
     LoadManager,
     ServicesManager,
@@ -98,3 +99,20 @@ def test_bind_host_keeps_the_factory_binding() -> None:
     DefaultToolkits.bind_host(tools, agent)
     assert tools[-1]._base_tools is tools  # type: ignore[union-attr]
     assert tools[0].host is agent  # type: ignore[union-attr]
+
+
+def test_graph_toolkit_is_opt_in_and_sits_before_the_loader() -> None:
+    from digitalkin.services.graph import DefaultGraph
+    from digitalkin.services.graph.client import KnowledgeGraph
+
+    context = _context()
+    context.graph = KnowledgeGraph(DefaultGraph("missions:m1", "setups:s1", "setup_versions:sv-0000000001"))
+    assert GraphTools not in [type(t) for t in DefaultToolkits.build(context, session_id="s1")]  # type: ignore[arg-type]
+    tools = DefaultToolkits.build(
+        context,  # type: ignore[arg-type]
+        session_id="s1",
+        graph=True,
+        graph_options={"describe_budget": 123},
+    )
+    assert [type(t) for t in tools] == [ChatHistoryTools, UserProfileTools, GraphTools, LoadManager]
+    assert tools[2]._reader.settings.budget == 123

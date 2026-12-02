@@ -1,0 +1,11 @@
+# @id TELOS-ORDER-UNIQUE
+# @version 1
+# @kind gate
+# @severity refuse
+# @class global
+# @code PLAYBOOK_ORDER_DUPLICATE
+# @message Two playbooks of a section cannot share the same order.
+PREFIX tl: <http://example.org/telos/>
+SELECT ?section ?order (COUNT(?p) AS ?count) WHERE {
+  GRAPH {{data}} { ?p a tl:Playbook ; tl:section ?section ; tl:order ?order }
+} GROUP BY ?section ?order HAVING (COUNT(?p) > 1)

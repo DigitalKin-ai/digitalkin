@@ -98,7 +98,7 @@ class M2MCallRegistry:
                 self._semaphore.acquire(),
                 timeout=m2m.call_acquire_timeout_s,
             )
-        except asyncio.TimeoutError as exc:
+        except TimeoutError as exc:
             msg = (
                 f"call slot not acquired within "
                 f"{m2m.call_acquire_timeout_s}s (max_concurrent="

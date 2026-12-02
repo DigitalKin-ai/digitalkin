@@ -129,6 +129,7 @@ class ImprovedMockModule(BaseModule):
             "communication": None,
             "cost": None,
             "filesystem": None,
+            "graph": None,
             "identity": None,
             "registry": None,
             "secret": None,
@@ -227,7 +228,7 @@ class TestImprovedTaskManagerMemoryProfile:
         baseline_memories.append(baseline_memory)
 
         # Cancel baseline tasks
-        await manager.cancel_all_tasks("mission", timeout=1.0)
+        await manager.cancel_all_tasks("mission", grace_period=1.0)
         gc.collect()
 
         # Test with 20 tasks (4x baseline)
@@ -398,7 +399,7 @@ class TestImprovedMemoryLeakDetection:
             await asyncio.sleep(0.1)
 
             # Cancel all tasks
-            await manager.cancel_all_tasks("mission", timeout=0.5)
+            await manager.cancel_all_tasks("mission", grace_period=0.5)
 
             # Measure memory
             gc.collect()
@@ -547,7 +548,7 @@ class TestImprovedMemoryBenchmarks:
         peak_memory = get_memory_usage_reliable() - baseline
 
         # Shutdown with sufficient timeout for 100 tasks
-        await manager.shutdown("mission", timeout=30.0)
+        await manager.shutdown("mission", grace_period=30.0)
 
         gc.collect()
         final_memory = get_memory_usage_reliable() - baseline

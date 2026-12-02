@@ -79,7 +79,7 @@ class TaskExecutor:
         async def _run() -> None:
             nonlocal started
             started = True
-            session.started_at = dt.datetime.now(dt.timezone.utc)
+            session.started_at = dt.datetime.now(dt.UTC)
             try:
                 await session.set_status("running")
                 await coro
@@ -97,7 +97,7 @@ class TaskExecutor:
                 logger.exception("Task failed: '%s'", task_id, extra=ids)
             finally:
                 coro.close()
-                session.completed_at = dt.datetime.now(dt.timezone.utc)
+                session.completed_at = dt.datetime.now(dt.UTC)
                 session.close_stream()
 
                 duration = (
@@ -115,7 +115,7 @@ class TaskExecutor:
                 await _finalize()
 
         async def _early_cancel() -> None:
-            session.completed_at = dt.datetime.now(dt.timezone.utc)
+            session.completed_at = dt.datetime.now(dt.UTC)
             await _cancelled()
             session.close_stream()
             await _finalize()

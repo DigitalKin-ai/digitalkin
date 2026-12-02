@@ -15,9 +15,7 @@ Usage in ModuleContext or service wrapper::
 from __future__ import annotations
 
 import asyncio
-from typing import ClassVar
-
-from typing_extensions import Self
+from typing import ClassVar, Self
 
 from digitalkin.core.exceptions import BulkheadFullError
 from digitalkin.models.settings.resilience import BulkheadServiceSettings, get_bulkhead_settings
@@ -109,7 +107,7 @@ class Bulkhead:
         """
         try:
             acquired = await asyncio.wait_for(self._semaphore.acquire(), timeout=self._acquire_timeout)
-        except asyncio.TimeoutError:
+        except TimeoutError:
             active, limit, timeout = self._active, self._max_concurrent, self._acquire_timeout
             msg = f"Bulkhead full for {self._service_id}: {active}/{limit} active, waited {timeout}s"
             raise BulkheadFullError(msg) from None

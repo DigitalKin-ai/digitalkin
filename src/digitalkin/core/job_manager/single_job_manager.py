@@ -83,7 +83,7 @@ class SingleJobManager(BaseJobManager[InputModelT, OutputModelT, SetupModelT]):
     async def stop(self) -> None:
         """Cancel every running task, then release the shared Redis signal listener."""
         try:
-            await self.shutdown(mission_id="server_shutdown", timeout=10.0)
+            await self.shutdown(mission_id="server_shutdown", grace_period=10.0)
         finally:
             await self._redis_task_manager.close()
 
@@ -110,7 +110,7 @@ class SingleJobManager(BaseJobManager[InputModelT, OutputModelT, SetupModelT]):
         try:
             timeout = get_job_manager_settings().config_setup_timeout
             return await asyncio.wait_for(session.queue.get(), timeout=timeout)
-        except asyncio.TimeoutError:
+        except TimeoutError:
             timeout = get_job_manager_settings().config_setup_timeout
             logger.error("Timeout waiting for config setup response from module %s", job_id)
             return ModuleCodeModel(
@@ -213,7 +213,7 @@ class SingleJobManager(BaseJobManager[InputModelT, OutputModelT, SetupModelT]):
         elif strategy == BackpressureStrategy.DROP_OLDEST:
             try:
                 await asyncio.wait_for(session.queue.put(data), timeout=5.0)
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 try:
                     dropped = session.queue.get_nowait()
                     session.queue.task_done()
