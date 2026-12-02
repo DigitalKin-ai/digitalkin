@@ -99,7 +99,7 @@ class M2MCallRegistry:
                 self._semaphore.acquire(),
                 timeout=m2m.call_acquire_timeout_s,
             )
-        except asyncio.TimeoutError as exc:
+        except TimeoutError as exc:
             msg = (
                 f"call slot not acquired within "
                 f"{m2m.call_acquire_timeout_s}s (max_concurrent="
@@ -155,7 +155,6 @@ class M2MCallRegistry:
                         tid,
                         entry.target_key,
                     )
-                self.breaker_for(entry.target_key).record_failure()
                 logger.warning(
                     "[m2m-sweeper] reaped task_id=%s target=%s (TTL %.1fs exceeded)",
                     tid,

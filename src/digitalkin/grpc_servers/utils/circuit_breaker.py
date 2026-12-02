@@ -39,6 +39,7 @@ class CircuitBreaker:
     _reset_timeout: float
     _last_failure_time: float
     _half_open_lock: bool
+    _epoch: int
 
     @classmethod
     def get_or_create(cls, service_id: str) -> CircuitBreaker:
@@ -82,6 +83,12 @@ class CircuitBreaker:
         self._reset_timeout = reset_timeout
         self._last_failure_time = 0.0
         self._half_open_lock = False
+        self._epoch = 0
+
+    @property
+    def epoch(self) -> int:
+        """Counter bumped by every state transition; an outcome tagged with an older epoch is stale."""
+        return self._epoch
 
     @property
     def state(self) -> CBState:
@@ -89,11 +96,16 @@ class CircuitBreaker:
         if self._state == CBState.OPEN and time.monotonic() - self._last_failure_time >= self._reset_timeout:
             self._state = CBState.HALF_OPEN
             self._half_open_lock = False
+            self._epoch += 1
             logger.info("Circuit breaker %s: OPEN -> HALF_OPEN", self.service_id)
         return self._state
 
-    def check(self) -> None:
+    def check(self) -> bool:
         """Check if a call is allowed. Must be called before each outbound call.
+
+        Returns:
+            True when this call took the half-open probe slot and must release it (``release_probe``)
+            once it ends; read ``epoch`` right after to tag the outcome.
 
         Raises:
             CircuitOpenError: If the circuit is open and not yet eligible for probe.
@@ -108,43 +120,74 @@ class CircuitBreaker:
             raise CircuitOpenError(msg)
         if current == CBState.HALF_OPEN:
             self._half_open_lock = True
+            return True
+        return False
 
-    def record_success(self) -> None:
-        """Record a successful call. Resets failure counter and closes circuit."""
+    def record_success(self, epoch: int | None = None) -> None:
+        """Record a successful call. Resets failure counter and closes circuit.
+
+        Args:
+            epoch: ``epoch`` read when the call was admitted; an outcome of an older epoch (the circuit
+                changed state meanwhile) is ignored, so a stale success never closes the circuit.
+        """
+        if epoch is not None and epoch != self._epoch:
+            return
         if self._state == CBState.HALF_OPEN:
+            self._epoch += 1
             logger.info("Circuit breaker %s: HALF_OPEN -> CLOSED (probe succeeded)", self.service_id)
         self._state = CBState.CLOSED
         self._failure_count = 0
         self._half_open_lock = False
 
-    def record_failure(self) -> None:
-        """Record a failed call. Increments counter and may open circuit."""
+    def record_failure(self, epoch: int | None = None) -> None:
+        """Record a failed call. Increments counter and may open circuit.
+
+        Args:
+            epoch: ``epoch`` read when the call was admitted; an outcome of an older epoch is ignored.
+        """
+        if epoch is not None and epoch != self._epoch:
+            return
         self._failure_count += 1
         self._last_failure_time = time.monotonic()
 
         if self._state == CBState.HALF_OPEN:
             self._state = CBState.OPEN
             self._half_open_lock = False
+            self._epoch += 1
             logger.warning("Circuit breaker %s: HALF_OPEN -> OPEN (probe failed)", self.service_id)
-        elif self._failure_count >= self._fail_max:
+        elif self._state == CBState.CLOSED and self._failure_count >= self._fail_max:
             self._state = CBState.OPEN
+            self._epoch += 1
             logger.warning(
                 "Circuit breaker %s: CLOSED -> OPEN (%d consecutive failures)",
                 self.service_id,
                 self._failure_count,
             )
 
-    def release_probe(self) -> bool:
+    def release_probe(self, epoch: int | None = None) -> bool:
         """Release a half-open probe slot without recording an outcome.
 
         Called when an in-flight probe is abandoned (e.g. the caller was
         cancelled) so the breaker cannot wedge with the lock held. A cancelled
         probe is neither success nor failure — the slot simply frees for the
-        next caller. No-op unless a probe lock is currently held.
+        next caller. No-op unless a probe lock is currently held, and, when ``epoch`` is given,
+        unless it is the epoch the probe was admitted in (a call that did not own the probe frees nothing).
+
+        Args:
+            epoch: ``epoch`` read when the probe was admitted.
 
         Returns:
             True if a held probe lock was released; False if none was held.
         """
+        if epoch is not None and epoch != self._epoch:
+            # TODO(validate): CB-PROBE-OWNER only the call that took the half-open probe slot (same epoch) frees it
+            logger.info(
+                "[VALIDATE CB-PROBE-OWNER] %s: release by a non-owner (epoch %d != %d) ignored",
+                self.service_id,
+                epoch,
+                self._epoch,
+            )
+            return False
         if self._state == CBState.HALF_OPEN and self._half_open_lock:
             self._half_open_lock = False
             return True
@@ -152,6 +195,7 @@ class CircuitBreaker:
 
     def reset(self) -> None:
         """Force reset to CLOSED state."""
+        self._epoch += 1
         self._state = CBState.CLOSED
         self._failure_count = 0
         self._half_open_lock = False

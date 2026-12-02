@@ -85,7 +85,7 @@ def _stores() -> tuple[DefaultSetup, DefaultRegistry]:
     ``create`` only exists on ``services_manager``.
     """
     setup, registry = DefaultSetup(), DefaultRegistry("", "", "")
-    now = dt.datetime.now(dt.timezone.utc)
+    now = dt.datetime.now(dt.UTC)
     registry._modules["local"] = ModuleInfo(
         module_id="local", module_type=RegistryModuleType.SERVICE, module_name="local"
     )
@@ -4030,6 +4030,9 @@ class TestValidateMarkers:
         self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
     ) -> None:
         monkeypatch.setenv("DIGITALKIN_SERVICES_MANAGER_LOAD_PAGE_CHARS", "300")
+        # semantic-text-splitter < 0.33.6 hands a short text back whole, whatever its JSON size
+        whole = SimpleNamespace(from_callback=lambda *_a, **_kw: SimpleNamespace(chunks=lambda text: [text]))
+        monkeypatch.setattr("digitalkin.community.agno.toolkits.registry.services.action.TextSplitter", whole)
         setup, registry = _stores()
         created = await setup.create_setup({"name": "N", "content": {"notes": '"' * 200}, "structure": {}})
         manager = ServicesManager(setup, registry)

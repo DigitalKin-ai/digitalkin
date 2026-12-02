@@ -4,7 +4,7 @@ These protocols are automatically available to all modules and don't need to be
 explicitly included in module output unions.
 """
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime, timezone
 from typing import Any, ClassVar, Literal
 
 from google.protobuf import json_format, struct_pb2
@@ -52,7 +52,7 @@ class StreamStartOutput(UtilityProtocol):
     task_id: str
     mission_id: str
     setup_id: str
-    started_at: str = Field(default_factory=lambda: datetime.now(tz=timezone.utc).isoformat())
+    started_at: str = Field(default_factory=lambda: datetime.now(tz=UTC).isoformat())
 
 
 class EndOfStreamOutput(UtilityProtocol):

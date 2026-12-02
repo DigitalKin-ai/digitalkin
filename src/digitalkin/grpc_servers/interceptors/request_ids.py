@@ -67,16 +67,15 @@ class RequestContext:
         return [(f"x-{k.replace('_', '-')}", v) for k, v in cls._ids.get().items()]
 
 
-class RequestIdClientInterceptor(
-    grpc.aio.UnaryUnaryClientInterceptor,
-    grpc.aio.UnaryStreamClientInterceptor,
-    grpc.aio.StreamUnaryClientInterceptor,
-    grpc.aio.StreamStreamClientInterceptor,
-):
-    """Append ambient request IDs as ``x-*`` metadata on every outbound call."""
+class RequestIdClientInterceptor(grpc.aio.UnaryUnaryClientInterceptor):
+    """Append ambient request IDs as ``x-*`` metadata on every outbound unary-unary call.
+
+    A channel registers an interceptor under the first call shape it implements, so each of the
+    other shapes is a class of its own (see the ``RequestId*ClientInterceptor`` siblings).
+    """
 
     @staticmethod
-    def _augment(details: grpc.aio.ClientCallDetails) -> grpc.aio.ClientCallDetails:
+    def augment(details: grpc.aio.ClientCallDetails) -> grpc.aio.ClientCallDetails:
         """Return call details with request-ID headers appended.
 
         Existing keys are preserved (not duplicated). Returns the details
@@ -124,9 +123,13 @@ class RequestIdClientInterceptor(
         Returns:
             The downstream call.
         """
-        return await continuation(self._augment(client_call_details), request)
+        return await continuation(self.augment(client_call_details), request)
 
-    async def intercept_unary_stream(
+
+class RequestIdStreamClientInterceptor(grpc.aio.UnaryStreamClientInterceptor):
+    """Append ambient request IDs as ``x-*`` metadata on every outbound unary-stream call."""
+
+    async def intercept_unary_stream(  # ruff: ignore[no-self-use]
         self,
         continuation: Callable[[grpc.aio.ClientCallDetails, Any], Awaitable[Any]],
         client_call_details: grpc.aio.ClientCallDetails,
@@ -142,9 +145,13 @@ class RequestIdClientInterceptor(
         Returns:
             The downstream call.
         """
-        return await continuation(self._augment(client_call_details), request)
+        return await continuation(RequestIdClientInterceptor.augment(client_call_details), request)
 
-    async def intercept_stream_unary(
+
+class RequestIdClientStreamInterceptor(grpc.aio.StreamUnaryClientInterceptor):
+    """Append ambient request IDs as ``x-*`` metadata on every outbound stream-unary call."""
+
+    async def intercept_stream_unary(  # ruff: ignore[no-self-use]
         self,
         continuation: Callable[[grpc.aio.ClientCallDetails, Any], Awaitable[Any]],
         client_call_details: grpc.aio.ClientCallDetails,
@@ -160,9 +167,13 @@ class RequestIdClientInterceptor(
         Returns:
             The downstream call.
         """
-        return await continuation(self._augment(client_call_details), request_iterator)
+        return await continuation(RequestIdClientInterceptor.augment(client_call_details), request_iterator)
 
-    async def intercept_stream_stream(
+
+class RequestIdBidiClientInterceptor(grpc.aio.StreamStreamClientInterceptor):
+    """Append ambient request IDs as ``x-*`` metadata on every outbound stream-stream call."""
+
+    async def intercept_stream_stream(  # ruff: ignore[no-self-use]
         self,
         continuation: Callable[[grpc.aio.ClientCallDetails, Any], Awaitable[Any]],
         client_call_details: grpc.aio.ClientCallDetails,
@@ -178,7 +189,7 @@ class RequestIdClientInterceptor(
         Returns:
             The downstream call.
         """
-        return await continuation(self._augment(client_call_details), request_iterator)
+        return await continuation(RequestIdClientInterceptor.augment(client_call_details), request_iterator)
 
 
 class RequestIdServerInterceptor(grpc.aio.ServerInterceptor):

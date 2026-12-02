@@ -73,7 +73,7 @@ class TaskSession:
         self.task_id = task_id
         self.mission_id = mission_id
 
-        self.created_at = dt.datetime.now(dt.timezone.utc)
+        self.created_at = dt.datetime.now(dt.UTC)
         self.started_at = None
         self.completed_at = None
 

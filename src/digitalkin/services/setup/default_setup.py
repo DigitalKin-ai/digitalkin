@@ -185,7 +185,7 @@ class DefaultSetup(SetupStrategy):
                     documentation=setup_dict.get("documentation") or "",
                     content=setup_dict.get("content") or {},
                     structure=JsonStructure.clip(setup_dict.get("structure") or {}),
-                    creation_date=dt.datetime.now(dt.timezone.utc),
+                    creation_date=dt.datetime.now(dt.UTC),
                 ),
             )
         except ValidationError as e:
@@ -237,7 +237,7 @@ class DefaultSetup(SetupStrategy):
             documentation=setup_dict.get("documentation") or "",
             content=content,
             structure=JsonStructure.clip(setup_dict.get("structure") or {}),
-            creation_date=dt.datetime.now(dt.timezone.utc),
+            creation_date=dt.datetime.now(dt.UTC),
         )
         history.append(version)
         if setup_dict.get("set_as_current", True):
@@ -313,7 +313,7 @@ class DefaultSetup(SetupStrategy):
             documentation=setup_dict.get("documentation") or "",
             content=content,
             structure=JsonStructure.clip(setup_dict.get("structure") or {}),
-            creation_date=dt.datetime.now(dt.timezone.utc),
+            creation_date=dt.datetime.now(dt.UTC),
         )
         self.versions.setdefault(setup.id, [setup.current_setup_version]).append(version)
         if setup_dict.get("set_as_current"):

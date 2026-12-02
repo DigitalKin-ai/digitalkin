@@ -271,16 +271,16 @@ class RegistryStrategy(BaseStrategy, ABC):
         setup = await self.get_setup(setup_id)
         return setup.config if setup else None
 
-    async def wait_for_ready(self, timeout: float = 1.0) -> bool:  # ruff: ignore[no-self-use]
+    async def wait_for_ready(self, deadline: float = 1.0) -> bool:  # ruff: ignore[no-self-use]
         """Check if the registry backend is reachable.
 
         Args:
-            timeout: Max seconds to wait for connectivity.
+            deadline: Seconds the probe may take (a gRPC deadline in the remote strategy).
 
         Returns:
             True if ready. Default implementation always returns True.
         """
-        _ = timeout
+        _ = deadline
         return True
 
     @abstractmethod

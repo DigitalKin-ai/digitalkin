@@ -13,6 +13,7 @@ best-effort ``SendSignal(CANCEL)`` to the target.
 from __future__ import annotations
 
 import asyncio
+import logging
 import time
 from collections.abc import AsyncIterator
 from typing import Any
@@ -72,7 +73,7 @@ def _comm(gw: GatewayServicer) -> GrpcCommunication:
 
 
 class TestTTLSweeper:
-    """Expired registry entries are reaped, queues signaled, breaker bumped."""
+    """Expired registry entries are reaped and queues signaled; ``call_module`` owns the breaker outcome."""
 
     async def test_sweeper_reaps_expired_entries(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv("DIGITALKIN_M2M_CALL_SWEEPER_INTERVAL_S", "0.05")
@@ -95,11 +96,55 @@ class TestTTLSweeper:
             assert gw._m2m.entries.get("stuck") is None
             # Queue received a None sentinel so any caller awaiting unblocks.
             assert queue.get_nowait() is None
-            # Breaker for the target now has at least one recorded failure.
+            # The sweeper records nothing: the consumer that reads the sentinel counts the failure once.
             breaker = gw._m2m.breaker_for("bad-target:1")
-            assert breaker._failure_count >= 1  # noqa: SLF001 — test-only introspection
+            assert breaker._failure_count == 0
         finally:
             await gw.stop()
+
+
+class TestSweptCall:
+    """A call whose entry the sweeper reaped ends and counts as one failure, never as a success."""
+
+    async def test_a_reaped_call_counts_one_failure_in_the_breaker(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        caplog.set_level(logging.INFO, logger="digitalkin")
+        monkeypatch.setenv("DIGITALKIN_M2M_CALL_SWEEPER_INTERVAL_S", "0.05")
+        monkeypatch.setenv("DIGITALKIN_M2M_CALL_TTL_S", "0.1")
+        monkeypatch.setenv("DIGITALKIN_M2M_CALL_TIMEOUT_S", "10")
+        get_gateway_settings.cache_clear()
+        gw = _gw()
+        await gw.start()
+        comm = _comm(gw)
+        stub_mock = MagicMock()
+        stub_mock.StartStream = AsyncMock(
+            return_value=gateway_dto_pb2.StartStreamResponse(accepted=True, task_id="tid"),
+        )
+        stub_mock.SendSignal = AsyncMock()
+        comm._get_or_create_channel = MagicMock(return_value=MagicMock())  # type: ignore[method-assign]
+        comm._get_or_create_stub = MagicMock(return_value=stub_mock)  # type: ignore[method-assign]
+        try:
+            got = [
+                out
+                async for out in comm.call_module(
+                    module_address="127.0.0.1",
+                    module_port=9997,
+                    input_data={"root": {"protocol": "x"}},
+                    setup_id="setups:test",
+                    mission_id="missions:test",
+                )
+            ]
+        finally:
+            await gw.stop()
+        assert got == []
+        assert gw._m2m.breaker_for("127.0.0.1:9997")._failure_count == 1
+        assert [m for m in caplog.messages if m.startswith("[VALIDATE M2M-STREAM-CUT]")] == [
+            (
+                "[VALIDATE M2M-STREAM-CUT] dial-back of 127.0.0.1:9997 closed before stream.end after 0 chunk(s), "
+                "counted as a failure"
+            )
+        ]
 
 
 class TestCircuitBreaker:
