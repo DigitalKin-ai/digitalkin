@@ -4,6 +4,7 @@ import pytest
 
 from digitalkin.models.services.knowledge import Citation, Modality
 from digitalkin.services.knowledge.default_knowledge import DefaultKnowledge
+from digitalkin.services.knowledge.exceptions import ConnectionToolError
 from digitalkin.services.knowledge.knowledge_strategy import MAX_LIMIT
 
 pytestmark = pytest.mark.unit
@@ -130,3 +131,15 @@ class TestNormalization:
 
 async def test_the_local_strategy_is_always_ready() -> None:
     assert await DefaultKnowledge("missions:m1", "", "").wait_for_ready() is True
+
+
+class TestConnectionTools:
+    async def test_there_is_no_connection_locally(self, knowledge: DefaultKnowledge) -> None:
+        with pytest.raises(ConnectionToolError) as refused:
+            await knowledge.get_connection_tools("conn_1")
+        assert refused.value.code == "CONNECTION_NOT_FOUND"
+
+    async def test_no_tool_can_be_called_locally(self, knowledge: DefaultKnowledge) -> None:
+        with pytest.raises(ConnectionToolError) as refused:
+            await knowledge.call_connection_tool("conn_1", "list_issues", {})
+        assert refused.value.code == "CONNECTION_NOT_FOUND"

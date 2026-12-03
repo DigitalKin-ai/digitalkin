@@ -170,6 +170,7 @@ class TestMainTaskCompletion:
             "cost",
             "filesystem",
             "identity",
+            "knowledge",
             "registry",
             "secret",
             "storage",

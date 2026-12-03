@@ -11,9 +11,16 @@ from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
+from pydantic import TypeAdapter, ValidationError
 
 from digitalkin.community.agno.toolkits import LoadManager
-from digitalkin.community.agno.toolkits.registry.loader.action import LoadActionCtx, LoadToolAction
+from digitalkin.community.agno.toolkits.registry.loader.action import (
+    LoadActionCtx,
+    LoadActions,
+    LoadConnectionAction,
+    LoadToolAction,
+    UnloadConnectionAction,
+)
 from digitalkin.grpc_servers.exceptions import PermissionDeniedError
 from digitalkin.models.services.registry import RegistryModuleType
 from digitalkin.services.registry.exceptions import RegistryServiceError
@@ -177,3 +184,41 @@ def test_display_labels(args: dict[str, Any]) -> None:
 def test_display_labels_without_action() -> None:
     assert LoadManager().display_labels("load_manager", {}) == ("Load Manager", None)
     assert LoadToolAction.display_name == "Load tool"
+
+
+def test_load_manager_accepts_the_connection_action() -> None:
+    action = TypeAdapter(LoadActions).validate_python({"action": "connection", "connection_id": "c1"})
+
+    assert isinstance(action, LoadConnectionAction)
+    assert action.connection_id == "c1"
+
+
+@pytest.mark.parametrize("connection_id", ["", "c" * 257])
+def test_a_connection_action_needs_a_bounded_id(connection_id: str) -> None:
+    with pytest.raises(ValidationError):
+        TypeAdapter(LoadActions).validate_python({"action": "connection", "connection_id": connection_id})
+
+
+def test_load_manager_accepts_the_unload_connection_action() -> None:
+    action = TypeAdapter(LoadActions).validate_python({"action": "unload_connection", "connection_id": "c1"})
+
+    assert isinstance(action, UnloadConnectionAction)
+    assert action.connection_id == "c1"
+
+
+def test_the_tool_action_still_validates() -> None:
+    assert isinstance(TypeAdapter(LoadActions).validate_python({"action": "tool", "setup_id": "s1"}), LoadToolAction)
+
+
+def test_display_labels_of_a_connection_load() -> None:
+    assert _loader().display_labels("load_manager", {"action": {"action": "connection", "connection_id": "c1"}}) == (
+        "Load Manager",
+        "Load connection",
+    )
+
+
+@pytest.mark.asyncio
+async def test_run_paused_names_every_action_on_an_invalid_one() -> None:
+    result = json.loads(await _loader([]).run_paused({"action": {"action": "service"}}))
+
+    assert result["error"] == "invalid load action; accepted actions: connection, tool, unload_connection"

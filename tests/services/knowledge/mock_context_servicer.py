@@ -9,6 +9,7 @@ from agentic_mesh_protocol.context.v1 import (
     context_messages_pb2,
     context_service_pb2_grpc,
 )
+from agentic_mesh_protocol.pagination.v1 import bulk_pb2
 from google.protobuf.struct_pb2 import Struct
 
 
@@ -19,7 +20,8 @@ class MockContextServicer(context_service_pb2_grpc.ContextServiceServicer):
         """Initialize the mock servicer with an empty corpus."""
         super().__init__()
         self.documents: list[dict[str, Any]] = []
-        self.last_request: context_dto_pb2.SearchDocumentsRequest | None = None
+        self.last_request: Any = None
+        self.next_response: Any = None
 
     def add_document(self, **fields: Any) -> None:
         """Add one document the mock will cite.
@@ -83,3 +85,117 @@ class MockContextServicer(context_service_pb2_grpc.ContextServiceServicer):
         ]
         limit = request.limit or len(matching)
         return context_dto_pb2.SearchDocumentsResponse(results=[self._citation(d) for d in matching[:limit]])
+
+    def GetConnectionTools(  # noqa: N802  # gRPC method name
+        self,
+        request: context_dto_pb2.GetConnectionToolsRequest,
+        context: grpc.ServicerContext,
+    ) -> context_dto_pb2.GetConnectionToolsResponse:
+        """Answer the canned response.
+
+        Args:
+            request: The request, recorded.
+            context: gRPC context.
+
+        Returns:
+            ``next_response``.
+        """
+        self.last_request = request
+        return self.next_response
+
+    def CallConnectionTool(  # noqa: N802  # gRPC method name
+        self,
+        request: context_dto_pb2.CallConnectionToolRequest,
+        context: grpc.ServicerContext,
+    ) -> context_dto_pb2.CallConnectionToolResponse:
+        """Answer the canned response.
+
+        Args:
+            request: The request, recorded.
+            context: gRPC context.
+
+        Returns:
+            ``next_response``.
+        """
+        self.last_request = request
+        return self.next_response
+
+
+def _struct(value: dict[str, Any]) -> Struct:
+    struct = Struct()
+    struct.update(value)
+    return struct
+
+
+def toolset_response(
+    connection_id: str, tools: list[tuple[str, dict[str, Any]]]
+) -> context_dto_pb2.GetConnectionToolsResponse:
+    """A toolset of Linear tools, each ``(name, input_schema)``.
+
+    Returns:
+        The response.
+    """
+    return context_dto_pb2.GetConnectionToolsResponse(
+        result=context_messages_pb2.ConnectionToolsResult(
+            identifier=connection_id,
+            toolset=context_messages_pb2.ConnectionToolset(
+                connection_id=connection_id,
+                provider="linear_mcp",
+                title="Linear",
+                instructions="Use team keys.",
+                tools=[
+                    context_messages_pb2.ConnectionTool(
+                        name=name, title=name.title(), description=f"{name} tool", input_schema=_struct(schema)
+                    )
+                    for name, schema in tools
+                ],
+            ),
+        )
+    )
+
+
+def tools_error_response(identifier: str, code: str) -> context_dto_pb2.GetConnectionToolsResponse:
+    """A refusal of the toolset, as data.
+
+    Returns:
+        The response.
+    """
+    return context_dto_pb2.GetConnectionToolsResponse(
+        result=context_messages_pb2.ConnectionToolsResult(
+            identifier=identifier, error=bulk_pb2.OperationError(code=code, message=f"{code} message")
+        )
+    )
+
+
+def output_response(
+    tool_name: str,
+    text: str,
+    *,
+    is_error: bool = False,
+    structured: dict[str, Any] | None = None,
+    truncated: bool = False,
+) -> context_dto_pb2.CallConnectionToolResponse:
+    """A tool's output.
+
+    Returns:
+        The response.
+    """
+    output = context_messages_pb2.ConnectionToolOutput(is_error=is_error, text=text, truncated=truncated)
+    if structured is not None:
+        output.structured_content.CopyFrom(_struct(structured))
+    return context_dto_pb2.CallConnectionToolResponse(
+        result=context_messages_pb2.ConnectionToolCallResult(identifier=tool_name, output=output)
+    )
+
+
+def call_error_response(tool_name: str, code: str) -> context_dto_pb2.CallConnectionToolResponse:
+    """A refusal of the call, as data.
+
+    Returns:
+        The response.
+    """
+    return context_dto_pb2.CallConnectionToolResponse(
+        result=context_messages_pb2.ConnectionToolCallResult(
+            identifier=tool_name, error=bulk_pb2.OperationError(code=code, message=f"{code} message")
+        )
+    )

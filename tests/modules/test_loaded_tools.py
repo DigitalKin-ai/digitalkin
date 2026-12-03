@@ -253,3 +253,51 @@ class TestRehydrateLoadedTools:
 
         assert await ctx.rehydrate_loaded_tools() == 0
         storage.remove.assert_not_awaited()
+
+
+class TestLoadedConnections:
+    """A loaded connection shares the ``loaded_tools`` collection, so modules register nothing new."""
+
+    @pytest.mark.asyncio
+    async def test_a_connection_round_trips_apart_from_the_tools(self) -> None:
+        """Each list reads only its own ids, whatever else the collection holds."""
+        storage = _storage(records=["setups:loaded"])
+        storage.list.return_value.append(SimpleNamespace(data=LoadedToolRecord(connection_id="conn_1")))
+        ctx = _context(ToolCache(), storage=storage)
+
+        assert await ctx.persist_loaded_connection("conn_1") is True
+        storage.upsert.assert_awaited_once_with(
+            collection="loaded_tools", record_id="conn_1", data={"setup_id": "", "connection_id": "conn_1"}
+        )
+        assert await ctx.loaded_connection_ids() == ["conn_1"]
+        assert await LoadedToolStore(storage).list_setup_ids() == ["setups:loaded"]
+
+    @pytest.mark.asyncio
+    async def test_a_forgotten_connection_leaves_the_mission(self) -> None:
+        storage = _storage()
+
+        await _context(ToolCache(), storage=storage).forget_loaded_connection("conn_1")
+
+        storage.remove.assert_awaited_once_with(collection="loaded_tools", record_id="conn_1")
+
+    @pytest.mark.asyncio
+    async def test_without_the_collection_a_connection_lasts_the_turn(self) -> None:
+        """A module that never registered the collection keeps the old behaviour, at no RPC."""
+        storage = _storage(registered=False)
+        ctx = _context(ToolCache(), storage=storage)
+
+        assert await ctx.persist_loaded_connection("conn_1") is False
+        assert await ctx.loaded_connection_ids() == []
+        storage.upsert.assert_not_awaited()
+        storage.list.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_rehydrating_tools_never_drops_a_connection(self) -> None:
+        """A connection record is not a setup: the tool rehydration must neither resolve nor forget it."""
+        storage = _storage()
+        storage.list.return_value = [SimpleNamespace(data=LoadedToolRecord(connection_id="conn_1"))]
+        registry = _registry_resolving("setups:new", "modules:tool", "Tool")
+
+        assert await _context(ToolCache(), storage=storage, registry=registry).rehydrate_loaded_tools() == 0
+        registry.get_setup.assert_not_awaited()
+        storage.remove.assert_not_awaited()

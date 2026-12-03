@@ -16,6 +16,14 @@ class KnowledgeSettings(BaseSettings):
         gt=0,
         description="Per-call deadline for a knowledge search (shorter than the global gRPC default).",
     )
+    call_timeout_s: float = Field(
+        default=90.0,
+        gt=0,
+        description=(
+            "Per-call deadline for loading or calling a connection's tools. Longer than the back's own 60 s"
+            " on a tool call, so the back's answer, even a refusal, arrives before this deadline does."
+        ),
+    )
     default_limit: int = Field(
         default=10,
         ge=1,

@@ -178,6 +178,85 @@ pressure) all scale with that. The cap was sized for the window, not for cost.
    - after a mid-run fold, `_last_provider_tokens` is reset and `test_calibrates_once_per_run` still passes
    - the calibration mapping is unchanged
 
+## 3. Update 2026-12-03 — misses on the Vertex-only config
+
+The proxy now has **one deployment per group** (`vertex_ai/claude-opus-5-5`, `vertex_location: global`), yet a
+10-turn magicbox conversation (Isaac, mission `missions:01m8xq8hhnz060ah6dcte1efwy`) still showed full misses
+(`cache_read=0`, a 40–46k `cache_write`) on most requests of its first five turns.
+
+### What the code rules out
+
+- Each request was dumped (tools + messages) and compared with the previous one: tools and system prompt were
+  byte-identical from turn to turn, and from turn 2 on every request extended the previous one. The prefix was
+  stable, and the requests still missed.
+- The history window is not involved: with a `compact_at_tokens` threshold, agno ignores `num_history_messages`
+  (`agno/agent/_messages.py`, `_history_for_run`).
+
+### Root cause: the `global` endpoint's cache is regional
+
+The same 15k-token system prompt (cache marker on it, the user line varying to dodge the proxy's response cache),
+sent 8 times 2 s apart through the proxy to `claude-opus-5.5`:
+
+| Call | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 |
+|---|---|---|---|---|---|---|---|---|
+| `cache_read` | 0 | 0 | 15 413 | 0 | 15 413 | 15 413 | 0 | 15 413 |
+| `cache_write` | 15 413 | 15 413 | 0 | 15 413 | 0 | 0 | 15 413 | 0 |
+
+Half the calls wrote the whole prefix again. Google routes a cached prompt "to the region holding the cache"
+on a best-effort basis and falls back to another region when that one is busy; each region keeps its own cache.
+In a conversation, every miss rewrites the whole prefix at 1.25× instead of reading it at 0.1×.
+
+### Fix (proxy): the `eu` multi-region endpoint
+
+Measured 2026-12-03, same probe, `vertex_location: eu` (`aiplatform.eu.rep.googleapis.com`) against `global`
+(H = cache read, m = write):
+
+| Endpoint | Round 1 (8 calls) | Round 2 (12 calls) |
+|---|---|---|
+| `global` | m m m m m H H H | m H m m H H H m H m m H |
+| `eu` | m m m H H H H H | m H m m H H H H H H H H |
+
+`eu` misses about three times while the prefix reaches each EU region, then reads on every call; `global` keeps
+missing. The proxy config adds `claude-opus-5.5-eu` and `gemini-4-neon-eu` (EU only, no fallback group). Gemini 4
+Neon's implicit cache gains the same way: 5 reads of 8 calls on `eu` (8–11k of 13k tokens) against 2 of 8 on
+`global`. Before moving a Kin: the EU price, the quota per model in the EU.
+
+The proxy forwards a request's own `vertex_location` (that is how the probe reached `eu` before the config
+changed): a client can move an `-eu` group out of the EU. Blocking it is a proxy setting to decide.
+
+### Fixed: the user message sent twice when a paused run resumes
+
+The request that resumed a run paused on `load_manager` carried the user message **twice**
+(`[system, user, user, assistant(load_manager), tool]`), while the next turn's history holds it once, so that turn
+missed from the user message on. Cause: `AgnoHitlRunner._keeping_request` stores the request as a completed
+`<run>:request` run, released only when `<run>` is saved completed; a pause saves it paused, so `acontinue_run`
+read the kept request as history next to the run's own user message (the first repro used `InMemoryDb`, which
+never takes that path). Fix: `StorageDb.continuing` — `get_session` hides `<run>:request` while `<run>` is
+continued (`AgnoHitlRunner._hiding_request`); the request stays stored, so an abandoned pause or a failed continue
+still keeps it. Test: `test_a_continued_run_sends_its_request_once` (2 → 1). Live (magicbox, 2026-12-03): the turn
+after a Linear load read 41 060 cached tokens, exactly the resumed request's prefix, and wrote 923.
+
+### Gemini
+
+Probed the same way (15k-token prefix, user line varying):
+
+| Model groups | Explicit cache (`cache_control` markers) | Implicit cache (no marker) |
+|---|---|---|
+| `gemini-4-argon`, `-neon`, `-carbon`, `-hydrogen` | **refused**: Vertex answers 400 "does not support explicit context caching", and every fallback group fails the same way | 1 partial hit (8 192) in 16 calls |
+| `gemini-3.8-flash`, `gemini-3.7-flash-reasoning-high` | works: every call after the first reads the whole prefix | 1 partial hit in 6 calls |
+
+`SafeLiteLLM.uses_cache_markers` marks Claude and Gemini 3 groups. Gemini 4 stays unmarked: a marker would fail
+the request, so a Gemini 4 Kin relies on the implicit cache (better on `eu`, above).
+
+Gemini 3 (`gemini-3.7-flash`, `-3.8-flash`, both `-reasoning-high`, `gemini-3-1-pro`), probed with tools and the
+SDK's three markers: LiteLLM puts the leading marked block — system prompt and tools — into a Vertex
+`cachedContent` and ignores the newest message's marker, so no cache is created per turn. The first call bills the
+prefix twice (creation + request, `prompt_tokens` 33 889 for a 17k prompt), every later call reads it (16 929 of
+17k). Without markers the implicit cache read 11.9k from the second call on this probe.
+
+Risk: `gemini-3.8-flash` and `gemini-3.8-flash-reasoning-high` fall back to a Gemini 4 group as second target;
+that fallback now fails with the 400. Keep their fallbacks inside Gemini 3 (proxy config).
+
 ## Out of scope / follow-ups
 
 - Ada `agents/agno_agent.py:178`: `_log_toolkits` prints `str(Function)` for the registry managers,

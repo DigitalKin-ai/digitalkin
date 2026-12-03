@@ -27,9 +27,15 @@ from digitalkin.grpc_servers.utils.grpc_client_wrapper import GrpcClientWrapper
 from digitalkin.grpc_servers.utils.grpc_error_handler import GrpcErrorHandlerMixin
 from digitalkin.logger import logger
 from digitalkin.models.grpc_servers.models import ClientConfig
-from digitalkin.models.services.knowledge import Citation, Modality
+from digitalkin.models.services.knowledge import (
+    Citation,
+    ConnectionTool,
+    ConnectionToolOutput,
+    ConnectionToolset,
+    Modality,
+)
 from digitalkin.models.settings.knowledge import get_knowledge_settings
-from digitalkin.services.knowledge.exceptions import KnowledgeServiceError
+from digitalkin.services.knowledge.exceptions import ConnectionToolError, KnowledgeServiceError
 from digitalkin.services.knowledge.knowledge_strategy import KnowledgeStrategy
 
 
@@ -145,3 +151,131 @@ class GrpcKnowledge(KnowledgeStrategy, GrpcClientWrapper, GrpcErrorHandlerMixin)
 
             logger.debug("Knowledge search returned %d document(s)", len(response.results))
             return [self._proto_to_citation(citation) for citation in response.results]
+
+    async def get_connection_tools(self, connection_id: str) -> ConnectionToolset:
+        """The tools the user allowed on one of their connections.
+
+        Like a search, the request names the connection and nothing about who asks: the Service
+        Provider reads user, organization and mission from the task, and refuses a connection
+        the mission switched off.
+
+        Args:
+            connection_id: The connection.
+
+        Returns:
+            The connection's toolset.
+
+        Raises:
+            ValueError: If the id is not one the protocol accepts.
+            ConnectionToolError: If the connection was refused; ``code`` says why.
+            KnowledgeServiceError: If the gRPC call fails.
+        """
+        self.check_connection_call(connection_id)
+        response = await self._connection_rpc(
+            "GetConnectionTools", context_dto_pb2.GetConnectionToolsRequest(connection_id=connection_id), retry=True
+        )
+        result = response.result
+        if result.WhichOneof("outcome") != "toolset":
+            raise ConnectionToolError(result.error.code, result.error.message)
+        toolset = result.toolset
+        return ConnectionToolset(
+            connection_id=toolset.connection_id,
+            provider=toolset.provider,
+            title=toolset.title,
+            instructions=toolset.instructions,
+            tools=[
+                ConnectionTool(
+                    name=tool.name,
+                    title=tool.title,
+                    description=tool.description,
+                    input_schema=self._whole_numbers(json_format.MessageToDict(tool.input_schema)),
+                )
+                for tool in toolset.tools
+            ],
+        )
+
+    async def call_connection_tool(
+        self,
+        connection_id: str,
+        tool_name: str,
+        arguments: dict[str, Any],
+    ) -> ConnectionToolOutput:
+        """Call one allowed tool, once.
+
+        Args:
+            connection_id: The connection the tool belongs to.
+            tool_name: The tool's name on the MCP server.
+            arguments: The tool's arguments; JSON numbers travel as doubles (``Struct``).
+
+        Returns:
+            What the tool answered.
+
+        Raises:
+            ValueError: If the id or the name is not one the protocol accepts.
+            ConnectionToolError: If the call was refused before the tool ran; ``code`` says why.
+            KnowledgeServiceError: If the gRPC call fails.
+        """
+        self.check_connection_call(connection_id, tool_name)
+        request = context_dto_pb2.CallConnectionToolRequest(connection_id=connection_id, tool_name=tool_name)
+        request.arguments.update(arguments)
+        # Never retried: the tool may have run (an issue created) before the transport failed.
+        response = await self._connection_rpc("CallConnectionTool", request, retry=False)
+        result = response.result
+        if result.WhichOneof("outcome") != "output":
+            raise ConnectionToolError(result.error.code, result.error.message)
+        output = result.output
+        return ConnectionToolOutput(
+            is_error=output.is_error,
+            text=output.text,
+            structured_content=(
+                self._whole_numbers(json_format.MessageToDict(output.structured_content))
+                if output.HasField("structured_content")
+                else None
+            ),
+            truncated=output.truncated,
+        )
+
+    @staticmethod
+    def _whole_numbers(value: Any) -> Any:
+        """Turn every whole float back into an int: a Struct holds every number as a double.
+
+        Args:
+            value: A decoded Struct value.
+
+        Returns:
+            The same value, ``255.0`` read as ``255``.
+        """
+        if isinstance(value, float) and value.is_integer():
+            return int(value)
+        if isinstance(value, dict):
+            return {key: GrpcKnowledge._whole_numbers(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [GrpcKnowledge._whole_numbers(item) for item in value]
+        return value
+
+    async def _connection_rpc(self, method: str, request: Any, *, retry: bool) -> Any:
+        """Send one connection RPC under the call deadline; a transport failure is a service error.
+
+        Args:
+            method: The ContextService method.
+            request: Its request.
+            retry: Whether a transient transport failure is retried.
+
+        Returns:
+            The response.
+
+        Raises:
+            PermissionDeniedError: If the caller is not permitted.
+            KnowledgeServiceError: If the gRPC call fails.
+        """
+        async with self.handle_grpc_errors(method, KnowledgeServiceError):
+            try:
+                return await self.exec_grpc_query(
+                    method, request, timeout=get_knowledge_settings().call_timeout_s, retry=retry
+                )
+            except PermissionDeniedError:
+                raise
+            except ServerError as e:
+                msg = f"{method} failed: {e}"
+                logger.error(msg)
+                raise KnowledgeServiceError(msg) from e

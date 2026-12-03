@@ -450,6 +450,33 @@ class ModuleContext:
         """
         return await LoadedToolStore(self.storage).save(setup_id)
 
+    async def persist_loaded_connection(self, connection_id: str) -> bool:
+        """Record a loaded connection so its tools come back at this mission's next turns.
+
+        Args:
+            connection_id: The loaded connection.
+
+        Returns:
+            ``True`` if persisted; ``False`` without the ``loaded_tools`` collection, the load then lasting the turn.
+        """
+        return await LoadedToolStore(self.storage).save_connection(connection_id)
+
+    async def loaded_connection_ids(self) -> list[str]:
+        """The connections loaded so far in this mission.
+
+        Returns:
+            Their ids, empty without the ``loaded_tools`` collection.
+        """
+        return await LoadedToolStore(self.storage).list_connection_ids()
+
+    async def forget_loaded_connection(self, connection_id: str) -> None:
+        """Stop restoring a connection at this mission's next turns.
+
+        Args:
+            connection_id: The unloaded connection.
+        """
+        await LoadedToolStore(self.storage).forget(connection_id)
+
     async def rehydrate_loaded_tools(self) -> int:
         """Re-resolve this mission's previously-loaded tools into the ``dynamic`` layer.
 

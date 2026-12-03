@@ -1,11 +1,12 @@
 """Tests for KnowledgeTools — what the agent is handed, and what it is never handed."""
 
 import json
+from typing import Any
 
 import pytest
 
 from digitalkin.community.agno.toolkits import KnowledgeTools
-from digitalkin.models.services.knowledge import Citation, Modality
+from digitalkin.models.services.knowledge import Citation, ConnectionToolOutput, ConnectionToolset, Modality
 from digitalkin.services.knowledge import DefaultKnowledge, KnowledgeServiceError, KnowledgeStrategy
 
 CORPUS = [
@@ -44,6 +45,14 @@ class _FailingKnowledge(KnowledgeStrategy):
         msg = "index unreachable"
         raise KnowledgeServiceError(msg)
 
+    async def get_connection_tools(self, connection_id: str) -> ConnectionToolset:
+        raise NotImplementedError
+
+    async def call_connection_tool(
+        self, connection_id: str, tool_name: str, arguments: dict[str, Any]
+    ) -> ConnectionToolOutput:
+        raise NotImplementedError
+
 
 class _RecordingKnowledge(KnowledgeStrategy):
     """Strategy that records what it was asked and answers nothing."""
@@ -60,6 +69,14 @@ class _RecordingKnowledge(KnowledgeStrategy):
     ) -> list[Citation]:
         self.calls.append((query, sources, limit))
         return []
+
+    async def get_connection_tools(self, connection_id: str) -> ConnectionToolset:
+        raise NotImplementedError
+
+    async def call_connection_tool(
+        self, connection_id: str, tool_name: str, arguments: dict[str, Any]
+    ) -> ConnectionToolOutput:
+        raise NotImplementedError
 
 
 @pytest.fixture

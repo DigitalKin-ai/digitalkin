@@ -59,3 +59,41 @@ class Citation(BaseModel):
         """
         path = self.locator.get("heading_path")
         return [str(item) for item in path] if isinstance(path, list) else []
+
+
+class ConnectionTool(BaseModel):
+    """One tool an MCP connection allows, as its server describes it."""
+
+    name: str
+    title: str = ""
+    description: str = ""
+    input_schema: dict[str, Any] = Field(default_factory=dict)
+    """The JSON Schema of the tool's arguments, checked by the MCP server, not here."""
+
+
+class ConnectionToolset(BaseModel):
+    """The tools a user allowed on one of their MCP connections.
+
+    Only the allowed ones: a tool the user did not tick never reaches the agent.
+    """
+
+    connection_id: str
+    provider: str
+    title: str
+    instructions: str = ""
+    """What the server tells its clients about using it, to put before the agent."""
+    tools: list[ConnectionTool] = Field(default_factory=list)
+
+
+class ConnectionToolOutput(BaseModel):
+    """What a tool answered.
+
+    ``is_error`` is the tool's own failure (bad arguments, nothing found): the agent reads it
+    like any answer. A refusal to run at all raises ``ConnectionToolError`` instead.
+    """
+
+    is_error: bool = False
+    text: str = ""
+    structured_content: dict[str, Any] | None = None
+    truncated: bool = False
+    """The platform cut the text to fit the protocol's bound."""

@@ -5,7 +5,7 @@ outlive the turn that made it: every user message builds a fresh module instance
 so the in-memory toolkit list and the ``dynamic`` layer of the
 :class:`~digitalkin.models.module.tool_cache.ToolCache` are both gone by the next
 message. This module owns the only thing that survives — the list of loaded
-``setup_id``s, written to the mission-scoped ``loaded_tools`` storage collection.
+``setup_id``s and ``connection_id``s, written to the mission-scoped ``loaded_tools`` storage collection.
 
 Only ids are stored, never resolved schemas: rehydration re-runs ``resolve_tool``,
 which re-checks authorization and picks up any schema change, so a tool revoked or
@@ -32,9 +32,13 @@ _LIST_LIMIT = 100
 
 
 class LoadedToolRecord(BaseModel):
-    """A tool the agent loaded at runtime during this mission."""
+    """A tool, or one of the user's connections, the agent loaded at runtime during this mission.
 
-    setup_id: str
+    Exactly one id is set. Connections share the collection so a module registers nothing new for them.
+    """
+
+    setup_id: str = ""
+    connection_id: str = ""
 
 
 LOADED_TOOLS_STORAGE_CONFIG: dict[str, type[BaseModel]] = {_LOADED_TOOLS_COLLECTION: LoadedToolRecord}
@@ -73,29 +77,46 @@ class LoadedToolStore:
             ``True`` if the id is now persisted, ``False`` if persistence is
             unavailable — the caller keeps the tool for the current turn either way.
         """
+        return await self._upsert(setup_id, LoadedToolRecord(setup_id=setup_id))
+
+    async def save_connection(self, connection_id: str) -> bool:
+        """Record a loaded connection for this mission (idempotent).
+
+        Args:
+            connection_id: The loaded connection.
+
+        Returns:
+            ``True`` if the id is now persisted, ``False`` if persistence is unavailable.
+        """
+        return await self._upsert(connection_id, LoadedToolRecord(connection_id=connection_id))
+
+    async def _upsert(self, record_id: str, record: LoadedToolRecord) -> bool:
+        """Write one record of the collection, fail-soft.
+
+        Args:
+            record_id: The setup id or connection id, which is also the record's id.
+            record: The record to write.
+
+        Returns:
+            ``True`` if written, ``False`` if the collection is not registered or storage failed.
+        """
         try:
             if self.COLLECTION not in self._storage.config:
                 logger.warning(
                     "LoadedToolStore: collection '%s' is not registered on this module "
                     "(add LOADED_TOOLS_STORAGE_CONFIG to services_config_params); "
-                    "tool '%s' will not survive the current turn",
+                    "'%s' will not survive the current turn",
                     self.COLLECTION,
-                    setup_id,
+                    record_id,
                 )
                 return False
-            await self._storage.upsert(
-                collection=self.COLLECTION,
-                record_id=setup_id,
-                data=LoadedToolRecord(setup_id=setup_id).model_dump(),
-            )
+            await self._storage.upsert(collection=self.COLLECTION, record_id=record_id, data=record.model_dump())
         except Exception:
             logger.warning(
-                "LoadedToolStore: could not persist loaded tool '%s'; it will not survive this turn",
-                setup_id,
-                exc_info=True,
+                "LoadedToolStore: could not persist '%s'; it will not survive this turn", record_id, exc_info=True
             )
             return False
-        logger.info("LoadedToolStore: persisted loaded tool '%s'", setup_id)
+        logger.info("LoadedToolStore: persisted '%s'", record_id)
         return True
 
     async def list_setup_ids(self) -> list[str]:
@@ -105,6 +126,25 @@ class LoadedToolStore:
             The persisted setup ids, or an empty list if none exist or the
             collection is not registered.
         """
+        setup_ids = [record.setup_id for record in await self._records() if record.setup_id]
+        if setup_ids:
+            logger.info("LoadedToolStore: %d loaded tool(s) to rehydrate: %s", len(setup_ids), setup_ids)
+        return setup_ids
+
+    async def list_connection_ids(self) -> list[str]:
+        """List the connections loaded so far in this mission.
+
+        Returns:
+            The persisted connection ids, or an empty list if none exist or the collection is not registered.
+        """
+        return [record.connection_id for record in await self._records() if record.connection_id]
+
+    async def _records(self) -> list[LoadedToolRecord]:
+        """Read the mission's records, fail-soft.
+
+        Returns:
+            The records, or an empty list if the collection is not registered or storage failed.
+        """
         try:
             # Checked first so a module that never opted into runtime tool loading pays no
             # storage round-trip on every turn.
@@ -112,30 +152,23 @@ class LoadedToolStore:
                 return []
             records = await self._storage.list(collection=self.COLLECTION, limit=_LIST_LIMIT)
         except Exception:
-            # The tools stay loaded in storage; only this turn runs without them.
+            # The ids stay in storage; only this turn runs without them.
             logger.warning("LoadedToolStore: could not list loaded tools", exc_info=True)
             return []
         # ``StorageRecord.data`` holds the instance the strategy validated against the
         # registered model, so this is a narrowing, not a parse. Anything else in the
         # collection is someone else's record and is skipped rather than guessed at.
-        setup_ids = [
-            record.data.setup_id
-            for record in records
-            if isinstance(record.data, LoadedToolRecord) and record.data.setup_id
-        ]
-        if setup_ids:
-            logger.info("LoadedToolStore: %d loaded tool(s) to rehydrate: %s", len(setup_ids), setup_ids)
-        return setup_ids
+        return [record.data for record in records if isinstance(record.data, LoadedToolRecord)]
 
-    async def forget(self, setup_id: str) -> None:
-        """Drop a persisted id that no longer resolves, so it is not retried every turn.
+    async def forget(self, record_id: str) -> None:
+        """Drop a persisted id — a setup that no longer resolves, or an unloaded connection.
 
         Args:
-            setup_id: The setup id to remove from the mission's loaded set.
+            record_id: The setup id or connection id to remove from the mission's loaded set.
         """
         try:
             if self.COLLECTION not in self._storage.config:
                 return
-            await self._storage.remove(collection=self.COLLECTION, record_id=setup_id)
+            await self._storage.remove(collection=self.COLLECTION, record_id=record_id)
         except Exception:
-            logger.debug("LoadedToolStore: could not forget '%s'", setup_id, exc_info=True)
+            logger.debug("LoadedToolStore: could not forget '%s'", record_id, exc_info=True)

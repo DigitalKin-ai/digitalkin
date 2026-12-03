@@ -4,7 +4,7 @@ import re
 from abc import ABC, abstractmethod
 from typing import Any
 
-from digitalkin.models.services.knowledge import Citation
+from digitalkin.models.services.knowledge import Citation, ConnectionToolOutput, ConnectionToolset
 from digitalkin.models.settings.knowledge import get_knowledge_settings
 from digitalkin.services.base_strategy import BaseStrategy
 
@@ -62,6 +62,64 @@ class KnowledgeStrategy(BaseStrategy, ABC):
             KnowledgeServiceError: If the search could not be answered.
         """
         ...
+
+    @abstractmethod
+    async def get_connection_tools(self, connection_id: str) -> ConnectionToolset:
+        """The tools the user allowed on one of their connections.
+
+        Args:
+            connection_id: The connection, as the ``connection_tools`` context entry names it.
+
+        Returns:
+            The connection's toolset, allowed tools only.
+
+        Raises:
+            ConnectionToolError: If the connection cannot serve tools now (off in this mission,
+                not ready, unknown); ``code`` says which.
+            KnowledgeServiceError: If the service could not be reached.
+        """
+        ...
+
+    @abstractmethod
+    async def call_connection_tool(
+        self,
+        connection_id: str,
+        tool_name: str,
+        arguments: dict[str, Any],
+    ) -> ConnectionToolOutput:
+        """Call one allowed tool, once: it may have side effects, so nothing here retries it.
+
+        Args:
+            connection_id: The connection the tool belongs to.
+            tool_name: The tool's name on the MCP server.
+            arguments: The tool's arguments, checked by the server against its input schema.
+
+        Returns:
+            What the tool answered, ``is_error`` set when the tool itself failed.
+
+        Raises:
+            ConnectionToolError: If the call was refused before the tool ran; ``code`` says why.
+            KnowledgeServiceError: If the service could not be reached.
+        """
+        ...
+
+    @staticmethod
+    def check_connection_call(connection_id: str, tool_name: str | None = None) -> None:
+        """Refuse an id or a name the protocol would reject (protovalidate), before any round-trip.
+
+        Args:
+            connection_id: The connection id.
+            tool_name: The tool name, when there is one.
+
+        Raises:
+            ValueError: If either is unusable; permanent, so never wrapped as a service error.
+        """
+        if not re.fullmatch(r"\S{1,256}", connection_id):
+            msg = f"connection_id {connection_id!r} is not a connection id"
+            raise ValueError(msg)
+        if tool_name is not None and not re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", tool_name):
+            msg = f"tool_name {tool_name!r} is not a tool name"
+            raise ValueError(msg)
 
     @staticmethod
     def normalize(

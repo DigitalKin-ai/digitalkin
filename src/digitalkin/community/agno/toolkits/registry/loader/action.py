@@ -5,14 +5,15 @@ performs the actual load against the agent's live tool list (via :class:`LoadAct
 returns a structured :class:`LoadOutcome` — the manager wraps it in the canonical response
 envelope, exactly like the CRUD managers. The runner (:meth:`LoadManager.run_paused`)
 validates a paused call into one of these and calls ``execute`` — so adding a new loader
-(service, kin) is just a new action class, no new plumbing. For now the only action is ``tool``.
+(service, kin) is just a new action class, no new plumbing. ``tool`` loads a discovered tool module,
+``connection`` loads the allowed tools of one of the user's MCP connections, ``unload_connection`` drops them.
 """
 
 from __future__ import annotations
 
 from abc import ABC
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 from pydantic import Field
 
@@ -20,6 +21,7 @@ from digitalkin.community.agno.toolkits.registry.base import BaseAction, BaseAct
 from digitalkin.grpc_servers.exceptions import PermissionDeniedError, ServerError
 from digitalkin.logger import logger
 from digitalkin.models.services.registry import RegistryModuleType
+from digitalkin.services.knowledge.exceptions import ConnectionToolError, KnowledgeServiceError
 from digitalkin.services.registry.exceptions import RegistryServiceError
 
 if TYPE_CHECKING:
@@ -36,11 +38,13 @@ class LoadActionCtx(BaseActionCtx):
         context: The module context — supplies ``registry``/``resolve_tool`` and wraps the ModuleToolkit.
         base_tools: The live tool list the agent's factory closes over; loads append to it in place.
         notify: Best-effort AG-UI notifier (the toolkit's ``_notify``).
+        shared_providers: Providers of two or more connections offered to this run.
     """
 
     context: ModuleContext
     base_tools: list[Any]
     notify: Callable[[str, dict[str, Any]], Awaitable[None]]
+    shared_providers: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True, slots=True)
@@ -50,7 +54,7 @@ class LoadOutcome:
     Attributes:
         ok: Whether the tool is now loaded (``True`` also for an idempotent re-load).
         message: The LLM-readable status / error line.
-        status: On success, ``"loaded"`` or ``"already_loaded"``; empty on failure.
+        status: On success, ``"loaded"``, ``"already_loaded"`` or ``"unloaded"``; empty on failure.
         tool_name: The loaded tool's display name, when known.
         loaded_functions: The now-callable function names (empty unless a fresh load).
     """
@@ -223,7 +227,124 @@ class LoadToolAction(LoadAction):
         )
 
 
-# Single load action for now; wrap in
-# ``Annotated[LoadToolAction | OtherLoadAction, Field(discriminator="action")]``
-# once a second loader (service/kin) exists.
-LoadActions = LoadToolAction
+class LoadConnectionAction(LoadAction):
+    """Load one of the user's connections (a ``connection_tools`` entry) so its allowed tools are callable."""
+
+    display_name = "Load connection"
+    action: Literal["connection"] = "connection"
+    connection_id: str = Field(
+        ...,
+        min_length=1,
+        max_length=256,
+        description="The connection_id of an entry of the connection_tools context.",
+    )
+
+    async def execute(self, ctx: LoadActionCtx) -> LoadOutcome:
+        """Fetch the connection's allowed tools and append them, as one toolkit, to the live tool list.
+
+        Idempotent per ``connection_id``; never raises. The connection is kept on the mission and restored at
+        every later turn while the run still offers it, with the allowed tools of that turn.
+
+        Returns:
+            A :class:`LoadOutcome` naming the now-callable functions, or a failure ``message`` the
+            agent can relay (switched off, not ready, unknown, no tool allowed, unreachable).
+        """
+        # Imported here: the toolkit needs agno at import time, this module must not (as LoadToolAction).
+        from digitalkin.community.agno.toolkits.connection import ConnectionToolkit
+
+        existing = next(
+            (
+                tool
+                for tool in ctx.base_tools
+                if isinstance(tool, ConnectionToolkit) and tool.connection_id == self.connection_id
+            ),
+            None,
+        )
+        if existing is not None:
+            # Re-persisted, as for a tool: an earlier write is fail-soft, the upsert a no-op when it landed.
+            await ctx.context.persist_loaded_connection(self.connection_id)
+            names = sorted(existing.function_names)
+            return LoadOutcome(
+                ok=True,
+                status="already_loaded",
+                tool_name=existing.display_name,
+                loaded_functions=names,
+                message=f"'{existing.display_name}' is already loaded; call its tools directly: {', '.join(names)}.",
+            )
+        failed = f"could not load connection {self.connection_id}"
+        try:
+            toolset = await ctx.context.knowledge.get_connection_tools(self.connection_id)
+        except (ConnectionToolError, ValueError) as error:
+            return LoadOutcome(ok=False, message=f"{failed}: {error}")
+        except PermissionDeniedError:
+            return LoadOutcome(ok=False, message=f"{failed}: permission denied")
+        except KnowledgeServiceError as error:
+            logger.warning("LoadConnectionAction: %s unreachable: %s", self.connection_id, error)
+            return LoadOutcome(ok=False, message=f"{failed}: the connection service is unreachable right now")
+        if not toolset.tools:
+            return LoadOutcome(
+                ok=False,
+                message=f"{failed}: no tool is allowed on it; the user chooses them in the connection's settings",
+            )
+
+        toolkit = ConnectionToolkit(
+            toolset,
+            ctx.context.knowledge,
+            ConnectionToolkit.names_in(ctx.base_tools),
+            shared=toolset.provider in ctx.shared_providers,
+        )
+        ctx.base_tools.append(toolkit)
+        # Kept on the mission: the runner restores it at every later turn, without a word in the history.
+        await ctx.context.persist_loaded_connection(self.connection_id)
+        names = sorted(toolkit.function_names)
+        await ctx.notify("connection_loaded", {"connection_id": self.connection_id, "functions": names})
+        notes = f" Notes from {toolset.title}: {toolset.instructions}" if toolset.instructions else ""
+        return LoadOutcome(
+            ok=True,
+            status="loaded",
+            tool_name=toolset.title,
+            loaded_functions=names,
+            message=(
+                f"loaded '{toolset.title}' — call its tools directly: {', '.join(names)}. They stay loaded for the"
+                f" rest of this conversation.{notes}"
+            ),
+        )
+
+
+class UnloadConnectionAction(LoadAction):
+    """Unload a connection loaded earlier in this conversation, when its tools are no longer needed."""
+
+    display_name = "Unload connection"
+    action: Literal["unload_connection"] = "unload_connection"
+    connection_id: str = Field(..., min_length=1, max_length=256, description="The connection_id to unload.")
+
+    async def execute(self, ctx: LoadActionCtx) -> LoadOutcome:
+        """Drop the connection's functions and stop restoring them at later turns; never raises.
+
+        Returns:
+            An ``unloaded`` success, or a failure ``message`` when the connection is not loaded.
+        """
+        from digitalkin.community.agno.toolkits.connection import ConnectionToolkit
+
+        # Forgotten even when not loaded now: a record from an earlier turn must not come back.
+        await ctx.context.forget_loaded_connection(self.connection_id)
+        toolkit = next(
+            (
+                tool
+                for tool in ctx.base_tools
+                if isinstance(tool, ConnectionToolkit) and tool.connection_id == self.connection_id
+            ),
+            None,
+        )
+        if toolkit is None:
+            return LoadOutcome(ok=False, message=f"connection {self.connection_id} is not loaded")
+        ctx.base_tools.remove(toolkit)
+        return LoadOutcome(
+            ok=True,
+            status="unloaded",
+            tool_name=toolkit.display_name,
+            message=f"unloaded '{toolkit.display_name}': its tools are no longer callable.",
+        )
+
+
+LoadActions = Annotated[LoadToolAction | LoadConnectionAction | UnloadConnectionAction, Field(discriminator="action")]

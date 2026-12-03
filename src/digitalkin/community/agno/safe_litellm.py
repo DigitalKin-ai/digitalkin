@@ -4,8 +4,8 @@
   litellm's Anthropic adapter unconditionally rewrites to a ``[System: Empty message content
   sanitised ...]`` placeholder that leaks into the conversation. Empty content never reaches litellm.
 - Parameters: the Claude 5 family rejects ``temperature``; Claude Opus/Fable 5 thinking is requested
-  summarized (else it streams empty); Anthropic ``cache_control`` breakpoints mark the last tool
-  definition, the system prompt and the newest turn.
+  summarized (else it streams empty); ``cache_control`` breakpoints mark the last tool definition,
+  the system prompt and the newest turn (Claude; Gemini 3 keeps the first two).
 - Bounds: a tool result is cut to ``max_tool_result_chars``, then litellm's ``trim_messages`` fits
   the request to 95% of the model's input window. The trim runs before the cache breakpoints: on
   cache-marked system blocks it fails and returns the request untrimmed.
@@ -101,7 +101,7 @@ class SafeLiteLLM(LiteLLM):
 
     Attributes:
         send_temperature: Send ``temperature``; False for models that reject it.
-        enable_prompt_caching: Place Anthropic ``cache_control`` breakpoints.
+        enable_prompt_caching: Place ``cache_control`` breakpoints.
         cancel_event: Once set, no further request starts.
         max_tool_result_chars: Cap on one tool result (~37k tokens: a long page fits, six parallel
             results still leave most of a 1M window).
@@ -171,7 +171,7 @@ class SafeLiteLLM(LiteLLM):
                 the mission's cost service.
             cancel_event: Once set, the model refuses further requests.
             compactor: Folds the replayed history at its threshold. Head models only.
-            prompt_caching: Place Anthropic cache breakpoints on a model that takes them. False for a
+            prompt_caching: Place cache breakpoints on a model that takes them. False for a
                 one-shot call, whose cache would be written and never read back.
 
         Returns:
@@ -191,7 +191,7 @@ class SafeLiteLLM(LiteLLM):
         if summarized_thinking:
             request_params["thinking"] = {"type": "adaptive", "display": "summarized"}
         send_temperature = cls.supports_temperature(model_spec.name) and not summarized_thinking
-        enable_prompt_caching = prompt_caching and cls.uses_anthropic_cache(model_spec.name)
+        enable_prompt_caching = prompt_caching and cls.uses_cache_markers(model_spec.name)
         logger.info(
             "model=%s send_temperature=%s enable_prompt_caching=%s summarized_thinking=%s",
             model_spec.name,
@@ -237,16 +237,19 @@ class SafeLiteLLM(LiteLLM):
         return re.match(r"^claude-(opus|sonnet|haiku)-5(?![0-9])", model_id) is None
 
     @staticmethod
-    def uses_anthropic_cache(model_id: str) -> bool:
-        """Report whether a model group honours Anthropic ``cache_control`` markers.
+    def uses_cache_markers(model_id: str) -> bool:
+        """Report whether a model group honours ``cache_control`` markers.
+
+        Claude reads every marker. For Gemini 3, LiteLLM turns the leading marked block (system prompt and tools) into
+        a Vertex ``cachedContent`` and ignores the newest message's marker. Gemini 4 refuses explicit caching (400).
 
         Args:
             model_id: LiteLLM model group name.
 
         Returns:
-            True for Claude models on any route.
+            True for Claude and Gemini 3 groups.
         """
-        return model_id.startswith("claude-")
+        return model_id.startswith(("claude-", "gemini-3"))
 
     @staticmethod
     def wants_summarized_thinking(model_id: str) -> bool:

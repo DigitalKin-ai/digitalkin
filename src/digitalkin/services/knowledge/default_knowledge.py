@@ -3,7 +3,8 @@
 import re
 from typing import Any
 
-from digitalkin.models.services.knowledge import Citation
+from digitalkin.models.services.knowledge import Citation, ConnectionToolOutput, ConnectionToolset
+from digitalkin.services.knowledge.exceptions import ConnectionToolError
 from digitalkin.services.knowledge.knowledge_strategy import KnowledgeStrategy
 
 _WORDS = re.compile(r"\w+", re.UNICODE)
@@ -86,3 +87,35 @@ class DefaultKnowledge(KnowledgeStrategy):
         # Title breaks ties, so a corpus always answers in the same order.
         scored.sort(key=lambda pair: (-pair[0], pair[1].title))
         return [document.model_copy(update={"score": score}) for score, document in scored[:bounded]]
+
+    async def get_connection_tools(self, connection_id: str) -> ConnectionToolset:  # ruff: ignore[no-self-use]
+        """Refuse: there are no connections without the Context Platform.
+
+        Args:
+            connection_id: The connection asked for.
+
+        Raises:
+            ConnectionToolError: Always, ``CONNECTION_NOT_FOUND``.
+        """
+        code, msg = "CONNECTION_NOT_FOUND", f"No connection {connection_id!r} in local mode"
+        raise ConnectionToolError(code, msg)
+
+    async def call_connection_tool(  # ruff: ignore[no-self-use]
+        self,
+        connection_id: str,
+        tool_name: str,
+        arguments: dict[str, Any],
+    ) -> ConnectionToolOutput:
+        """Refuse: there are no connections without the Context Platform.
+
+        Args:
+            connection_id: The connection asked for.
+            tool_name: The tool asked for.
+            arguments: Unused.
+
+        Raises:
+            ConnectionToolError: Always, ``CONNECTION_NOT_FOUND``.
+        """
+        _ = tool_name, arguments
+        code, msg = "CONNECTION_NOT_FOUND", f"No connection {connection_id!r} in local mode"
+        raise ConnectionToolError(code, msg)

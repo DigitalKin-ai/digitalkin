@@ -178,6 +178,24 @@ async def test_a_continued_run_that_completes_releases_its_request() -> None:
 
 
 @pytest.mark.regression
+async def test_a_continued_run_sends_its_request_once() -> None:
+    """The continue of a paused run reads its own messages: the kept request must not come back as history.
+
+    Seen on magicbox (2026-12-03): the request resuming a load_manager pause was ``[system, user, user, assistant,
+    tool]``, so the next turn, holding the request once, missed the prompt cache from the user message on.
+    """
+    storage, client = _Storage(), _Client("tool_calls", "stop")
+    runner = _runner(client, storage)
+    await runner.run("ORNITHORYNQUE-47", send=_send, thread_id="t1", agui_tools=_ASK_FORM)
+
+    await runner.continue_paused_run("t1", {"call-ask": "42"}, send=_send, agui_tools=_ASK_FORM)
+
+    roles = [message.get("role") for message in client.requests[1]]
+    contents = [str(message.get("content")) for message in client.requests[1]]
+    assert sum("ORNITHORYNQUE-47" in content for content in contents) == 1, roles
+
+
+@pytest.mark.regression
 async def test_the_first_event_does_not_wait_for_the_kept_request() -> None:
     """The request is stored beside the stream: a slow storage never delays the first event, and the turn waits."""
     storage, client = _Storage(), _Client("stop")
