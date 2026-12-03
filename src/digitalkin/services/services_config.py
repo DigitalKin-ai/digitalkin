@@ -11,6 +11,7 @@ from digitalkin.models.services.storage import MissionRecord
 from digitalkin.services.communication import CommunicationStrategy, DefaultCommunication, GrpcCommunication
 from digitalkin.services.cost import CostStrategy, DefaultCost, GrpcCost
 from digitalkin.services.filesystem import DefaultFilesystem, FilesystemStrategy, GrpcFilesystem
+from digitalkin.services.graph import DefaultGraph, EmbeddedGraphDb, GraphStrategy, GrpcGraph
 from digitalkin.services.identity import DefaultIdentity, IdentityStrategy
 from digitalkin.services.registry import DefaultRegistry, GrpcRegistry, RegistryStrategy
 from digitalkin.services.secret import DefaultSecret, GrpcSecret, SecretStrategy
@@ -38,6 +39,7 @@ class ServicesConfig(BaseModel):
         "cost",
         "registry",
         "filesystem",
+        "graph",
         "identity",
         "communication",
         "user_profile",
@@ -70,6 +72,7 @@ class ServicesConfig(BaseModel):
             "cost": ServicesStrategy(local=DefaultCost, remote=GrpcCost),
             "registry": ServicesStrategy(local=DefaultRegistry, remote=GrpcRegistry),
             "filesystem": ServicesStrategy(local=DefaultFilesystem, remote=GrpcFilesystem),
+            "graph": ServicesStrategy(local=DefaultGraph, remote=GrpcGraph),
             "identity": ServicesStrategy(local=DefaultIdentity, remote=DefaultIdentity),
             "communication": ServicesStrategy(local=DefaultCommunication, remote=GrpcCommunication),
             "user_profile": ServicesStrategy(local=DefaultUserProfile, remote=GrpcUserProfile),
@@ -86,6 +89,12 @@ class ServicesConfig(BaseModel):
         # module; a module's own entry wins. A new dict, the module's class attribute is shared.
         storage = self._configs["storage"]
         self._configs["storage"] = {**storage, "config": {"mission": MissionRecord, **(storage.get("config") or {})}}
+
+        # Every DefaultGraph of this config shares one in-process database (the old process-wide singleton, now
+        # owned by the config, so a server or a test builds its own). A module-supplied `db` wins.
+        graph_config = self._configs["graph"]
+        if self.mode == ServicesMode.LOCAL and issubclass(self._strategies["graph"].local, DefaultGraph):
+            self._configs["graph"] = {"db": EmbeddedGraphDb(), **graph_config}
 
         # The secret service is backed by the UserProfileService — reuse the
         # user_profile client_config (same host/port) when no dedicated secret
@@ -182,6 +191,11 @@ class ServicesConfig(BaseModel):
     def filesystem(self) -> type[FilesystemStrategy]:
         """The filesystem service strategy class for the current mode."""
         return self._strategies["filesystem"][self.mode.value]
+
+    @property
+    def graph(self) -> type[GraphStrategy]:
+        """The graph service strategy class for the current mode."""
+        return self._strategies["graph"][self.mode.value]
 
     @property
     def identity(self) -> type[IdentityStrategy]:

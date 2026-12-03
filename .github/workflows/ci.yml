@@ -33,7 +33,7 @@ env:
 
 jobs:
   lint:
-    name: Lint & Format Check - Python 3.10
+    name: Lint & Format Check - Python 3.11
     runs-on: ubuntu-latest
     timeout-minutes: 10
 
@@ -41,10 +41,10 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v6
 
-      - name: Set up Python 3.10
+      - name: Set up Python 3.11
         uses: actions/setup-python@v6
         with:
-          python-version: "3.10"
+          python-version: "3.11"
 
       - name: Install UV
         run: |
@@ -236,7 +236,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.10", "3.11", "3.13"]
+        python-version: ["3.11", "3.13"]
         test-name: ["Smoke Tests", "Validation Tests", "Regression Tests"]
         include:
           - test-name: "Smoke Tests"

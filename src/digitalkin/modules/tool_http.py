@@ -10,7 +10,7 @@ import socket
 import time
 from collections.abc import Iterable
 from contextvars import ContextVar
-from datetime import datetime, timezone
+from datetime import UTC, datetime, timezone
 from http import HTTPStatus
 from typing import Any, ClassVar
 
@@ -50,7 +50,7 @@ class PinnedTransport(httpx.AsyncHTTPTransport, httpcore.AnyIOBackend):
         self,
         host: str,
         port: int,
-        timeout: float | None = None,
+        timeout: float | None = None,  # ruff: ignore[async-function-with-timeout] - httpcore's backend signature
         local_address: str | None = None,
         socket_options: Iterable[Any] | None = None,
     ) -> httpcore.AsyncNetworkStream:
@@ -475,7 +475,7 @@ class ToolHttpClient:
             except (TypeError, ValueError):
                 return None
             # TODO(validate): TOOL-HTTP-RETRY-AFTER-DATE HTTP-date Retry-After values are waited for
-            seconds = (when.replace(tzinfo=when.tzinfo or timezone.utc) - datetime.now(timezone.utc)).total_seconds()
+            seconds = (when.replace(tzinfo=when.tzinfo or UTC) - datetime.now(UTC)).total_seconds()
             logger.debug("[VALIDATE TOOL-HTTP-RETRY-AFTER-DATE] Retry-After %r is %.1f s from now", value, seconds)
         return None if math.isnan(seconds) else min(max(0.0, seconds), 86_400.0)
 

@@ -14,7 +14,7 @@ Each module process embeds a gateway that persists outputs to Redis Streams and 
 
 ## Install
 
-`uv add digitalkin` or `pip install digitalkin` (Python 3.10+); add `[agno]` for the Agno integration.
+`uv add digitalkin` or `pip install digitalkin` (Python 3.11+); add `[agno]` for the Agno integration.
 Extras: `agno` (Agno integration), `performance` (uvloop), `profiling`.
 
 ## Quick start

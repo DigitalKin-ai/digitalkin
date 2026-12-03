@@ -271,7 +271,7 @@ Install `digitalkin[agno]`: Agno is not a core dependency, and `digitalkin.commu
 | `AgUiStreamInput` | `agui_stream` input trigger for AG-UI 1.0 `RunAgentInput`; upgrades legacy `binary` parts to media parts. |
 | `ModuleToolkit(context, tool_module_info)` | Exposes a resolved tool module as Agno tools. |
 | `DkToolkit` | Base toolkit with a fixed result envelope and optional AG-UI notifications. |
-| `DefaultToolkits.build(context, session_id)` | `ChatHistoryTools`, `UserProfileTools`, the registry managers (when `context.setup` is set) and `LoadManager`. |
+| `DefaultToolkits.build(context, session_id)` | `ChatHistoryTools`, `UserProfileTools`, the registry managers (when `context.setup` is set) and `LoadManager`. `graph=True` adds `GraphTools` (the eight knowledge-graph protocols over `context.graph`; options in `graph_options`). |
 
 Typical AG-UI trigger:
 

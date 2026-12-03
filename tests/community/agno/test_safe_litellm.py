@@ -147,20 +147,19 @@ class TestAnthropicPayload:
 
         assert PLACEHOLDER not in json.dumps(payload)
 
-    def test_stock_model_produces_placeholder_from_assistant_role(self, caplog: pytest.LogCaptureFixture) -> None:
-        """Confirms the empty content reaching litellm comes from assistant messages (task 3).
+    def test_stock_model_empty_assistant_content_is_dropped_by_litellm(self, caplog: pytest.LogCaptureFixture) -> None:
+        """Litellm >= 1.111 drops the empty assistant text itself (older releases injected the placeholder).
 
-        Equivalent of running with litellm.set_verbose: litellm's sanitizer logs the role of every
-        message it rewrites on the "LiteLLM" verbose logger.
+        litellm's sanitizer logs the role of every message it touches on the "LiteLLM" verbose logger.
         """
         formatted = _stock_model()._format_messages(_conversation())
 
         with caplog.at_level(logging.DEBUG, logger="LiteLLM"):
             payload = anthropic_messages_pt(formatted, model="claude-sonnet-4-6", llm_provider="anthropic")
 
-        assert PLACEHOLDER in json.dumps(payload)
-        assert "Replaced empty text content in assistant message" in caplog.text
-        assert "Replaced empty text content in user message" not in caplog.text
+        assert PLACEHOLDER not in json.dumps(payload)
+        assert "Dropped empty text content in assistant message" in caplog.text
+        assert "Dropped empty text content in user message" not in caplog.text
 
 
 class TestTemperatureGate:
@@ -1330,7 +1329,8 @@ class TestErrorFrameAfterPing:
         return b": ping\n\n" * 3 + f"data: {json.dumps({'error': error})}\n\ndata: [DONE]\n\n".encode()
 
     @staticmethod
-    def _reply(text: str) -> bytes:
+    def _reply(text: str, *, end: bool = True) -> bytes:
+        """One text chunk; with ``end``, the ``finish_reason`` chunk litellm requires before ``[DONE]``."""
         chunk = {
             "id": "chatcmpl-1",
             "object": "chat.completion.chunk",
@@ -1338,7 +1338,9 @@ class TestErrorFrameAfterPing:
             "model": "gpt-5",
             "choices": [{"index": 0, "delta": {"role": "assistant", "content": text}, "finish_reason": None}],
         }
-        return f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n".encode()
+        stop = {**chunk, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}
+        tail = f"data: {json.dumps(stop)}\n\ndata: [DONE]\n\n" if end else ""
+        return f"data: {json.dumps(chunk)}\n\n{tail}".encode()
 
     @pytest.mark.regression
     @pytest.mark.parametrize("code", ["408", "504"])
@@ -1451,9 +1453,7 @@ class TestErrorFrameAfterPing:
     async def test_an_error_frame_after_output_is_raised_not_resent(self) -> None:
         """A resend after the reply started would duplicate the text the user already received."""
         error = {"message": "upstream reset", "type": "server_error", "param": None, "code": "503"}
-        body = self._reply("Début").removesuffix(b"data: [DONE]\n\n") + (
-            f"data: {json.dumps({'error': error})}\n\ndata: [DONE]\n\n".encode()
-        )
+        body = self._reply("Début", end=False) + (f"data: {json.dumps({'error': error})}\n\ndata: [DONE]\n\n".encode())
         proxy = _SseProxy(body, self._reply("Unexpected"))
         received: list[str] = []
 

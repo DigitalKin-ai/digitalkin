@@ -1,6 +1,6 @@
 """Profiling settings for task execution and asyncio inspection."""
 
-from enum import Enum
+from enum import Enum, StrEnum
 from functools import lru_cache
 
 from pydantic import Field
@@ -22,7 +22,7 @@ class ProfilingSettings(BaseSettings):
     profiler_keep_n: int = Field(default=100, description="Number of recent profile files to keep before rotation")
 
 
-class ProfilerMode(str, Enum):
+class ProfilerMode(StrEnum):
     """Profiler backend selection."""
 
     NONE = "none"
