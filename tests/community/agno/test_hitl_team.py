@@ -241,7 +241,7 @@ def _two_loads_script(messages: list[Message], tools: list[str]) -> ModelRespons
 
 def _member(name: str, script: Callable[[list[Message], list[str]], ModelResponse] = _member_script) -> Agent:
     """A sub-agent wired the way a module builds one: defaults without chat history, then bound."""
-    context = SimpleNamespace(user_profile=None, setup=None)
+    context = SimpleNamespace(user_profile=None, knowledge=None, setup=None)
     tools = DefaultToolkits.build(context, chat_history=False)  # type: ignore[arg-type]
     agent = Agent(name=name, model=ScriptedModel(script), tools=tools)
     DefaultToolkits.bind_host(tools, agent)

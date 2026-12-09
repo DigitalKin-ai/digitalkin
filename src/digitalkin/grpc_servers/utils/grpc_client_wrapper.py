@@ -278,6 +278,8 @@ class GrpcClientWrapper:
         request: Any,
         timeout: float | None = None,  # ruff: ignore[async-function-with-timeout]  # gRPC deadline, not an asyncio timeout
         metadata: tuple[tuple[str, str], ...] | None = None,
+        *,
+        retry: bool = True,
     ) -> Any:
         """Execute a gRPC query with circuit breaker protection and retry.
 
@@ -295,6 +297,8 @@ class GrpcClientWrapper:
             timeout: Per-call timeout in seconds. ``None`` applies no client-side deadline.
             metadata: Optional gRPC metadata pairs (e.g. an idempotency key); the same
                 metadata is sent on every retry attempt.
+            retry: ``False`` sends the request once: for a call with side effects that may
+                have run before the transport failed.
 
         Returns:
             gRPC protobuf response object.
@@ -319,7 +323,7 @@ class GrpcClientWrapper:
 
         client_settings = get_client_settings()
         eff_timeout = timeout if timeout is not None else client_settings.timeout
-        max_retries = client_settings.max_retries
+        max_retries = client_settings.max_retries if retry else 0
         backoff_base_ms = client_settings.backoff_base_ms
         backoff_delays = tuple(backoff_base_ms / 1000 * (2**i) for i in range(max_retries))
         deadline = time.monotonic() + eff_timeout if self._SHARED_DEADLINE and eff_timeout is not None else None

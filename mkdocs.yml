@@ -25,6 +25,7 @@ nav:
 - Testing: testing.md
 - Changelog:
   - changelog/index.md
+  - 1.2.0: changelog/1.2.0.md
   - 1.1.0: changelog/1.1.0.md
   - 1.0.7: changelog/1.0.7.md
   - 1.0.6: changelog/1.0.6.md

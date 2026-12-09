@@ -320,7 +320,7 @@ class TestDriveAutoContinue:
         monkeypatch.setattr(aa, "AgnoStreamAdapter", _FakeAdapter)
         loader = SimpleNamespace(tool_name="load_manager", run_paused=AsyncMock(return_value="loaded"))
         completed = _FakeRunOutput(tools=[], is_paused=False)
-        agent = SimpleNamespace(acontinue_run=lambda **_: _agen(completed))
+        agent = SimpleNamespace(db=None, acontinue_run=lambda **_: _agen(completed))
         store = SimpleNamespace(save=AsyncMock())
         runner = AgnoHitlRunner(agent=agent, store=store, tool_loader=loader)
         paused = _FakeRunOutput(
@@ -352,7 +352,7 @@ class TestDriveAutoContinue:
         loader = SimpleNamespace(tool_name="load_manager", run_paused=AsyncMock(return_value="loaded"))
         completed = _FakeRunOutput(tools=[], is_paused=False)
         # A populated cache stands in for the stale pre-load tools resolution.
-        agent = SimpleNamespace(acontinue_run=lambda **_: _agen(completed), _callable_tools_cache={"k": ["stale"]})
+        agent = SimpleNamespace(db=None, acontinue_run=lambda **_: _agen(completed), _callable_tools_cache={"k": ["stale"]})
         runner = AgnoHitlRunner(agent=agent, store=SimpleNamespace(save=AsyncMock()), tool_loader=loader)
         paused = _FakeRunOutput(
             tools=[_tool("load_manager", {"action": {"action": "tool", "setup_id": "s1"}})], is_paused=True
@@ -405,7 +405,7 @@ class TestDriveAutoContinue:
                 )
             )
 
-        agent = SimpleNamespace(acontinue_run=_next_paused)
+        agent = SimpleNamespace(db=None, acontinue_run=_next_paused)
         store = SimpleNamespace(save=AsyncMock())
         runner = AgnoHitlRunner(agent=agent, store=store, tool_loader=loader)
         send = AsyncMock()

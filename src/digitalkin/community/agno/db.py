@@ -96,6 +96,8 @@ class StorageDb(AsyncBaseDb):
         sessions_collection: Collection holding the sessions.
         compactions_collection: Collection holding the compaction records.
         tool_result_chars: Characters an old tool result keeps when a session is saved.
+        continuing: Runs being continued: :meth:`get_session` hides their kept requests, which their own
+            messages already hold.
     """
 
     # One lock per stored session, shared by every StorageDb of the process: storage strategies (and
@@ -122,6 +124,7 @@ class StorageDb(AsyncBaseDb):
         self.sessions_collection = f"{collection_prefix}_sessions"
         self.compactions_collection = f"{collection_prefix}_compactions"
         self.tool_result_chars = tool_result_chars
+        self.continuing: set[str] = set()
 
     @staticmethod
     def _patch_null_fields(runs: list[dict[str, Any]]) -> None:
@@ -216,6 +219,23 @@ class StorageDb(AsyncBaseDb):
         data = record.data.model_dump()
         if user_id is not None and data.get("user_id") != user_id:
             return None
+        if self.continuing:
+            # A continued run reads its own messages; its kept request would be its user message a second time.
+            hidden = [
+                run
+                for run in data.get("runs") or []
+                if str(run.get("run_id")).endswith(":request")
+                and str(run.get("run_id")).removesuffix(":request") in self.continuing
+            ]
+            for run in hidden:
+                data["runs"].remove(run)
+                # TODO(validate): REQUEST-HIDDEN-ON-CONTINUE the resumed request holds the user message once
+                logger.info(
+                    "[VALIDATE REQUEST-HIDDEN-ON-CONTINUE] Session %s: request %s hidden, its run continues: %.100r",
+                    session_id,
+                    run.get("run_id"),
+                    run.get("messages"),
+                )
         if runs_limit is not None and runs_limit >= 0:
             data["runs"] = (data.get("runs") or [])[-runs_limit:] if runs_limit else []
         if not deserialize:

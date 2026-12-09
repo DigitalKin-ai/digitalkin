@@ -4,8 +4,9 @@ Unlike the CRUD managers (``tools_manager``/``services_manager``/``kins_manager`
 in-process), ``load_manager`` is an **external-execution** tool: Agno pauses when the model
 calls it, and the bound :class:`~digitalkin.community.agno.hitl.AgnoHitlRunner` runs the load
 (:meth:`LoadManager.run_paused`) and auto-continues — so the loaded object is callable in the
-same turn. For now the only action is ``tool``: the model discovers a tool via ``tools_manager``
-(search / get), then loads it here to make it callable.
+same turn. ``tool`` loads a tool discovered via ``tools_manager`` (search / get); ``connection``
+loads the allowed tools of a connection listed in the ``connection_tools`` context, restored at each later turn by
+:meth:`LoadManager.restore_connections` while the run still offers it; ``unload_connection`` drops one.
 
 Every result — the loaded confirmation, a failure, or the "unavailable"/invalid-payload guards —
 goes through the same ``{output|error, metadata: {success, tool}}`` envelope as the CRUD
@@ -14,19 +15,24 @@ managers, so a caller reads ``metadata.success`` instead of pattern-matching the
 
 from __future__ import annotations
 
+import asyncio
 from typing import TYPE_CHECKING, Any
 
 from pydantic import TypeAdapter, ValidationError
 
 from digitalkin.community.agno.toolkits.base import DkToolkit
+from digitalkin.community.agno.toolkits.connection import ConnectionToolkit
 from digitalkin.community.agno.toolkits.registry.loader.action import LoadActionCtx, LoadActions
+from digitalkin.grpc_servers.exceptions import PermissionDeniedError
 from digitalkin.logger import logger
+from digitalkin.services.knowledge.exceptions import KnowledgeServiceError
 
 if TYPE_CHECKING:
     from agno.agent import Agent
     from agno.run.requirement import RunRequirement
     from agno.team import Team
 
+    from digitalkin.community.agno.toolkits.connection import ConnectionEntry
     from digitalkin.models.module import ModuleContext
 
 
@@ -53,6 +59,8 @@ class LoadManager(DkToolkit):
         )
         # The live list the agent's tools factory splats; bound by DefaultToolkits.build.
         self._base_tools: list[Any] | None = None
+        # Providers of two or more connections offered to the current run; set by offer_connections.
+        self._shared_providers: frozenset[str] = frozenset()
 
     def display_labels(self, function_name: str, tool_args: dict[str, Any] | str | None) -> tuple[str, str | None]:  # ruff: ignore[unused-method-argument]
         """Label the loader and the load action this call selects.
@@ -70,6 +78,87 @@ class LoadManager(DkToolkit):
     def tool_name(self) -> str:
         """The external tool name the runner pauses on and routes to :meth:`run_paused`."""
         return self.load_manager.__name__
+
+    def offer_connections(self, entries: list[ConnectionEntry]) -> None:
+        """List the connections this run may load in the loader's instructions, which agno reads on every run.
+
+        Args:
+            entries: The run's ``connection_tools`` entries; empty clears what an earlier run offered.
+        """
+        providers = [entry.provider for entry in entries]
+        self._shared_providers = frozenset(provider for provider in providers if providers.count(provider) > 1)
+        self.add_instructions = True
+        self.instructions = (
+            'Connected tools you can load for this conversation. Call load_manager with action "connection" and'
+            " the connection_id before using one: its <provider>__ functions then stay loaded at later turns while"
+            " the user keeps the connection on in this conversation. A connection the user switches off leaves this"
+            " list and its functions disappear. Unload a connection you no longer need with action"
+            ' "unload_connection".\n'
+            + "\n".join(
+                f"- {entry.title} ({entry.provider}, connection_id {entry.connection_id}): {entry.tool_count} tools,"
+                f" e.g. {', '.join(entry.tools[:5])}"
+                for entry in entries
+            )
+            if entries
+            else None
+        )
+
+    async def restore_connections(self, entries: list[ConnectionEntry]) -> None:
+        """Rebuild the connections loaded at earlier turns of this conversation, with this turn's allowed tools.
+
+        Silent — no history message, no notification — so the tool list the model reads stays the same from turn
+        to turn, and its prompt cache with it. Only a connection the run still offers comes back; one that cannot
+        is skipped for this turn and kept on the mission. One the run no longer offers (switched off in the
+        conversation, not ready, disconnected) is named in the loader's instructions, so the model does not look
+        for its functions.
+
+        Args:
+            entries: The run's ``connection_tools`` entries.
+        """
+        if not entries or self._ctx is None or self._base_tools is None:
+            return
+        offered = {entry.connection_id for entry in entries}
+        loaded = {tool.connection_id for tool in self._base_tools if isinstance(tool, ConnectionToolkit)}
+        ids = []
+        withdrawn = []
+        for connection_id in await self._ctx.loaded_connection_ids():
+            if connection_id in loaded:
+                continue
+            if connection_id in offered:
+                ids.append(connection_id)
+            else:
+                withdrawn.append(connection_id)
+                # TODO(validate): CONNECTION-WITHDRAWN-TOLD the model reads which loaded connection is gone
+                logger.info(
+                    "[VALIDATE CONNECTION-WITHDRAWN-TOLD] restore_connections: %s is not offered to this run, not"
+                    " restored",
+                    connection_id,
+                )
+        if withdrawn:
+            self.instructions = (
+                f"{self.instructions}\nLoaded earlier but not available this turn (switched off by the user in this"
+                f" conversation, or not ready), their functions are gone: connection_id {', '.join(withdrawn)}."
+            )
+        # Concurrent: one GetConnectionTools each (the stored toolset, no MCP call), on the path of every message.
+        answers = await asyncio.gather(
+            *(self._ctx.knowledge.get_connection_tools(connection_id) for connection_id in ids), return_exceptions=True
+        )
+        for connection_id, answer in zip(ids, answers, strict=True):
+            if isinstance(answer, (KnowledgeServiceError, PermissionDeniedError, ValueError)):
+                logger.warning("restore_connections: %s not restored this turn: %s", connection_id, answer)
+            elif isinstance(answer, BaseException):
+                raise answer
+            elif not answer.tools:
+                logger.warning("restore_connections: %s not restored this turn: no tool is allowed", connection_id)
+            else:
+                self._base_tools.append(
+                    ConnectionToolkit(
+                        answer,
+                        self._ctx.knowledge,
+                        ConnectionToolkit.names_in(self._base_tools),
+                        shared=answer.provider in self._shared_providers,
+                    )
+                )
 
     def bind_tools(self, base_tools: list[Any]) -> None:
         """Bind the live tool list that a load appends newly-loaded tools to.
@@ -130,16 +219,23 @@ class LoadManager(DkToolkit):
     async def load_manager(self, action: LoadActions) -> str:  # ruff: ignore[unused-method-argument] — schema-only stub, never run
         """Load a discovered object into the agent so it becomes usable right now.
 
-        Loading is a two-step flow, and this is step two: first DISCOVER the object with its
-        manager (e.g. use ``tools_manager`` to ``search``/``get`` a tool and obtain its
-        ``setup_id``), THEN call ``load_manager`` with that id to load it. For a tool, use the
-        ``tool`` action — this is the ONLY way to make a discovered tool actually callable; the
-        managers merely administer setups, they never run them. You do NOT need to ask the user,
-        and you can call the loaded tool in your very next step.
+        ``tool``: first DISCOVER a tool with ``tools_manager`` (``search``/``get``) to obtain its
+        ``setup_id``, then load it here — the ONLY way to make a discovered tool callable, since the
+        managers administer setups and never run them.
+
+        ``connection``: the ``connection_tools`` context lists the user's connected apps (Linear,
+        Notion…) with their tools; load one by its ``connection_id`` when the request needs it, and
+        its tools become callable functions named ``<provider>__<tool>``, kept at later turns while the user keeps
+        the connection on in this conversation; one switched off disappears, and loading it says so.
+
+        ``unload_connection``: drop a loaded connection whose tools you no longer need.
+
+        You do NOT need to ask the user, and you can call what you loaded in your very next step.
 
         Args:
-            action: The load action — currently ``tool`` with a ``setup_id`` taken from a
-                ``tools_manager`` search or get result.
+            action: The load action — ``tool`` with a ``setup_id`` from a ``tools_manager`` search or
+                get result, ``connection`` with a ``connection_id`` from the ``connection_tools`` context, or
+                ``unload_connection`` with a loaded ``connection_id``.
 
         Returns:
             The canonical envelope; on success ``output`` names the now-callable functions, on
@@ -173,11 +269,12 @@ class LoadManager(DkToolkit):
         except ValidationError:
             # Name the accepted action tags (like the CRUD managers do) so a caller that sent an
             # out-of-union action — e.g. 'service' — can self-correct, instead of getting an opaque
-            # "invalid" with no enumeration. ``LoadActions`` is a single action class today and a
-            # discriminated union once a second loader exists; handle both.
+            # "invalid" with no enumeration.
             accepted = sorted(str(member.model_fields["action"].default) for member in self.action_members(LoadActions))
             return self._fail(f"invalid load action; accepted actions: {', '.join(accepted)}", tool="load")
-        ctx = LoadActionCtx(context=self._ctx, base_tools=self._base_tools, notify=self._notify)
+        ctx = LoadActionCtx(
+            context=self._ctx, base_tools=self._base_tools, notify=self._notify, shared_providers=self._shared_providers
+        )
         try:
             outcome = await action.execute(ctx)
         except Exception as error:

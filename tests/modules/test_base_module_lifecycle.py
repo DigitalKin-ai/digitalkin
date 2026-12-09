@@ -66,6 +66,7 @@ _SERVICE_NAMES = {
     "filesystem",
     "graph",
     "identity",
+    "knowledge",
     "registry",
     "secret",
     "storage",

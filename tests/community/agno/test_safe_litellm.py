@@ -187,11 +187,25 @@ def _cached_model() -> SafeLiteLLM:
 
 
 class TestPromptCaching:
-    def test_model_family_detection(self) -> None:
-        assert SafeLiteLLM.uses_anthropic_cache("claude-sonnet-5") is True
-        assert SafeLiteLLM.uses_anthropic_cache("claude-haiku-4.5") is True
-        assert SafeLiteLLM.uses_anthropic_cache("gpt-5") is False
-        assert SafeLiteLLM.uses_anthropic_cache("gemini-2.5-pro") is False
+    @pytest.mark.parametrize(
+        ("model_id", "marked"),
+        [
+            ("claude-sonnet-5", True),
+            ("claude-haiku-4.5", True),
+            ("claude-opus-5.5-eu", True),
+            # LiteLLM turns the system prompt + tools markers into a Vertex cachedContent; the newest message's is ignored.
+            ("gemini-3.8-flash", True),
+            ("gemini-3.7-flash-reasoning-high", True),
+            ("gemini-3-1-pro", True),
+            # Vertex answers 400 "does not support explicit context caching".
+            ("gemini-4-argon", False),
+            ("gemini-4-neon-eu", False),
+            ("gemini-2.5-pro", False),
+            ("gpt-5", False),
+        ],
+    )
+    def test_model_family_detection(self, model_id: str, marked: bool) -> None:
+        assert SafeLiteLLM.uses_cache_markers(model_id) is marked
 
     def test_system_prompt_gets_a_breakpoint(self) -> None:
         messages = [Message(role="system", content="You are a kin."), *_conversation()]

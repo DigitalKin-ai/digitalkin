@@ -171,6 +171,7 @@ class TestMainTaskCompletion:
             "filesystem",
             "graph",
             "identity",
+            "knowledge",
             "registry",
             "secret",
             "storage",

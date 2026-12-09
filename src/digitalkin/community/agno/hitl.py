@@ -47,6 +47,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from digitalkin.community.agno.db import StorageDb
 from digitalkin.community.agno.models import AgUiRunInput, PauseInfo
+from digitalkin.community.agno.toolkits.connection import ConnectionCatalog
 from digitalkin.models.settings.agui import get_agui_settings
 
 if TYPE_CHECKING:
@@ -778,6 +779,11 @@ class AgnoHitlRunner:
             ``None`` on completion or no actionable input; a :class:`PauseInfo`
             on pause.
         """
+        # Before a resume too: the resumed run reads the same instructions and tools as the one it continues.
+        if self._tool_loader is not None:
+            entries = ConnectionCatalog.from_context(input_data.context)
+            self._tool_loader.offer_connections(entries)
+            await self._tool_loader.restore_connections(entries)
         resumed, pause_info = await self.try_resume(input_data=input_data, send=send)
         if resumed:
             if pause_info is not None and context is not None:
@@ -1009,13 +1015,34 @@ class AgnoHitlRunner:
             The Agno event stream.
         """
         # The run output is a TeamRunOutput exactly when the host is a Team.
-        return self._agent.acontinue_run(  # type: ignore[call-overload]
+        stream = self._agent.acontinue_run(  # type: ignore[call-overload]
             run_response=run_output,
             stream=True,
             stream_events=True,
             yield_run_output=True,
             dependencies={self._dependency_key: agui_tools or []},
         )
+        db = self._agent.db
+        return self._hiding_request(stream, db, run_output.run_id) if isinstance(db, StorageDb) else stream
+
+    @staticmethod
+    async def _hiding_request(stream: Any, db: StorageDb, run_id: str | None) -> AsyncIterator[Any]:
+        """Forward a continue's events while the db hides the run's kept request from the history it reads.
+
+        Args:
+            stream: The ``acontinue_run`` event stream.
+            db: The agent's db.
+            run_id: The continued run.
+
+        Yields:
+            The stream's events, unchanged.
+        """
+        db.continuing.add(str(run_id))
+        try:
+            async for event in stream:
+                yield event
+        finally:
+            db.continuing.discard(str(run_id))
 
     async def _load_paused_tools(self, run_output: RunOutput | TeamRunOutput) -> bool:
         """Resolve ``load_manager`` calls in a paused run, writing each tool result in place.

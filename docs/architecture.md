@@ -138,6 +138,13 @@ sequenceDiagram
 
 `TaskSession.cleanup()` calls `module.stop()` before `context.cleanup()`; a second `stop()` is a no-op.
 
+Runtime loads outlive the turn through the mission's `loaded_tools` storage collection (`LoadedToolStore`): a tool
+module (`load_manager` action `tool`) comes back in `prepare()` through `rehydrate_loaded_tools()`; a user's connection
+(action `connection`) comes back in `AgnoHitlRunner.handle_agui_input`, before every run and resume, through
+`LoadManager.restore_connections()`, which rebuilds only the connections the run's `connection_tools` entry still
+lists. Neither adds a message to the history. `load_manager` action `unload_connection` drops a connection and its
+record.
+
 `ModuleStatus` values: `CREATED, STARTING, RUNNING, STOPPING, STOPPED, FAILED, CANCELLED, NOT_FOUND`.
 On the run path the module goes `CREATED → STOPPING → STOPPED`, or ends in `CANCELLED`/`FAILED`.
 `STARTING` is never assigned. `RUNNING` is only set by `start_config_setup`. Task-level status lives in `TaskSession` (`pending → running → completed | cancelled | failed`).
