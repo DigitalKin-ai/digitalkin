@@ -1,687 +1,182 @@
-"""Test the default filesystem implementation."""
+"""DefaultFilesystem on disk: where the bytes live, and what a file name may reach.
 
+The contract shared with the service runs in ``test_filesystem_backend_parity.py``. This file
+covers what only the local strategy has: its directory. Each test reads the directory itself, so a
+record that merely claims a path proves nothing.
+"""
+
+import contextlib
+import tempfile
 from pathlib import Path
 
+import anyio
 import pytest
+from pydantic import BaseModel
 
 from digitalkin.models.services.filesystem import FileType
-from digitalkin.models.services.storage import Visibility
-from digitalkin.services.filesystem import DefaultFilesystem
+from digitalkin.services.filesystem import DefaultFilesystem, FileFilter, UploadFileData
 from digitalkin.services.filesystem.exceptions import FilesystemServiceError
-from digitalkin.services.filesystem.filesystem_strategy import (
-    FileFilter,
-    FilesystemRecord,
-    UploadFileData,
-)
+
+pytestmark = [pytest.mark.comp_services]
+
+
+class StrictMeta(BaseModel, extra="forbid"):
+    author: str
+
+
+class Disk:
+    """Reads what a local filesystem really holds on disk."""
+
+    @staticmethod
+    def upload(name: str, content: bytes = b"content") -> UploadFileData:
+        return UploadFileData(content=content, name=name, type=FileType.DOCUMENT)
+
+    @staticmethod
+    def tree(root: str | Path) -> dict[str, bytes]:
+        """Return every file under ``root`` as {relative posix path: bytes}."""
+        base = Path(root)
+        return {path.relative_to(base).as_posix(): path.read_bytes() for path in base.rglob("*") if path.is_file()}
 
 
 @pytest.fixture
-def filesystem() -> DefaultFilesystem:
-    """Create a DefaultFilesystem instance for testing with isolated temp_root."""
-    return DefaultFilesystem("test_mission", "test_setup", "test_setup_version")
+def filesystem(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> DefaultFilesystem:
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    return DefaultFilesystem("missions:m1", "setups:s1", "setup_versions:sv1")
 
 
-@pytest.fixture
-def sample_file_data() -> bytes:
-    """Generate sample file data for testing.
+@pytest.mark.regression
+class TestBytesOnDisk:
+    """A record's ``storage_uri`` is where its bytes are, before and after every change."""
 
-    Returns:
-        bytes: Sample file data
-    """
-    return b"This is sample file content for testing."
-
-
-@pytest.fixture
-def file_metadata() -> dict:
-    """Generate file metadata for testing.
-
-    Returns:
-        dict: File metadata with context, name, type, and url
-    """
-    return {
-        "context": "test_mission",
-        "name": "test_file.txt",
-        "type": FileType.DOCUMENT,
-        "content_type": "text/plain",
-        "metadata": {"key": "value"},
-        "status": "ACTIVE",
-    }
-
-
-class TestDefaultFilesystem:
-    """Test the DefaultFilesystem class."""
-
-    def test_init(self) -> None:
-        """Test initialization of DefaultFilesystem."""
-        filesystem = DefaultFilesystem("test_mission", "test_setup", "test_setup_version")
-        assert filesystem.temp_root
-        assert filesystem.mission_id == "test_mission"
-
-    async def test_upload_files_success(
-        self, filesystem: DefaultFilesystem, sample_file_data: bytes, file_metadata: dict
+    async def test_an_upload_writes_each_file_under_the_mission_directory(
+        self, filesystem: DefaultFilesystem, tmp_path: Path
     ) -> None:
-        """Test successful file upload.
+        records, _uploaded, _failed = await filesystem.upload_files([
+            Disk.upload("a.txt", b"alpha"),
+            Disk.upload("b.bin", b"\x00\x01beta"),
+        ])
 
-        Args:
-            filesystem: DefaultFilesystem instance
-            sample_file_data: Sample file data
-            file_metadata: File metadata
-        """
-        # Create upload file data
-        upload_file = UploadFileData(
-            content=sample_file_data,
-            name=file_metadata["name"],
-            type=file_metadata["type"],
-            content_type=file_metadata["content_type"],
-            metadata=file_metadata["metadata"],
-            replace_if_exists=False,
-        )
-
-        # Upload the file
-        files, total_uploaded, total_failed = await filesystem.upload_files([upload_file])
-        assert len(files) == 1
-        assert total_uploaded == 1
-        assert total_failed == 0
-
-        # Verify the file data
-        file_data = files[0]
-        assert isinstance(file_data, FilesystemRecord)
-        assert file_data.context == file_metadata["context"]
-        assert file_data.name == file_metadata["name"]
-        assert file_data.type == file_metadata["type"]
-        assert file_data.content_type == file_metadata["content_type"]
-        assert file_data.metadata == file_metadata["metadata"]
-        assert file_data.status == file_metadata["status"]
-        assert file_data.storage_uri is not None
-        assert file_data.file_url is not None
-
-        # Verify the file exists on disk
-        file_path = Path(filesystem._get_context_temp_dir(file_metadata["context"]), file_metadata["name"])
-        assert file_path.exists()
-        assert file_path.read_bytes() == sample_file_data
-
-    async def test_get_file_success(
-        self, filesystem: DefaultFilesystem, sample_file_data: bytes, file_metadata: dict
-    ) -> None:
-        """Test successful file retrieval.
-
-        Args:
-            filesystem: DefaultFilesystem instance
-            sample_file_data: Sample file data
-            file_metadata: File metadata
-        """
-        # First upload a file
-        upload_file = UploadFileData(
-            content=sample_file_data,
-            name=file_metadata["name"],
-            type=file_metadata["type"],
-            content_type=file_metadata["content_type"],
-            metadata=file_metadata["metadata"],
-            replace_if_exists=False,
-        )
-        files, _, _ = await filesystem.upload_files([upload_file])
-        file_id = files[0].id
-
-        # Get the file
-        file_data = await filesystem.get_file(file_id)
-        assert isinstance(file_data, FilesystemRecord)
-        assert file_data.id == file_id
-        assert file_data.context == file_metadata["context"]
-        assert file_data.name == file_metadata["name"]
-        assert file_data.type == file_metadata["type"]
-        assert file_data.content_type == file_metadata["content_type"]
-        assert file_data.metadata == file_metadata["metadata"]
-        assert file_data.status == file_metadata["status"]
-        assert file_data.storage_uri is not None
-        assert file_data.file_url is not None
-
-    async def test_get_files_success(
-        self, filesystem: DefaultFilesystem, sample_file_data: bytes, file_metadata: dict
-    ) -> None:
-        """Test successful retrieval of multiple files.
-
-        Args:
-            filesystem: DefaultFilesystem instance
-            sample_file_data: Sample file data
-            file_metadata: File metadata
-        """
-        # Upload multiple files
-        file_names = [f"{file_metadata['name']}_{i}" for i in range(3)]
-        upload_files = [
-            UploadFileData(
-                content=sample_file_data,
-                name=name,
-                type=file_metadata["type"],
-                content_type=file_metadata["content_type"],
-                metadata=file_metadata["metadata"],
-                replace_if_exists=False,
-            )
-            for name in file_names
+        assert Path(filesystem.temp_root).parent == tmp_path
+        assert Disk.tree(filesystem.temp_root) == {"missions_m1/a.txt": b"alpha", "missions_m1/b.bin": b"\x00\x01beta"}
+        assert [Path(record.storage_uri) for record in records] == [
+            (Path(filesystem.temp_root) / "missions_m1" / "a.txt").resolve(),
+            (Path(filesystem.temp_root) / "missions_m1" / "b.bin").resolve(),
         ]
+        assert [record.file_url for record in records] == [record.storage_uri for record in records]
+        assert [record.context for record in records] == ["missions:m1", "missions:m1"]
 
-        _files, _, _ = await filesystem.upload_files(upload_files)
-
-        # Create filter criteria
-        filters = FileFilter(file_types=[file_metadata["type"]])
-
-        # Get the files
-        result_files, total_count = await filesystem.get_files(
-            filters,
-            list_size=10,
-            offset=0,
-            order="created_at:desc",
-            include_content=False,
-        )
-
-        assert len(result_files) == 3
-        assert total_count == 3
-
-        for file_data in result_files:
-            assert isinstance(file_data, FilesystemRecord)
-            assert file_data.context == file_metadata["context"]
-            assert file_data.name in file_names
-            assert file_data.type == file_metadata["type"]
-            assert file_data.content_type == file_metadata["content_type"]
-            assert file_data.metadata == file_metadata["metadata"]
-            assert file_data.status == file_metadata["status"]
-            assert file_data.storage_uri is not None
-            assert file_data.file_url is not None
-
-    async def test_update_file_success(
-        self, filesystem: DefaultFilesystem, sample_file_data: bytes, file_metadata: dict
+    async def test_a_content_update_rewrites_the_same_file_and_leaves_no_orphan(
+        self, filesystem: DefaultFilesystem
     ) -> None:
-        """Test successful file update.
+        records, _uploaded, _failed = await filesystem.upload_files([
+            Disk.upload("keep.txt", b"keep"),
+            Disk.upload("a.txt", b"v1"),
+        ])
 
-        Args:
-            filesystem: DefaultFilesystem instance
-            sample_file_data: Sample file data
-            file_metadata: File metadata
-        """
-        # First upload a file
-        upload_file = UploadFileData(
-            content=sample_file_data,
-            name=file_metadata["name"],
-            type=file_metadata["type"],
-            content_type=file_metadata["content_type"],
-            metadata=file_metadata["metadata"],
-            replace_if_exists=False,
-        )
-        files, _, _ = await filesystem.upload_files([upload_file])
-        file_id = files[0].id
+        updated = await filesystem.update_file(records[1].id, content=b"version two")
 
-        # Update the file
-        updated_content = b"Updated content"
-        updated_file = await filesystem.update_file(
-            file_id,
-            content=updated_content,
-            type=FileType.DOCUMENT,
-            content_type="text/plain",
-            metadata={"new_key": "new_value"},
-            new_name="updated_file.txt",
-            status="ACTIVE",
-        )
+        assert Disk.tree(filesystem.temp_root) == {"missions_m1/keep.txt": b"keep", "missions_m1/a.txt": b"version two"}
+        assert (updated.storage_uri, updated.size_bytes) == (records[1].storage_uri, 11)
 
-        assert isinstance(updated_file, FilesystemRecord)
-        assert updated_file.id == file_id
-        assert updated_file.context == file_metadata["context"]
-        assert updated_file.name == "updated_file.txt"
-        assert updated_file.type is FileType.DOCUMENT
-        assert updated_file.content_type == "text/plain"
-        assert updated_file.metadata == {"new_key": "new_value"}
-        assert updated_file.status == "ACTIVE"
-        assert updated_file.storage_uri is not None
-        assert updated_file.file_url is not None
+    async def test_a_rename_moves_the_bytes_and_both_urls(self, filesystem: DefaultFilesystem) -> None:
+        records, _uploaded, _failed = await filesystem.upload_files([Disk.upload("a.txt", b"payload")])
 
-        # Verify the file content was updated
-        file_path = Path(filesystem._get_context_temp_dir(file_metadata["context"]), "updated_file.txt")
-        assert file_path.exists()
-        assert file_path.read_bytes() == updated_content
+        renamed = await filesystem.update_file(records[0].id, new_name="b.txt")
+        rewritten = await filesystem.update_file(records[0].id, content=b"after the rename")
 
-    async def test_delete_files_success(
-        self, filesystem: DefaultFilesystem, sample_file_data: bytes, file_metadata: dict
-    ) -> None:
-        """Test successful file deletion.
+        expected = str((Path(filesystem.temp_root) / "missions_m1" / "b.txt").resolve())
+        assert (renamed.storage_uri, renamed.file_url) == (expected, expected)
+        assert (rewritten.storage_uri, rewritten.file_url) == (expected, expected)
+        assert Disk.tree(filesystem.temp_root) == {"missions_m1/b.txt": b"after the rename"}
 
-        Args:
-            filesystem: DefaultFilesystem instance
-            sample_file_data: Sample file data
-            file_metadata: File metadata
-        """
-        # Upload multiple files
-        file_names = [f"{file_metadata['name']}_{i}" for i in range(3)]
-        upload_files = [
-            UploadFileData(
-                content=sample_file_data,
-                name=name,
-                type=file_metadata["type"],
-                content_type=file_metadata["content_type"],
-                metadata=file_metadata["metadata"],
-                replace_if_exists=False,
-            )
-            for name in file_names
-        ]
-
-        files, _, _ = await filesystem.upload_files(upload_files)
-        file_ids = [file_data.id for file_data in files]
-
-        # Create filter criteria
-        filters = FileFilter(file_types=[file_metadata["type"]])
-
-        # Delete the files
-        results, total_deleted, total_failed = await filesystem.delete_files(
-            filters,
-            permanent=True,
-            force=False,
-        )
-
-        assert len(results) == 3
-        assert total_deleted == 3
-        assert total_failed == 0
-
-        for file_id in file_ids:
-            assert results[file_id] is True
-
-        # Verify the files are deleted
-        for name in file_names:
-            file_path = Path(filesystem._get_context_temp_dir(file_metadata["context"]), name)
-            assert not file_path.exists()
-
-    async def test_get_file_nonexistent(self, filesystem: DefaultFilesystem) -> None:
-        """Test getting a non-existent file.
-
-        Args:
-            filesystem: DefaultFilesystem instance
-        """
-        with pytest.raises(FilesystemServiceError) as ei:
-            await filesystem.get_file("nonexistent_file_id")
-        # B904: the except re-raises ``from e`` so the cause chain is preserved.
-        assert isinstance(ei.value.__cause__, FilesystemServiceError)
-
-    async def test_update_file_nonexistent(self, filesystem: DefaultFilesystem, sample_file_data: bytes) -> None:
-        """Test updating a non-existent file.
-
-        Args:
-            filesystem: DefaultFilesystem instance
-            sample_file_data: Sample file data
-        """
-        with pytest.raises(FilesystemServiceError):
-            await filesystem.update_file(
-                "nonexistent_file_id",
-                content=sample_file_data,
-                type=FileType.DOCUMENT,
-                content_type="text/plain",
-                metadata={"key": "value"},
-                new_name="updated_file.txt",
-                status="ACTIVE",
-            )
-
-    async def test_delete_files_nonexistent(self, filesystem: DefaultFilesystem) -> None:
-        """Test deleting non-existent files.
-
-        Args:
-            filesystem: DefaultFilesystem instance
-        """
-        # Create filter criteria for non-existent files
-        filters = FileFilter(
-            file_types=[FileType.DOCUMENT],
-            status="ACTIVE",
-        )
-
-        # Attempt to delete the files
-        results, total_deleted, total_failed = await filesystem.delete_files(
-            filters,
-            permanent=True,
-            force=False,
-        )
-
-        assert len(results) == 0
-        assert total_deleted == 0
-        assert total_failed == 0
-
-    async def test_upload_files_duplicate_error(
-        self, filesystem: DefaultFilesystem, sample_file_data: bytes, file_metadata: dict
-    ) -> None:
-        """Test that uploading a duplicate file raises an error when replace_if_exists is False.
-
-        Args:
-            filesystem: DefaultFilesystem instance
-            sample_file_data: Sample file data
-            file_metadata: File metadata
-        """
-        # First upload a file
-        upload_file = UploadFileData(
-            content=sample_file_data,
-            name=file_metadata["name"],
-            type=file_metadata["type"],
-            content_type=file_metadata["content_type"],
-            metadata=file_metadata["metadata"],
-            replace_if_exists=False,
-        )
-        await filesystem.upload_files([upload_file])
-
-        # Try to upload the same file again
-        with pytest.raises(FilesystemServiceError):
-            await filesystem.upload_files([upload_file])
-
-    async def test_upload_files_replace_existing(
-        self, filesystem: DefaultFilesystem, sample_file_data: bytes, file_metadata: dict
-    ) -> None:
-        """Test that uploading a duplicate file succeeds when replace_if_exists is True.
-
-        Args:
-            filesystem: DefaultFilesystem instance
-            sample_file_data: Sample file data
-            file_metadata: File metadata
-        """
-        # First upload a file
-        upload_file = UploadFileData(
-            content=sample_file_data,
-            name=file_metadata["name"],
-            type=file_metadata["type"],
-            content_type=file_metadata["content_type"],
-            metadata=file_metadata["metadata"],
-            replace_if_exists=False,
-        )
-        await filesystem.upload_files([upload_file])
-
-        # Upload the same file with replace_if_exists=True
-        new_content = b"New content"
-        upload_file_replace = UploadFileData(
-            content=new_content,
-            name=file_metadata["name"],
-            type=file_metadata["type"],
-            content_type=file_metadata["content_type"],
-            metadata=file_metadata["metadata"],
-            replace_if_exists=True,
-        )
-        files, total_uploaded, total_failed = await filesystem.upload_files([upload_file_replace])
-        assert len(files) == 1
-        assert total_uploaded == 1
-        assert total_failed == 0
-
-        # Verify the file content was updated
-        file_path = Path(filesystem._get_context_temp_dir(file_metadata["context"]), file_metadata["name"])
-        assert file_path.exists()
-        assert file_path.read_bytes() == new_content
-
-    async def test_get_files_with_filters(
-        self, filesystem: DefaultFilesystem, sample_file_data: bytes, file_metadata: dict
-    ) -> None:
-        """Test getting files with various filter combinations.
-
-        Args:
-            filesystem: DefaultFilesystem instance
-            sample_file_data: Sample file data
-            file_metadata: File metadata
-        """
-        # Upload multiple files with different types
-        files_to_upload = [
-            UploadFileData(
-                content=sample_file_data,
-                name="file1.txt",
-                type=FileType.DOCUMENT,
-                content_type="text/plain",
-                metadata={"key": "value1"},
-                replace_if_exists=False,
-            ),
-            UploadFileData(
-                content=sample_file_data,
-                name="file2.txt",
-                type=FileType.IMAGE,
-                content_type="image/png",
-                metadata={"key": "value2"},
-                replace_if_exists=False,
-            ),
-            UploadFileData(
-                content=sample_file_data,
-                name="file3.txt",
-                type=FileType.DOCUMENT,
-                content_type="text/plain",
-                metadata={"key": "value3"},
-                replace_if_exists=False,
-            ),
-        ]
-        files, _, _ = await filesystem.upload_files(files_to_upload)
-
-        # Update one file to ARCHIVED status
-        await filesystem.update_file(files[1].id, status="ARCHIVED")
-
-        # Test filtering by type
-        filters = FileFilter(file_types=[FileType.DOCUMENT])
-        result_files, total_count = await filesystem.get_files(filters)
-        assert len(result_files) == 2
-        assert total_count == 2
-        assert all(f.type is FileType.DOCUMENT for f in result_files)
-
-        # Test filtering by status
-        filters = FileFilter(status="ARCHIVED")
-        result_files, total_count = await filesystem.get_files(filters)
-        assert len(result_files) == 1
-        assert total_count == 1
-        assert result_files[0].status == "ARCHIVED"
-
-        # Test filtering by content type
-        filters = FileFilter(content_type="image/png")
-        result_files, total_count = await filesystem.get_files(filters)
-        assert len(result_files) == 1
-        assert total_count == 1
-        assert result_files[0].content_type == "image/png"
-
-        # Test filtering by name prefix
-        filters = FileFilter(prefix="file1")
-        result_files, total_count = await filesystem.get_files(filters)
-        assert len(result_files) == 1
-        assert total_count == 1
-        assert result_files[0].name == "file1.txt"
-
-    async def test_get_files_pagination(
-        self, filesystem: DefaultFilesystem, sample_file_data: bytes, file_metadata: dict
-    ) -> None:
-        """Test getting files with pagination.
-
-        Args:
-            filesystem: DefaultFilesystem instance
-            sample_file_data: Sample file data
-            file_metadata: File metadata
-        """
-        # Upload multiple files
-        files_to_upload = [
-            UploadFileData(
-                content=sample_file_data,
-                name=f"file{i}.txt",
-                type=file_metadata["type"],
-                content_type=file_metadata["content_type"],
-                metadata=file_metadata["metadata"],
-                replace_if_exists=False,
-            )
-            for i in range(5)
-        ]
-        await filesystem.upload_files(files_to_upload)
-
-        # Test pagination with list_size=2
-        filters = FileFilter()
-
-        # First page
-        result_files, total_count = await filesystem.get_files(filters, list_size=2, offset=0)
-        assert len(result_files) == 2
-        assert total_count == 5
-
-        # Second page
-        result_files, total_count = await filesystem.get_files(filters, list_size=2, offset=2)
-        assert len(result_files) == 2
-        assert total_count == 5
-
-        # Last page
-        result_files, total_count = await filesystem.get_files(filters, list_size=2, offset=4)
-        assert len(result_files) == 1
-        assert total_count == 5
-
-    async def test_delete_files_soft_delete(
-        self, filesystem: DefaultFilesystem, sample_file_data: bytes, file_metadata: dict
-    ) -> None:
-        """Test soft deletion of files.
-
-        Args:
-            filesystem: DefaultFilesystem instance
-            sample_file_data: Sample file data
-            file_metadata: File metadata
-        """
-        # Upload a file
-        upload_file = UploadFileData(
-            content=sample_file_data,
-            name=file_metadata["name"],
-            type=file_metadata["type"],
-            content_type=file_metadata["content_type"],
-            metadata=file_metadata["metadata"],
-            replace_if_exists=False,
-        )
-        files, _, _ = await filesystem.upload_files([upload_file])
-        file_id = files[0].id
-
-        # Soft delete the file
-        filters = FileFilter(file_ids=[file_id])
-        results, total_deleted, total_failed = await filesystem.delete_files(filters, permanent=False)
-        assert len(results) == 1
-        assert total_deleted == 1
-        assert total_failed == 0
-        assert results[file_id] is True
-
-        # Verify the file still exists but is marked as deleted
-        file_data = await filesystem.get_file(file_id)
-        assert file_data.status == "DELETED"
-        file_path = Path(filesystem._get_context_temp_dir(file_metadata["context"]), file_metadata["name"])
-        assert file_path.exists()
-
-
-class TestVisibility:
-    """The local filesystem carries visibility on records and filters on it."""
-
-    async def test_uploaded_visibility_lands_on_the_record(
-        self, filesystem: DefaultFilesystem, sample_file_data: bytes
-    ) -> None:
-        upload = UploadFileData(
-            content=sample_file_data,
-            name="internal.txt",
-            type=FileType.DOCUMENT,
-            visibility=Visibility.INTERNAL,
-        )
-        records, _, _ = await filesystem.upload_files([upload])
-        assert records[0].visibility is Visibility.INTERNAL
-
-    async def test_visibility_defaults_to_unspecified(
-        self, filesystem: DefaultFilesystem, sample_file_data: bytes
-    ) -> None:
-        upload = UploadFileData(content=sample_file_data, name="plain.txt", type=FileType.DOCUMENT)
-        records, _, _ = await filesystem.upload_files([upload])
-        assert records[0].visibility is Visibility.UNSPECIFIED
-
-    async def test_get_files_filters_on_visibility(
-        self, filesystem: DefaultFilesystem, sample_file_data: bytes
+    async def test_a_soft_deletion_keeps_the_bytes_and_a_permanent_one_removes_them(
+        self, filesystem: DefaultFilesystem
     ) -> None:
         await filesystem.upload_files([
-            UploadFileData(
-                content=sample_file_data, name="pub.txt", type=FileType.DOCUMENT, visibility=Visibility.PUBLIC
-            ),
-            UploadFileData(
-                content=sample_file_data, name="priv.txt", type=FileType.DOCUMENT, visibility=Visibility.PRIVATE
-            ),
+            Disk.upload("soft.txt", b"s"),
+            Disk.upload("hard.txt", b"h"),
+            Disk.upload("keep.txt", b"k"),
         ])
 
-        found, total = await filesystem.get_files(FileFilter(visibilities=[Visibility.PUBLIC]))
+        await filesystem.delete_files(FileFilter(names=["soft.txt"]))
+        await filesystem.delete_files(FileFilter(names=["hard.txt"]), permanent=True)
 
-        assert [f.name for f in found] == ["pub.txt"]
-        assert total == 1
+        assert Disk.tree(filesystem.temp_root) == {"missions_m1/soft.txt": b"s", "missions_m1/keep.txt": b"k"}
 
-    async def test_empty_visibility_filter_matches_everything(
-        self, filesystem: DefaultFilesystem, sample_file_data: bytes
+    @pytest.mark.edge_case
+    @pytest.mark.parametrize("permanent", [False, True], ids=["soft", "permanent"])
+    async def test_a_file_reported_deleted_is_deleted_even_when_its_bytes_vanished(
+        self, filesystem: DefaultFilesystem, permanent: bool
     ) -> None:
+        records, _uploaded, _failed = await filesystem.upload_files([
+            Disk.upload("vanished.txt", b"v"),
+            Disk.upload("kept.txt", b"k"),
+        ])
+        # Another process removed the bytes behind the index's back.
+        await anyio.Path(records[0].storage_uri).unlink()
+
+        results, deleted, failed = await filesystem.delete_files(
+            FileFilter(names=["vanished.txt", "kept.txt"]), permanent=permanent
+        )
+
+        left = {record.id: record.status for record in (await filesystem.get_files(FileFilter()))[0]}
+        # Whatever the vanished file's outcome, the report must describe what is left.
+        for file_id, reported in results.items():
+            assert not reported or left.get(file_id, "FILE_STATUS_DELETED") == "FILE_STATUS_DELETED", file_id
+        assert results[records[1].id] is True
+        assert (deleted, failed) == (sum(results.values()), len(results) - sum(results.values()))
+        assert Disk.tree(filesystem.temp_root) == ({} if permanent else {"missions_m1/kept.txt": b"k"})
+
+    async def test_a_refused_file_leaves_no_bytes_and_keeps_the_file_it_collided_with(
+        self, filesystem: DefaultFilesystem
+    ) -> None:
+        filesystem.config = {"metadata_model": StrictMeta}
         await filesystem.upload_files([
-            UploadFileData(
-                content=sample_file_data, name="pub.txt", type=FileType.DOCUMENT, visibility=Visibility.PUBLIC
-            ),
-            UploadFileData(
-                content=sample_file_data, name="priv.txt", type=FileType.DOCUMENT, visibility=Visibility.PRIVATE
-            ),
+            UploadFileData(content=b"first", name="taken.txt", type=FileType.DOCUMENT, metadata={"author": "ada"})
         ])
 
-        _, total = await filesystem.get_files(FileFilter())
-        assert total == 2
+        records, uploaded, failed = await filesystem.upload_files([
+            UploadFileData(content=b"second", name="taken.txt", type=FileType.DOCUMENT, metadata={"author": "bob"}),
+            UploadFileData(content=b"bad", name="bad-meta.txt", type=FileType.DOCUMENT, metadata={"nope": 1}),
+            UploadFileData(content=b"ok", name="ok.txt", type=FileType.DOCUMENT, metadata={"author": "cy"}),
+        ])
 
-    async def test_update_changes_visibility(
-        self, filesystem: DefaultFilesystem, sample_file_data: bytes
+        assert ([record.name for record in records], uploaded, failed) == (["ok.txt"], 1, 2)
+        assert Disk.tree(filesystem.temp_root) == {"missions_m1/taken.txt": b"first", "missions_m1/ok.txt": b"ok"}
+
+    async def test_two_instances_never_write_over_each_other_s_bytes(self, filesystem: DefaultFilesystem) -> None:
+        # Each instance keeps its own in-memory index, so a shared directory would mean collisions.
+        other = DefaultFilesystem("missions:m1", "setups:s1", "setup_versions:sv1")
+
+        mine, _uploaded, _failed = await filesystem.upload_files([Disk.upload("a.txt", b"mine")])
+        theirs, uploaded, failed = await other.upload_files([Disk.upload("a.txt", b"theirs")])
+        await other.update_file(theirs[0].id, content=b"theirs, rewritten")
+
+        assert (uploaded, failed) == (1, 0)
+        assert (await filesystem.get_file(mine[0].id, include_content=True)).content == b"mine"
+        assert Disk.tree(filesystem.temp_root) == {"missions_m1/a.txt": b"mine"}
+        assert Disk.tree(other.temp_root) == {"missions_m1/a.txt": b"theirs, rewritten"}
+
+
+@pytest.mark.security
+class TestNamesStayInsideTheMissionDirectory:
+    """A file name is data from a module or a model: it must never reach outside the mission directory."""
+
+    @pytest.mark.parametrize("escape", ["parent", "absolute", "rename"])
+    async def test_a_name_cannot_write_outside_the_mission_directory(
+        self, filesystem: DefaultFilesystem, tmp_path: Path, escape: str
     ) -> None:
-        upload = UploadFileData(
-            content=sample_file_data, name="f.txt", type=FileType.DOCUMENT, visibility=Visibility.PRIVATE
-        )
-        records, _, _ = await filesystem.upload_files([upload])
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        records, _uploaded, _failed = await filesystem.upload_files([Disk.upload("inside.txt", b"inside")])
 
-        updated = await filesystem.update_file(records[0].id, visibility=Visibility.PUBLIC)
-        assert updated.visibility is Visibility.PUBLIC
+        with contextlib.suppress(FilesystemServiceError, OSError, ValueError):
+            if escape == "parent":
+                await filesystem.upload_files([Disk.upload("../../outside/escaped.txt", b"escaped")])
+            elif escape == "absolute":
+                await filesystem.upload_files([Disk.upload(str(outside / "escaped.txt"), b"escaped")])
+            else:
+                await filesystem.update_file(records[0].id, new_name="../../outside/escaped.txt")
 
-    async def test_update_without_visibility_leaves_it_alone(
-        self, filesystem: DefaultFilesystem, sample_file_data: bytes
-    ) -> None:
-        """UNSPECIFIED is the "no opinion" default, so it must not blank an existing scope."""
-        upload = UploadFileData(
-            content=sample_file_data, name="f.txt", type=FileType.DOCUMENT, visibility=Visibility.INTERNAL
-        )
-        records, _, _ = await filesystem.upload_files([upload])
-
-        updated = await filesystem.update_file(records[0].id, status="ARCHIVED")
-        assert updated.visibility is Visibility.INTERNAL
-
-
-class TestUpdateReachesTheStoredBytes:
-    """`update_file` must act on the file the record points at.
-
-    Uploads store under the file *name*; rebuilding the path from the *id* wrote
-    content to an orphan and left reads serving the pre-update bytes. The existing
-    update test passed only because it supplied `content` and `new_name` together —
-    the content write created the id-named file the rename then moved.
-    """
-
-    @pytest.mark.asyncio
-    async def test_content_update_is_read_back(self, filesystem: DefaultFilesystem) -> None:
-        """A content update must be what the next read returns."""
-        records, _uploaded, _failed = await filesystem.upload_files([
-            UploadFileData(content=b"ORIGINAL", name="a.txt", type=FileType.DOCUMENT, content_type="text/plain")
-        ])
-        await filesystem.update_file(records[0].id, content=b"UPDATED")
-
-        assert (await filesystem.get_file(records[0].id, include_content=True)).content == b"UPDATED"
-
-    @pytest.mark.asyncio
-    async def test_content_update_leaves_no_orphan(self, filesystem: DefaultFilesystem) -> None:
-        """The updated bytes replace the stored file rather than landing beside it."""
-        records, _uploaded, _failed = await filesystem.upload_files([
-            UploadFileData(content=b"ORIGINAL", name="a.txt", type=FileType.DOCUMENT, content_type="text/plain")
-        ])
-        await filesystem.update_file(records[0].id, content=b"UPDATED")
-
-        assert sorted(p.name for p in Path(records[0].storage_uri).parent.iterdir()) == ["a.txt"]
-
-    @pytest.mark.asyncio
-    async def test_rename_without_content_succeeds(self, filesystem: DefaultFilesystem) -> None:
-        """Renaming on its own used to raise FileNotFoundError."""
-        records, _uploaded, _failed = await filesystem.upload_files([
-            UploadFileData(content=b"ORIGINAL", name="a.txt", type=FileType.DOCUMENT, content_type="text/plain")
-        ])
-        before = records[0].file_url
-        updated = await filesystem.update_file(records[0].id, new_name="b.txt")
-
-        assert updated.name == "b.txt"
-        assert Path(updated.storage_uri).exists()
-        assert (await filesystem.get_file(records[0].id, include_content=True)).content == b"ORIGINAL"
-        # Both halves: equal-to-storage_uri alone passes on a URL that never moved.
-        assert updated.file_url == updated.storage_uri
-        assert updated.file_url != before
-
-    @pytest.mark.asyncio
-    async def test_record_context_matches_where_the_bytes_live(self, filesystem: DefaultFilesystem) -> None:
-        """The stamped context and the on-disk location must agree."""
-        records, _uploaded, _failed = await filesystem.upload_files([
-            UploadFileData(content=b"x", name="a.txt", type=FileType.DOCUMENT, content_type="text/plain")
-        ])
-
-        assert Path(records[0].storage_uri).parent.name == records[0].context.replace(":", "_")
-        assert Path(records[0].storage_uri).exists()
+        assert Disk.tree(outside) == {}
+        assert Disk.tree(filesystem.temp_root) == {"missions_m1/inside.txt": b"inside"}

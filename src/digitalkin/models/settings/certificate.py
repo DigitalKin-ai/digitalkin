@@ -34,6 +34,21 @@ class CertificateSettings(BaseSettings):
         description="Directory where the services-provider client certificates are stored",
     )
 
+    def get_server_ca_path(self) -> Path:
+        """Resolve the root CA the module server authenticates its clients against.
+
+        Returns:
+            The ``ca.crt`` of the server certificate volume.
+
+        Raises:
+            SecurityError: If ``ca.crt`` is missing, so mutual TLS never starts without client authentication.
+        """
+        ca_path = self.cert_volume / "ca.crt"
+        if not ca_path.exists():
+            msg = f"Missing ca.crt in {self.cert_volume}: SERVER_CHANNEL_MTLS needs it to authenticate clients"
+            raise SecurityError(msg)
+        return ca_path
+
     def get_server_certificate_paths(self, *, mtls: bool = False) -> tuple[Path, Path, Path | None]:
         """Resolve the module server's key, certificate and root CA.
 
@@ -44,15 +59,14 @@ class CertificateSettings(BaseSettings):
             Tuple of (server key, server certificate, root CA or None).
 
         Raises:
-            SecurityError: If the server key or certificate is missing.
+            SecurityError: If the server key or certificate is missing, or ``ca.crt`` under ``mtls``.
         """
         key_path = self.cert_volume / "server.key"
         cert_path = self.cert_volume / "server.crt"
         if not key_path.exists() or not cert_path.exists():
             msg = f"Server key or certificate not found in {self.cert_volume}"
             raise SecurityError(msg)
-        ca_path = self.cert_volume / "ca.crt"
-        return key_path, cert_path, (ca_path if mtls and ca_path.exists() else None)
+        return key_path, cert_path, (self.get_server_ca_path() if mtls else None)
 
     def get_client_certificate_paths(self, *, mtls: bool = False) -> tuple[Path | None, Path | None, Path]:
         """Resolve the client key, certificate and root CA used to dial the services provider.

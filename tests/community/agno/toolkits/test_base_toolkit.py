@@ -1,228 +1,368 @@
-"""Tests for DkToolkit — canonical envelope + best-effort AG-UI notifications."""
+"""DkToolkit: the canonical envelope, call labels, action-shape normalisation and best-effort AG-UI events.
+
+Events are emitted on a real ``ModuleContext`` (:class:`World`) and read back as the JSON the
+module runner dumps, so the assertions are on what the front receives.
+"""
 
 import json
-from types import SimpleNamespace
 from typing import Annotated, Any, ClassVar, Literal
-from unittest.mock import AsyncMock
 
 import pytest
 from agno.tools.function import Function
 from pydantic import BaseModel, Field
 
 from digitalkin.community.agno.toolkits import DkToolkit
+from digitalkin.mixins.agui_mixin import AgUiRunState
 from digitalkin.models.events import ToolInfo
+from tests.community.agno.toolkits.toolkit_world import World
+
+pytestmark = [pytest.mark.comp_community]
 
 
-def test_ok_envelope() -> None:
-    assert json.loads(DkToolkit._ok({"a": 1}, tool="t")) == {
-        "output": {"a": 1},
-        "metadata": {"success": True, "tool": "t"},
-    }
+@pytest.fixture(autouse=True)
+def _scratch_cwd(tmp_path: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    """``DefaultStorage`` writes beside the working directory: keep it out of the repo."""
+    monkeypatch.chdir(tmp_path)
 
 
-def test_fail_envelope() -> None:
-    assert json.loads(DkToolkit._fail("boom", tool="t")) == {
-        "error": "boom",
-        "metadata": {"success": False, "tool": "t"},
-    }
+class Kit(DkToolkit):
+    """A toolkit with a titled async function, an untitled async one and a sync one."""
 
+    def __init__(self, context: Any = None, *, name: str = "x", display_name: str | None = "History") -> None:
+        """Register the three functions."""
 
-class _Kit(DkToolkit):
-    def __init__(self, context: Any = None) -> None:
-        super().__init__(name="k", tools=[], context=context)
-
-
-async def test_notify_emits_agui_custom_event() -> None:
-    sent: list[Any] = []
-
-    async def _send(message: Any) -> None:  # ruff: ignore[unused-async]
-        sent.append(message)
-
-    ctx = SimpleNamespace(callbacks=SimpleNamespace(send_message=_send))
-    await _Kit(ctx)._notify("live_view", {"url": "https://x"})
-
-    assert len(sent) == 1
-    dumped = sent[0].model_dump(mode="json")  # the callback contract (module_runner does this)
-    assert dumped["root"]["protocol"] == "agui_custom"
-
-
-async def test_notify_noop_without_context() -> None:
-    await _Kit(None)._notify("x", 1)  # no context -> silent no-op
-
-
-async def test_notify_noop_without_callback() -> None:
-    ctx = SimpleNamespace(callbacks=SimpleNamespace())  # send_message not installed
-    await _Kit(ctx)._notify("x", 1)  # silent no-op
-
-
-async def test_notify_swallows_send_failure() -> None:
-    async def _boom(_message: Any) -> None:  # ruff: ignore[unused-async]
-        msg = "stream down"
-        raise RuntimeError(msg)
-
-    ctx = SimpleNamespace(callbacks=SimpleNamespace(send_message=_boom))
-    await _Kit(ctx)._notify("x", 1)  # best-effort: swallowed, never raises
-
-
-async def test_cite_merges_into_the_open_run() -> None:
-    """Inside an agent's AG-UI run the source joins that run's single ``sources`` activity."""
-    from digitalkin.mixins.agui_mixin import AgUiRunState
-
-    send = AsyncMock()
-
-    run = AgUiRunState()
-    ctx = SimpleNamespace(
-        callbacks=SimpleNamespace(send_message=send), agui_run=run, session=SimpleNamespace(current_ids=dict)
-    )
-    await _Kit(ctx)._cite("https://docs.digitalkin.ai/pricing", description="Pro is 49 €")
-
-    event = send.await_args.args[0].model_dump(mode="json")["root"]["event"]
-    assert event["messageId"] == f"sources-{run.sources_id}"
-    assert event["content"] == {
-        "sources": [{"url": "https://docs.digitalkin.ai/pricing", "description": "Pro is 49 €"}]
-    }
-
-
-async def test_cite_without_run_emits_one_source_snapshot_for_the_relay() -> None:
-    """A tool module has no AG-UI run: it emits a one-source snapshot the calling agent merges."""
-    send = AsyncMock()
-
-    ctx = SimpleNamespace(callbacks=SimpleNamespace(send_message=send), agui_run=None)
-    await _Kit(ctx)._cite("https://docs.digitalkin.ai/pricing", title="Pricing")
-
-    root = send.await_args.args[0].model_dump(mode="json")["root"]
-    assert root["protocol"] == "agui_activity_snapshot"
-    assert root["event"]["activityType"] == "sources"
-    assert root["event"]["replace"] is True
-    assert root["event"]["content"] == {"sources": [{"url": "https://docs.digitalkin.ai/pricing", "title": "Pricing"}]}
-
-
-async def test_cite_drops_invalid_url() -> None:
-    sent: list[Any] = []
-
-    async def _send(message: Any) -> None:  # ruff: ignore[unused-async]
-        sent.append(message)
-
-    ctx = SimpleNamespace(callbacks=SimpleNamespace(send_message=_send))
-    await _Kit(ctx)._cite("javascript:alert(1)", title="bad")
-
-    assert sent == []
-
-
-async def test_cite_noop_without_context() -> None:
-    await _Kit(None)._cite("https://x.io")
-
-
-async def test_cite_is_best_effort_when_the_run_fails() -> None:
-    """A failing sources write never propagates into the tool call."""
-    run = SimpleNamespace(cite=AsyncMock(side_effect=RuntimeError("stream closed")))
-    ctx = SimpleNamespace(callbacks=SimpleNamespace(), agui_run=run)
-    await _Kit(ctx)._cite("https://a.io/")
-    run.cite.assert_awaited_once()
-
-
-@pytest.mark.parametrize(
-    ("raw", "expected"),
-    [
-        ("rag_search", "Rag search"),
-        ("rag__search", "Search"),
-        ("ask_form", "Ask form"),
-        ("Search", "Search"),
-        ("rag__", "Rag"),
-        ("__private__", "Private"),
-        ("", ""),
-    ],
-)
-def test_humanize(raw: str, expected: str) -> None:
-    assert ToolInfo.humanize(raw) == expected
-
-
-class _LabelledKit(DkToolkit):
-    def __init__(self, name: str, display_name: str | None = None) -> None:
         async def _noop() -> str:  # ruff: ignore[unused-async]
+            return ""
+
+        def _sync() -> str:
             return ""
 
         super().__init__(
             name=name,
             tools=[
                 Function(name="read", title="Read message", entrypoint=_noop, skip_entrypoint_processing=True),
-                Function(name="outline", entrypoint=_noop, skip_entrypoint_processing=True),
+                Function(name="rag__outline_thread", entrypoint=_noop, skip_entrypoint_processing=True),
+                Function(name="count_rows", entrypoint=_sync, skip_entrypoint_processing=True),
             ],
+            context=context,
             display_name=display_name,
         )
 
 
-def test_display_labels_uses_function_title() -> None:
-    assert _LabelledKit(name="x", display_name="History").display_labels("read", None) == ("History", "Read message")
+class SingleKit(DkToolkit):
+    """A toolkit with one function."""
 
+    def __init__(self, title: str | None = None) -> None:
+        """Register the one function."""
 
-def test_display_labels_without_title_is_humanized() -> None:
-    assert _LabelledKit(name="x", display_name="History").display_labels("outline", None) == ("History", "Outline")
-
-
-class _SingleKit(DkToolkit):
-    def __init__(self) -> None:
         async def _noop() -> str:  # ruff: ignore[unused-async]
             return ""
 
         super().__init__(
-            name="single", tools=[Function(name="only", entrypoint=_noop, skip_entrypoint_processing=True)]
+            name="single",
+            tools=[Function(name="only", title=title, entrypoint=_noop, skip_entrypoint_processing=True)],
         )
 
 
-def test_single_function_without_title_has_no_function_label() -> None:
-    assert _SingleKit().display_labels("only", None) == ("Single", None)
+class CreateAction(BaseModel):
+    """An action without a label."""
 
-
-def test_display_labels_unknown_function() -> None:
-    assert _LabelledKit(name="x", display_name="History").display_labels("nope", {}) == ("History", None)
-
-
-def test_display_name_defaults_to_humanized_name() -> None:
-    assert _LabelledKit(name="chat_history_tools").display_name == "Chat history tools"
-
-
-class _CreateAction(BaseModel):
+    display_name: ClassVar[str | None] = None
     action: Literal["create"] = "create"
 
 
-class _DeleteAction(BaseModel):
+class DeleteAction(BaseModel):
+    """A labelled action, second in its union."""
+
+    display_name: ClassVar[str | None] = "Delete a setup"
     action: Literal["delete"] = "delete"
 
 
-@pytest.mark.parametrize(
-    ("actions", "members"),
-    [
-        (_CreateAction, (_CreateAction,)),
-        (Annotated[_CreateAction, Field(discriminator="action")], (_CreateAction,)),
-        (Annotated[_CreateAction | _DeleteAction, Field(discriminator="action")], (_CreateAction, _DeleteAction)),
-    ],
-)
-def test_action_members_unwraps_the_discriminated_union(actions: Any, members: tuple[type, ...]) -> None:
-    assert DkToolkit.action_members(actions) == members
+class ListVersionsAction(BaseModel):
+    """A labelled action, last in its union."""
+
+    display_name: ClassVar[str | None] = "Version history"
+    action: Literal["list_versions"] = "list_versions"
 
 
-class _LabelledCreate(BaseModel):
-    display_name: ClassVar[str] = "Create a setup"
-    action: Literal["create"] = "create"
+Actions = Annotated[CreateAction | DeleteAction | ListVersionsAction, Field(discriminator="action")]
 
 
-@pytest.mark.parametrize(
-    ("tool_args", "expected"),
-    [
-        (None, None),
-        ('{"action": "create"}', None),
-        ({}, None),
-        ({"action": "create"}, "Create a setup"),
-        ({"action": '{"action": "create"}'}, "Create a setup"),
-        ({"action": {"action": "create"}}, "Create a setup"),
-        ({"action": "list_versions"}, "List versions"),
-        ({"action": '{"action": '}, None),
-        ({"action": "{not json"}, None),
-        ({"action": "drop table;"}, None),
-        ({"action": 3}, None),
-        ({"action": {"action": None}}, None),
-    ],
-)
-def test_action_label_edge_cases(tool_args: Any, expected: str | None) -> None:
-    assert DkToolkit.action_label(tool_args, _LabelledCreate) == expected
+@pytest.mark.contract
+class TestEnvelope:
+    """Every toolkit answers ``{"output"|"error", "metadata": {"success", ...}}`` as one JSON string."""
+
+    def test_success_envelope(self) -> None:
+        raw = DkToolkit._ok({"rows": [1, 2.5, None], "name": "Zoë"}, tool="t", page=2)
+
+        assert json.loads(raw) == {
+            "output": {"rows": [1, 2.5, None], "name": "Zoë"},
+            "metadata": {"success": True, "tool": "t", "page": 2},
+        }
+        assert "Zoë" in raw, "text is not \\u-escaped: the model reads it as written"
+
+    def test_error_envelope(self) -> None:
+        raw = DkToolkit._fail("accès refusé", tool="t")
+
+        assert json.loads(raw) == {"error": "accès refusé", "metadata": {"success": False, "tool": "t"}}
+        assert "output" not in json.loads(raw)
+        assert "accès refusé" in raw
+
+    @pytest.mark.parametrize("output", [None, [], "", 0, False])
+    def test_a_falsy_output_is_still_a_success(self, output: Any) -> None:
+        envelope = json.loads(DkToolkit._ok(output))
+
+        assert envelope == {"output": output, "metadata": {"success": True}}
+
+
+@pytest.mark.unit
+class TestDisplayLabels:
+    """``display_labels`` resolves the human labels of one call: the toolkit's, then the function's."""
+
+    @pytest.mark.parametrize(
+        ("function_name", "labels"),
+        [
+            ("read", ("History", "Read message")),
+            ("rag__outline_thread", ("History", "Outline thread")),
+            ("count_rows", ("History", "Count rows")),
+            ("nope", ("History", None)),
+            ("", ("History", None)),
+        ],
+        ids=["declared-title", "humanized-after-the-slug", "sync-function", "unknown-function", "empty-name"],
+    )
+    def test_labels_of_a_toolkit_with_several_functions(
+        self, function_name: str, labels: tuple[str, str | None]
+    ) -> None:
+        assert Kit().display_labels(function_name, None) == labels
+
+    def test_a_single_function_has_no_label_unless_it_declares_a_title(self) -> None:
+        assert SingleKit().display_labels("only", None) == ("Single", None)
+        assert SingleKit(title="The one").display_labels("only", None) == ("Single", "The one")
+
+    @pytest.mark.parametrize(
+        ("name", "display_name", "label"),
+        [
+            ("chat_history_tools", None, "Chat history tools"),
+            ("chat_history_tools", "", "Chat history tools"),
+            ("chat_history_tools", "Chat history", "Chat history"),
+        ],
+    )
+    def test_the_toolkit_label_defaults_to_its_humanized_name(
+        self, name: str, display_name: str | None, label: str
+    ) -> None:
+        assert Kit(name=name, display_name=display_name).display_name == label
+
+    @pytest.mark.parametrize(
+        ("raw", "expected"),
+        [
+            ("rag_search", "Rag search"),
+            ("rag__search", "Search"),
+            ("a__b__read_file", "Read file"),
+            ("ask_form", "Ask form"),
+            ("Search", "Search"),
+            ("rag__", "Rag"),
+            ("__private__", "Private"),
+            ("éclair_tool", "Éclair tool"),
+            ("", ""),
+        ],
+    )
+    def test_humanize(self, raw: str, expected: str) -> None:
+        assert ToolInfo.humanize(raw) == expected
+
+
+@pytest.mark.validation
+class TestActionShapes:
+    """The shapes a model sends a manager's nested ``action`` in, and the label each one selects."""
+
+    @pytest.mark.parametrize(
+        ("actions", "members"),
+        [
+            (CreateAction, (CreateAction,)),
+            (Annotated[CreateAction, Field(discriminator="action")], (CreateAction,)),
+            (Actions, (CreateAction, DeleteAction, ListVersionsAction)),
+        ],
+        ids=["one-class", "annotated-single", "discriminated-union"],
+    )
+    def test_action_members_unwraps_the_discriminated_union(self, actions: Any, members: tuple[type, ...]) -> None:
+        assert DkToolkit.action_members(actions) == members
+
+    @pytest.mark.parametrize(
+        ("tool_args", "expected"),
+        [
+            ({"action": "delete"}, "Delete a setup"),
+            ({"action": {"action": "list_versions"}}, "Version history"),
+            ({"action": '{"action": "delete", "setup_id": "s1"}'}, "Delete a setup"),
+            ({"action": '  {"action": "list_versions"}'}, "Version history"),
+            ({"action": "create"}, "Create"),
+            ({"action": "set_version"}, "Set version"),
+            ({"action": {"action": "delete", "display_name": "Injected label"}}, "Delete a setup"),
+            (None, None),
+            ('{"action": "delete"}', None),
+            ({}, None),
+            ({"action": None}, None),
+            ({"action": 3}, None),
+            ({"action": ["delete"]}, None),
+            ({"action": {"action": None}}, None),
+            ({"action": {"action": {"action": "delete"}}}, None),
+            ({"action": '{"action": '}, None),
+            ({"action": "{not json"}, None),
+            ({"action": '{"action": "drop table;"}'}, None),
+            ({"action": "drop table;"}, None),
+            ({"action": "delete "}, None),
+            ({"action": "<b>delete</b>"}, None),
+        ],
+    )
+    def test_action_label(self, tool_args: Any, expected: str | None) -> None:
+        """Only a clean identifier is ever labelled, never a raw payload."""
+        assert DkToolkit.action_label(tool_args, Actions) == expected
+
+    def test_action_label_of_a_single_action_manager(self) -> None:
+        assert DkToolkit.action_label({"action": "delete"}, DeleteAction) == "Delete a setup"
+        assert DkToolkit.action_label({"action": "create"}, DeleteAction) == "Create"
+
+    @pytest.mark.parametrize(
+        ("action", "fields", "payload"),
+        [
+            ({"action": "search", "query": "a"}, {}, {"action": "search", "query": "a"}),
+            ("search", {"query": ""}, {"action": "search", "query": ""}),
+            ("search", {}, {"action": "search"}),
+            ('{"action": "search", "query": "a"}', {}, '{"action": "search", "query": "a"}'),
+            ('  {"action": "search"}', {"ignored": 1}, '  {"action": "search"}'),
+            ({"action": "search"}, {"query": "a"}, {"action": "search", "query": "a"}),
+            ({"action": "search", "query": "old"}, {"query": "new"}, {"action": "search", "query": "new"}),
+            (None, {"query": "a"}, {"query": "a"}),
+            (None, {}, None),
+            (7, {"query": "a"}, 7),
+        ],
+        ids=[
+            "nested-object",
+            "flattened-with-fields",
+            "flattened-bare-discriminator",
+            "json-string-is-passed-through",
+            "json-string-after-whitespace",
+            "object-with-sibling-fields",
+            "sibling-field-wins",
+            "fields-without-action",
+            "nothing",
+            "neither-string-nor-object",
+        ],
+    )
+    def test_nest_action(self, action: Any, fields: dict[str, Any], payload: Any) -> None:
+        assert DkToolkit._nest_action(action, fields) == payload
+
+
+@pytest.mark.contract
+class TestNotify:
+    """``_notify`` pushes one AG-UI custom event on the agent's stream, best-effort."""
+
+    async def test_the_front_receives_a_custom_event_with_name_and_value(self) -> None:
+        world = World()
+
+        await Kit(world.context)._notify("live_view", {"url": "https://x", "size": [1024, 768]})
+
+        assert [message.model_dump(mode="json")["root"]["protocol"] for message in world.sent] == ["agui_custom"]
+        assert world.sent_events() == [
+            {"type": "CUSTOM", "name": "live_view", "value": {"url": "https://x", "size": [1024, 768]}}
+        ]
+
+    @pytest.mark.edge_case
+    async def test_without_a_context_or_a_running_job_nothing_is_sent_and_nothing_raises(self) -> None:
+        idle = World(callbacks={})
+
+        await Kit(None)._notify("x", 1)
+        await Kit(idle.context)._notify("x", 1)
+
+        assert idle.sent == []
+
+    @pytest.mark.edge_case
+    async def test_a_closed_stream_is_swallowed(self) -> None:
+        attempts: list[Any] = []
+
+        async def closed(message: Any) -> None:  # ruff: ignore[unused-async]
+            attempts.append(message)
+            msg = "stream down"
+            raise RuntimeError(msg)
+
+        await Kit(World(callbacks={"send_message": closed}).context)._notify("x", 1)
+
+        assert len(attempts) == 1
+
+
+@pytest.mark.contract
+class TestCite:
+    """``_cite`` adds one source to the run's ``sources`` activity, or emits it for the calling agent's relay."""
+
+    async def test_inside_a_run_sources_join_its_single_activity(self) -> None:
+        world = World()
+        run = world.context.agui_run = AgUiRunState()
+        kit = Kit(world.context)
+
+        await kit._cite("https://docs.digitalkin.ai/pricing", description="Pro is 49 €")
+        await kit._cite("https://docs.digitalkin.ai/limits", title="Limits")
+        await kit._cite("https://docs.digitalkin.ai/pricing#pro", title="Pricing")
+
+        events = world.sent_events()
+        assert {event["messageId"] for event in events} == {f"sources-{run.sources_id}"}
+        assert [event["activityType"] for event in events] == ["sources"] * 3
+        assert events[-1]["content"] == {
+            "sources": [
+                {"url": "https://docs.digitalkin.ai/pricing", "description": "Pro is 49 €", "title": "Pricing"},
+                {"url": "https://docs.digitalkin.ai/limits", "title": "Limits"},
+            ]
+        }
+
+    async def test_a_tool_module_without_a_run_emits_one_snapshot_per_source(self) -> None:
+        world = World()
+        kit = Kit(world.context)
+
+        await kit._cite("https://docs.digitalkin.ai/pricing", title="Pricing")
+        await kit._cite("https://docs.digitalkin.ai/limits")
+
+        first, second = world.sent_events()
+        assert [message.model_dump(mode="json")["root"]["protocol"] for message in world.sent] == [
+            "agui_activity_snapshot",
+            "agui_activity_snapshot",
+        ]
+        assert first["messageId"].startswith("sources-")
+        assert first["messageId"] != second["messageId"]
+        assert {key: value for key, value in first.items() if key != "messageId"} == {
+            "type": "ACTIVITY_SNAPSHOT",
+            "activityType": "sources",
+            "content": {"sources": [{"url": "https://docs.digitalkin.ai/pricing", "title": "Pricing"}]},
+            "replace": True,
+        }
+        assert second["content"] == {"sources": [{"url": "https://docs.digitalkin.ai/limits"}]}
+
+    @pytest.mark.security
+    @pytest.mark.parametrize(
+        "url",
+        ["javascript:alert(1)", "data:text/html,<script>1</script>", "file:///etc/passwd", "ftp://a.io/x", "nope", ""],
+    )
+    @pytest.mark.parametrize("with_run", [True, False])
+    async def test_a_source_that_is_not_an_http_link_is_dropped(self, url: str, with_run: bool) -> None:
+        world = World()
+        if with_run:
+            world.context.agui_run = AgUiRunState()
+
+        await Kit(world.context)._cite(url, title="bad")
+
+        assert world.sent == []
+
+    @pytest.mark.edge_case
+    async def test_citing_is_best_effort(self) -> None:
+        """A failing sources write, a missing callback or a missing context never reaches the tool call."""
+
+        async def closed(_message: Any) -> None:  # ruff: ignore[unused-async]
+            msg = "stream closed"
+            raise RuntimeError(msg)
+
+        in_run = World(callbacks={"send_message": closed})
+        in_run.context.agui_run = AgUiRunState()
+        idle = World(callbacks={})
+
+        await Kit(in_run.context)._cite("https://a.io/")
+        await Kit(World(callbacks={"send_message": closed}).context)._cite("https://a.io/")
+        await Kit(idle.context)._cite("https://a.io/")
+        await Kit(None)._cite("https://a.io/")
+
+        assert idle.sent == []

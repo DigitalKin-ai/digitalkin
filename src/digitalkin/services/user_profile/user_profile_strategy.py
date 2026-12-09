@@ -39,5 +39,6 @@ class UserProfileStrategy(BaseStrategy, ABC):
             True if access is granted, False otherwise.
 
         Raises:
+            ResourceNotFoundError: The service holds no such resource (a ``UserProfileServiceError``).
             UserProfileServiceError: If the service call fails.
         """

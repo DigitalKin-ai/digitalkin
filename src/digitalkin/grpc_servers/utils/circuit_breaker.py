@@ -92,8 +92,11 @@ class CircuitBreaker:
             logger.info("Circuit breaker %s: OPEN -> HALF_OPEN", self.service_id)
         return self._state
 
-    def check(self) -> None:
+    def check(self) -> bool:
         """Check if a call is allowed. Must be called before each outbound call.
+
+        Returns:
+            True if this call took the half-open probe slot: only it may ``release_probe``.
 
         Raises:
             CircuitOpenError: If the circuit is open and not yet eligible for probe.
@@ -108,6 +111,8 @@ class CircuitBreaker:
             raise CircuitOpenError(msg)
         if current == CBState.HALF_OPEN:
             self._half_open_lock = True
+            return True
+        return False
 
     def record_success(self) -> None:
         """Record a successful call. Resets failure counter and closes circuit."""
@@ -126,6 +131,13 @@ class CircuitBreaker:
             self._state = CBState.OPEN
             self._half_open_lock = False
             logger.warning("Circuit breaker %s: HALF_OPEN -> OPEN (probe failed)", self.service_id)
+        elif self._state == CBState.OPEN:
+            # TODO(validate): BREAKER-OPENS-ONCE one outage logs a single CLOSED -> OPEN line per service
+            logger.debug(
+                "[VALIDATE BREAKER-OPENS-ONCE] %s already OPEN: failure %d is not a transition",
+                self.service_id,
+                self._failure_count,
+            )
         elif self._failure_count >= self._fail_max:
             self._state = CBState.OPEN
             logger.warning(

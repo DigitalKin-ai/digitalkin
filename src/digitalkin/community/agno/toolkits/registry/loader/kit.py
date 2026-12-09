@@ -158,8 +158,9 @@ class LoadManager(DkToolkit):
         action, no change here.
 
         Args:
-            tool_args: The raw tool arguments from the paused call (``{"action": {...}}``, or the
-                flattened ``{"action": "tool", "setup_id": ...}`` some models send instead).
+            tool_args: The raw tool arguments from the paused call (``{"action": {...}}``, the
+                flattened ``{"action": "tool", "setup_id": ...}`` or the action object as a JSON
+                string, both of which some models send instead).
 
         Returns:
             The canonical ``{output|error, metadata}`` envelope the runner writes back as the
@@ -167,9 +168,16 @@ class LoadManager(DkToolkit):
         """
         if self._ctx is None or self._base_tools is None:
             return self._fail("tool loading is unavailable in this context", tool="load")
+        payload = self._nest_action(tool_args.get("action"), {k: v for k, v in tool_args.items() if k != "action"})
         try:
-            payload = self._nest_action(tool_args.get("action"), {k: v for k, v in tool_args.items() if k != "action"})
-            action = TypeAdapter(LoadActions).validate_python(payload)
+            if isinstance(payload, str):
+                # _nest_action passes a JSON-string action through untouched: parse it as JSON,
+                # like the CRUD managers, instead of refusing it as a non-object.
+                # TODO(validate): LOAD-JSON-STRING-ACTION a load_manager action sent as a JSON string loads the tool
+                logger.info("[VALIDATE LOAD-JSON-STRING-ACTION] load_manager action sent as a JSON string: %s", payload)
+                action = TypeAdapter(LoadActions).validate_json(payload)
+            else:
+                action = TypeAdapter(LoadActions).validate_python(payload)
         except ValidationError:
             # Name the accepted action tags (like the CRUD managers do) so a caller that sent an
             # out-of-union action — e.g. 'service' — can self-correct, instead of getting an opaque

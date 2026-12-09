@@ -1,82 +1,86 @@
-"""Unit tests for ``log_unhandled`` — the shared task-supervisor helper."""
+"""``log_unhandled``: the done-callback that names a fire-and-forget task that died."""
 
 from __future__ import annotations
 
 import asyncio
+import logging
 
 import pytest
 
 from digitalkin.core.resilience.task_supervisor import log_unhandled
 
-pytestmark = [pytest.mark.timeout(10)]
+pytestmark = [pytest.mark.timeout(10), pytest.mark.comp_core, pytest.mark.unit]
 
 
-async def test_logs_unhandled_exception(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A monitored task that raises must produce a logged error line."""
-    from digitalkin.core.resilience import task_supervisor as ts_mod
+class Outcomes:
+    """Coroutines for each way a background task can end."""
 
-    calls: list[str] = []
-    monkeypatch.setattr(
-        ts_mod.logger,
-        "error",
-        lambda msg, *args, **_kw: calls.append(msg % args if args else msg),
-    )
+    @staticmethod
+    async def crash() -> None:
+        await asyncio.sleep(0)
+        msg = "kaboom"
+        raise RuntimeError(msg)
 
-    async def _boom() -> None:
-        raise RuntimeError("kaboom")
+    @staticmethod
+    async def crash_without_text() -> None:
+        await asyncio.sleep(0)
+        raise KeyError
 
-    task = asyncio.create_task(_boom(), name="boom_task")
-    task.add_done_callback(log_unhandled)
-    await asyncio.gather(task, return_exceptions=True)
-    await asyncio.sleep(0)
-
-    assert any("boom_task" in m and "kaboom" in m for m in calls), (
-        f"expected error log mentioning task name + exception, got: {calls}"
-    )
-    # done-callback already retrieved the exception → no asyncio warning fires.
-    assert task.exception() is not None
-
-
-async def test_silent_on_cancellation(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Cancelled tasks are routine — no error log."""
-    from digitalkin.core.resilience import task_supervisor as ts_mod
-
-    calls: list[str] = []
-    monkeypatch.setattr(
-        ts_mod.logger,
-        "error",
-        lambda msg, *args, **_kw: calls.append(msg % args if args else msg),
-    )
-
-    async def _wait_forever() -> None:
+    @staticmethod
+    async def wait_forever() -> None:
         await asyncio.Event().wait()
 
-    task = asyncio.create_task(_wait_forever(), name="cancel_task")
-    task.add_done_callback(log_unhandled)
-    task.cancel()
-    await asyncio.gather(task, return_exceptions=True)
-    await asyncio.sleep(0)
+    @staticmethod
+    async def cancel_itself() -> None:
+        await asyncio.sleep(0)
+        raise asyncio.CancelledError
 
-    assert not calls, f"cancellation should be silent, got: {calls}"
+    @staticmethod
+    async def return_cleanly() -> str:
+        await asyncio.sleep(0)
+        return "ok"
 
 
-async def test_silent_on_clean_return(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A task that returns normally produces no log."""
-    from digitalkin.core.resilience import task_supervisor as ts_mod
+async def test_a_failed_task_is_logged_once_with_its_name_type_text_and_traceback(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    with caplog.at_level(logging.DEBUG, logger="digitalkin"):
+        quiet = asyncio.create_task(Outcomes.return_cleanly(), name="quiet_daemon")
+        loud = asyncio.create_task(Outcomes.crash(), name="loud_daemon")
+        bare = asyncio.create_task(Outcomes.crash_without_text(), name="bare_daemon")
+        for task in (quiet, loud, bare):
+            task.add_done_callback(log_unhandled)
+        await asyncio.gather(quiet, loud, bare, return_exceptions=True)
+        await asyncio.sleep(0)
 
-    calls: list[str] = []
-    monkeypatch.setattr(
-        ts_mod.logger,
-        "error",
-        lambda msg, *args, **_kw: calls.append(msg % args if args else msg),
-    )
+    records = [record for record in caplog.records if "Background task" in record.getMessage()]
+    assert [(record.levelno, record.getMessage()) for record in records] == [
+        (logging.ERROR, "Background task 'loud_daemon' failed with RuntimeError: kaboom"),
+        (logging.ERROR, "Background task 'bare_daemon' failed with KeyError: "),
+    ]
+    # The traceback of the task's own exception is attached, not the (empty) one of the callback.
+    assert records[0].exc_info[1] is loud.exception()
+    assert records[0].exc_info[2] is not None
+    assert records[0].exc_info[2].tb_frame.f_code.co_name == "crash"
 
-    async def _ok() -> None:
-        return None
 
-    task = asyncio.create_task(_ok(), name="ok_task")
-    task.add_done_callback(log_unhandled)
-    await task
-    await asyncio.sleep(0)
+@pytest.mark.parametrize("ending", ["cancelled-from-outside", "cancelled-itself", "returned"])
+async def test_cancellation_and_clean_exit_are_silent(caplog: pytest.LogCaptureFixture, ending: str) -> None:
+    with caplog.at_level(logging.DEBUG, logger="digitalkin"):
+        if ending == "cancelled-from-outside":
+            task = asyncio.create_task(Outcomes.wait_forever(), name="daemon")
+            await asyncio.sleep(0)
+            task.cancel()
+        elif ending == "cancelled-itself":
+            task = asyncio.create_task(Outcomes.cancel_itself(), name="daemon")
+        else:
+            task = asyncio.create_task(Outcomes.return_cleanly(), name="daemon")
+        task.add_done_callback(log_unhandled)
+        await asyncio.gather(task, return_exceptions=True)
+        await asyncio.sleep(0)
 
-    assert not calls, f"clean return should be silent, got: {calls}"
+    assert task.done()
+    assert task.cancelled() == (ending != "returned")
+    # Nothing from the callback, and nothing from the loop about the callback (asyncio logs a callback
+    # that raised as "Exception in callback ..." with the task name cut out of the line).
+    assert [(record.name, record.getMessage()) for record in caplog.records if record.levelno >= logging.WARNING] == []

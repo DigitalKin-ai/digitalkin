@@ -1,8 +1,4 @@
-"""Unit tests for StreamSession.
-
-Phase 4.A — StreamSession is now a thin descriptor (task_id + stop event).
-All stream data flows through Redis Streams. Queue tests removed.
-"""
+"""StreamSession: a task's identity plus the stop event its readers wait on."""
 
 from __future__ import annotations
 
@@ -12,33 +8,34 @@ import pytest
 
 from digitalkin.grpc_servers.stream_session import StreamSession
 
-pytestmark = [pytest.mark.timeout(10)]
+pytestmark = [pytest.mark.comp_gateway, pytest.mark.timeout(10), pytest.mark.lifecycle]
 
 
-class TestStreamSessionInit:
-    """Initialization."""
+@pytest.mark.lifecycle
+class TestStopSignal:
+    @pytest.mark.parametrize("how", ["stop", "teardown", "teardown-twice", "stop-then-teardown"])
+    async def test_stopping_wakes_every_reader_of_that_session_and_of_no_other(self, how: str) -> None:
+        session, neighbour = StreamSession(task_id="run:1"), StreamSession(task_id="run:10")
+        readers = [asyncio.create_task(session._stop_event.wait()) for _ in range(3)]
+        bystander = asyncio.create_task(neighbour._stop_event.wait())
+        await asyncio.sleep(0)
+        parked = [reader.done() for reader in readers]
 
-    def test_task_id_required(self) -> None:
-        s = StreamSession(task_id="t1")
-        assert s.task_id == "t1"
-        assert not s._stop_event.is_set()  # noqa: SLF001
+        if how == "stop":
+            session.stop()
+        elif how == "stop-then-teardown":
+            session.stop()
+            await session.teardown()
+        else:
+            await session.teardown()
+            if how == "teardown-twice":
+                await session.teardown()
+        woken = await asyncio.wait_for(asyncio.gather(*readers), timeout=1)
 
-
-class TestStreamSessionStop:
-    """Stop and teardown."""
-
-    def test_stop_sets_event(self) -> None:
-        s = StreamSession(task_id="t_stop")
-        s.stop()
-        assert s._stop_event.is_set()  # noqa: SLF001
-
-    async def test_teardown_sets_stop_event(self) -> None:
-        s = StreamSession(task_id="t_td")
-        await s.teardown()
-        assert s._stop_event.is_set()  # noqa: SLF001
-
-
-    async def test_teardown_idempotent(self) -> None:
-        s = StreamSession(task_id="t_idem")
-        await s.teardown()
-        await s.teardown()  # Must not raise
+        assert parked == [False, False, False]
+        assert woken == [True, True, True]
+        assert (session.task_id, neighbour.task_id) == ("run:1", "run:10")
+        assert neighbour._stop_event.is_set() is False
+        assert bystander.done() is False
+        bystander.cancel()
+        await asyncio.gather(bystander, return_exceptions=True)

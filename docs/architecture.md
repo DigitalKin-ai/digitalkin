@@ -71,7 +71,7 @@ sequenceDiagram
     G->>G: validate ids + address, local dedup
     G->>R: EVAL claim idem:{id}
     G->>G: StreamRegistry.register (cap)
-    G->>R: pipeline DEL stream+cursor · XADD stream.start seq 0 · EXPIRE · GET cancel:{id}
+    G->>R: pipeline DEL stream · XADD stream.start seq 0 · EXPIRE · GET cancel:{id}
     G-->>C: accepted
     G->>C: dial-back Stream: stream.init
     C-->>G: first reply = query (module input)
@@ -88,17 +88,17 @@ sequenceDiagram
     G->>C: StreamRequest frames … stream.end
 ```
 
-1. **Admission** (`gateway_servicer.py:169`). Invalid ids or address → `accepted=false`. A task already in the local registry is refused. The idem claim must return `CLAIMED`; `RECLAIMED`/`TAKEN` are refused.
+1. **Admission** (`gateway_servicer.py:169`). Invalid ids, or a missing or invalid `x-client-address` → `accepted=false`: the dial-back is the only way to start a task. A task already in the local registry is refused. The idem claim must return `CLAIMED`; `RECLAIMED`/`TAKEN` are refused.
 2. **Capacity.** `StreamRegistry.register` rejects above `DIGITALKIN_GATEWAY_MAX_STREAMS` (20000) and releases the claim.
-3. **Seed.** One pipeline drops any stale stream/cursor, writes `stream.start` (seq 0), arms the initial TTL and reads a pre-start tombstone. A tombstone from another mission is deleted (compare-and-delete).
-4. **Dial-back.** `_dial_consumer` (`:793`) opens the consumer's `Stream` and sends `stream.init`. The query arrives as the consumer's **first reply** on that bidi, not in `StartStream`. No reply → `DIAL_BACK_NO_QUERY`.
+3. **Seed.** One pipeline drops any stale stream, writes `stream.start` (seq 0), arms the initial TTL and reads a pre-start tombstone. A tombstone from another mission is deleted (compare-and-delete). A `StartStream` cut before the dial-back is scheduled (the caller cancels, an unexpected error) releases its claim and its session.
+4. **Dial-back.** `_dial_consumer` opens the consumer's `Stream` and sends `stream.init`. The query arrives as the consumer's **first reply** on that bidi, not in `StartStream`. No reply within `DIGITALKIN_GATEWAY_DIAL_BACK_HANDSHAKE_TIMEOUT_S` (30 s), or a `stream.*` sentinel as the first reply → `DIAL_BACK_NO_QUERY` and the claim is released.
 5. **Setup** (`module_runner.py:56`). `ModuleServicer.resolve_setup` calls `CheckResourceAccess`, then the setup cache (TTL, in-flight coalescing), then `SetupStrategy.get_setup`. Then `create_setup_model`, the per-setup tool cache, `create_input_model`. All steps are sequential.
 6. **Instance.** `SingleJobManager.preload_instance` builds the module with `ModuleFactory` and runs `prepare()`. `run_instance` calls `LocalTaskManager.create_task`, which acquires a slot and hands `module.start()` to `TaskExecutor` as one asyncio task.
 7. **Heartbeat.** `ModuleRunner` writes a liveness frame after `DIGITALKIN_MODULE_HEARTBEAT_INTERVAL_S` (30 s) of silence: an AG-UI state delta, else `stream.heartbeat`.
-8. **Output** (`_on_output`, `:152`). Every `send_message` is one pipeline: `XADD {pb, seq}` (approximate `MAXLEN`), plus `EXPIRE` on stream and idem. `stream.end` becomes a single `{eos: true}` entry and shortens both TTLs.
-9. **Relay.** The gateway reads with `ProtoStreamReader` (XREAD, 50 entries, 50 ms block) and forwards frames on the dial-back. It always ends with `stream.end`.
-10. **Reconnect.** If the bidi dies before `stream.end`, the gateway re-dials the same address with `stream.resume`. The consumer answers with its cursor in `seq`. Retries use jittered backoff (3–5 s) within a 300 s window (`DIGITALKIN_GATEWAY_DIAL_BACK_RECONNECT_*`). The module is never re-run.
-11. **Late client.** A consumer may open `Stream` directly; if the session is gone but the Redis stream exists, it is replayed.
+8. **Output** (`_on_output`). Every `send_message` is one pipeline: `XADD {pb, seq}` (approximate `MAXLEN`), plus `EXPIRE` on stream and idem. `stream.end` becomes a single `{eos: true}` entry and shortens both TTLs. A write Redis refuses (`ResponseError`) gives its seq back; a write whose reply was lost (timeout, reset) keeps it, since the entry may have landed.
+9. **Relay.** The gateway reads with `ProtoStreamReader` (XREAD, 50 entries, 50 ms block) and forwards frames on the dial-back. It always ends with `stream.end`. The reader keeps its position in memory only: it writes nothing to Redis.
+10. **Reconnect.** If the bidi dies before `stream.end`, the gateway re-dials the same address with `stream.resume`. The consumer answers with its cursor in `seq`. A resume left unanswered for the handshake timeout is a cut and is re-dialed, so a backend whose init failed answers its cursor on the next connection; only after `DIGITALKIN_GATEWAY_DIAL_BACK_SILENT_RESUME_REDIALS` (1) silent re-dials does the next silent resume deliver the stream from its start (a backend that stored nothing). Retries use jittered backoff (3–5 s) within a 300 s window per outage (`DIGITALKIN_GATEWAY_DIAL_BACK_RECONNECT_*`): a consumer that answers a re-dial re-arms it. The module is never re-run. `FAILED_PRECONDITION`, `NOT_FOUND` and `INVALID_ARGUMENT` from the consumer are never re-dialed. When the dial-back gives up before `stream.end` (window elapsed, stream gone or unreadable, a refused resume, a terminal status), the task is cancelled locally with reason `grpc_service_error`: its stream gets `stream.cancelled` + `stream.end`. A task read through `Stream` at that moment runs on for that reader. An idle dial-back, fresh or resumed, ends in-band (`stream.error` `DIAL_BACK_IDLE_TIMEOUT` + `stream.end`) and cancels the silent module.
+11. **Late client.** A consumer may open the gateway's `Stream` to replay or attach from `from_seq`; if the session is gone but the Redis stream exists, it is replayed. This never starts a task: the first frame's `data` is dropped.
 12. **No multi-turn input.** Follow-up upstream frames are logged and dropped.
 
 Only `ConfigSetupModule` uses the in-memory session queue. Task output always goes through Redis.
@@ -168,24 +168,28 @@ Both pools use raw bytes, a 15 s connection health check, and are pinged at gate
 
 1. Per-target circuit breaker (`DIGITALKIN_M2M_CALL_BREAKER_*`): open → fail fast.
 2. Concurrency slot from `M2MCallRegistry` (wait `CALL_ACQUIRE_TIMEOUT_S`, 30 s).
-3. Backend `AssociateTask(parent_task_id)` with an `x-idempotency-key` nonce mints the child `task_id`.
+3. Backend `AssociateTask(parent_task_id)` mints the child `task_id`. One `x-idempotency-key` per call rides every
+   attempt, so a retried mint names the same sub-task. A call outside a running task is refused before it; a mint no
+   answer confirmed fails the call with `TransientServerError` before `StartStream`.
 4. The call is registered in `M2MCallRegistry` with the query and an output queue.
 5. `StartStream` on the target, advertising this process's own gateway in `x-client-address`.
 6. The target dials back into this process's `Stream` with `stream.init`. The gateway sees a known outbound `task_id` and hands the bidi to `M2MCallRegistry.handle_dial_back_receive`. It sends the cached query first, then queues outputs until `stream.end` or a fatal `stream.error`.
-7. Each output must arrive within `CALL_TIMEOUT_S` (120 s). A cancelled call sends a best-effort `SendSignal(cancel)`.
+7. A dial-back cut before either keeps the call for `CALL_RESUME_GRACE_S` (10 s, twice the target's 5 s re-dial backoff cap). The target's re-dial opens with `stream.resume`; the registry answers with the last `seq` received and queues the rest. A later end of the replaced leg is ignored. Without a re-dial the call fails with `RuntimeError`.
+8. Each output must arrive within `CALL_TIMEOUT_S` (120 s). A cancelled caller, a cut nobody resumed, a call silent past `CALL_TIMEOUT_S` and a call with no reader for `CALL_TTL_S` (a lease renewed by every output the caller reads, heartbeats included) send a best-effort `SendSignal(cancel)` to the target, so its task does not run on orphaned.
 
 ## 9. Redis keys
 
 | Key | Type | Written by | TTL (default) | Purpose |
 |---|---|---|---|---|
-| `task:{id}:stream` | Stream: `{pb, seq}` entries, final `{eos: true}` | `StartStream` (seed), `ModuleRunner._on_output` | 600 s sliding, re-armed per output; 360 s after EOS | Task output; `MAXLEN ~1000` (approximate) |
-| `task:{id}:cursor` | String (last entry id) | `ProtoStreamReader`, every 100 entries | 360 s | Gateway read position |
+| `task:{id}:stream` | Stream: `{pb, seq}` entries, final `{eos: true}` | `StartStream` (seed), `ModuleRunner._on_output`, `_emit_fatal_to_redis` (`stream.error` at the next seq + EOS, one script) | 600 s sliding, re-armed per output; 360 s after EOS | Task output; `MAXLEN ~1000` (approximate) |
 | `idem:{id}` | String `{process_id}\|{mission_id}` | `RedisIdempotency.claim` (Lua) | 3600 s, re-armed per output; 360 s after EOS | At-most-once start; cancel ownership |
 | `cancel:{id}` | String (caller mission id) | `SendSignal` (Lua) | `EX 600` | Tombstone for cancels before/around registration |
 | `signal_ch:{id}` | Pub/sub channel | `SendSignal` | — | Cancel delivery |
 | `signal_ch:_global_` | Pub/sub channel | `SendSignal(invalidate)` | — | Cache-invalidation fan-out |
+| `outbox:cost` | Hash: idempotency key → parked cost (request, first-send task ids, config) | `GrpcCost` on an unconfirmed `CreateCost` (`RedisOutbox.keep`) | 604800 s from the last write | Unconfirmed costs; resent by the next `SingleJobManager.start()`, billed only while their task is still live |
+| `outbox:dead:cost` | Hash: idempotency key → entry, refusal, time | `RedisOutbox.bury` | 604800 s from the last write | Costs refused for good; billing reconciliation |
 
-TTLs come from `DIGITALKIN_GATEWAY_STREAM_REDIS_STREAM_INITIAL_TTL`, `_REDIS_STREAM_TTL`, `_REDIS_CURSOR_TTL`, `_REDIS_STREAM_MAXLEN` and `DIGITALKIN_REDIS_IDEM_TTL`.
+TTLs come from `DIGITALKIN_GATEWAY_STREAM_REDIS_STREAM_INITIAL_TTL`, `_REDIS_STREAM_TTL`, `_REDIS_STREAM_MAXLEN`, `DIGITALKIN_REDIS_IDEM_TTL` and `DIGITALKIN_REDIS_OUTBOX_TTL`; see [Durable outbox](operations.md#durable-outbox).
 The idem key is released when a dial fails before the runner starts, or when the registry is full, so the task can be retried.
 
 ## 10. Resilience
@@ -194,13 +198,14 @@ The idem key is released when a dial fails before the runner starts, or when the
 |---|---|---|
 | App-level retry | `GrpcClientWrapper.exec_grpc_query` | Retries `UNAVAILABLE`, `INTERNAL`, `DEADLINE_EXCEEDED`; `CLIENT_MAX_RETRIES` 2, `CLIENT_BACKOFF_BASE_MS` 50 (doubling), `CLIENT_TIMEOUT` 30 s |
 | Channel retry (gRPC core) | Channel service config | **Off**: `CLIENT_GRPC_OPTIONS_ENABLE_RETRIES=false`; `CLIENT_GRPC_RETRY_*` apply only when enabled |
-| Circuit breaker | Per service, inside `exec_grpc_query` | `CLIENT_CIRCUIT_BREAKER_FAIL_MAX` 5, `CLIENT_CIRCUIT_BREAKER_RESET_TIMEOUT` 30 s; `UNKNOWN` and `RESOURCE_EXHAUSTED` also count as failures |
+| Idempotent writes | every unary call; `CreateCost`, `AssociateTask` check the answer | One `x-idempotency-key` per call on every attempt; `TransientServerError` when no answer confirmed a call; an unconfirmed cost is parked and resent under its key and task ids, before `stream.end` and at `close()` (see `operations.md`) |
+| Circuit breaker | Per service, inside `exec_grpc_query` | `CLIENT_CIRCUIT_BREAKER_FAIL_MAX` 5, `CLIENT_CIRCUIT_BREAKER_RESET_TIMEOUT` 30 s; `UNKNOWN` also counts as a failure, `RESOURCE_EXHAUSTED` is an answer (storage quota) |
 | M2M breaker | Per target `host:port` | `DIGITALKIN_M2M_CALL_BREAKER_FAIL_MAX` 5, `_RESET_TIMEOUT_S` 30 s |
 | Bulkhead | `core/resilience/bulkhead.py` | `DIGITALKIN_BULKHEAD_DEFAULT_MAX` 50, `DIGITALKIN_BULKHEAD_TIMEOUT` 2 s, `DIGITALKIN_BULKHEAD_<SERVICE>_MAX`; no call path acquires it today |
 | In-band errors | Gateway `Stream` | Never aborts; a fatal error is `stream.error{code, fatal: true}` + `stream.end` |
 | Idle guards | Gateway reader / dial-back | `STREAM_IDLE_TIMEOUT` after `read_idle_timeout_s` 300 s; dial-back idle 300 s, lifetime 3600 s |
 
-`StreamErrorCode` (`models/grpc_servers/stream_error_codes.py`): `DIAL_BACK_UNREACHABLE`, `DIAL_BACK_RPC_ERROR`, `DIAL_BACK_INTERNAL`, `DIAL_BACK_NO_QUERY`, `DIAL_BACK_IDLE_TIMEOUT`, `STREAM_IDLE_TIMEOUT`, `REDIS_UNAVAILABLE`, `MODULE_RUNTIME_ERROR`, `INPUT_VALIDATION_ERROR`, `SETUP_VALIDATION_ERROR`, `BACKPRESSURE_TIMEOUT`, `SETUP_ACCESS_DENIED`.
+`StreamErrorCode` (`models/grpc_servers/stream_error_codes.py`): `DIAL_BACK_UNREACHABLE`, `DIAL_BACK_RPC_ERROR`, `DIAL_BACK_INTERNAL`, `DIAL_BACK_NO_QUERY`, `DIAL_BACK_IDLE_TIMEOUT`, `STREAM_IDLE_TIMEOUT`, `REDIS_UNAVAILABLE`, `MODULE_RUNTIME_ERROR`, `INPUT_VALIDATION_ERROR`, `SETUP_VALIDATION_ERROR`, `SETUP_ACCESS_DENIED`, `INVALID_ARGUMENT`, `NOT_FOUND` (also a setup the setup service does not know), `SETUP_ACCESS_CHECK_FAILED` (the user-profile service failed the setup access check). `BACKPRESSURE_TIMEOUT` is never a `stream.error`: it names the retryable `ToolError` `SingleJobManager.add_to_queue` raises when its in-memory queue stays full past `DIGITALKIN_JOB_MANAGER_BACKPRESSURE_TIMEOUT` under the `block` strategy (a `preload_instance` without a callback only; the dial-back path writes to Redis and config setup puts on its queue directly).
 
 **Shutdown order** (`ModuleServer.stop_async`): health `NOT_SERVING` → deregister → server stop within `grace` → `job_manager.stop()` (cancels tasks) → gateway stop → Redis client close → registry close → channels close.
 

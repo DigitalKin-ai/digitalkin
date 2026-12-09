@@ -6,6 +6,8 @@ from typing import ClassVar, Literal
 
 from pydantic import BaseModel, Field, computed_field, field_serializer
 
+from digitalkin.logger import logger
+
 
 class Provider(str, Enum):
     """Model providers."""
@@ -164,11 +166,14 @@ class CostInfo(BaseModel):
 
     @property
     def cost_per_million_tokens(self) -> dict[str, Decimal | None]:
-        """Input and output token prices scaled by one million."""
-        return {
-            "input": self.input_cost_per_token * 1_000_000 if self.input_cost_per_token else None,
-            "output": self.output_cost_per_token * 1_000_000 if self.output_cost_per_token else None,
-        }
+        """Input and output token prices per million tokens, as stored; None when unpriced."""
+        # TODO(validate): LITELLM-COST-PER-MILLION the per-million price equals the proxy's listed price
+        logger.debug(
+            "[VALIDATE LITELLM-COST-PER-MILLION] Per-million prices input=%s output=%s, no longer scaled again",
+            self.input_cost_per_token,
+            self.output_cost_per_token,
+        )
+        return {"input": self.input_cost_per_token or None, "output": self.output_cost_per_token or None}
 
 
 class ModelSpec(BaseModel):

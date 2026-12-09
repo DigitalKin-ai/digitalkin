@@ -1,726 +1,742 @@
-"""Tests for ToolCache functionality."""
+"""ToolCache layers, ToolModuleInfo extraction from a peer's schema, and the lifetime of ``resolved_tools``.
+
+Schemas are the ones a module publishes (utility protocols and nested models included) read back through a
+protobuf Struct as ``GrpcCommunication`` hands them over, plus shapes only another peer would send. The cache,
+the setup and the ``ModuleContext`` are the real objects; the registry and the remote module are the fakes.
+"""
 
 import json
-from typing import Literal
-from unittest.mock import AsyncMock
+import re
+from typing import Any, ClassVar
 
 import pytest
-from pydantic import ConfigDict, TypeAdapter
+from hypothesis import given, settings
+from hypothesis import strategies as st
+from tests.modules.tool_slice_support import (
+    Contexts,
+    InMemoryRegistry,
+    LogTap,
+    SchemaCommunication,
+    Schemas,
+    SearchEditInput,
+    ThreeTriggerInput,
+)
 
 from digitalkin.grpc_servers.exceptions import PermissionDeniedError
-from digitalkin.grpc_servers.utils.utility_schema_extender import UtilitySchemaExtender
-from digitalkin.models.module.base_types import DataModel, DataTrigger
-from digitalkin.models.module.module_context import ModuleContext, Session
 from digitalkin.models.module.setup_types import SetupModel
 from digitalkin.models.module.tool_cache import ToolCache, ToolDefinition, ToolModuleInfo
 from digitalkin.models.module.tool_reference import ToolReference, ToolSelection
 from digitalkin.models.services.registry import ModuleInfo, RegistryModuleType, SetupInfo
-from digitalkin.services.registry.exceptions import RegistryModuleNotFoundError
-from digitalkin.utils.schema_splitter import SchemaSplitter
+
+pytestmark = [pytest.mark.comp_modules]
+
+DOCS, FILES, GHOST, ORPHAN = "setups:docs", "setups:files", "setups:ghost", "setups:orphan"
+
+
+class Tools:
+    @staticmethod
+    def info(setup_id: str, name: str = "Tool", *functions: str) -> ToolModuleInfo:
+        return ToolModuleInfo(
+            module_id=f"modules:{name.lower()}",
+            setup_id=setup_id,
+            tool_name=name,
+            tools=[ToolDefinition(name=function, description=function) for function in functions],
+        )
+
+    @staticmethod
+    def by_name(tools: list[ToolDefinition]) -> dict[str, ToolDefinition]:
+        return {tool.name: tool for tool in tools}
 
 
 @pytest.fixture
-def sample_tool_module_info() -> ToolModuleInfo:
-    """Create a sample ToolModuleInfo for testing."""
-    return ToolModuleInfo(
-        module_id="tool-123",
-        module_type=RegistryModuleType.TOOL_MODULE,
-        address="localhost",
-        port=50051,
-        version="1.0.0",
-        module_name="TestTool",
-        documentation="Test tool documentation",
-        setup_id="setup-123",
-        tool_name="TestTool",
-        tools=[
-            ToolDefinition(
-                name="search",
-                description="Search for items",
-                parameters_schema={
-                    "type": "object",
-                    "properties": {"query": {"type": "string", "description": "Search query"}},
-                    "required": ["query"],
-                },
-            ),
-        ],
-    )
+def registry() -> InMemoryRegistry:
+    reg = InMemoryRegistry()
+    reg.add_tool(DOCS, "modules:rag", "Doc Search", port=50051, version="1.2.0", tags=["rag", "search"])
+    reg.add_tool(FILES, "modules:files", "File Manager", port=50052, version="2.0.0")
+    reg.setups[ORPHAN] = SetupInfo(setup_id=ORPHAN, name="Orphan", module_id="modules:gone")
+    return reg
 
 
 @pytest.fixture
-def sample_tool_module_info_2() -> ToolModuleInfo:
-    """Create a second sample ToolModuleInfo for testing."""
-    return ToolModuleInfo(
-        module_id="tool-456",
-        module_type=RegistryModuleType.TOOL_MODULE,
-        address="localhost",
-        port=50052,
-        version="2.0.0",
-        module_name="AnotherTool",
-        documentation="Another test tool",
-        setup_id="setup-456",
-        tool_name="AnotherTool",
-        tools=[
-            ToolDefinition(
-                name="analyze",
-                description="Analyze data",
-                parameters_schema={
-                    "type": "object",
-                    "properties": {"data": {"type": "string", "description": "Data to analyze"}},
-                    "required": ["data"],
-                },
-            ),
-        ],
+def communication() -> SchemaCommunication:
+    return SchemaCommunication(
+        {
+            "modules:rag": Schemas.through_struct(Schemas.published(SearchEditInput)),
+            "modules:files": Schemas.through_struct(Schemas.published(ThreeTriggerInput)),
+        },
+        cost={"search": {"rate": 0.25, "unit": "call"}},
     )
 
 
-class TestToolCache:
-    """Tests for ToolCache."""
+@pytest.mark.unit
+class TestToolCacheLayers:
+    """``declared`` and ``dynamic`` are two mappings keyed by setup_id; reads merge them, ``dynamic`` winning."""
 
-    def test_add_and_get(self, sample_tool_module_info: ToolModuleInfo) -> None:
-        """Test adding and getting a tool."""
+    @staticmethod
+    def filled() -> tuple[ToolCache, dict[str, ToolModuleInfo]]:
+        made = {
+            "declared-a": Tools.info("setups:a", "Declared A"),
+            "declared-shared": Tools.info("setups:shared", "Declared Shared"),
+            "dynamic-shared": Tools.info("setups:shared", "Loaded Shared"),
+            "dynamic-z": Tools.info("setups:z", "Loaded Z"),
+        }
         cache = ToolCache()
-        cache.add(sample_tool_module_info)
+        cache.add(made["declared-a"])
+        cache.add(made["declared-shared"])
+        cache.add_dynamic(made["dynamic-z"])
+        cache.add_dynamic(made["dynamic-shared"])
+        return cache, made
 
-        assert cache.get(sample_tool_module_info.setup_id) == sample_tool_module_info
+    def test_each_writer_fills_its_own_layer_under_the_setup_id(self) -> None:
+        cache, made = self.filled()
 
-    def test_get_nonexistent_returns_none(self) -> None:
-        """Test getting a nonexistent tool returns None."""
+        assert cache.declared == {"setups:a": made["declared-a"], "setups:shared": made["declared-shared"]}
+        assert cache.dynamic == {"setups:z": made["dynamic-z"], "setups:shared": made["dynamic-shared"]}
+
+    def test_reads_prefer_the_mission_layer_and_fall_back_to_the_declared_one(self) -> None:
+        cache, made = self.filled()
+
+        assert cache.get("setups:shared") is made["dynamic-shared"]
+        assert cache.get("setups:a") is made["declared-a"]
+        assert cache.get("setups:z") is made["dynamic-z"]
+        assert cache.get("setups:missing") is None
+        assert cache.get("Declared A") is None  # the key is the setup_id, never the tool name
+        assert {sid: info.tool_name for sid, info in cache.entries.items()} == {
+            "setups:a": "Declared A",
+            "setups:shared": "Loaded Shared",
+            "setups:z": "Loaded Z",
+        }
+        assert cache.list_tools() == ["setups:a", "setups:shared", "setups:z"]
+
+    def test_entries_is_a_fresh_view_that_cannot_write_to_either_layer(self) -> None:
+        cache, _ = self.filled()
+
+        view = cache.entries
+        view["setups:injected"] = Tools.info("setups:injected")
+        del view["setups:a"]
+
+        assert sorted(cache.declared) == ["setups:a", "setups:shared"]
+        assert sorted(cache.dynamic) == ["setups:shared", "setups:z"]
+        assert sorted(cache.entries) == ["setups:a", "setups:shared", "setups:z"]
+
+    @pytest.mark.parametrize("filled_layer", ["declared", "dynamic"])
+    def test_entries_of_a_cache_with_a_single_layer_is_still_a_copy(self, filled_layer: str) -> None:
+        """The servicer's shared cache holds declared tools only: handing out its mapping would let a mission write it."""
         cache = ToolCache()
-        assert cache.get("nonexistent") is None
+        for info in (Tools.info("setups:a"), Tools.info("setups:b")):
+            cache.add(info) if filled_layer == "declared" else cache.add_dynamic(info)
 
-    def test_clear(self, sample_tool_module_info: ToolModuleInfo, sample_tool_module_info_2: ToolModuleInfo) -> None:
-        """Test clearing all tools."""
+        view = cache.entries
+        view["setups:injected"] = Tools.info("setups:injected")
+        del view["setups:a"]
+
+        assert view is not cache.declared
+        assert view is not cache.dynamic
+        assert (sorted(cache.declared), sorted(cache.dynamic)) == (
+            (["setups:a", "setups:b"], []) if filled_layer == "declared" else ([], ["setups:a", "setups:b"])
+        )
+        assert cache.list_tools() == ["setups:a", "setups:b"]
+
+    def test_two_setups_of_one_tool_coexist_and_a_setup_added_again_is_replaced(self) -> None:
         cache = ToolCache()
-        cache.add(sample_tool_module_info)
-        cache.add(sample_tool_module_info_2)
+        first, twin, newer = (
+            Tools.info("setups:1", "Same"),
+            Tools.info("setups:2", "Same"),
+            Tools.info("setups:1", "Same", "f"),
+        )
+        cache.add(first)
+        cache.add(twin)
+        cache.add(newer)
+
+        assert cache.declared == {"setups:1": newer, "setups:2": twin}
+        assert cache.get("setups:1") is newer
+
+    def test_clear_empties_both_layers(self) -> None:
+        cache, _ = self.filled()
+
         cache.clear()
 
-        assert len(cache.entries) == 0
-
-    def test_list_tools(
-        self, sample_tool_module_info: ToolModuleInfo, sample_tool_module_info_2: ToolModuleInfo
-    ) -> None:
-        """Test listing tool names."""
-        cache = ToolCache()
-        cache.add(sample_tool_module_info)
-        cache.add(sample_tool_module_info_2)
-
-        tools = cache.list_tools()
-        assert sample_tool_module_info.setup_id in tools
-        assert sample_tool_module_info_2.setup_id in tools
-
-    def test_get_returns_cached_value(self, sample_tool_module_info: ToolModuleInfo) -> None:
-        """Test get returns cached value."""
-        cache = ToolCache()
-        cache.add(sample_tool_module_info)
-
-        result = cache.get(sample_tool_module_info.setup_id)
-        assert result == sample_tool_module_info
-
-    def test_get_without_cache_returns_none(self) -> None:
-        """Test get returns None if not cached."""
-        cache = ToolCache()
-        result = cache.get("nonexistent")
-        assert result is None
+        assert (cache.declared, cache.dynamic, cache.entries, cache.list_tools()) == ({}, {}, {}, [])
 
 
-class TestSetupModelToolCache:
-    """Tests for SetupModel tool cache integration."""
+@pytest.mark.security
+class TestMissionView:
+    """A mission's loads are private: nothing written through a view reaches the shared cache or another mission."""
 
-    def test_legacy_resolved_tools_vocabulary_parses(self) -> None:
-        """Setup content persisted by older SDKs (module_type 'tool') still validates.
+    def test_a_view_reuses_the_declared_tools_but_not_the_mapping(self) -> None:
+        shared = ToolCache()
+        declared = [Tools.info("setups:a"), Tools.info("setups:b")]
+        for info in declared:
+            shared.add(info)
 
-        Prod repro: stored setups carry resolved_tools entries with the legacy
-        'tool' label; the alias validator normalizes them instead of killing the run.
-        """
-        setup = SetupModel(
-            resolved_tools={
-                "setups:legacy": {"module_type": "tool", "setup_id": "setups:legacy", "tool_name": "Legacy"},
-            }
-        )
-        assert setup.resolved_tools["setups:legacy"].module_type == RegistryModuleType.TOOL_MODULE
-        assert "resolved_tools" not in setup.model_dump()  # exclude=True: never re-serialized
+        view = shared.mission_view()
 
-    @pytest.mark.asyncio
-    async def test_build_tool_cache_from_resolved_tools(self, sample_tool_module_info: ToolModuleInfo) -> None:
-        """Test building tool cache from resolved tool references."""
+        assert [view.declared["setups:a"], view.declared["setups:b"]] == declared
+        assert view.declared["setups:b"] is declared[1]
+        assert view.declared is not shared.declared
+        assert view.dynamic == {}
 
-        class TestSetup(SetupModel):
-            my_tool: ToolReference
+    def test_nothing_a_mission_does_to_its_view_reaches_the_shared_cache_or_its_sibling(self) -> None:
+        shared = ToolCache()
+        shared.add(Tools.info("setups:a"))
+        shared.add(Tools.info("setups:b"))
+        mission_a, mission_b = shared.mission_view(), shared.mission_view()
 
-        # Create setup with tool reference
-        tool_ref = ToolReference(selected_tools=[ToolSelection(setup_id="setup-123", triggers={"search": True})])
+        mission_a.add_dynamic(Tools.info("setups:loaded-by-a"))
+        mission_a.add(Tools.info("setups:declared-by-a"))
+        mission_b.add_dynamic(Tools.info("setups:a", "Override By B"))
+        mission_b.clear()
 
-        setup = TestSetup(my_tool=tool_ref)
-        # Pre-populate resolved_tools using setup_id as key (matches caching logic)
-        setup.resolved_tools["setup-123"] = sample_tool_module_info
-        cache = await setup.build_tool_cache()
+        assert sorted(mission_a.entries) == ["setups:a", "setups:b", "setups:declared-by-a", "setups:loaded-by-a"]
+        assert mission_a.get("setups:a").tool_name == "Tool"
+        assert mission_b.entries == {}
+        assert sorted(shared.declared) == ["setups:a", "setups:b"]
+        assert shared.dynamic == {}
 
-        assert sample_tool_module_info.setup_id in cache.entries
-        assert cache.entries[sample_tool_module_info.setup_id] == sample_tool_module_info
+    def test_a_view_never_inherits_the_runtime_loads_of_the_cache_it_is_built_from(self) -> None:
+        """A view of a mission's own cache (or of a shared cache something wrote to) starts with no load."""
+        source = ToolCache()
+        source.add(Tools.info("setups:a", "Declared"))
+        source.add_dynamic(Tools.info("setups:loaded-elsewhere", "Loaded Elsewhere"))
+        source.add_dynamic(Tools.info("setups:a", "Override Elsewhere"))
 
-    @pytest.mark.asyncio
-    async def test_build_tool_cache_skips_unresolved(self) -> None:
-        """Test that unresolved tool references are not cached."""
+        unseeded, seeded = source.mission_view(), source.mission_view({"setups:x": Tools.info("setups:x", "Seed")})
 
-        class TestSetup(SetupModel):
-            my_tool: ToolReference
+        assert unseeded.dynamic == {}
+        assert {sid: info.tool_name for sid, info in unseeded.entries.items()} == {"setups:a": "Declared"}
+        assert unseeded.get("setups:loaded-elsewhere") is None
+        assert {sid: info.tool_name for sid, info in seeded.entries.items()} == {
+            "setups:a": "Declared",
+            "setups:x": "Seed",
+        }
+        assert sorted(source.dynamic) == ["setups:a", "setups:loaded-elsewhere"]
 
-        tool_ref = ToolReference(selected_tools=[])
+    def test_a_view_is_seeded_with_the_tools_already_resolved_for_its_mission(self) -> None:
+        shared = ToolCache()
+        shared.add(Tools.info("setups:a", "Declared"))
+        seed = {"setups:a": Tools.info("setups:a", "Loaded"), "setups:x": Tools.info("setups:x", "Loaded X")}
 
-        setup = TestSetup(my_tool=tool_ref)
-        cache = await setup.build_tool_cache()
+        view = shared.mission_view(dict(seed))
 
-        assert len(cache.entries) == 0
+        assert view.dynamic == seed
+        assert view.get("setups:a").tool_name == "Loaded"
+        assert shared.dynamic == {}
 
-    @pytest.mark.asyncio
-    async def test_resolved_tools_populated(self, sample_tool_module_info: ToolModuleInfo) -> None:
-        """Test resolved_tools dict is populated after build_tool_cache."""
+    def test_an_empty_seed_gives_each_mission_its_own_layer(self) -> None:
+        shared = ToolCache()
+        empty: dict[str, ToolModuleInfo] = {}
 
-        class TestSetup(SetupModel):
-            my_tool: ToolReference
+        mission_a, mission_b = shared.mission_view(empty), shared.mission_view(empty)
+        mission_a.add_dynamic(Tools.info("setups:loaded-by-a"))
 
-        tool_ref = ToolReference(selected_tools=[ToolSelection(setup_id="setup-123", triggers={"search": True})])
+        assert mission_b.dynamic == {}
+        assert empty == {}
 
-        setup = TestSetup(my_tool=tool_ref)
-        # Pre-populate resolved_tools using setup_id as key
-        setup.resolved_tools["setup-123"] = sample_tool_module_info
-        cache = await setup.build_tool_cache()
+    def test_two_missions_seeded_from_the_same_tools_do_not_share_later_loads(self) -> None:
+        shared = ToolCache()
+        seed = {"setups:x": Tools.info("setups:x")}
 
-        assert "setup-123" in setup.resolved_tools
-        assert setup.resolved_tools["setup-123"] == sample_tool_module_info
-        assert cache.entries[sample_tool_module_info.setup_id] == sample_tool_module_info
+        mission_a, mission_b = shared.mission_view(seed), shared.mission_view(seed)
+        mission_a.add_dynamic(Tools.info("setups:loaded-by-a"))
 
-
-class TestResolvedToolsField:
-    """Tests for resolved_tools field on SetupModel."""
-
-    def test_resolved_tools_field_exists(self) -> None:
-        """Test resolved_tools field exists on SetupModel subclass."""
-
-        class TestSetup(SetupModel):
-            my_tool: ToolReference
-
-        assert "resolved_tools" in TestSetup.model_fields
-        field_info = TestSetup.model_fields["resolved_tools"]
-        assert field_info.json_schema_extra == {"ui:widget": "hidden"}
-
-    def test_resolved_tools_default_empty(self) -> None:
-        """Test resolved_tools defaults to empty dict."""
-
-        class TestSetup(SetupModel):
-            my_tool: ToolReference
-
-        tool_ref = ToolReference(selected_tools=[])
-        setup = TestSetup(my_tool=tool_ref)
-        assert setup.resolved_tools == {}
-
-    @pytest.mark.asyncio
-    async def test_multiple_tool_references_in_resolved_tools(
-        self, sample_tool_module_info: ToolModuleInfo, sample_tool_module_info_2: ToolModuleInfo
-    ) -> None:
-        """Test multiple resolved tools stored in resolved_tools dict."""
-
-        class TestSetup(SetupModel):
-            tool_a: ToolReference
-            tool_b: ToolReference
-
-        tool_ref_a = ToolReference(selected_tools=[ToolSelection(setup_id="setup-123", triggers={"search": True})])
-        tool_ref_b = ToolReference(selected_tools=[ToolSelection(setup_id="setup-456", triggers={"analyze": True})])
-
-        setup = TestSetup(tool_a=tool_ref_a, tool_b=tool_ref_b)
-        # Pre-populate resolved_tools using setup_id as key
-        setup.resolved_tools["setup-123"] = sample_tool_module_info
-        setup.resolved_tools["setup-456"] = sample_tool_module_info_2
-        cache = await setup.build_tool_cache()
-
-        # resolved_tools uses setup_id as key
-        assert len(setup.resolved_tools) == 2
-        assert setup.resolved_tools["setup-123"] == sample_tool_module_info
-        assert setup.resolved_tools["setup-456"] == sample_tool_module_info_2
-        assert len(cache.entries) == 2
-
-    def test_non_tool_reference_fields_unchanged(self) -> None:
-        """Test non-ToolReference fields work normally."""
-
-        class TestSetup(SetupModel):
-            name: str = "test"
-
-        setup = TestSetup()
-        assert setup.name == "test"
-        assert setup.resolved_tools == {}
+        assert sorted(mission_b.dynamic) == ["setups:x"]
+        assert sorted(seed) == ["setups:x"]
 
 
-def _registry_resolving(setup_id: str, module_id: str, name: str) -> AsyncMock:
-    """Mock registry that resolves ``setup_id`` to a module with one ``search`` trigger."""
-    registry = AsyncMock()
-    registry.get_setup.return_value = SetupInfo(setup_id=setup_id, name=name, module_id=module_id)
-    registry.discover_by_id.return_value = ModuleInfo(
-        module_id=module_id,
-        module_type=RegistryModuleType.TOOL_MODULE,
-        address="localhost",
-        port=50051,
-        version="1.0.0",
-        module_name=name,
+@pytest.mark.unit
+class TestSlug:
+    """``slug``: the tool name as a lowercase identifier."""
+
+    @pytest.mark.parametrize(
+        ("tool_name", "slug"),
+        [
+            ("Google Search", "google_search"),
+            ("my_tool", "my_tool"),
+            ("Tool (v2.0)", "tool_v2_0"),
+            ("  My   Tool -- Name!  ", "my_tool_name"),
+            ("DuckDuckGo", "duckduckgo"),
+            ("RAG/Search+Rerank", "rag_search_rerank"),
+            ("3D Printer #2", "3d_printer_2"),
+            ("Café Müller", "caf_m_ller"),
+        ],
     )
-    return registry
+    def test_slug_of(self, tool_name: str, slug: str) -> None:
+        info = ToolModuleInfo(module_id="modules:m", setup_id="setups:never-in-the-slug", tool_name=tool_name)
+
+        assert info.slug == slug
+
+    @pytest.mark.parametrize("tool_name", ["検索", "Ω", "___"])
+    def test_a_name_without_an_ascii_letter_or_digit_still_slugs_to_an_identifier(self, tool_name: str) -> None:
+        assert ToolModuleInfo(tool_name=tool_name).slug.isidentifier()
 
 
-def _communication_with_search() -> AsyncMock:
-    """Mock communication whose module exposes a single ``search`` protocol."""
-    comm = AsyncMock()
-    comm.get_module_schemas.return_value = {
-        "input": {
-            "json_schema": {
-                "$defs": {
-                    "SearchInput": {
+@pytest.mark.property
+class TestSlugInvariants:
+    @given(tool_name=st.text(max_size=60))
+    @settings(max_examples=300, deadline=None)
+    def test_a_slug_is_a_stable_lowercase_identifier(self, tool_name: str) -> None:
+        slug = ToolModuleInfo(tool_name=tool_name).slug
+
+        assert re.fullmatch(r"(?:[a-z0-9]+(?:_[a-z0-9]+)*)?", slug)
+        assert ToolModuleInfo(tool_name=slug).slug == slug
+
+    @given(
+        words=st.lists(st.from_regex(r"[A-Za-z0-9]{1,8}", fullmatch=True), min_size=1, max_size=5),
+        sep=st.sampled_from([" ", "-", " / ", "__", ". "]),
+    )
+    @settings(max_examples=200, deadline=None)
+    def test_every_alphanumeric_word_survives_in_order(self, words: list[str], sep: str) -> None:
+        assert ToolModuleInfo(tool_name=sep.join(words)).slug == "_".join(word.lower() for word in words)
+
+
+@pytest.mark.wire
+class TestExtractToolsFromPeerSchema:
+    """Tool definitions read from the input schema a remote module answers."""
+
+    SEARCH_PARAMETERS: ClassVar[dict[str, Any]] = {
+        "type": "object",
+        "properties": {
+            "q": {"type": "string", "title": "Q", "description": "Query text"},
+            "filters": {
+                "anyOf": [
+                    {
+                        "type": "object",
+                        "title": "SearchFilters",
+                        "description": "Narrow a search.",
                         "properties": {
-                            "protocol": {"const": "search"},
-                            "query": {"type": "string"},
+                            "lang": {"type": "string", "title": "Lang", "default": "en"},
+                            "limit": {"type": "integer", "title": "Limit", "default": 5, "minimum": 1},
                         },
-                        "required": ["protocol", "query"],
                     },
-                },
+                    {"type": "null"},
+                ],
+                "default": None,
             },
         },
+        "required": ["q"],
     }
-    return comm
+    EDIT_PARAMETERS: ClassVar[dict[str, Any]] = {
+        "type": "object",
+        "properties": {
+            "payload": {"type": "string", "title": "Payload"},
+            "dry_run": {"type": "boolean", "title": "Dry Run", "default": False},
+        },
+        "required": ["payload"],
+    }
+
+    @pytest.mark.parametrize("over_the_wire", [True, False], ids=["through-a-protobuf-struct", "in-process"])
+    def test_a_published_module_schema_yields_its_triggers_only(self, over_the_wire: bool) -> None:
+        payload = Schemas.published(ThreeTriggerInput)
+        if over_the_wire:
+            payload = Schemas.through_struct(payload)
+        # The published schema also carries the SDK's healthcheck inputs, the nested filter model and cost limits.
+        assert {"HealthcheckPingInput", "SearchFilters", "SearchTrigger"} <= set(payload["json_schema"]["$defs"])
+
+        tools = Tools.by_name(ToolModuleInfo.extract_tools_from_schema(payload["json_schema"]))
+
+        assert sorted(tools) == ["edit", "list_files", "search"]
+        assert tools["search"].model_dump() == {
+            "name": "search",
+            "description": "Search the documents.",
+            "display_name": "Search documents",
+            "parameters_schema": self.SEARCH_PARAMETERS,
+        }
+        assert tools["edit"].model_dump() == {
+            "name": "edit",
+            "description": "",
+            "display_name": None,
+            "parameters_schema": self.EDIT_PARAMETERS,
+        }
+        assert tools["list_files"].model_dump() == {
+            "name": "list_files",
+            "description": "List the files.",
+            "display_name": None,
+            "parameters_schema": {"type": "object", "properties": {}, "required": []},
+        }
+        assert "$ref" not in json.dumps([tool.parameters_schema for tool in tools.values()])
+        assert (tools["search"].parameter_names, tools["search"].parameter_count) == ({"q", "filters"}, 2)
+        assert (tools["list_files"].parameter_names, tools["list_files"].parameter_count) == (set(), 0)
+
+    def test_tools_follow_the_order_of_the_peer_definitions(self) -> None:
+        schema = Schemas.handwritten("zulu", "alpha", "mike")["json_schema"]
+
+        assert [tool.name for tool in ToolModuleInfo.extract_tools_from_schema(schema)] == ["zulu", "alpha", "mike"]
+
+    def test_definitions_that_are_not_triggers_are_skipped_wherever_they_sit(self) -> None:
+        schema = {
+            "$defs": {
+                "NestedModel": {"properties": {"x": {"type": "integer"}}, "required": ["x"]},
+                "EnumOnly": {"enum": ["a", "b"], "type": "string"},
+                "OpenProtocol": {"properties": {"protocol": {"type": "string"}, "y": {"type": "string"}}},
+                "HealthcheckStatusInput": {"properties": {"protocol": {"const": "healthcheck_status"}}},
+                "RunInput": {
+                    "properties": {
+                        "created_at": {"type": "string"},
+                        "target": {"$ref": "#/$defs/NestedModel"},
+                        "protocol": {"const": "run"},
+                        "mode": {"type": "string"},
+                    },
+                    "required": ["protocol", "created_at", "mode", "target"],
+                },
+            }
+        }
+
+        (tool,) = ToolModuleInfo.extract_tools_from_schema(schema)
+
+        assert (tool.name, tool.description, tool.display_name) == ("run", "", None)
+        # protocol and created_at are the SDK's own fields: never a parameter, never required.
+        assert {**tool.parameters_schema, "required": sorted(tool.parameters_schema["required"])} == {
+            "type": "object",
+            "properties": {
+                "target": {"properties": {"x": {"type": "integer"}}, "required": ["x"]},
+                "mode": {"type": "string"},
+            },
+            "required": ["mode", "target"],
+        }
+        assert list(tool.parameters_schema["properties"]) == ["target", "mode"]
+
+    @pytest.mark.parametrize(
+        "schema",
+        [{}, {"$defs": {}}, {"properties": {"root": {"type": "object"}}}, {"$defs": {"A": {"type": "object"}}}],
+        ids=["empty", "no-definition", "no-defs-key", "definition-without-properties"],
+    )
+    def test_a_schema_without_trigger_definitions_yields_no_tool(self, schema: dict[str, Any]) -> None:
+        assert ToolModuleInfo.extract_tools_from_schema(schema) == []
+
+    def test_a_trigger_without_required_or_description_gets_empty_ones(self) -> None:
+        schema = {"$defs": {"Ping": {"properties": {"protocol": {"const": "ping"}, "n": {"type": "integer"}}}}}
+
+        (tool,) = ToolModuleInfo.extract_tools_from_schema(schema)
+
+        assert (tool.description, tool.display_name) == ("", None)
+        assert tool.parameters_schema == {"type": "object", "properties": {"n": {"type": "integer"}}, "required": []}
+
+    def test_a_utility_protocol_published_under_another_definition_name_is_not_a_tool(self) -> None:
+        schema = Schemas.handwritten("search")["json_schema"]
+        schema["$defs"]["tool__HealthcheckPingInput"] = {"properties": {"protocol": {"const": "healthcheck_ping"}}}
+
+        assert [tool.name for tool in ToolModuleInfo.extract_tools_from_schema(schema)] == ["search"]
 
 
-class TestResolvedToolsNotPersisted:
-    """The stale-resolution fix: resolved_tools is runtime-only and never trusted across builds."""
+@pytest.mark.unit
+class TestFromModuleInfo:
+    """``from_module_info``: the registry's module record plus the schemas the module answers."""
 
-    @pytest.mark.asyncio
-    async def test_build_with_registry_ignores_stale_resolved_tools(self) -> None:
-        """A pre-populated empty entry must be discarded and re-resolved when a registry is present."""
+    async def test_the_tool_carries_its_module_record_its_setup_and_the_module_cost(
+        self, registry: InMemoryRegistry, communication: SchemaCommunication
+    ) -> None:
+        module = registry.modules["modules:rag"]
 
-        class TestSetup(SetupModel):
-            my_tool: ToolReference
+        info = await ToolModuleInfo.from_module_info(module, DOCS, "Doc Search", communication)
 
-        tool_ref = ToolReference(selected_tools=[ToolSelection(setup_id="setup-123", triggers={"search": True})])
-        setup = TestSetup(my_tool=tool_ref)
-        # Stale empty entry, as would be loaded from persisted content.
-        setup.resolved_tools["setup-123"] = ToolModuleInfo(
-            module_id="tool-123",
-            module_type=RegistryModuleType.TOOL_MODULE,
-            address="localhost",
-            port=50051,
-            version="1.0.0",
-            module_name="TestTool",
-            setup_id="setup-123",
-            tool_name="TestTool",
-            tools=[],
+        assert info.model_dump(exclude={"tools"}) == {
+            **module.model_dump(),
+            "setup_id": DOCS,
+            "tool_name": "Doc Search",
+            "cost_config": {"search": {"rate": 0.25, "unit": "call"}},
+        }
+        assert sorted(tool.name for tool in info.tools) == ["edit", "search"]
+        assert communication.calls == [("rag.internal", 50051, "modules:rag", True)]
+
+    async def test_the_tool_keeps_the_tags_of_its_module(
+        self, registry: InMemoryRegistry, communication: SchemaCommunication
+    ) -> None:
+        info = await ToolModuleInfo.from_module_info(registry.modules["modules:rag"], DOCS, "Doc Search", communication)
+
+        assert info.tags == ["rag", "search"]
+
+    @pytest.mark.parametrize(
+        ("llm_format", "answer", "expected"),
+        [
+            pytest.param(True, Schemas.handwritten("a", "b"), ["a", "b"], id="llm-form-is-unwrapped"),
+            pytest.param(
+                True,
+                Schemas.handwritten("a", "b")["json_schema"],
+                ["a", "b"],
+                id="llm-form-from-a-peer-that-does-not-wrap",
+            ),
+            pytest.param(False, Schemas.handwritten("a", "b")["json_schema"], ["a", "b"], id="raw-form"),
+            pytest.param(False, Schemas.handwritten("a", "b"), [], id="raw-form-is-never-unwrapped"),
+            pytest.param(True, {}, [], id="empty-answer"),
+        ],
+    )
+    async def test_the_input_schema_is_read_in_the_form_that_was_asked(
+        self, registry: InMemoryRegistry, llm_format: bool, answer: dict[str, Any], expected: list[str]
+    ) -> None:
+        communication = SchemaCommunication({"modules:files": answer})
+
+        info = await ToolModuleInfo.from_module_info(
+            registry.modules["modules:files"], FILES, "File Manager", communication, llm_format=llm_format
         )
 
-        registry = _registry_resolving("setup-123", "tool-123", "TestTool")
-        communication = _communication_with_search()
+        assert [tool.name for tool in info.tools] == expected
+        assert communication.calls == [("files.internal", 50052, "modules:files", llm_format)]
+        assert info.cost_config == {}
+
+    async def test_a_module_answering_neither_input_nor_cost_yields_an_empty_tool(
+        self, registry: InMemoryRegistry
+    ) -> None:
+        class Silent(SchemaCommunication):
+            async def get_module_schemas(self, *args: Any, **kwargs: Any) -> dict[str, dict]:
+                return {}
+
+        info = await ToolModuleInfo.from_module_info(
+            registry.modules["modules:files"], FILES, "File Manager", Silent({})
+        )
+
+        assert (info.tools, info.cost_config, info.module_id) == ([], {}, "modules:files")
+
+
+class AgentSetup(SetupModel):
+    primary: ToolReference
+    secondary: ToolReference = ToolReference()
+
+
+@pytest.mark.regression
+class TestResolvedToolsLifetime:
+    """``resolved_tools`` is runtime state: never stored, and never trusted across builds when a registry is there."""
+
+    @staticmethod
+    def setup() -> AgentSetup:
+        return AgentSetup(
+            primary=ToolReference(
+                selected_tools=[
+                    ToolSelection(setup_id=DOCS, triggers={"search": True}),
+                    ToolSelection(setup_id=GHOST, triggers={"search": True}),
+                ]
+            ),
+            secondary=ToolReference(selected_tools=[ToolSelection(setup_id=FILES, triggers={"edit": True})]),
+        )
+
+    @pytest.mark.parametrize(
+        ("legacy", "expected"),
+        [("tool", RegistryModuleType.TOOL_MODULE), ("kin", RegistryModuleType.ARCHETYPE)],
+    )
+    def test_content_stored_by_an_older_sdk_still_loads(self, legacy: str, expected: RegistryModuleType) -> None:
+        setup = SetupModel(
+            resolved_tools={
+                "setups:current": {"module_type": "tool_module", "setup_id": "setups:current"},
+                "setups:legacy": {"module_type": legacy, "setup_id": "setups:legacy", "tool_name": "Legacy"},
+            }
+        )
+
+        assert setup.resolved_tools["setups:legacy"].module_type is expected
+        assert setup.resolved_tools["setups:current"].module_type is RegistryModuleType.TOOL_MODULE
+
+    def test_resolved_tools_never_reach_stored_content(self) -> None:
+        setup = self.setup()
+        setup.resolved_tools[DOCS] = Tools.info(DOCS, "Doc Search", "search")
+
+        for content in (setup.model_dump(), setup.model_dump(mode="json"), json.loads(setup.model_dump_json())):
+            assert sorted(content) == ["primary", "secondary"]
+        assert AgentSetup.model_validate_json(setup.model_dump_json()).resolved_tools == {}
+
+    async def test_a_build_with_a_registry_discards_every_stale_entry(
+        self, registry: InMemoryRegistry, communication: SchemaCommunication
+    ) -> None:
+        setup = self.setup()
+        setup.resolved_tools.update({
+            DOCS: Tools.info(DOCS, "Stale empty"),
+            GHOST: Tools.info(GHOST, "Deleted since", "search"),
+            "setups:unselected": Tools.info("setups:unselected", "No longer selected", "x"),
+        })
+
         cache = await setup.build_tool_cache(registry, communication)
 
-        # Fresh resolution ran: the stale empty entry was discarded.
-        assert "setup-123" in cache.entries
-        assert [t.name for t in cache.entries["setup-123"].tools] == ["search"]
-        registry.get_setup.assert_awaited()
-        # The remote module validates GetModule*Request.module_id, so the resolved id must ride along.
-        assert communication.get_module_schemas.await_args.kwargs["module_id"] == "tool-123"
+        assert {sid: (info.tool_name, sorted(t.name for t in info.tools)) for sid, info in cache.declared.items()} == {
+            DOCS: ("Doc Search", ["edit", "search"]),
+            FILES: ("File Manager", ["edit", "list_files", "search"]),
+        }
+        assert sorted(setup.resolved_tools) == [DOCS, FILES]
+        assert cache.dynamic == {}
 
-    @pytest.mark.asyncio
-    async def test_resolved_tools_excluded_from_model_dump(self, sample_tool_module_info: ToolModuleInfo) -> None:
-        """resolved_tools is runtime state and must never serialize into persisted content."""
-
-        class TestSetup(SetupModel):
-            my_tool: ToolReference
-
-        setup = TestSetup(my_tool=ToolReference(selected_tools=[]))
-        setup.resolved_tools["setup-123"] = sample_tool_module_info
-
-        assert "resolved_tools" not in setup.model_dump()
-        assert "resolved_tools" not in setup.model_dump(mode="json")
-
-    @pytest.mark.asyncio
-    async def test_resolved_tools_not_reloaded_from_content(self, sample_tool_module_info: ToolModuleInfo) -> None:
-        """Round-trip: dumped content carries no resolved_tools, so a reload starts empty."""
-
-        class TestSetup(SetupModel):
-            my_tool: ToolReference
-
-        setup = TestSetup(my_tool=ToolReference(selected_tools=[]))
-        setup.resolved_tools["setup-123"] = sample_tool_module_info
-
-        content = setup.model_dump(mode="json")
-        reloaded = TestSetup(**content)
-        assert reloaded.resolved_tools == {}
-
-
-class TestToolReferenceSelectedTools:
-    """Tests for ToolReference selected_tools property."""
-
-    def test_selected_tools_with_setup_id(self) -> None:
-        """Test selected_tools is set correctly."""
-        tool_ref = ToolReference(selected_tools=[ToolSelection(setup_id="setup-123", triggers={"search": True})])
-        assert len(tool_ref.selected_tools) == 1
-        assert tool_ref.selected_tools[0].setup_id == "setup-123"
-
-    def test_selected_tools_empty_by_default(self) -> None:
-        """Test selected_tools is empty by default."""
-        tool_ref = ToolReference()
-        assert len(tool_ref.selected_tools) == 0
-
-
-class TestResolvedToolsCacheBehavior:
-    """Tests for resolved_tools cache preventing unnecessary registry calls."""
-
-    @pytest.mark.asyncio
-    async def test_first_resolution_calls_registry(self, sample_tool_module_info: ToolModuleInfo) -> None:
-        """Test first resolve_tool_references calls the registry."""
-
-        class TestSetup(SetupModel):
-            my_tool: ToolReference
-
-        tool_ref = ToolReference(selected_tools=[ToolSelection(setup_id="setup-123", triggers={"search": True})])
-        setup = TestSetup(my_tool=tool_ref)
-
-        mock_registry = AsyncMock()
-        mock_registry.get_setup.return_value = SetupInfo(
-            setup_id="setup-123",
-            name="Test Setup",
-            module_id="tool-123",
-        )
-        mock_registry.discover_by_id.return_value = ModuleInfo(
-            module_id="tool-123",
-            module_type=RegistryModuleType.TOOL_MODULE,
-            address="localhost",
-            port=50051,
-            version="1.0.0",
-            module_name="TestTool",
-            documentation="Test tool documentation",
-        )
-
-        mock_communication = _communication_with_search()
-
-        await setup.build_tool_cache(mock_registry, mock_communication)
-
-        mock_registry.get_setup.assert_called_once_with("setup-123")
-        mock_registry.discover_by_id.assert_called_once_with("tool-123")
-        assert len(setup.resolved_tools) == 1
-
-    @pytest.mark.asyncio
-    async def test_second_build_with_registry_reresolves(self, sample_tool_module_info: ToolModuleInfo) -> None:
-        """With a registry present, every build re-resolves — resolved_tools is NOT a cross-request cache.
-
-        Cross-request efficiency is the servicer-level ``_tool_cache_by_setup`` TTL cache's job;
-        ``resolved_tools`` must never short-circuit a fresh build, or stale/empty entries get frozen.
-        """
-
-        class TestSetup(SetupModel):
-            my_tool: ToolReference
-
-        tool_ref = ToolReference(selected_tools=[ToolSelection(setup_id="setup-123", triggers={"search": True})])
-        setup = TestSetup(my_tool=tool_ref)
-
-        mock_registry = _registry_resolving("setup-123", "tool-123", "TestTool")
-        mock_communication = _communication_with_search()
-
-        await setup.build_tool_cache(mock_registry, mock_communication)
-        assert mock_registry.get_setup.call_count == 1
-
-        # Second build re-resolves (cache cleared at build start).
-        await setup.build_tool_cache(mock_registry, mock_communication)
-        assert mock_registry.get_setup.call_count == 2
-        assert len(setup.resolved_tools) == 1
-
-    @pytest.mark.asyncio
-    async def test_serialization_drops_resolved_tools(self, sample_tool_module_info: ToolModuleInfo) -> None:
-        """resolved_tools must NOT survive JSON serialization (it's runtime state, not config)."""
-
-        class TestSetup(SetupModel):
-            my_tool: ToolReference
-
-        tool_ref = ToolReference(selected_tools=[ToolSelection(setup_id="setup-123", triggers={"search": True})])
-        setup = TestSetup(my_tool=tool_ref)
-        setup.resolved_tools["setup-123"] = sample_tool_module_info
-
-        json_data = setup.model_dump_json()
-        assert "resolved_tools" not in json_data
-
-        restored_setup = TestSetup.model_validate_json(json_data)
-        assert restored_setup.resolved_tools == {}
-
-        # A reloaded setup re-resolves from the registry (no frozen cache).
-        mock_registry = _registry_resolving("setup-123", "tool-123", "TestTool")
-        mock_communication = _communication_with_search()
-        await restored_setup.build_tool_cache(mock_registry, mock_communication)
-        mock_registry.get_setup.assert_awaited_once_with("setup-123")
-
-    @pytest.mark.asyncio
-    async def test_multiple_tools_reresolve_each_build(
-        self, sample_tool_module_info: ToolModuleInfo, sample_tool_module_info_2: ToolModuleInfo
+    async def test_every_build_with_a_registry_resolves_again(
+        self, registry: InMemoryRegistry, communication: SchemaCommunication
     ) -> None:
-        """With a registry, both tools re-resolve on every build (no cross-request reuse)."""
+        setup = self.setup()
 
-        class TestSetup(SetupModel):
-            tool_a: ToolReference
-            tool_b: ToolReference
+        first = await setup.build_tool_cache(registry, communication)
+        registry.setups[DOCS] = registry.setups[DOCS].model_copy(update={"name": "Doc Search v2"})
+        communication.inputs["modules:rag"] = Schemas.handwritten("search_documents", "search")
+        second = await setup.build_tool_cache(registry, communication)
 
-        setup = TestSetup(
-            tool_a=ToolReference(selected_tools=[ToolSelection(setup_id="setup-123", triggers={"search": True})]),
-            tool_b=ToolReference(selected_tools=[ToolSelection(setup_id="setup-456", triggers={"search": True})]),
-        )
+        assert sorted(registry.called("get_setup")) == sorted([DOCS, GHOST, FILES] * 2)
+        assert (first.entries[DOCS].tool_name, second.entries[DOCS].tool_name) == ("Doc Search", "Doc Search v2")
+        assert [t.name for t in second.entries[DOCS].tools] == ["search_documents", "search"]
+        assert first is not second
 
-        mock_registry = AsyncMock()
-        mock_registry.get_setup.side_effect = lambda setup_id: (
-            SetupInfo(setup_id="setup-123", name="Tool A", module_id="tool-123")
-            if setup_id == "setup-123"
-            else SetupInfo(setup_id="setup-456", name="Tool B", module_id="tool-456")
-        )
-        mock_registry.discover_by_id.side_effect = lambda module_id: ModuleInfo(
-            module_id=module_id,
-            module_type=RegistryModuleType.TOOL_MODULE,
-            address="localhost",
-            port=50051,
-            version="1.0.0",
-            module_name=module_id,
-        )
-        mock_communication = _communication_with_search()
+    async def test_a_reloaded_setup_resolves_from_the_registry(
+        self, registry: InMemoryRegistry, communication: SchemaCommunication
+    ) -> None:
+        stored = self.setup()
+        stored.resolved_tools[DOCS] = Tools.info(DOCS, "Stale", "gone")
 
-        await setup.build_tool_cache(mock_registry, mock_communication)
-        assert mock_registry.get_setup.call_count == 2
-        assert len(setup.resolved_tools) == 2
+        reloaded = AgentSetup.model_validate_json(stored.model_dump_json())
+        cache = await reloaded.build_tool_cache(registry, communication)
 
-        # Second build re-resolves both (cache cleared, not reused).
-        mock_registry.reset_mock()
-        await setup.build_tool_cache(mock_registry, mock_communication)
-        assert mock_registry.get_setup.call_count == 2
-        assert len(setup.resolved_tools) == 2
-
-    @pytest.mark.asyncio
-    async def test_no_registry_keeps_prepopulated_resolved_tools(self, sample_tool_module_info: ToolModuleInfo) -> None:
-        """Embedded/degraded path: with no registry, a pre-populated entry is kept and served."""
-
-        class TestSetup(SetupModel):
-            my_tool: ToolReference
-
-        setup = TestSetup(
-            my_tool=ToolReference(selected_tools=[ToolSelection(setup_id="setup-123", triggers={"search": True})]),
-        )
-        setup.resolved_tools["setup-123"] = sample_tool_module_info
-
-        # No registry/communication → resolved_tools is NOT cleared, entry is reused.
-        cache = await setup.build_tool_cache()
-        assert "setup-123" in setup.resolved_tools
-        assert cache.entries["setup-123"] == sample_tool_module_info
+        assert sorted(t.name for t in cache.entries[DOCS].tools) == ["edit", "search"]
+        assert sorted(registry.called("get_setup")) == sorted([DOCS, GHOST, FILES])
 
 
-class TestSlugify:
-    """Tests for ToolModuleInfo._slugify and slug property."""
+@pytest.mark.edge_case
+class TestBuildToolCacheWithoutRegistry:
+    """Embedded path: without both services nothing is resolved and the entries already there are served."""
 
-    def test_slugify_simple_name(self) -> None:
-        """Test slugify with a simple name."""
-        assert ToolModuleInfo._slugify("Google Search") == "google_search"
+    @pytest.mark.parametrize("services", ["neither", "registry-only", "communication-only"])
+    async def test_only_the_selected_entries_already_resolved_are_served(
+        self, registry: InMemoryRegistry, communication: SchemaCommunication, services: str
+    ) -> None:
+        setup = TestResolvedToolsLifetime.setup()
+        docs, unselected = Tools.info(DOCS, "Embedded docs", "search"), Tools.info("setups:unselected", "Other", "x")
+        setup.resolved_tools.update({"setups:unselected": unselected, DOCS: docs})
 
-    def test_slugify_already_lowercase(self) -> None:
-        """Test slugify with already lowercase name."""
-        assert ToolModuleInfo._slugify("my_tool") == "my_tool"
+        with LogTap.capture() as logs:
+            cache = await setup.build_tool_cache(
+                registry if services == "registry-only" else None,
+                communication if services == "communication-only" else None,
+            )
 
-    def test_slugify_special_characters(self) -> None:
-        """Test slugify strips special characters."""
-        assert ToolModuleInfo._slugify("Tool (v2.0)") == "tool_v2_0"
-
-    def test_slugify_multiple_spaces(self) -> None:
-        """Test slugify collapses multiple spaces."""
-        assert ToolModuleInfo._slugify("My   Tool   Name") == "my_tool_name"
-
-    def test_slugify_leading_trailing(self) -> None:
-        """Test slugify strips leading/trailing underscores."""
-        assert ToolModuleInfo._slugify("  Tool  ") == "tool"
-
-    def test_slugify_camelcase(self) -> None:
-        """Test slugify lowercases CamelCase."""
-        assert ToolModuleInfo._slugify("DuckDuckGo") == "duckduckgo"
-
-    def test_slug_property_uses_tool_name(self) -> None:
-        """Test slug property returns slugified tool_name."""
-        info = ToolModuleInfo(
-            module_id="m1",
-            setup_id="setup-abc",
-            tool_name="Google Search",
-        )
-        assert info.slug == "google_search"
-
-    def test_slug_no_setup_id(self) -> None:
-        """Test slug does not contain setup_id."""
-        info = ToolModuleInfo(
-            module_id="m1",
-            setup_id="setup-abc-123",
-            tool_name="My Tool",
-        )
-        assert "setup" not in info.slug
-        assert info.slug == "my_tool"
+        assert cache.declared == {DOCS: docs}
+        assert cache.declared[DOCS] is docs
+        assert cache.dynamic == {}
+        assert setup.resolved_tools == {"setups:unselected": unselected, DOCS: docs}
+        assert (registry.calls, communication.calls) == ([], [])
+        assert sorted(logs.problems("unresolved setup_id(s)")) == [
+            (
+                f"ToolReference 'primary' has 1 unresolved setup_id(s): ['{GHOST}'] "
+                "(each has an upstream 'Tool resolve failed' log with the reason)"
+            ),
+            (
+                f"ToolReference 'secondary' has 1 unresolved setup_id(s): ['{FILES}'] "
+                "(each has an upstream 'Tool resolve failed' log with the reason)"
+            ),
+        ]
 
 
-def _context_with(registry: AsyncMock, communication: AsyncMock) -> ModuleContext:
-    """Build a bare ModuleContext exposing only what ``resolve_tool`` touches."""
-    ctx = ModuleContext.__new__(ModuleContext)
-    ctx.tool_cache = ToolCache()
-    ctx.registry = registry
-    ctx.communication = communication
-    ctx.session = Session(job_id="job-1", mission_id="mission-1", setup_id="setup-1", setup_version_id="sv-1")
-    return ctx
-
-
+@pytest.mark.security
 class TestModuleContextResolveTool:
-    """Tests for ModuleContext.resolve_tool — the on-demand tool loader."""
+    """``resolve_tool``: the registry's ``get_setup`` is the permission gate and runs on every call, cached or not."""
 
-    @pytest.mark.asyncio
-    async def test_resolves_and_saves_to_tool_cache(self) -> None:
-        """A resolved setup lands in the tool cache (constraint: loaded tools are cached)."""
-        ctx = _context_with(_registry_resolving("setup-123", "tool-123", "TestTool"), _communication_with_search())
+    async def test_a_load_lands_in_this_mission_only(
+        self, registry: InMemoryRegistry, communication: SchemaCommunication
+    ) -> None:
+        shared = ToolCache()
+        declared = Tools.info("setups:declared", "Declared", "f")
+        shared.add(declared)
+        mission_a = Contexts.build(registry, communication, None, tool_cache=shared.mission_view())
+        mission_b = Contexts.build(registry, communication, None, tool_cache=shared.mission_view())
 
-        info = await ctx.resolve_tool("setup-123")
+        files = await mission_a.resolve_tool(FILES)
+        docs = await mission_a.resolve_tool(DOCS)
 
-        assert info is not None
-        assert info.setup_id == "setup-123"
-        assert ctx.tool_cache.entries["setup-123"] is info
-
-    @pytest.mark.asyncio
-    async def test_cache_hit_still_checks_permission(self) -> None:
-        """A cache hit skips discovery/schema fetch but never the get_setup authz gate.
-
-        The tool cache is shared across missions of the same agent setup, so
-        skipping get_setup on a hit would let one mission's load bypass another
-        mission's permission check.
-        """
-        registry = _registry_resolving("setup-123", "tool-123", "TestTool")
-        communication = _communication_with_search()
-        ctx = _context_with(registry, communication)
-
-        first = await ctx.resolve_tool("setup-123")
-        registry.discover_by_id.reset_mock()
-        communication.get_module_schemas.reset_mock()
-        second = await ctx.resolve_tool("setup-123")
-
-        assert second is first
-        assert registry.get_setup.await_count == 2
-        registry.discover_by_id.assert_not_called()
-        communication.get_module_schemas.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_cache_hit_denied_when_permission_revoked(self) -> None:
-        """PermissionDeniedError on a cached setup_id still surfaces — the hit is gated."""
-        registry = _registry_resolving("setup-123", "tool-123", "TestTool")
-        ctx = _context_with(registry, _communication_with_search())
-
-        await ctx.resolve_tool("setup-123")
-        registry.get_setup.side_effect = PermissionDeniedError("revoked")
-
-        with pytest.raises(PermissionDeniedError):
-            await ctx.resolve_tool("setup-123")
-
-    @pytest.mark.asyncio
-    async def test_permission_denied_propagates(self) -> None:
-        """PermissionDeniedError is not swallowed — callers surface it distinctly."""
-        registry = AsyncMock()
-        registry.get_setup.side_effect = PermissionDeniedError("nope")
-        ctx = _context_with(registry, AsyncMock())
-
-        with pytest.raises(PermissionDeniedError):
-            await ctx.resolve_tool("setup-123")
-
-    @pytest.mark.asyncio
-    async def test_unknown_setup_returns_none(self) -> None:
-        """A setup the registry cannot resolve yields None (not an exception)."""
-        registry = AsyncMock()
-        registry.get_setup.return_value = None
-        ctx = _context_with(registry, AsyncMock())
-
-        assert await ctx.resolve_tool("missing") is None
-
-    @pytest.mark.asyncio
-    async def test_missing_module_returns_none(self) -> None:
-        """A setup whose backing module is gone yields None and caches nothing."""
-        registry = AsyncMock()
-        registry.get_setup.return_value = SetupInfo(setup_id="setup-123", name="X", module_id="tool-123")
-        registry.discover_by_id.side_effect = RegistryModuleNotFoundError("gone")
-        ctx = _context_with(registry, AsyncMock())
-
-        assert await ctx.resolve_tool("setup-123") is None
-        assert ctx.tool_cache.entries == {}
-
-
-class TestToolCacheCollision:
-    """Tests for ToolCache setup_id-based keying."""
-
-    def test_different_setup_ids_coexist(self, sample_tool_module_info: ToolModuleInfo) -> None:
-        """Test that tools with different setup_ids coexist even with same tool_name."""
-        cache = ToolCache()
-        cache.add(sample_tool_module_info)
-
-        other = ToolModuleInfo(
-            module_id="tool-other",
-            setup_id="setup-other",
-            tool_name="TestTool",
-            tools=[],
+        assert (docs.setup_id, docs.module_id, docs.tool_name, sorted(t.name for t in docs.tools)) == (
+            DOCS,
+            "modules:rag",
+            "Doc Search",
+            ["edit", "search"],
         )
-        cache.add(other)
+        assert (files.module_id, sorted(t.name for t in files.tools)) == (
+            "modules:files",
+            ["edit", "list_files", "search"],
+        )
+        assert mission_a.tool_cache.dynamic == {FILES: files, DOCS: docs}
+        assert mission_a.tool_cache.dynamic[DOCS] is docs
+        assert mission_a.tool_cache.declared == {"setups:declared": declared}
+        assert mission_b.tool_cache.entries == {"setups:declared": declared}
+        assert (shared.declared, shared.dynamic) == ({"setups:declared": declared}, {})
 
-        assert cache.get("setup-123") == sample_tool_module_info
-        assert cache.get("setup-other") == other
-        assert len(cache.entries) == 2
-
-    def test_same_setup_id_overwrites(self, sample_tool_module_info: ToolModuleInfo) -> None:
-        """Test that re-adding same setup_id overwrites the entry."""
+    @pytest.mark.parametrize("layer", ["declared", "dynamic"])
+    async def test_a_cache_hit_skips_discovery_but_never_the_permission_gate(
+        self, registry: InMemoryRegistry, communication: SchemaCommunication, layer: str
+    ) -> None:
+        cached = Tools.info(DOCS, "Cached", "search")
         cache = ToolCache()
-        cache.add(sample_tool_module_info)
-        cache.add(sample_tool_module_info)
+        cache.add(cached) if layer == "declared" else cache.add_dynamic(cached)
+        context = Contexts.build(registry, communication, None, tool_cache=cache)
 
-        assert cache.get("setup-123") == sample_tool_module_info
-        assert len(cache.entries) == 1
+        assert await context.resolve_tool(DOCS) is cached
+        assert await context.resolve_tool(DOCS) is cached
 
+        assert registry.calls == [("get_setup", DOCS), ("get_setup", DOCS)]
+        assert communication.calls == []
 
-class _SearchTrigger(DataTrigger):
-    """Search the documents."""
+    @pytest.mark.parametrize("layer", ["declared", "dynamic"])
+    async def test_access_revoked_after_caching_is_refused(
+        self, registry: InMemoryRegistry, communication: SchemaCommunication, layer: str
+    ) -> None:
+        cache = ToolCache()
+        cached = Tools.info(DOCS, "Cached", "search")
+        cache.add(cached) if layer == "declared" else cache.add_dynamic(cached)
+        cache.add_dynamic(Tools.info(FILES, "Cached files", "edit"))
+        context = Contexts.build(registry, communication, None, tool_cache=cache)
+        registry.denied.add(DOCS)
 
-    display_name = "Search documents"
-    model_config = ConfigDict(json_schema_extra={"ui:order": ["q"]})
-    protocol: Literal["search"] = "search"
-    q: str
+        with pytest.raises(PermissionDeniedError):
+            await context.resolve_tool(DOCS)
+        assert (await context.resolve_tool(FILES)).tool_name == "Cached files"
 
+    async def test_a_denied_setup_is_neither_discovered_nor_cached(
+        self, registry: InMemoryRegistry, communication: SchemaCommunication
+    ) -> None:
+        registry.denied.add(DOCS)
+        context = Contexts.build(registry, communication, None)
 
-class _ListTrigger(DataTrigger):
-    """List the files."""
+        with pytest.raises(PermissionDeniedError):
+            await context.resolve_tool(DOCS)
 
-    protocol: Literal["list_files"] = "list_files"
+        assert registry.calls == [("get_setup", DOCS)]
+        assert communication.calls == []
+        assert context.tool_cache.entries == {}
 
+    @pytest.mark.parametrize(
+        ("setup_id", "answers_none", "expected_calls"),
+        [
+            pytest.param(GHOST, False, [("get_setup", GHOST)], id="unknown-setup"),
+            pytest.param("setups:draft", False, [("get_setup", "setups:draft")], id="setup-without-module"),
+            pytest.param(
+                ORPHAN,
+                False,
+                [("get_setup", ORPHAN), ("discover_by_id", "modules:gone")],
+                id="module-gone-registry-raises-not-found",
+            ),
+            pytest.param(
+                ORPHAN,
+                True,
+                [("get_setup", ORPHAN), ("discover_by_id", "modules:gone")],
+                id="module-gone-registry-answers-none",
+            ),
+        ],
+    )
+    async def test_a_setup_that_cannot_be_loaded_answers_none_and_caches_nothing(
+        self,
+        registry: InMemoryRegistry,
+        communication: SchemaCommunication,
+        setup_id: str,
+        answers_none: bool,
+        expected_calls: list[tuple[str, str]],
+    ) -> None:
+        registry.setups["setups:draft"] = SetupInfo(setup_id="setups:draft", name="Draft", module_id=None)
+        registry.missing_module_answers_none = answers_none
+        context = Contexts.build(registry, communication, None)
 
-class _LabelledInput(DataModel[_SearchTrigger | _ListTrigger]):
-    """Input union of the display_name tests."""
+        assert await context.resolve_tool(setup_id) is None
 
+        assert registry.calls == expected_calls
+        assert communication.calls == []
+        assert context.tool_cache.entries == {}
+        # The same context still loads a tool that exists.
+        assert (await context.resolve_tool(FILES)).setup_id == FILES
+        assert list(context.tool_cache.dynamic) == [FILES]
 
-class TestTriggerDisplayName:
-    """Trigger display_name travels through the schema into ToolDefinition."""
+    async def test_the_module_record_of_the_registry_is_what_gets_dialed(
+        self, registry: InMemoryRegistry, communication: SchemaCommunication
+    ) -> None:
+        registry.modules["modules:files"] = ModuleInfo(
+            module_id="modules:files", module_type=RegistryModuleType.TOOL_MODULE, address="moved.internal", port=6000
+        )
+        context = Contexts.build(registry, communication, None)
 
-    def test_display_name_is_published_in_defs(self) -> None:
-        """A declared label sits on the trigger's $defs entry, never in its properties."""
-        schema = TypeAdapter(_SearchTrigger | _ListTrigger).json_schema()
+        info = await context.resolve_tool(FILES)
 
-        assert schema["$defs"]["_SearchTrigger"]["display_name"] == "Search documents"
-        assert schema["$defs"]["_SearchTrigger"]["ui:order"] == ["q"]
-        assert "display_name" not in schema["$defs"]["_ListTrigger"]
-        assert "display_name" not in schema["$defs"]["_SearchTrigger"]["properties"]
-
-    def test_extract_reads_display_name(self) -> None:
-        """Extraction copies the label and keeps it out of the LLM parameters."""
-        schema = TypeAdapter(_SearchTrigger | _ListTrigger).json_schema()
-        tools = {t.name: t for t in ToolModuleInfo.extract_tools_from_schema(schema)}
-
-        assert tools["search"].display_name == "Search documents"
-        assert tools["list_files"].display_name is None
-        assert "display_name" not in json.dumps(tools["search"].parameters_schema)
-
-    def test_display_name_survives_llm_format(self) -> None:
-        """The label survives the utility extension and the json/ui schema split."""
-        extended = UtilitySchemaExtender.create_extended_input_model(_LabelledInput)
-        json_schema, _ = SchemaSplitter.split(extended.model_json_schema())
-        tools = {t.name: t for t in ToolModuleInfo.extract_tools_from_schema(json_schema)}
-
-        assert tools["search"].display_name == "Search documents"
-        assert tools["list_files"].display_name is None
+        assert communication.calls == [("moved.internal", 6000, "modules:files", True)]
+        assert (info.address, info.port) == ("moved.internal", 6000)

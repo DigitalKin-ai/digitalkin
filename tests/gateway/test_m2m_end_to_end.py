@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import time
 from typing import TYPE_CHECKING, Any, ClassVar, Literal
 from unittest.mock import AsyncMock, MagicMock, Mock
@@ -42,9 +43,11 @@ from digitalkin.models.grpc_servers.models import ClientConfig
 from digitalkin.models.module.module_types import DataModel, DataTrigger
 from digitalkin.models.module.setup_types import SetupModel
 from digitalkin.models.services.services import ServicesMode
+from digitalkin.models.settings.gateway import get_gateway_settings
 from digitalkin.models.settings.utils.channel import SecurityMode
 from digitalkin.modules._base_module import BaseModule
 from digitalkin.services.communication.grpc_communication import GrpcCommunication
+from digitalkin.services.cost import DefaultCost
 from digitalkin.services.services_config import ServicesConfig
 from digitalkin.services.user_profile.grpc_user_profile import GrpcUserProfile
 from digitalkin.utils.package_discover import ModuleDiscoverer
@@ -56,7 +59,7 @@ if TYPE_CHECKING:
 
     from digitalkin.models.module.module_context import ModuleContext
 
-pytestmark = [pytest.mark.timeout(30)]
+pytestmark = [pytest.mark.comp_gateway, pytest.mark.timeout(30)]
 
 SETUP_ID = "setups:e2e"
 MISSION_ID = "missions:e2e"
@@ -105,7 +108,11 @@ class _E2EModule(BaseModule[_E2EInputModel, _E2EOutputModel, _E2ESetupModel, Moc
 
     def _init_strategies(self, mission_id: str, setup_id: str, setup_version_id: str) -> dict:
         """Skip per-service init (established mock pattern); the e2e focus is the M2M path."""
-        return dict.fromkeys(self.services_config.valid_strategy_names())
+        # Cost is the one service the job manager and stop() reach on every task (outbox, flush).
+        return {
+            **dict.fromkeys(self.services_config.valid_strategy_names()),
+            "cost": DefaultCost(mission_id, setup_id, setup_version_id, {}),
+        }
 
     async def initialize(self, context: ModuleContext, setup_data: _E2ESetupModel) -> None:
         """No-op init."""
@@ -386,13 +393,18 @@ async def _call_tool(
 
 
 def _protocols(outputs: list[Any]) -> list[str]:
-    """Protocol per output — sentinels live under ``root``, utility outputs at top level."""
+    """Protocol per output, read under ``root`` as every frame carries it (sentinels and healthchecks alike)."""
     result = []
     for o in outputs:
         root = o.fields.get("root")
-        proto = root.struct_value.fields.get("protocol") if root is not None else o.fields.get("protocol")
+        proto = root.struct_value.fields.get("protocol") if root is not None else None
         result.append(proto.string_value if proto is not None else "")
     return result
+
+
+def _after_start(outputs: list[Any]) -> list[str]:
+    """Protocols the caller received, without the gateway-seeded ``stream.start``."""
+    return [protocol for protocol in _protocols(outputs) if protocol != "stream.start"]
 
 
 def _stream_errors(outputs: list[Any]) -> list[tuple[str, str]]:
@@ -413,11 +425,11 @@ def _stream_errors(outputs: list[Any]) -> list[tuple[str, str]]:
     return errors
 
 
+@pytest.mark.grpc
+@pytest.mark.integration
 class TestM2MEndToEnd:
     """Real usage, every layer live: backend mint → target module run → output back."""
 
-    @pytest.mark.grpc
-    @pytest.mark.integration
     @pytest.mark.smoke
     async def test_full_tool_call_child_authenticated_and_output_streamed(
         self,
@@ -438,7 +450,7 @@ class TestM2MEndToEnd:
         #    the point is distinguishing from the 30s default).
         assert state.mint_count == 1
         assert state.mint_parents == [PARENT_TASK_ID]
-        assert state.mint_idempotency_keys[0]
+        assert re.fullmatch(r"[0-9a-f]{32}", state.mint_idempotency_keys[0])
         assert 0 < state.mint_time_remaining[0] <= 5.5
 
         # 2. The target authenticated to the backend AS THE CHILD (ambient x-task-id
@@ -448,21 +460,44 @@ class TestM2MEndToEnd:
 
         # 3. The real module ran: its healthcheck trigger output streamed back and
         #    the stream terminated cleanly (no errors). Dump structs on failure.
-        protocols = _protocols(outputs)
-        assert "healthcheck_ping" in protocols, [json_format.MessageToDict(o) for o in outputs]
-        assert _stream_errors(outputs) == []
+        assert _after_start(outputs) == ["healthcheck_ping", "stream.end"], [
+            json_format.MessageToDict(o) for o in outputs
+        ]
+        (pong,) = [
+            frame["root"]
+            for frame in map(json_format.MessageToDict, outputs)
+            if frame["root"]["protocol"] == "healthcheck_ping"
+        ]
+        assert pong["status"] == "pong"
 
-        # 4. Nothing leaked on the caller.
+        # 4. Nothing leaked on the caller, and the clean run counted as a success for the target.
         assert not caller_gw._m2m.entries
+        assert caller_gw._m2m._semaphore._value == get_gateway_settings().m2m.call_max_concurrent
+        assert caller_gw._m2m.breaker_for(f"127.0.0.1:{target.port}")._failure_count == 0
 
-    @pytest.mark.grpc
-    @pytest.mark.integration
+    @pytest.mark.contract
+    async def test_the_stream_start_seeded_by_a_real_target_gateway_never_reaches_the_caller(
+        self,
+        start_backend: Any,
+        start_target: Any,
+        caller: tuple[GatewayServicer, int],
+    ) -> None:
+        state = _BackendState()
+        backend_port = await start_backend(_BackendGateway(state), _BackendUserProfile(state))
+        target = await start_target(backend_port)
+        caller_gw, _ = caller
+
+        outputs = await _call_tool(caller_gw, target, backend_port)
+
+        assert _protocols(outputs) == ["healthcheck_ping", "stream.end"]
+
     @pytest.mark.regression
     async def test_unregistered_child_is_unauthenticated_prod_bug(
         self,
         start_backend: Any,
         start_target: Any,
         caller: tuple[GatewayServicer, int],
+        digitalkin_records: list[logging.LogRecord],
     ) -> None:
         """Regression: a child the backend does NOT know is rejected exactly like prod.
 
@@ -481,14 +516,16 @@ class TestM2MEndToEnd:
         errors = _stream_errors(outputs)
         assert len(errors) == 1  # …and the backend rejected it, failing the task
         code, message = errors[0]
-        assert code == "MODULE_RUNTIME_ERROR"
-        assert "UNAUTHENTICATED" in message
-        assert "Invalid or inactive task" in message
-        assert "healthcheck_ping" not in _protocols(outputs)  # the module never produced output
+        # The access check itself failed: neither a denial nor a module failure. The status stays in the log.
+        assert code == "SETUP_ACCESS_CHECK_FAILED"
+        assert message == f"access check of setup {SETUP_ID} failed"
+        warned = [r.getMessage() for r in digitalkin_records if "RUNNER-ACCESS-CHECK-FAILED" in r.getMessage()]
+        assert len(warned) == 1
+        assert "[UNAUTHENTICATED] Invalid or inactive task" in warned[0]
+        assert _after_start(outputs) == ["stream.error"]  # the module never produced output
         assert not caller_gw._m2m.entries
+        assert caller_gw._m2m.breaker_for(f"127.0.0.1:{target.port}")._failure_count == 1
 
-    @pytest.mark.grpc
-    @pytest.mark.integration
     @pytest.mark.edge_case
     async def test_access_denied_child_stops_task_with_setup_access_denied(
         self,
@@ -512,10 +549,10 @@ class TestM2MEndToEnd:
         assert SETUP_ID in message
         ac1 = _marker_lines(digitalkin_records, "setup access DENIED")
         assert any("setup access DENIED" in line and SETUP_ID in line for line in ac1)
+        assert state.access_task_ids == ["child-1"]
+        assert _after_start(outputs) == ["stream.error"]
         assert not caller_gw._m2m.entries
 
-    @pytest.mark.grpc
-    @pytest.mark.integration
     @pytest.mark.chaos
     async def test_transient_mint_failure_retries_with_same_idempotency_key(
         self,
@@ -533,12 +570,11 @@ class TestM2MEndToEnd:
 
         assert state.mint_count == 2  # first attempt UNAVAILABLE, retry succeeded
         assert state.mint_idempotency_keys[0] == state.mint_idempotency_keys[1]
-        assert "healthcheck_ping" in _protocols(outputs)
-        assert _stream_errors(outputs) == []
+        assert re.fullmatch(r"[0-9a-f]{32}", state.mint_idempotency_keys[0])
+        assert state.access_task_ids == ["child-2"]  # the retried mint's child is the one the target runs as
+        assert _after_start(outputs) == ["healthcheck_ping", "stream.end"]
         assert not caller_gw._m2m.entries
 
-    @pytest.mark.grpc
-    @pytest.mark.integration
     @pytest.mark.chaos
     async def test_backend_outage_opens_breaker_and_fast_fails(
         self,
@@ -570,11 +606,12 @@ class TestM2MEndToEnd:
             assert time.perf_counter() - t0 < 1.0  # fast-fail, no network wait
 
             assert not caller_gw._m2m.entries
+            assert caller_gw._m2m._semaphore._value == get_gateway_settings().m2m.call_max_concurrent
+            # The backend is down, not the target: the target's M2M breaker is not charged.
+            assert caller_gw._m2m.breaker_for(f"127.0.0.1:{target.port}")._failure_count == 0
         finally:
             get_client_settings.cache_clear()
 
-    @pytest.mark.grpc
-    @pytest.mark.integration
     @pytest.mark.concurrency
     async def test_two_concurrent_tool_calls_get_distinct_children(
         self,
@@ -594,8 +631,10 @@ class TestM2MEndToEnd:
         )
 
         assert state.mint_count == 2
-        assert len(set(state.access_task_ids)) == 2  # distinct children authenticated
+        assert state.mint_parents == [PARENT_TASK_ID, PARENT_TASK_ID]
+        assert len(set(state.mint_idempotency_keys)) == 2  # one nonce per call, never shared
+        assert sorted(state.access_task_ids) == ["child-1", "child-2"]  # distinct children authenticated
         for outputs in results:
-            assert "healthcheck_ping" in _protocols(outputs)
-            assert _stream_errors(outputs) == []
+            assert _after_start(outputs) == ["healthcheck_ping", "stream.end"]
         assert not caller_gw._m2m.entries
+        assert caller_gw._m2m._semaphore._value == get_gateway_settings().m2m.call_max_concurrent

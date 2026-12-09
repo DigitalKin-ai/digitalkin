@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import OrderedDict
+from functools import partial
 from typing import TYPE_CHECKING, Any
 
 from digitalkin.core.resilience.task_supervisor import log_unhandled
@@ -81,15 +82,19 @@ class StreamRegistry:
             self._local_cache.move_to_end(task_id)
         return session
 
-    async def unregister(self, task_id: str) -> StreamSession | None:
+    async def unregister(self, task_id: str, only: StreamSession | None = None) -> StreamSession | None:
         """Unregister a session from the local cache.
 
         Args:
             task_id: Session to remove.
+            only: When given, remove the entry only if it is this very session (compare-and-delete): a session
+                registered again for the same ``task_id`` meanwhile is kept.
 
         Returns:
-            The removed session, or None if not found locally.
+            The removed session, or None if not found locally (or if ``only`` is no longer the registered one).
         """
+        if only is not None and self._local_cache.get(task_id) is not only:
+            return None
         session = self._local_cache.pop(task_id, None)
         if session is not None:
             logger.debug("StreamRegistry.unregister: task_id=%s local=%d", task_id, len(self._local_cache))
@@ -115,36 +120,39 @@ class StreamRegistry:
             task: An ``asyncio.Task`` to supervise.
         """
         self._monitored_tasks.add(task)
-        task.add_done_callback(self._on_monitored_task_done)
+        name = task.get_name()
+        # The session is bound to the task now: a session registered later for the same task_id is not its own.
+        session = self._local_cache.get(name[len("dial_consumer_") :]) if name.startswith("dial_consumer_") else None
+        task.add_done_callback(partial(self._on_monitored_task_done, session=session))
 
-    def _on_monitored_task_done(self, task: asyncio.Task[Any]) -> None:
+    def _on_monitored_task_done(self, task: asyncio.Task[Any], session: StreamSession | None = None) -> None:
         """Done-callback: log exceptions via shared helper + reap local zombies.
 
-        For tasks named ``dial_consumer_<task_id>``, if the matching session
-        is still in ``_local_cache``, the dial-back's ``finally`` didn't run
-        (e.g., ``BaseException`` like ``SystemExit`` propagated past it).
-        Schedule an async unregister + teardown as a backstop.
+        For a task named ``dial_consumer_<task_id>``, if the session it was monitored with is still the
+        registered one, the dial-back's ``finally`` didn't run (e.g., ``BaseException`` like ``SystemExit``
+        propagated past it). Schedule an async compare-and-delete + teardown as a backstop.
+
+        Args:
+            task: The finished task.
+            session: The session registered for the task when it was monitored, if a dial-back.
         """
         self._monitored_tasks.discard(task)
         log_unhandled(task)
 
         # Local zombie sweep — replaces the old heartbeat-based reaper loop.
-        name = task.get_name()
-        if name.startswith("dial_consumer_"):
-            task_id = name[len("dial_consumer_") :]
-            if task_id in self._local_cache:
-                try:
-                    loop = asyncio.get_running_loop()
-                except RuntimeError:
-                    return  # No loop — registry is shutting down.
-                reap_task = loop.create_task(self._reap_local(task_id), name=f"reap_{task_id}")
-                self._monitored_tasks.add(reap_task)
-                reap_task.add_done_callback(self._on_monitored_task_done)
+        if session is not None and self._local_cache.get(session.task_id) is session:
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                return  # No loop — registry is shutting down.
+            reap_task = loop.create_task(self._reap_local(session), name=f"reap_{session.task_id}")
+            self._monitored_tasks.add(reap_task)
+            reap_task.add_done_callback(self._on_monitored_task_done)
 
-    async def _reap_local(self, task_id: str) -> None:
-        """Force-unregister a session whose dial-back finished without cleanup."""
-        session = await self.unregister(task_id)
-        if session is not None:
+    async def _reap_local(self, session: StreamSession) -> None:
+        """Force-unregister a session whose dial-back finished without cleanup; a newer one is kept."""
+        task_id = session.task_id
+        if await self.unregister(task_id, session) is not None:
             logger.warning(
                 "Reaping local zombie: dial-back finished without unregister, task_id=%s",
                 task_id,

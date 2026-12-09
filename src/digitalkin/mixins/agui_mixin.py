@@ -448,15 +448,35 @@ class AgUiRunState:
         """Merge one source into ``owner``'s list and re-snapshot that list when it changed.
 
         Deduplicated on the URL without fragment; a later citation of a known URL only fills
-        the fields it lacked. Over the per-run cap the source is dropped, overlong text truncated.
+        the fields it lacked. Over the per-run cap, or once the run has ended, the source is
+        dropped; overlong text is truncated.
 
         Args:
             context: Module context whose callbacks carry the event.
             citation: The validated source (http/https only).
-            owner: ``subagent_run_id`` of the invocation that cited it, None for the agent.
+            owner: ``subagent_run_id`` of the invocation that cited it, None or empty for the agent.
         """
-        settings = get_agui_settings()
         url = str(citation.url)
+        if not self.open:
+            # TODO(validate): AGUI-SOURCES-AFTER-END a source cited after the terminal event is dropped, not snapshotted
+            logger.warning(
+                "[VALIDATE AGUI-SOURCES-AFTER-END] dropped source cited after the run ended (%s): %s %.300r %.300r",
+                self.state["run"]["status"],
+                url,
+                citation.title,
+                citation.description,
+                extra=context.session.current_ids(),
+            )
+            return
+        if owner is not None and not owner:
+            # TODO(validate): AGUI-SOURCES-EMPTY-OWNER a source cited with subagent_run_id "" joins the agent's list
+            logger.info(
+                "[VALIDATE AGUI-SOURCES-EMPTY-OWNER] source %s cited with subagent_run_id '' joins the agent's list",
+                url,
+                extra=context.session.current_ids(),
+            )
+            owner = None
+        settings = get_agui_settings()
         key = url.split("#", 1)[0]
         entries = self.sources.setdefault(owner, {})
         entry = entries.get(key)
@@ -621,8 +641,8 @@ class AgUiMixin:
         rest of the object to the application; a client merges it onto the message (or, for a
         tool call, onto the tool call) with last-write-wins per key.
 
-        Run-level events carry no ``subagent_run_id`` — the adapter never sets one on them, as
-        AG-UI treats RUN_STARTED / RUN_FINISHED / RUN_ERROR as unattributable.
+        Run-level events take :meth:`_unattributed` instead: AG-UI treats RUN_STARTED /
+        RUN_FINISHED / RUN_ERROR as unattributable.
 
         Args:
             event: The DigitalKin event being converted.
@@ -636,6 +656,29 @@ class AgUiMixin:
         if event.subagent_run_id:
             fields["subagent_run_id"] = event.subagent_run_id
         return fields
+
+    @staticmethod
+    def _unattributed(context: ModuleContext, event: BaseAgentRunEvent) -> dict[str, Any]:
+        """Fields of a run-level event: its ``metadata`` under ``digitalkin``, never a ``subagent_run_id``.
+
+        The AG-UI run-level events have no ``subagentRunId``: one set on the event is dropped and logged.
+
+        Args:
+            context: Module context carrying the correlation ids.
+            event: The run-level DigitalKin event being converted.
+
+        Returns:
+            Keyword arguments to splat into the AG-UI run event constructor.
+        """
+        if event.subagent_run_id:
+            # TODO(validate): AGUI-RUN-UNATTRIBUTED RUN_STARTED / RUN_FINISHED / RUN_ERROR never carry subagent_run_id
+            logger.warning(
+                "[VALIDATE AGUI-RUN-UNATTRIBUTED] dropped subagent_run_id %s of run-level %s",
+                event.subagent_run_id,
+                event.event,
+                extra=context.session.current_ids(),
+            )
+        return {"metadata": {"digitalkin": event.metadata}} if event.metadata else {}
 
     @staticmethod
     def _with_model(authored: dict[str, Any], model: ModelInfo | None) -> dict[str, Any]:
@@ -670,10 +713,12 @@ class AgUiMixin:
             context: Module context carrying the correlation ids.
             event: The dropped event.
         """
+        # Identity and size only: the event may carry conversation text, tool arguments or results.
         logger.warning(
-            "dropped %s without id: %.2000s",
-            event.event,
-            event.model_dump_json(exclude_none=True),
+            "dropped %s without id (subagent %r, %d bytes)",
+            event.event.value,
+            event.subagent_run_id,
+            len(event.model_dump_json(exclude_none=True)),
             extra=context.session.current_ids(),
         )
 
@@ -705,7 +750,7 @@ class AgUiMixin:
                 thread_id=self._thread_id,
                 run_id=self._run_id,
                 protocol_version=PROTOCOL_VERSION,
-                **self._authored(event),
+                **self._unattributed(context, event),
             )
         )
         await self._send_agui(context, output)
@@ -787,8 +832,12 @@ class AgUiMixin:
         context: ModuleContext,
         event: RunCompletedEvent,
     ) -> None:
-        """Handle run completed event - emit AG-UI RunFinished."""
-        run_id = self._run_id or event.run_id or str(uuid.uuid4())
+        """Handle run completed event - emit AG-UI RunFinished.
+
+        A run that already ended (failed, cancelled, paused) takes no second terminal event, and
+        no ``RUN_FINISHED`` leaves without a thread and run id: both are dropped and logged.
+        """
+        run_id = self._run_id or event.run_id
         context.callbacks.logger.info(
             "[agui-mixin] RUN_FINISHED thread_id=%s event_run_id=%s self._run_id=%s resolved=%s metadata=%s",
             self._thread_id,
@@ -799,8 +848,29 @@ class AgUiMixin:
             extra=context.session.current_ids(),
         )
         run = context.agui_run
+        if run is not None and not run.open:
+            # TODO(validate): AGUI-RUN-ONE-TERMINAL a RUN_COMPLETED after RUN_ERROR or a cancel sends no RUN_FINISHED
+            logger.info(
+                "[VALIDATE AGUI-RUN-ONE-TERMINAL] AG-UI run already closed (%s); dropping RUN_FINISHED of run %s "
+                "(%d bytes)",
+                run.state["run"]["status"],
+                event.run_id,
+                len(event.model_dump_json(exclude_none=True)),
+                extra=context.session.current_ids(),
+            )
+            return
+        if not self._thread_id or not run_id:
+            # TODO(validate): AGUI-RUN-FINISHED-ID a RUN_COMPLETED with no RUN_STARTED before it leaves no RUN_FINISHED
+            logger.warning(
+                "[VALIDATE AGUI-RUN-FINISHED-ID] dropped RUN_FINISHED without thread or run id (%r, %r), %d bytes",
+                self._thread_id,
+                run_id,
+                len(event.model_dump_json(exclude_none=True)),
+                extra=context.session.current_ids(),
+            )
+            return
         usage = None
-        if run is not None and run.open:
+        if run is not None:
             if run.title_task is not None:
                 await run.title_task
             usage = run.close()
@@ -810,7 +880,7 @@ class AgUiMixin:
                 thread_id=self._thread_id,
                 run_id=run_id,
                 usage=usage,
-                **self._authored(event),
+                **self._unattributed(context, event),
             )
         )
         await self._send_agui(context, output)
@@ -832,19 +902,30 @@ class AgUiMixin:
             await run.cancel(context, error_msg)
             return
         if run is not None:
-            await run.fail(context, error_msg, code, **self._authored(event))
+            await run.fail(context, error_msg, code, **self._unattributed(context, event))
             return
         if code == RunErrorCode.RUN_CANCELLED:
+            if not self._thread_id or not self._run_id:
+                # TODO(validate): AGUI-CANCEL-NO-INVENTED-ID an agent cancel with no run nor id sends no RUN_FINISHED
+                logger.warning(
+                    "[VALIDATE AGUI-CANCEL-NO-INVENTED-ID] dropped cancelled RUN_FINISHED without thread or run id "
+                    "(thread=%r run=%r), %d bytes",
+                    self._thread_id,
+                    self._run_id,
+                    len(event.model_dump_json(exclude_none=True)),
+                    extra=context.session.current_ids(),
+                )
+                return
             finished = AgUiRunFinishedOutput(
                 event=AgUiRunFinishedEvent(
-                    thread_id=self._thread_id or str(uuid.uuid4()),
-                    run_id=self._run_id or str(uuid.uuid4()),
+                    thread_id=self._thread_id,
+                    run_id=self._run_id,
                     outcome=RunFinishedCancelledOutcome(),
                 )
             )
             await self._send_agui(context, finished)
             return
-        fields = AgUiRunState.error_fields(code, self._authored(event))
+        fields = AgUiRunState.error_fields(code, self._unattributed(context, event))
         output = AgUiRunErrorOutput(event=AgUiRunErrorEvent(message=error_msg, code=code, **fields))
         await self._send_agui(context, output)
 
@@ -933,9 +1014,18 @@ class AgUiMixin:
         context: ModuleContext,
         event: ToolCallStartedEvent,
     ) -> None:
-        """Handle tool call started event - emit AG-UI ToolCallStart."""
+        """Handle tool call started event - emit AG-UI ToolCallStart; a call without a name is dropped."""
         tool = event.tool
-        if not tool or not tool.tool_name:
+        if not tool:
+            return
+        if not tool.tool_name:
+            logger.warning(
+                "dropped %s of tool call %s without a tool name (%d bytes)",
+                event.event,
+                tool.tool_call_id,
+                len(event.model_dump_json(exclude_none=True)),
+                extra=context.session.current_ids(),
+            )
             return
         tool_call_id = tool.tool_call_id
         if not tool_call_id:
@@ -1004,6 +1094,17 @@ class AgUiMixin:
         if not tool_call_id:
             self._unidentified(context, event)
             return
+        run = context.agui_run
+        if run is not None and tool_call_id not in run.state["tools"]:
+            # TODO(validate): AGUI-TOOL-NEVER-OPENED a call this run never opened (start dropped) is never closed
+            logger.warning(
+                "[VALIDATE AGUI-TOOL-NEVER-OPENED] dropped %s of tool call %s this run never opened (%d bytes)",
+                event.event,
+                tool_call_id,
+                len(event.model_dump_json(exclude_none=True)),
+                extra=context.session.current_ids(),
+            )
+            return
 
         end_output = AgUiToolCallEndOutput(
             event=AgUiToolCallEndEvent(tool_call_id=tool_call_id, **self._authored(event))
@@ -1024,8 +1125,7 @@ class AgUiMixin:
             )
             await self._send_agui(context, result_output)
 
-        run = context.agui_run
-        if run is not None and tool_call_id in run.state["tools"]:
+        if run is not None:
             await run.update(context, (("tools", tool_call_id, "status"), "completed"))
 
     async def _handle_tool_call_error(
@@ -1045,6 +1145,17 @@ class AgUiMixin:
         tool_call_id = tool.tool_call_id
         if not tool_call_id:
             self._unidentified(context, event)
+            return
+        run = context.agui_run
+        if run is not None and tool_call_id not in run.state["tools"]:
+            # TODO(validate): AGUI-TOOL-NEVER-OPENED a call this run never opened (start dropped) is never closed
+            logger.warning(
+                "[VALIDATE AGUI-TOOL-NEVER-OPENED] dropped %s of tool call %s this run never opened (%d bytes)",
+                event.event,
+                tool_call_id,
+                len(event.model_dump_json(exclude_none=True)),
+                extra=context.session.current_ids(),
+            )
             return
         error_msg = event.error_message or "Tool call failed"
         content = json.dumps({"error": error_msg})
@@ -1074,8 +1185,7 @@ class AgUiMixin:
         )
         await self._send_agui(context, result_output)
 
-        run = context.agui_run
-        if run is not None and tool_call_id in run.state["tools"]:
+        if run is not None:
             await run.update(
                 context,
                 (("tools", tool_call_id, "status"), "failed"),
@@ -1177,7 +1287,10 @@ class AgUiMixin:
         context: ModuleContext,
         event: CustomEvent,
     ) -> None:
-        """Handle custom event - emit AG-UI CustomEvent; ``source_citation`` feeds the run's sources activity."""
+        """Handle custom event - emit AG-UI CustomEvent; ``source_citation`` feeds the run's sources activity.
+
+        A pydantic ``value`` is sent as its JSON form, null fields included, like a dict value.
+        """
         value = event.value
         if event.name == "source_citation":
             run = context.agui_run
@@ -1193,11 +1306,16 @@ class AgUiMixin:
                 return
             await run.cite(context, citation, event.subagent_run_id)
             return
-        output = AgUiCustomEventOutput(
-            event=AgUiCustomEvent(
-                name=event.name,
-                value=value.model_dump(mode="json", exclude_none=True) if isinstance(value, BaseModel) else value,
-                **self._authored(event),
+        if isinstance(value, BaseModel):
+            value = value.model_dump(mode="json")
+            # TODO(validate): AGUI-CUSTOM-KEEPS-NULLS a model CUSTOM value keeps its null fields (null mission title)
+            logger.debug(
+                "[VALIDATE AGUI-CUSTOM-KEEPS-NULLS] CUSTOM %s model value sent with its null fields: %.2000s",
+                event.name,
+                value,
+                extra=context.session.current_ids(),
             )
+        output = AgUiCustomEventOutput(
+            event=AgUiCustomEvent(name=event.name, value=value, **self._authored(event)),
         )
         await self._send_agui(context, output)

@@ -1,1378 +1,1131 @@
-"""Tests for ToolReference resolution in SetupModel.
+"""ToolSelection, ToolReference and ``tool_reference_input``: what a kin's tool selection turns on.
 
-Tests the complete flow from ToolReference definition to resolution via registry,
-including recursive resolution in nested structures.
+The registry and the remote module are the only fakes (``tool_slice_support``); selection filtering, the
+rename rule (DEV-975), trimming, failure reasons and the setup walk run on the real classes. Modules expose
+several triggers and several tools are resolved at once, with the decisive one never first.
 """
 
 import asyncio
-from unittest.mock import AsyncMock, patch
+import json
+import logging
+from typing import Any, ClassVar
 
 import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
 from pydantic import BaseModel, Field, TypeAdapter, ValidationError
+from tests.modules.tool_slice_support import (
+    InMemoryRegistry,
+    LogTap,
+    SchemaCommunication,
+    Schemas,
+    SearchEditInput,
+    ThreeTriggerInput,
+)
 
 from digitalkin.models.module.setup_types import SetupModel
-from digitalkin.models.module.tool_cache import ToolDefinition, ToolModuleInfo
 from digitalkin.models.module.tool_reference import ToolReference, ToolSelection, tool_reference_input
-from digitalkin.models.services.registry import (
-    ModuleInfo,
-    RegistryModuleStatus,
-    RegistryModuleType,
-    RegistrySetupStatus,
-    RegistryVisibility,
-    SetupInfo,
+from digitalkin.models.module.utility import UtilityProtocol
+from digitalkin.models.services.registry import RegistryModuleStatus, RegistryModuleType, SetupInfo
+from digitalkin.services.registry.exceptions import RegistryServiceError
+
+pytestmark = [pytest.mark.comp_modules]
+
+DOCS, FILES, LEGACY, EMPTY, ORPHAN, GHOST = (
+    "setups:docs",
+    "setups:files",
+    "setups:legacy",
+    "setups:empty",
+    "setups:orphan",
+    "setups:ghost",
 )
-from digitalkin.services.registry import RegistryStrategy
+LEGACY_TRIGGERS = ["alpha", "beta", "gamma"]
 
 
-class FakeRegistry(RegistryStrategy):
-    """Fake registry for testing tool resolution."""
+class World:
+    """A registry with five tools behind four reachable modules, and the modules' answers."""
 
-    def __init__(self, modules: dict[str, ModuleInfo] | None = None) -> None:
-        self._modules = modules or {}
-        self._setups: dict[str, SetupInfo] = {}
-        self._search_results: dict[str, list[ModuleInfo]] = {}
+    def __init__(self) -> None:
+        self.registry = InMemoryRegistry()
+        self.registry.add_tool(DOCS, "modules:rag", "Doc Search", port=50051, version="1.2.0", tags=["rag"])
+        self.registry.add_tool(FILES, "modules:files", "File Manager (v2)", port=50052, version="2.0.0")
+        self.registry.add_tool(LEGACY, "modules:legacy", "Legacy Tool", port=50053, version="0.9.0")
+        self.registry.add_tool(EMPTY, "modules:empty", "Empty Tool", port=50054)
+        # A setup whose module left the registry.
+        self.registry.setups[ORPHAN] = SetupInfo(setup_id=ORPHAN, name="Orphan", module_id="modules:gone")
+        self.communication = SchemaCommunication({
+            "modules:rag": Schemas.through_struct(Schemas.published(SearchEditInput)),
+            "modules:files": Schemas.through_struct(Schemas.published(ThreeTriggerInput)),
+            "modules:legacy": Schemas.handwritten(*LEGACY_TRIGGERS),
+            "modules:empty": {"json_schema": {"$defs": {}}},
+        })
 
-    def add_module(self, info: ModuleInfo) -> None:
-        self._modules[info.module_id] = info
+    @staticmethod
+    def ref(*selections: tuple[str, dict[str, bool]]) -> ToolReference:
+        return ToolReference(selected_tools=[ToolSelection(setup_id=sid, triggers=trig) for sid, trig in selections])
 
-    def add_setup(self, setup_id: str, module_id: str, name: str = "") -> None:
-        self._setups[setup_id] = SetupInfo(
-            setup_id=setup_id,
-            name=name or f"Setup {setup_id}",
-            module_id=module_id,
-        )
-
-    def add_search_result(self, tag: str, results: list[ModuleInfo]) -> None:
-        self._search_results[tag] = results
-
-    async def discover_by_id(self, module_id: str) -> ModuleInfo | None:
-        return self._modules.get(module_id)
-
-    async def get_setup(self, setup_id: str) -> SetupInfo | None:
-        return self._setups.get(setup_id)
-
-    async def search(
-        self,
-        name: str | None = None,
-        module_type: str | None = None,
-        limit: int = 20,
-        offset: int = 0,
-    ) -> list[ModuleInfo]:
-        if name and name in self._search_results:
-            return self._search_results[name]
-        return []
-
-    async def search_setups(
-        self,
-        query: str | None = None,
-        setup_ids: list[str] | None = None,
-        module_ids: list[str] | None = None,
-        module_types: list[RegistryModuleType] | None = None,
-        statuses: list[RegistrySetupStatus] | None = None,
-        visibilities: list[RegistryVisibility] | None = None,
-        limit: int = 20,
-        offset: int = 0,
-    ) -> list[SetupInfo]:
-        return []
-
-    async def register(
-        self,
-        module_id: str,
-        address: str,
-        port: int,
-        version: str,
-        module_type: RegistryModuleType = RegistryModuleType.UNSPECIFIED,
-    ) -> ModuleInfo | None:
-        return None
-
-    async def heartbeat(self, module_id: str) -> RegistryModuleStatus:
-        return RegistryModuleStatus.ACTIVE
-
-    async def deregister(self, module_id: str) -> bool:
-        return True
+    @staticmethod
+    def names(infos: list[Any]) -> list[list[str]]:
+        return [[tool.name for tool in info.tools] for info in infos]
 
 
-def create_mock_communication() -> AsyncMock:
-    """Create a mock communication strategy that returns tool schemas."""
-    mock = AsyncMock()
-    mock.get_module_schemas.return_value = {
-        "input": {
-            "json_schema": {
-                "$defs": {
-                    "SearchInput": {
-                        "properties": {
-                            "protocol": {"const": "search"},
-                            "query": {"type": "string", "description": "Search query"},
-                        },
-                        "required": ["protocol", "query"],
-                        "description": "Search for items",
-                    },
-                },
-            },
-        },
-    }
-    return mock
+@pytest.fixture
+def world() -> World:
+    return World()
 
 
-def create_tool_module_info(
-    module_id: str,
-    name: str,
-    port: int = 50051,
-    setup_id: str = "",
-    tool_name: str = "",
-) -> ToolModuleInfo:
-    """Create a ToolModuleInfo for testing."""
-    return ToolModuleInfo(
-        module_id=module_id,
-        module_type=RegistryModuleType.TOOL_MODULE,
-        address="localhost",
-        port=port,
-        version="1.0.0",
-        module_name=name,
-        setup_id=setup_id,
-        tool_name=tool_name,
-        tools=[
-            ToolDefinition(
-                name="search",
-                description="Search for items",
-                parameters_schema={
-                    "type": "object",
-                    "properties": {"query": {"type": "string", "description": "Search query"}},
-                    "required": ["query"],
-                },
+@pytest.mark.unit
+class TestToolSelectionEnabled:
+    """``enabled``/``predates`` against a module exposing ``search``, ``edit`` and ``list_files``."""
+
+    AVAILABLE = ("search", "edit", "list_files")
+
+    @pytest.mark.parametrize(
+        ("triggers", "expected_on", "expected_predates"),
+        [
+            pytest.param({"search": True}, {"search"}, False, id="limited-on-purpose-keeps-its-scope"),
+            pytest.param({"search": True, "edit": False}, {"search"}, False, id="false-stays-off"),
+            pytest.param(
+                {"list_files": False, "edit": True, "search": True},
+                {"search", "edit"},
+                False,
+                id="current-names-only-absent-stays-off",
+            ),
+            pytest.param(
+                {"search": True, "summary": True},
+                {"search", "edit", "list_files"},
+                True,
+                id="stale-next-to-current-turns-absent-on",
+            ),
+            pytest.param(
+                {"search": False, "summary": True},
+                {"edit", "list_files"},
+                True,
+                id="predating-selection-keeps-its-false-off",
+            ),
+            pytest.param(
+                {"search": True, "edit": False, "summary": False},
+                {"search", "list_files"},
+                True,
+                id="a-disabled-stale-name-still-dates-the-selection",
+            ),
+            pytest.param({"summary": True, "digest": True}, set(), False, id="no-shared-name-stays-closed"),
+            pytest.param({"search": False, "edit": False}, set(), False, id="all-false-is-closed"),
+            pytest.param(
+                {"search": True, "healthcheck_ping": True, "healthcheck_status": False},
+                {"search"},
+                False,
+                id="utility-protocols-are-not-stale-names",
+            ),
+            pytest.param(
+                {"summary": True, "healthcheck_ping": True, "stream.end": True},
+                set(),
+                False,
+                id="utility-protocols-are-not-current-names",
             ),
         ],
     )
+    def test_the_selection_turns_on_exactly(
+        self, triggers: dict[str, bool], expected_on: set[str], expected_predates: bool
+    ) -> None:
+        selection = ToolSelection(setup_id=DOCS, triggers=triggers)
+
+        assert selection.predates(self.AVAILABLE) is expected_predates
+        assert selection.enabled(self.AVAILABLE) == expected_on
+        # Any Collection is accepted and the answer does not depend on its type or order.
+        assert selection.enabled(set(self.AVAILABLE)) == expected_on
+        assert selection.enabled(dict.fromkeys(reversed(self.AVAILABLE)).keys()) == expected_on
+
+    def test_a_module_exposing_nothing_turns_nothing_on(self) -> None:
+        selection = ToolSelection(setup_id=DOCS, triggers={"search": True, "summary": True})
+
+        assert selection.predates([]) is False
+        assert selection.enabled([]) == set()
 
 
-@pytest.fixture
-def search_tool_info() -> ModuleInfo:
-    return ModuleInfo(
-        module_id="tool-search-001",
-        module_type=RegistryModuleType.TOOL_MODULE,
-        address="localhost",
-        port=50051,
-        version="1.0.0",
-        module_name="SearchTool",
-    )
+@pytest.mark.property
+class TestToolSelectionInvariants:
+    """Invariants of the rename rule over arbitrary selections and module surfaces."""
+
+    NAMES = st.sampled_from(["a", "b", "c", "d", "e", "f"])
+    UTILITY = st.sampled_from(sorted(UtilityProtocol.protocols()))
+    TRIGGERS = st.dictionaries(st.one_of(NAMES, UTILITY), st.booleans(), min_size=1, max_size=8)
+    AVAILABLE = st.sets(NAMES, max_size=6)
+
+    @given(triggers=TRIGGERS, available=AVAILABLE)
+    @settings(max_examples=300, deadline=None)
+    def test_enabled_never_leaves_the_module_surface_nor_revives_a_false_trigger(
+        self, triggers: dict[str, bool], available: set[str]
+    ) -> None:
+        on = ToolSelection(setup_id=DOCS, triggers=triggers).enabled(available)
+
+        assert on <= available
+        assert not {name for name, state in triggers.items() if not state} & on
+        assert {name for name, state in triggers.items() if state and name in available} <= on
+
+    @given(triggers=TRIGGERS, available=AVAILABLE)
+    @settings(max_examples=300, deadline=None)
+    def test_absent_triggers_come_on_only_for_a_selection_that_predates_the_module(
+        self, triggers: dict[str, bool], available: set[str]
+    ) -> None:
+        selection = ToolSelection(setup_id=DOCS, triggers=triggers)
+        absent = available - set(triggers)
+
+        if selection.predates(available):
+            assert absent <= selection.enabled(available)
+        else:
+            assert not absent & selection.enabled(available)
+
+    @given(triggers=TRIGGERS, available=AVAILABLE, utility=st.sets(UTILITY, min_size=1))
+    @settings(max_examples=200, deadline=None)
+    def test_enabling_sdk_utility_protocols_changes_nothing(
+        self, triggers: dict[str, bool], available: set[str], utility: set[str]
+    ) -> None:
+        plain = {name: state for name, state in triggers.items() if name not in UtilityProtocol.protocols()}
+        if not plain:
+            return
+        without = ToolSelection(setup_id=DOCS, triggers=plain)
+        with_utility = ToolSelection(setup_id=DOCS, triggers={**plain, **dict.fromkeys(utility, True)})
+
+        assert with_utility.predates(available) is without.predates(available)
+        assert with_utility.enabled(available) == without.enabled(available)
 
 
-@pytest.fixture
-def analyzer_tool_info() -> ModuleInfo:
-    return ModuleInfo(
-        module_id="tool-analyzer-002",
-        module_type=RegistryModuleType.TOOL_MODULE,
-        address="localhost",
-        port=50052,
-        version="2.0.0",
-        module_name="AnalyzerTool",
-    )
+@pytest.mark.validation
+class TestToolReferenceInputBoundary:
+    """What the frontend's selection list becomes, row by row."""
 
+    ADAPTER = TypeAdapter(tool_reference_input())
 
-@pytest.fixture
-def writer_tool_info() -> ModuleInfo:
-    return ModuleInfo(
-        module_id="tool-writer-003",
-        module_type=RegistryModuleType.TOOL_MODULE,
-        address="localhost",
-        port=50053,
-        version="1.5.0",
-        module_name="WriterTool",
-    )
-
-
-@pytest.fixture
-def registry(
-    search_tool_info: ModuleInfo,
-    analyzer_tool_info: ModuleInfo,
-    writer_tool_info: ModuleInfo,
-) -> FakeRegistry:
-    reg = FakeRegistry()
-    reg.add_module(search_tool_info)
-    reg.add_module(analyzer_tool_info)
-    reg.add_module(writer_tool_info)
-    # Add setup mappings
-    reg.add_setup("setup-search-001", "tool-search-001", "SearchTool")
-    reg.add_setup("setup-analyzer-002", "tool-analyzer-002", "AnalyzerTool")
-    reg.add_setup("setup-writer-003", "tool-writer-003", "WriterTool")
-    reg.add_search_result("search", [search_tool_info])
-    reg.add_search_result("analyzer", [analyzer_tool_info])
-    return reg
-
-
-class TestToolReferenceValidation:
-    """Tests for ToolReference validation."""
-
-    def test_empty_tool_reference_is_valid(self) -> None:
-        """Empty ToolReference is valid (represents 'no tools configured')."""
-        ref = ToolReference()
-        assert ref.selected_tools == []
-
-    def test_selected_tools_valid(self) -> None:
-        """ToolReference with selected_tools is valid."""
-        ref = ToolReference(selected_tools=[ToolSelection(setup_id="setup-123", triggers={"search": True})])
-        assert len(ref.selected_tools) == 1
-        assert ref.selected_tools[0].setup_id == "setup-123"
-        assert ref.selected_tools[0].triggers == {"search": True}
-
-    def test_list_input_creates_selected_tools(self) -> None:
-        """List of dicts input creates selected_tools via tool_reference_input."""
-        adapter = TypeAdapter(tool_reference_input())
-        ref = adapter.validate_python([
-            {"setupId": "setup-123", "triggers": {"search": True}},
-            {"setupId": "setup-456", "triggers": {"analyze": True}},
+    def test_rows_are_read_in_order_under_either_key_and_trimmed(self) -> None:
+        ref = self.ADAPTER.validate_python([
+            {"setupId": "  setups:b  ", "triggers": {"x": True, "y": False}},
+            {"setup_id": "setups:a", "triggers": {"z": False}},
+            ToolSelection(setup_id="setups:c", triggers={"w": True}),
         ])
-        assert len(ref.selected_tools) == 2
-        assert ref.selected_tools[0].setup_id == "setup-123"
-        assert ref.selected_tools[1].setup_id == "setup-456"
 
-    def test_object_input_accepted(self) -> None:
-        """ToolReference object input is also accepted via tool_reference_input."""
-        adapter = TypeAdapter(tool_reference_input())
-        ref = adapter.validate_python({
-            "selected_tools": [
-                {"setup_id": "setup-123", "triggers": {"search": True}},
-                {"setup_id": "setup-456", "triggers": {"analyze": True}},
-            ],
+        assert [(t.setup_id, t.triggers) for t in ref.selected_tools] == [
+            ("setups:b", {"x": True, "y": False}),
+            ("setups:a", {"z": False}),
+            ("setups:c", {"w": True}),
+        ]
+
+    def test_the_object_form_reads_the_same_selection(self) -> None:
+        rows = [("setups:b", {"x": True}), ("setups:a", {"z": False})]
+        ref = self.ADAPTER.validate_python({
+            "selected_tools": [{"setup_id": sid, "triggers": trig} for sid, trig in rows]
         })
-        assert len(ref.selected_tools) == 2
-        assert ref.selected_tools[0].setup_id == "setup-123"
-        assert ref.selected_tools[1].setup_id == "setup-456"
 
+        assert [(t.setup_id, t.triggers) for t in ref.selected_tools] == rows
 
-class TestToolReferenceResolution:
-    """Tests for ToolReference.resolve() method."""
+    def test_every_blank_row_is_dropped_and_logged_with_its_content(self) -> None:
+        blank_rows: list[Any] = [
+            {"triggers": {"a": True}},
+            {"setupId": "", "triggers": {"b": True}},
+            {"setupId": "   ", "triggers": {"c": True}},
+            {"setupId": None, "setup_id": None, "triggers": {"d": True}},
+            ToolSelection(setup_id=" ", triggers={"e": True}),
+        ]
+        rows = [blank_rows[0], {"setupId": "setups:kept-1", "triggers": {"k": True}}, *blank_rows[1:]]
+        rows.append({"setupId": "setups:kept-2", "triggers": {"k": False}})
 
-    @pytest.mark.asyncio
-    async def test_selected_tools_resolve_by_setup_id(
-        self,
-        registry: FakeRegistry,
-        search_tool_info: ModuleInfo,
+        with LogTap.capture() as logs:
+            ref = self.ADAPTER.validate_python(rows)
+
+        assert [t.setup_id for t in ref.selected_tools] == ["setups:kept-1", "setups:kept-2"]
+        assert logs.at(logging.INFO, "dropped incomplete tool selection") == [
+            f"tool_reference_input: dropped incomplete tool selection (empty setup_id): {row!r}" for row in blank_rows
+        ]
+
+    @pytest.mark.parametrize(
+        ("triggers", "error_type"),
+        [
+            pytest.param({f"t{i}": i % 2 == 0 for i in range(101)}, "too_long", id="101-triggers"),
+            pytest.param({"a": "maybe"}, "bool_parsing", id="state-is-not-a-boolean"),
+        ],
+    )
+    def test_a_row_outside_the_published_trigger_bounds_is_refused(
+        self, triggers: dict[str, Any], error_type: str
     ) -> None:
-        """Selected tools resolve via registry lookup."""
-        ref = ToolReference(selected_tools=[ToolSelection(setup_id="setup-search-001", triggers={"search": True})])
-
-        communication = create_mock_communication()
-        result = await ref.resolve(registry, communication)
-
-        assert len(result) == 1
-        assert result[0].module_id == "tool-search-001"
-        assert len(result[0].tools) == 1
-        assert result[0].tools[0].name == "search"
-
-    @pytest.mark.asyncio
-    async def test_multiple_selected_tools_resolve(
-        self,
-        registry: FakeRegistry,
-    ) -> None:
-        """Multiple selected tools all resolve."""
-        ref = ToolReference(
-            selected_tools=[
-                ToolSelection(setup_id="setup-search-001", triggers={"search": True}),
-                ToolSelection(setup_id="setup-analyzer-002", triggers={"search": True}),
-            ]
-        )
-
-        communication = create_mock_communication()
-        result = await ref.resolve(registry, communication)
-
-        assert len(result) == 2
-        module_ids = {r.module_id for r in result}
-        assert "tool-search-001" in module_ids
-        assert "tool-analyzer-002" in module_ids
-
-    @pytest.mark.asyncio
-    async def test_nonexistent_setup_returns_empty(self, registry: FakeRegistry) -> None:
-        """Selected tool with nonexistent setup_id is not resolved."""
-        ref = ToolReference(selected_tools=[ToolSelection(setup_id="nonexistent-setup", triggers={"search": True})])
-
-        communication = create_mock_communication()
-        result = await ref.resolve(registry, communication)
-
-        assert len(result) == 0
-
-    @pytest.mark.asyncio
-    async def test_unknown_trigger_names_warned_and_filtered(self, registry: FakeRegistry) -> None:
-        """Triggers naming protocols the module does not expose are warned and dropped."""
-        ref = ToolReference(
-            selected_tools=[
-                ToolSelection(
-                    setup_id="setup-search-001",
-                    triggers={"search": True, "healthcheck_ping": True, "bogus": True},
-                ),
-            ],
-        )
-        communication = create_mock_communication()
-
-        with patch("digitalkin.models.module.tool_reference.logger") as mock_logger:
-            result = await ref.resolve(registry, communication)
-
-        # The known trigger 'search' survives; unknown names are filtered out.
-        assert len(result) == 1
-        assert [t.name for t in result[0].tools] == ["search"]
-        # The unknown name is surfaced in a single warning; the SDK's healthcheck_ping is not unknown.
-        mock_logger.warning.assert_called_once()
-        assert mock_logger.warning.call_args.args[2] == ["bogus"]
-
-    @pytest.mark.asyncio
-    async def test_known_triggers_emit_no_warning(self, registry: FakeRegistry) -> None:
-        """When every enabled trigger matches a real protocol, nothing is warned."""
-        ref = ToolReference(
-            selected_tools=[ToolSelection(setup_id="setup-search-001", triggers={"search": True})],
-        )
-        communication = create_mock_communication()
-
-        with patch("digitalkin.models.module.tool_reference.logger") as mock_logger:
-            result = await ref.resolve(registry, communication)
-
-        assert [t.name for t in result[0].tools] == ["search"]
-        mock_logger.warning.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_empty_selected_tools_returns_empty(self, registry: FakeRegistry) -> None:
-        """ToolReference with no selected_tools returns empty list."""
-        ref = ToolReference()
-
-        communication = create_mock_communication()
-        result = await ref.resolve(registry, communication)
-
-        assert result == []
-
-
-class TestSetupModelToolResolution:
-    """Tests for SetupModel.build_tool_cache() method."""
-
-    @pytest.mark.asyncio
-    async def test_single_tool_reference_resolved(
-        self,
-        registry: FakeRegistry,
-        search_tool_info: ModuleInfo,
-    ) -> None:
-        """Single ToolReference field gets resolved."""
-
-        class ArchetypeSetup(SetupModel):
-            search_tool: ToolReference = Field(
-                default_factory=lambda: ToolReference(
-                    selected_tools=[ToolSelection(setup_id="setup-search-001", triggers={"search": True})]
-                ),
-            )
-
-        setup = ArchetypeSetup()
-        communication = create_mock_communication()
-        await setup.build_tool_cache(registry, communication)
-
-        assert len(setup.resolved_tools) == 1
-        tool_info = next(iter(setup.resolved_tools.values()))
-        assert tool_info.module_id == "tool-search-001"
-
-    @pytest.mark.asyncio
-    async def test_multiple_tool_references_resolved(
-        self,
-        registry: FakeRegistry,
-        search_tool_info: ModuleInfo,
-        analyzer_tool_info: ModuleInfo,
-    ) -> None:
-        """Multiple ToolReference fields all get resolved."""
-
-        class ArchetypeSetup(SetupModel):
-            search_tool: ToolReference = Field(
-                default_factory=lambda: ToolReference(
-                    selected_tools=[ToolSelection(setup_id="setup-search-001", triggers={"search": True})]
-                ),
-            )
-            analyzer_tool: ToolReference = Field(
-                default_factory=lambda: ToolReference(
-                    selected_tools=[ToolSelection(setup_id="setup-analyzer-002", triggers={"search": True})]
-                ),
-            )
-
-        setup = ArchetypeSetup()
-        communication = create_mock_communication()
-        await setup.build_tool_cache(registry, communication)
-
-        assert len(setup.resolved_tools) == 2
-        module_ids = {info.module_id for info in setup.resolved_tools.values()}
-        assert "tool-search-001" in module_ids
-        assert "tool-analyzer-002" in module_ids
-
-    @pytest.mark.asyncio
-    async def test_empty_tool_reference_not_resolved(
-        self,
-        registry: FakeRegistry,
-    ) -> None:
-        """ToolReference with no selected_tools is not resolved."""
-
-        class ArchetypeSetup(SetupModel):
-            search_tool: ToolReference = Field(default_factory=ToolReference)
-
-        setup = ArchetypeSetup()
-        communication = create_mock_communication()
-        await setup.build_tool_cache(registry, communication)
-
-        assert len(setup.resolved_tools) == 0
-
-    @pytest.mark.asyncio
-    async def test_none_tool_reference_skipped(self, registry: FakeRegistry) -> None:
-        """None values for ToolReference fields are safely skipped."""
-
-        class ArchetypeSetup(SetupModel):
-            optional_tool: ToolReference | None = Field(default=None)
-
-        setup = ArchetypeSetup()
-        communication = create_mock_communication()
-        await setup.build_tool_cache(registry, communication)  # Should not raise
-
-
-class TestNestedToolReferenceResolution:
-    """Tests for recursive ToolReference resolution in nested structures."""
-
-    @pytest.mark.asyncio
-    async def test_nested_model_tool_resolved(
-        self,
-        registry: FakeRegistry,
-        search_tool_info: ModuleInfo,
-    ) -> None:
-        """ToolReference in nested BaseModel gets resolved."""
-
-        class ToolConfig(BaseModel):
-            tool: ToolReference = Field(
-                default_factory=lambda: ToolReference(
-                    selected_tools=[ToolSelection(setup_id="setup-search-001", triggers={"search": True})]
-                ),
-            )
-
-        class ArchetypeSetup(SetupModel):
-            name: str = "test"
-            config: ToolConfig = Field(default_factory=ToolConfig)
-
-        setup = ArchetypeSetup()
-        communication = create_mock_communication()
-        await setup.build_tool_cache(registry, communication)
-
-        assert len(setup.resolved_tools) == 1
-        tool_info = next(iter(setup.resolved_tools.values()))
-        assert tool_info.module_id == "tool-search-001"
-
-    @pytest.mark.asyncio
-    async def test_deeply_nested_tool_resolved(
-        self,
-        registry: FakeRegistry,
-        analyzer_tool_info: ModuleInfo,
-    ) -> None:
-        """ToolReference in deeply nested structure gets resolved."""
-
-        class DeepConfig(BaseModel):
-            analyzer: ToolReference = Field(
-                default_factory=lambda: ToolReference(
-                    selected_tools=[ToolSelection(setup_id="setup-analyzer-002", triggers={"search": True})]
-                ),
-            )
-
-        class MiddleConfig(BaseModel):
-            deep: DeepConfig = Field(default_factory=DeepConfig)
-
-        class ArchetypeSetup(SetupModel):
-            middle: MiddleConfig = Field(default_factory=MiddleConfig)
-
-        setup = ArchetypeSetup()
-        communication = create_mock_communication()
-        await setup.build_tool_cache(registry, communication)
-
-        assert len(setup.resolved_tools) == 1
-        tool_info = next(iter(setup.resolved_tools.values()))
-        assert tool_info.module_id == "tool-analyzer-002"
-
-    @pytest.mark.asyncio
-    async def test_list_of_tool_references_resolved(
-        self,
-        registry: FakeRegistry,
-        search_tool_info: ModuleInfo,
-        analyzer_tool_info: ModuleInfo,
-    ) -> None:
-        """ToolReferences in list are all resolved."""
-
-        class ArchetypeSetup(SetupModel):
-            tools: list[ToolReference] = Field(
-                default_factory=lambda: [
-                    ToolReference(
-                        selected_tools=[ToolSelection(setup_id="setup-search-001", triggers={"search": True})]
-                    ),
-                    ToolReference(
-                        selected_tools=[ToolSelection(setup_id="setup-analyzer-002", triggers={"search": True})]
-                    ),
-                ],
-            )
-
-        setup = ArchetypeSetup()
-        communication = create_mock_communication()
-        await setup.build_tool_cache(registry, communication)
-
-        assert len(setup.tools) == 2
-        assert len(setup.resolved_tools) == 2
-        module_ids = {info.module_id for info in setup.resolved_tools.values()}
-        assert "tool-search-001" in module_ids
-        assert "tool-analyzer-002" in module_ids
-
-    @pytest.mark.asyncio
-    async def test_list_of_nested_models_with_tools_resolved(
-        self,
-        registry: FakeRegistry,
-        search_tool_info: ModuleInfo,
-        writer_tool_info: ModuleInfo,
-    ) -> None:
-        """ToolReferences in list of nested BaseModels are resolved."""
-
-        class ToolWrapper(BaseModel):
-            name: str
-            tool: ToolReference
-
-        class ArchetypeSetup(SetupModel):
-            wrappers: list[ToolWrapper] = Field(
-                default_factory=lambda: [
-                    ToolWrapper(
-                        name="search",
-                        tool=ToolReference(
-                            selected_tools=[ToolSelection(setup_id="setup-search-001", triggers={"search": True})]
-                        ),
-                    ),
-                    ToolWrapper(
-                        name="writer",
-                        tool=ToolReference(
-                            selected_tools=[ToolSelection(setup_id="setup-writer-003", triggers={"search": True})]
-                        ),
-                    ),
-                ],
-            )
-
-        setup = ArchetypeSetup()
-        communication = create_mock_communication()
-        await setup.build_tool_cache(registry, communication)
-
-        assert len(setup.resolved_tools) == 2
-        module_ids = {info.module_id for info in setup.resolved_tools.values()}
-        assert "tool-search-001" in module_ids
-        assert "tool-writer-003" in module_ids
-
-    @pytest.mark.asyncio
-    async def test_dict_of_tool_references_resolved(
-        self,
-        registry: FakeRegistry,
-        search_tool_info: ModuleInfo,
-        analyzer_tool_info: ModuleInfo,
-    ) -> None:
-        """ToolReferences in dict values are all resolved."""
-
-        class ArchetypeSetup(SetupModel):
-            tools_by_name: dict[str, ToolReference] = Field(
-                default_factory=lambda: {
-                    "search": ToolReference(
-                        selected_tools=[ToolSelection(setup_id="setup-search-001", triggers={"search": True})]
-                    ),
-                    "analyzer": ToolReference(
-                        selected_tools=[ToolSelection(setup_id="setup-analyzer-002", triggers={"search": True})]
-                    ),
-                },
-            )
-
-        setup = ArchetypeSetup()
-        communication = create_mock_communication()
-        await setup.build_tool_cache(registry, communication)
-
-        assert len(setup.resolved_tools) == 2
-        module_ids = {info.module_id for info in setup.resolved_tools.values()}
-        assert "tool-search-001" in module_ids
-        assert "tool-analyzer-002" in module_ids
-
-    @pytest.mark.asyncio
-    async def test_dict_of_nested_models_with_tools_resolved(
-        self,
-        registry: FakeRegistry,
-        search_tool_info: ModuleInfo,
-        writer_tool_info: ModuleInfo,
-    ) -> None:
-        """ToolReferences in dict of nested BaseModels are resolved."""
-
-        class ToolWrapper(BaseModel):
-            tool: ToolReference
-
-        class ArchetypeSetup(SetupModel):
-            wrappers_by_name: dict[str, ToolWrapper] = Field(
-                default_factory=lambda: {
-                    "search": ToolWrapper(
-                        tool=ToolReference(
-                            selected_tools=[ToolSelection(setup_id="setup-search-001", triggers={"search": True})]
-                        )
-                    ),
-                    "writer": ToolWrapper(
-                        tool=ToolReference(
-                            selected_tools=[ToolSelection(setup_id="setup-writer-003", triggers={"search": True})]
-                        )
-                    ),
-                },
-            )
-
-        setup = ArchetypeSetup()
-        communication = create_mock_communication()
-        await setup.build_tool_cache(registry, communication)
-
-        assert len(setup.resolved_tools) == 2
-        module_ids = {info.module_id for info in setup.resolved_tools.values()}
-        assert "tool-search-001" in module_ids
-        assert "tool-writer-003" in module_ids
-
-
-def create_mock_communication_with_two_triggers() -> AsyncMock:
-    """Mock communication returning two trigger definitions (search + edit) on one module.
-
-    Used to verify that a shared setup_id resolved by multiple ToolReferences with
-    disjoint triggers retains the full tool catalog.
-    """
-    mock = AsyncMock()
-    mock.get_module_schemas.return_value = {
-        "input": {
-            "json_schema": {
-                "$defs": {
-                    "SearchInput": {
-                        "properties": {
-                            "protocol": {"const": "search"},
-                            "query": {"type": "string", "description": "Search query"},
-                        },
-                        "required": ["protocol", "query"],
-                        "description": "Search for items",
-                    },
-                    "EditInput": {
-                        "properties": {
-                            "protocol": {"const": "edit"},
-                            "payload": {"type": "string", "description": "Edit payload"},
-                        },
-                        "required": ["protocol", "payload"],
-                        "description": "Edit items",
-                    },
-                },
-            },
-        },
-    }
-    return mock
-
-
-class TestSharedSetupIdAcrossAgents:
-    """Regression tests for DEV-631: ToolReferences sharing a setup_id must not trim the cache."""
-
-    @pytest.mark.asyncio
-    async def test_disjoint_triggers_preserve_full_tool_catalog(
-        self,
-        registry: FakeRegistry,
-    ) -> None:
-        """Two ToolReferences sharing a setup_id and different triggers both see the full catalog.
-
-        Before DEV-631, ``_resolve_single`` trimmed ``tool_info.tools`` by the first
-        resolver's triggers and the trimmed object was reused for every later agent.
-        Per-agent trigger filtering belongs at the consumer site (e.g. archetype-isaac's
-        ``ModuleToolkit`` with ``allowed_tools``), not in the SDK resolver.
-        """
-
-        class ArchetypeSetup(SetupModel):
-            agent_a: ToolReference = Field(
-                default_factory=lambda: ToolReference(
-                    selected_tools=[
-                        ToolSelection(
-                            setup_id="setup-search-001",
-                            triggers={"search": True, "edit": False},
-                        ),
-                    ],
-                ),
-            )
-            agent_b: ToolReference = Field(
-                default_factory=lambda: ToolReference(
-                    selected_tools=[
-                        ToolSelection(
-                            setup_id="setup-search-001",
-                            triggers={"search": False, "edit": True},
-                        ),
-                    ],
-                ),
-            )
-
-        setup = ArchetypeSetup()
-        communication = create_mock_communication_with_two_triggers()
-        cache = await setup.build_tool_cache(registry, communication)
-
-        assert "setup-search-001" in setup.resolved_tools
-        tool_info = setup.resolved_tools["setup-search-001"]
-        tool_names = {t.name for t in tool_info.tools}
-        assert tool_names == {"search", "edit"}, (
-            f"Expected full catalog {{'search', 'edit'}}, got {tool_names} — "
-            "resolver is trimming shared ToolModuleInfo by per-selection triggers."
-        )
-
-        cached = cache.entries["setup-search-001"]
-        assert {t.name for t in cached.tools} == {"search", "edit"}
-
-    @pytest.mark.asyncio
-    async def test_resolve_is_idempotent_no_late_mutation(
-        self,
-        registry: FakeRegistry,
-    ) -> None:
-        """Calling build_tool_cache twice must not progressively trim the cached ToolModuleInfo.
-
-        Guards against any future code that mutates tool_info.tools based on per-selection
-        triggers after resolution.
-        """
-
-        class ArchetypeSetup(SetupModel):
-            agent: ToolReference = Field(
-                default_factory=lambda: ToolReference(
-                    selected_tools=[
-                        ToolSelection(
-                            setup_id="setup-search-001",
-                            triggers={"search": True, "edit": False},
-                        ),
-                    ],
-                ),
-            )
-
-        setup = ArchetypeSetup()
-        communication = create_mock_communication_with_two_triggers()
-        await setup.build_tool_cache(registry, communication)
-        first = {t.name for t in setup.resolved_tools["setup-search-001"].tools}
-
-        await setup.build_tool_cache(registry, communication)
-        second = {t.name for t in setup.resolved_tools["setup-search-001"].tools}
-
-        assert first == second == {"search", "edit"}
-
-
-class TestComplexArchetypeSetup:
-    """Integration tests for realistic archetype setup scenarios."""
-
-    @pytest.mark.asyncio
-    async def test_research_archetype_with_multiple_tools(
-        self,
-        registry: FakeRegistry,
-        search_tool_info: ModuleInfo,
-        analyzer_tool_info: ModuleInfo,
-        writer_tool_info: ModuleInfo,
-    ) -> None:
-        """Test realistic research archetype setup with diverse tool configurations."""
-
-        class ResearchConfig(BaseModel):
-            max_depth: int = 3
-            search_tool: ToolReference = Field(
-                default_factory=lambda: ToolReference(
-                    selected_tools=[ToolSelection(setup_id="setup-search-001", triggers={"search": True})]
-                ),
-            )
-
-        class OutputConfig(BaseModel):
-            format: str = "markdown"
-            writer: ToolReference = Field(
-                default_factory=lambda: ToolReference(
-                    selected_tools=[ToolSelection(setup_id="setup-writer-003", triggers={"search": True})]
-                ),
-            )
-
-        class ResearchArchetypeSetup(SetupModel):
-            name: str = Field(default="Research Agent")
-            research: ResearchConfig = Field(default_factory=ResearchConfig)
-            output: OutputConfig = Field(default_factory=OutputConfig)
-            analyzer: ToolReference = Field(
-                default_factory=lambda: ToolReference(
-                    selected_tools=[ToolSelection(setup_id="setup-analyzer-002", triggers={"search": True})]
-                ),
-            )
-            additional_tools: list[ToolReference] = Field(default_factory=list)
-
-        setup = ResearchArchetypeSetup()
-        communication = create_mock_communication()
-        await setup.build_tool_cache(registry, communication)
-
-        # All tools resolved correctly
-        assert len(setup.resolved_tools) == 3
-        module_ids = {info.module_id for info in setup.resolved_tools.values()}
-        assert "tool-search-001" in module_ids
-        assert "tool-writer-003" in module_ids
-        assert "tool-analyzer-002" in module_ids
-
-    @pytest.mark.asyncio
-    async def test_setup_with_partially_resolved_tools(
-        self,
-        registry: FakeRegistry,
-        search_tool_info: ModuleInfo,
-    ) -> None:
-        """Test setup where some tools resolve and others don't."""
-
-        class ArchetypeSetup(SetupModel):
-            existing_tool: ToolReference = Field(
-                default_factory=lambda: ToolReference(
-                    selected_tools=[ToolSelection(setup_id="setup-search-001", triggers={"search": True})]
-                ),
-            )
-            missing_tool: ToolReference = Field(
-                default_factory=lambda: ToolReference(
-                    selected_tools=[ToolSelection(setup_id="nonexistent-setup", triggers={"search": True})]
-                ),
-            )
-            empty_tool: ToolReference = Field(default_factory=ToolReference)
-
-        setup = ArchetypeSetup()
-        communication = create_mock_communication()
-        await setup.build_tool_cache(registry, communication)
-
-        # Only existing_tool resolved
-        assert len(setup.resolved_tools) == 1
-        tool_info = next(iter(setup.resolved_tools.values()))
-        assert tool_info.module_id == "tool-search-001"
-
-
-class TestToolReferenceJsonSchema:
-    """Tests for tool_reference_input JSON schema generation."""
-
-    def test_schema_is_array_of_objects(self) -> None:
-        """Schema is array of objects with setupId and triggers."""
-        adapter = TypeAdapter(tool_reference_input())
-        schema = adapter.json_schema()
-        assert schema["type"] == "array"
-        items = schema["items"]
-        assert items["type"] == "object"
-        assert items["properties"]["setupId"]["type"] == "string"
-        assert items["properties"]["triggers"]["type"] == "object"
-        assert items["required"] == ["setupId", "triggers"]
-
-    def test_schema_has_ui_widget(self) -> None:
-        """Schema has ui:widget set to toolSelect."""
-        adapter = TypeAdapter(tool_reference_input())
-        schema = adapter.json_schema()
-        assert schema["ui:widget"] == "toolSelect"
-
-    def test_schema_has_no_max_items_when_zero(self) -> None:
-        """Schema has no maxItems when max_tools is 0."""
-        adapter = TypeAdapter(tool_reference_input())
-        schema = adapter.json_schema()
-        assert "maxItems" not in schema
-
-    def test_schema_has_no_min_items_when_zero(self) -> None:
-        """Schema has no minItems when min_tools is 0."""
-        adapter = TypeAdapter(tool_reference_input())
-        schema = adapter.json_schema()
-        assert "minItems" not in schema
-
-    def test_factory_adds_max_items(self) -> None:
-        """Factory function adds maxItems to schema when > 0."""
-        adapter = TypeAdapter(tool_reference_input(max_tools=5))
-        schema = adapter.json_schema()
-        assert schema["maxItems"] == 5
-
-    def test_factory_adds_min_items(self) -> None:
-        """Factory function adds minItems to schema when > 0."""
-        adapter = TypeAdapter(tool_reference_input(min_tools=2))
-        schema = adapter.json_schema()
-        assert schema["minItems"] == 2
-
-    def test_factory_adds_ui_options(self) -> None:
-        """Factory function includes ui:options in schema."""
-        adapter = TypeAdapter(
-            tool_reference_input(
-                setup_ids=["setup-1", "setup-2"],
-                module_ids=["module-1"],
-                tag_ids=["tag-a"],
-            )
-        )
-        schema = adapter.json_schema()
-        assert schema["ui:options"]["setupIds"] == ["setup-1", "setup-2"]
-        assert schema["ui:options"]["moduleIds"] == ["module-1"]
-        assert schema["ui:options"]["tagIds"] == ["tag-a"]
-
-    def test_list_input_creates_tool_reference(self) -> None:
-        """List of dicts input creates ToolReference with selected_tools."""
-        adapter = TypeAdapter(tool_reference_input())
-        ref = adapter.validate_python([
-            {"setupId": "setup-1", "triggers": {"search": True}},
-            {"setupId": "setup-2", "triggers": {"analyze": True}},
-        ])
-        assert len(ref.selected_tools) == 2
-        assert ref.selected_tools[0].setup_id == "setup-1"
-        assert ref.selected_tools[1].setup_id == "setup-2"
-
-    def test_object_input_still_works(self) -> None:
-        """ToolReference object input is also accepted."""
-        adapter = TypeAdapter(tool_reference_input(max_tools=3))
-        ref = adapter.validate_python({
-            "selected_tools": [
-                {"setup_id": "setup-1", "triggers": {"search": True}},
-                {"setup_id": "setup-2", "triggers": {"analyze": True}},
-            ],
-        })
-        assert len(ref.selected_tools) == 2
-
-    def test_min_tools_validation_raises_error(self) -> None:
-        """Factory type raises error when too few tools selected."""
-        adapter = TypeAdapter(tool_reference_input(min_tools=2, max_tools=5))
-        with pytest.raises(ValidationError):
-            adapter.validate_python([{"setupId": "setup-1", "triggers": {"search": True}}])
-
-    def test_max_tools_validation_raises_error(self) -> None:
-        """Factory type raises error when too many tools selected."""
-        adapter = TypeAdapter(tool_reference_input(max_tools=2))
-        with pytest.raises(ValidationError):
-            adapter.validate_python([
-                {"setupId": "setup-1", "triggers": {"search": True}},
-                {"setupId": "setup-2", "triggers": {"analyze": True}},
-                {"setupId": "setup-3", "triggers": {"write": True}},
+        with pytest.raises(ValidationError) as caught:
+            self.ADAPTER.validate_python([
+                {"setupId": "setups:ok", "triggers": {"a": True}},
+                {"setupId": "setups:bad", "triggers": triggers},
             ])
 
-    def test_valid_tools_count_passes(self) -> None:
-        """Valid tool count within range passes validation."""
-        adapter = TypeAdapter(tool_reference_input(min_tools=1, max_tools=3))
-        ref = adapter.validate_python([
-            {"setupId": "setup-1", "triggers": {"search": True}},
-            {"setupId": "setup-2", "triggers": {"analyze": True}},
+        assert [(e["type"], e["loc"][:3]) for e in caught.value.errors()] == [
+            (error_type, ("selected_tools", 1, "triggers"))
+        ]
+
+    def test_a_row_without_triggers_is_refused_not_defaulted(self) -> None:
+        """The front always writes ``triggers``; ``{}`` means the whole tool, so a missing key is not defaulted to it."""
+        with pytest.raises(ValidationError) as caught:
+            self.ADAPTER.validate_python([{"setupId": "setups:x"}])
+
+        assert [e["type"] for e in caught.value.errors()] == ["dict_type"]
+
+    def test_the_bounds_are_inclusive(self) -> None:
+        ref = self.ADAPTER.validate_python([
+            {"setupId": "setups:one", "triggers": {"only": False}},
+            {"setupId": "setups:hundred", "triggers": {f"t{i}": True for i in range(100)}},
         ])
-        assert len(ref.selected_tools) == 2
+
+        assert [len(t.triggers) for t in ref.selected_tools] == [1, 100]
+
+    @pytest.mark.parametrize("row", [7, ["setups:x"]], ids=["number", "list"])
+    def test_a_row_that_is_not_a_selection_is_refused(self, row: Any) -> None:
+        """A bare string is the legacy setup id, read as the whole tool (``test_tool_reference_front_shape``)."""
+        with pytest.raises(ValidationError) as caught:
+            self.ADAPTER.validate_python([{"setupId": "setups:ok", "triggers": {"a": True}}, row])
+
+        assert [e["loc"] for e in caught.value.errors()] == [("selected_tools", 1)]
+
+    @pytest.mark.parametrize("setup_id", [123, ["setups:x"], {"id": "setups:x"}], ids=["number", "list", "object"])
+    def test_a_setup_id_of_the_wrong_type_is_a_validation_error(self, setup_id: Any) -> None:
+        with pytest.raises(ValidationError) as caught:
+            self.ADAPTER.validate_python([
+                {"setupId": "setups:ok", "triggers": {"a": True}},
+                {"setupId": setup_id, "triggers": {"a": True}},
+            ])
+
+        assert [e["loc"] for e in caught.value.errors()] == [("selected_tools", 1, "setup_id")]
 
 
-def _mock_communication_empty_defs() -> AsyncMock:
-    """Communication whose ``get_module_schemas`` returns an input schema with empty ``$defs``."""
-    mock = AsyncMock()
-    mock.get_module_schemas.return_value = {"input": {"json_schema": {"$defs": {}}}}
-    return mock
+@pytest.mark.edge_case
+class TestToolReferenceInputCount:
+    """``min_tools``/``max_tools`` at their boundaries, counted after blank rows are dropped."""
+
+    @staticmethod
+    def rows(count: int, blanks: int = 0) -> list[dict[str, Any]]:
+        """``count`` selections carrying one to three triggers each: a bound counting triggers is told apart."""
+        blank = [{"setupId": " ", "triggers": {"a": True}}] * blanks
+        return [
+            *blank,
+            *(
+                {"setupId": f"setups:{i}", "triggers": {f"t{j}": j % 2 == 0 for j in range(1 + i % 3)}}
+                for i in range(count)
+            ),
+        ]
+
+    @pytest.mark.parametrize(
+        ("min_tools", "max_tools", "count", "message"),
+        [
+            (2, 3, 1, "At least 2 tools required, got 1"),
+            (2, 3, 2, None),
+            (2, 3, 3, None),
+            (2, 3, 4, "At most 3 tools allowed, got 4"),
+            (0, 1, 0, None),
+            (0, 1, 2, "At most 1 tools allowed, got 2"),
+            (1, 0, 0, "At least 1 tools required, got 0"),
+            (1, 0, 7, None),
+            (0, 0, 0, None),
+        ],
+    )
+    def test_count_against_bounds(self, min_tools: int, max_tools: int, count: int, message: str | None) -> None:
+        adapter = TypeAdapter(tool_reference_input(min_tools=min_tools, max_tools=max_tools))
+
+        if message is None:
+            assert len(adapter.validate_python(self.rows(count)).selected_tools) == count
+            return
+        with pytest.raises(ValidationError) as caught:
+            adapter.validate_python(self.rows(count))
+        assert [e["msg"] for e in caught.value.errors()] == [f"Value error, {message}"]
+
+    def test_every_selection_counts_even_two_of_one_setup(self) -> None:
+        """The bounds are the published ``minItems``/``maxItems``: they count the array's items, one per selection."""
+        adapter = TypeAdapter(tool_reference_input(min_tools=2, max_tools=2))
+        same = [
+            {"setupId": "setups:same", "triggers": {"search": True}},
+            {"setupId": "setups:same", "triggers": {"edit": True}},
+        ]
+
+        schema = adapter.json_schema()
+        assert (schema["minItems"], schema["maxItems"]) == (2, 2)
+        assert [t.triggers for t in adapter.validate_python(same).selected_tools] == [{"search": True}, {"edit": True}]
+        with pytest.raises(ValidationError, match="At most 2 tools allowed, got 3"):
+            adapter.validate_python([*same, {"setupId": "setups:other", "triggers": {"a": True}}])
+
+    def test_blank_rows_do_not_count_towards_either_bound(self) -> None:
+        adapter = TypeAdapter(tool_reference_input(min_tools=2, max_tools=2))
+
+        assert len(adapter.validate_python(self.rows(2, blanks=3)).selected_tools) == 2
+        with pytest.raises(ValidationError, match="At least 2 tools required, got 1"):
+            adapter.validate_python(self.rows(1, blanks=1))
+
+    def test_a_minimum_makes_the_setup_field_required_and_no_minimum_defaults_to_a_private_empty_reference(
+        self,
+    ) -> None:
+        class AgentSetup(SetupModel):
+            required_tools: tool_reference_input(min_tools=1)  # type: ignore[valid-type]
+            optional_tools: tool_reference_input(max_tools=2)  # type: ignore[valid-type]
+
+        with pytest.raises(ValidationError) as caught:
+            AgentSetup()
+        assert [(e["type"], e["loc"]) for e in caught.value.errors()] == [("missing", ("required_tools",))]
+
+        first = AgentSetup(required_tools=self.rows(1))
+        second = AgentSetup(required_tools=self.rows(1))
+        assert first.optional_tools == ToolReference(selected_tools=[])
+        first.optional_tools.selected_tools.append(ToolSelection(setup_id="setups:leak", triggers={"a": True}))
+        assert second.optional_tools.selected_tools == []
+        assert AgentSetup.model_json_schema()["required"] == ["required_tools"]
 
 
-def _mock_communication_two_triggers() -> AsyncMock:
-    """Communication whose module exposes two protocols: ``search`` and ``analyze``."""
-    mock = AsyncMock()
-    mock.get_module_schemas.return_value = {
-        "input": {
-            "json_schema": {
-                "$defs": {
-                    "SearchInput": {
-                        "properties": {
-                            "protocol": {"const": "search"},
-                            "query": {"type": "string"},
-                        },
-                        "required": ["protocol", "query"],
-                    },
-                    "AnalyzeInput": {
-                        "properties": {
-                            "protocol": {"const": "analyze"},
-                            "text": {"type": "string"},
-                        },
-                        "required": ["protocol", "text"],
-                    },
-                },
+@pytest.mark.contract
+class TestToolReferenceInputPublishedShape:
+    """The JSON schema the form is built from and the list a setup is stored as."""
+
+    ITEMS: ClassVar[dict[str, Any]] = {
+        "type": "object",
+        "properties": {
+            "setupId": {"type": "string"},
+            "triggers": {
+                "type": "object",
+                "additionalProperties": {"type": "boolean"},
+                "maxProperties": 100,
             },
         },
+        "required": ["setupId", "triggers"],
     }
-    return mock
 
+    def test_schema_without_options(self) -> None:
+        assert TypeAdapter(tool_reference_input()).json_schema() == {
+            "type": "array",
+            "items": self.ITEMS,
+            "ui:widget": "toolSelect",
+            "ui:options": {"setupIds": [], "tagIds": [], "categories": [], "moduleIds": [], "showModules": False},
+        }
 
-def _warnings(mock_logger: object) -> list[str]:
-    """Render every WARNING the patched logger received as the formatted message string."""
-    return [c.args[0] % c.args[1:] for c in mock_logger.warning.call_args_list]  # type: ignore[attr-defined]
+    def test_schema_with_every_option(self) -> None:
+        schema = TypeAdapter(
+            tool_reference_input(
+                setup_ids=["setups:1", "setups:2"],
+                module_ids=["modules:1"],
+                tag_ids=["tags:a", "tags:b"],
+                categories=["rag"],
+                max_tools=5,
+                min_tools=2,
+            )
+        ).json_schema()
 
-
-def _infos(mock_logger: object) -> list[str]:
-    """Same for INFO."""
-    return [c.args[0] % c.args[1:] for c in mock_logger.info.call_args_list]  # type: ignore[attr-defined]
-
-
-def _debugs(mock_logger: object) -> list[str]:
-    """Same for DEBUG."""
-    return [c.args[0] % c.args[1:] for c in mock_logger.debug.call_args_list]  # type: ignore[attr-defined]
-
-
-class TestResolveSingleLogs:
-    """Reason-tagged warnings and structured audit on every ``_resolve_single`` outcome."""
-
-    @pytest.mark.asyncio
-    async def test_setup_not_found_warns_with_reason(self) -> None:
-        registry = FakeRegistry()  # empty — no setup will be found
-        communication = create_mock_communication()
-        ref = ToolReference(selected_tools=[ToolSelection(setup_id="nope", triggers={"x": True})])
-
-        with patch("digitalkin.models.module.tool_reference.logger") as mock_logger:
-            result = await ref.resolve(registry, communication)
-
-        assert result == []
-        warnings = _warnings(mock_logger)
-        assert any("reason=setup_not_found" in w and "setup_id=nope" in w for w in warnings), warnings
-
-    @pytest.mark.asyncio
-    async def test_module_not_discovered_warns_with_reason(self) -> None:
-        registry = FakeRegistry()
-        registry.add_setup("setup-x", "missing-module-id", "X")  # setup points at unknown module
-        communication = create_mock_communication()
-        ref = ToolReference(selected_tools=[ToolSelection(setup_id="setup-x", triggers={"x": True})])
-
-        with patch("digitalkin.models.module.tool_reference.logger") as mock_logger:
-            result = await ref.resolve(registry, communication)
-
-        assert result == []
-        warnings = _warnings(mock_logger)
-        assert any("reason=module_not_discovered" in w for w in warnings), warnings
-
-    @pytest.mark.asyncio
-    async def test_schema_fetch_failed_logs_exception_with_reason(
-        self,
-        registry: FakeRegistry,
-    ) -> None:
-        communication = AsyncMock()
-        communication.get_module_schemas.side_effect = RuntimeError("boom")
-        ref = ToolReference(
-            selected_tools=[ToolSelection(setup_id="setup-search-001", triggers={"search": True})],
-        )
-
-        with patch("digitalkin.models.module.tool_reference.logger") as mock_logger:
-            result = await ref.resolve(registry, communication)
-
-        assert result == []
-        # logger.exception is the call we expect; assert it was hit with the reason.
-        exc_calls = mock_logger.exception.call_args_list
-        assert any("reason=schema_fetch_failed" in (c.args[0] % c.args[1:]) for c in exc_calls), exc_calls
-
-    @pytest.mark.asyncio
-    async def test_audit_line_emitted_on_success(self, registry: FakeRegistry) -> None:
-        communication = _mock_communication_two_triggers()
-        ref = ToolReference(
-            selected_tools=[ToolSelection(setup_id="setup-search-001", triggers={"search": True})],
-        )
-
-        with patch("digitalkin.models.module.tool_reference.logger") as mock_logger:
-            await ref.resolve(registry, communication)
-
-        debugs = _debugs(mock_logger)
-        audit_lines = [i for i in debugs if "[perf] tool_resolve" in i]
-        assert len(audit_lines) == 1, audit_lines
-        line = audit_lines[0]
-        assert "setup_id=setup-search-001" in line
-        assert "module_available=2" in line
-        assert "post_filter=1" in line
-        assert "user_triggers_enabled=1" in line
-
-    @pytest.mark.asyncio
-    async def test_module_exposes_no_triggers_warns_with_reason(self, registry: FakeRegistry) -> None:
-        communication = _mock_communication_empty_defs()
-        ref = ToolReference(
-            selected_tools=[ToolSelection(setup_id="setup-search-001", triggers={"search": True})],
-        )
-
-        with patch("digitalkin.models.module.tool_reference.logger") as mock_logger:
-            result = await ref.resolve(registry, communication)
-
-        # Zero-function resolutions are dropped (fail closed), not returned.
-        assert result == []
-        warnings = _warnings(mock_logger)
-        zero_warns = [w for w in warnings if "Tool resolved with 0 functions" in w]
-        assert len(zero_warns) == 1, warnings
-        assert "reason=module_exposes_no_triggers" in zero_warns[0]
-        assert "module_available=0" in zero_warns[0]
-
-    @pytest.mark.asyncio
-    async def test_all_user_triggers_unknown_warns_with_reason(self, registry: FakeRegistry) -> None:
-        communication = _mock_communication_two_triggers()  # exposes 'search','analyze'
-        ref = ToolReference(
-            selected_tools=[
-                ToolSelection(setup_id="setup-search-001", triggers={"foo": True, "bar": True}),
-            ],
-        )
-
-        with patch("digitalkin.models.module.tool_reference.logger") as mock_logger:
-            result = await ref.resolve(registry, communication)
-
-        # No enabled trigger matches the module's surface → entry dropped (fail closed).
-        assert result == []
-        warnings = _warnings(mock_logger)
-        # Two warnings expected: the existing "enables triggers the module does not expose"
-        # and the "Tool resolved with 0 functions" drop with the reason.
-        assert any("does not expose" in w for w in warnings), warnings
-        zero_warns = [w for w in warnings if "Tool resolved with 0 functions" in w]
-        assert len(zero_warns) == 1
-        assert "reason=all_user_triggers_unknown" in zero_warns[0]
-
-    @pytest.mark.regression
-    @pytest.mark.asyncio
-    async def test_sdk_utility_protocols_are_not_unknown_triggers(self, registry: FakeRegistry) -> None:
-        """Kins enable healthcheck_*, never exposed to the model: they were reported as unknown (DEV-975)."""
-        communication = _mock_communication_two_triggers()
-        ref = ToolReference(
-            selected_tools=[
-                ToolSelection(
-                    setup_id="setup-search-001",
-                    triggers={
-                        "search": True,
-                        "healthcheck_ping": True,
-                        "healthcheck_services": True,
-                        "healthcheck_status": True,
-                        "summary": True,
-                    },
-                ),
-            ],
-        )
-
-        with patch("digitalkin.models.module.tool_reference.logger") as mock_logger:
-            result = await ref.resolve(registry, communication)
-
-        assert [t.name for t in result[0].tools] == ["search", "analyze"], "summary is stale: analyze comes on"
-        unknown = [w for w in _warnings(mock_logger) if "does not expose" in w]
-        assert len(unknown) == 1
-        assert "['summary']" in unknown[0], "only a real stale trigger is reported"
-        assert "healthcheck" not in unknown[0]
-        audit = next(d for d in _debugs(mock_logger) if "[perf] tool_resolve" in d)
-        assert "user_triggers_enabled=2" in audit
-
-    @pytest.mark.asyncio
-    async def test_misregistered_module_never_reaches_tool_cache(self, registry: FakeRegistry) -> None:
-        """Staging incident regression: a module answering with the wrong trigger surface is dropped.
-
-        Setup enables ``text_search`` but the dialed module (a misregistered address
-        answering as the archetype itself) advertises only ``agui_stream`` — the entry
-        must be dropped from resolution and never become a tool-cache entry.
-        """
-        communication = AsyncMock()
-        communication.get_module_schemas.return_value = {
-            "input": {
-                "json_schema": {
-                    "$defs": {
-                        "AguiStreamInput": {
-                            "properties": {
-                                "protocol": {"const": "agui_stream"},
-                                "payload": {"type": "string"},
-                            },
-                            "required": ["protocol", "payload"],
-                        },
-                    },
-                },
+        assert schema == {
+            "type": "array",
+            "items": self.ITEMS,
+            "minItems": 2,
+            "maxItems": 5,
+            "ui:widget": "toolSelect",
+            "ui:options": {
+                "setupIds": ["setups:1", "setups:2"],
+                "tagIds": ["tags:a", "tags:b"],
+                "categories": ["rag"],
+                "moduleIds": ["modules:1"],
+                "showModules": True,
             },
         }
 
-        class ArchetypeSetup(SetupModel):
-            rag_tool: ToolReference = Field(
-                default_factory=lambda: ToolReference(
-                    selected_tools=[ToolSelection(setup_id="setup-search-001", triggers={"text_search": True})],
-                ),
-            )
+    def test_an_empty_module_list_still_shows_modules_while_none_hides_them(self) -> None:
+        shown = TypeAdapter(tool_reference_input(module_ids=[])).json_schema()["ui:options"]
+        hidden = TypeAdapter(tool_reference_input(module_ids=None)).json_schema()["ui:options"]
 
-        setup = ArchetypeSetup()
-        with (
-            patch("digitalkin.models.module.tool_reference.logger") as mock_ref_logger,
-            patch("digitalkin.models.module.setup_types.logger") as mock_setup_logger,
-        ):
-            cache = await setup.build_tool_cache(registry, communication)
+        assert (shown["moduleIds"], shown["showModules"]) == ([], True)
+        assert (hidden["moduleIds"], hidden["showModules"]) == ([], False)
+
+    def test_the_published_trigger_bounds_are_the_enforced_ones(self) -> None:
+        bounds = ToolSelection.model_json_schema()["properties"]["triggers"]
+
+        # No lower bound: the front saves ``{}`` for a tool offering no trigger choice.
+        assert ("minProperties" in bounds, bounds["maxProperties"]) == (
+            "minProperties" in self.ITEMS["properties"]["triggers"],
+            self.ITEMS["properties"]["triggers"]["maxProperties"],
+        )
+
+    def test_a_setup_is_stored_as_the_frontend_list_and_reads_back_identical(self) -> None:
+        class AgentSetup(SetupModel):
+            name: str = "agent"
+            tools: tool_reference_input(max_tools=3)  # type: ignore[valid-type]
+
+        rows = [
+            {"setupId": "setups:b", "triggers": {"search": True, "edit": False}},
+            {"setupId": "setups:a", "triggers": {"list_files": True}},
+        ]
+        setup = AgentSetup(tools=rows)
+
+        assert setup.model_dump() == {"name": "agent", "tools": rows}
+        stored = json.loads(setup.model_dump_json())
+        assert stored == {"name": "agent", "tools": rows}
+        assert AgentSetup.model_validate(stored).tools == setup.tools
+        assert AgentSetup().model_dump() == {"name": "agent", "tools": []}
+
+
+@pytest.mark.unit
+class TestResolve:
+    """``ToolReference.resolve``: one ``ToolModuleInfo`` per selection, from that selection's own setup and module."""
+
+    async def test_each_selection_is_resolved_against_its_own_setup_and_module(self, world: World) -> None:
+        ref = world.ref((FILES, {"edit": True}), (LEGACY, {"beta": True}), (DOCS, {"search": True}))
+
+        result = await ref.resolve(world.registry, world.communication, trim=False)
+
+        assert [
+            (i.setup_id, i.module_id, i.tool_name, i.slug, i.address, i.port, i.version, i.module_name) for i in result
+        ] == [
+            (
+                FILES,
+                "modules:files",
+                "File Manager (v2)",
+                "file_manager_v2",
+                "files.internal",
+                50052,
+                "2.0.0",
+                "File Manager (v2) module",
+            ),
+            (
+                LEGACY,
+                "modules:legacy",
+                "Legacy Tool",
+                "legacy_tool",
+                "legacy.internal",
+                50053,
+                "0.9.0",
+                "Legacy Tool module",
+            ),
+            (DOCS, "modules:rag", "Doc Search", "doc_search", "rag.internal", 50051, "1.2.0", "Doc Search module"),
+        ]
+        assert [(i.module_type, i.status, i.documentation) for i in result] == [
+            (RegistryModuleType.TOOL_MODULE, RegistryModuleStatus.ACTIVE, "File Manager (v2) documentation"),
+            (RegistryModuleType.TOOL_MODULE, RegistryModuleStatus.ACTIVE, "Legacy Tool documentation"),
+            (RegistryModuleType.TOOL_MODULE, RegistryModuleStatus.ACTIVE, "Doc Search documentation"),
+        ]
+        assert [sorted(names) for names in world.names(result)] == [
+            ["edit", "list_files", "search"],
+            LEGACY_TRIGGERS,
+            ["edit", "search"],
+        ]
+        # The remote module validates module_id and the LLM form is the one asked for.
+        assert sorted(world.communication.calls) == [
+            ("files.internal", 50052, "modules:files", True),
+            ("legacy.internal", 50053, "modules:legacy", True),
+            ("rag.internal", 50051, "modules:rag", True),
+        ]
+
+    @pytest.mark.parametrize(
+        ("triggers", "trimmed"),
+        [
+            pytest.param({"gamma": True, "alpha": True}, ["alpha", "gamma"], id="kept-in-the-module-order"),
+            pytest.param({"beta": True, "alpha": False, "gamma": False}, ["beta"], id="false-is-trimmed"),
+            pytest.param({"beta": True}, ["beta"], id="absent-is-trimmed-for-a-current-selection"),
+            pytest.param({"gamma": True, "old": True}, LEGACY_TRIGGERS, id="renamed-trigger-turns-absent-on"),
+            pytest.param({"alpha": False, "old": True}, ["beta", "gamma"], id="renamed-trigger-keeps-false-off"),
+            pytest.param(
+                {"alpha": False, "old": False},
+                ["beta", "gamma"],
+                id="renamed-selection-with-nothing-true-keeps-false-off",
+            ),
+            pytest.param({"alpha": True, "healthcheck_ping": True}, ["alpha"], id="utility-is-not-a-rename"),
+        ],
+    )
+    async def test_trim_keeps_exactly_the_enabled_triggers_and_no_trim_keeps_the_catalog(
+        self, world: World, triggers: dict[str, bool], trimmed: list[str]
+    ) -> None:
+        ref = world.ref((DOCS, {"search": True}), (LEGACY, triggers))
+
+        assert world.names(await ref.resolve(world.registry, world.communication))[1] == trimmed
+        assert world.names(await ref.resolve(world.registry, world.communication, trim=False))[1] == LEGACY_TRIGGERS
+
+    async def test_two_selections_of_one_setup_are_trimmed_independently(self, world: World) -> None:
+        ref = world.ref((LEGACY, {"alpha": True, "gamma": False}), (LEGACY, {"gamma": True, "alpha": False}))
+
+        result = await ref.resolve(world.registry, world.communication)
+
+        assert world.names(result) == [["alpha"], ["gamma"]]
+        assert result[0] is not result[1]
+
+    async def test_a_selection_with_every_trigger_false_exposes_no_function(self, world: World) -> None:
+        ref = world.ref((DOCS, {"search": True}), (LEGACY, dict.fromkeys(LEGACY_TRIGGERS, False)))
+
+        result = await ref.resolve(world.registry, world.communication)
+
+        assert [name for info in result if info.setup_id == LEGACY for name in world.names([info])[0]] == []
+
+    async def test_a_selection_with_every_trigger_false_is_dropped_as_post_filter_empty(self, world: World) -> None:
+        """``_resolve_single``: a post-filter result of zero functions is dropped with its structural cause."""
+        ref = world.ref((DOCS, {"search": True}), (LEGACY, {"alpha": False, "beta": False}), (FILES, {"edit": True}))
+
+        with LogTap.capture() as logs:
+            result = await ref.resolve(world.registry, world.communication)
+
+        assert [info.setup_id for info in result] == [DOCS, FILES]
+        assert logs.problems(LEGACY) == [
+            (
+                "Tool resolved with 0 functions, dropped: "
+                f"setup_id={LEGACY} slug=legacy_tool reason=post_filter_empty user_enabled=0 module_available=3"
+            )
+        ]
+
+    async def test_a_selection_left_with_zero_functions_is_dropped(self, world: World) -> None:
+        ref = world.ref((DOCS, {"search": True}), (LEGACY, {"alpha": False, "healthcheck_ping": True}))
+
+        result = await ref.resolve(world.registry, world.communication)
+
+        assert [info.setup_id for info in result] == [DOCS]
+
+    async def test_blank_setup_ids_never_reach_the_registry(self, world: World) -> None:
+        ref = ToolReference.model_validate({
+            "selected_tools": [
+                {"setup_id": "", "triggers": {"search": True}},
+                {"setup_id": DOCS, "triggers": {"search": True}},
+                {"setup_id": "   ", "triggers": {"search": True}},
+            ]
+        })
+
+        result = await ref.resolve(world.registry, world.communication)
+
+        assert [info.setup_id for info in result] == [DOCS]
+        assert world.registry.called("get_setup") == [DOCS]
+
+    async def test_no_selection_touches_nothing(self, world: World) -> None:
+        assert await ToolReference().resolve(world.registry, world.communication) == []
+        assert world.registry.calls == []
+        assert world.communication.calls == []
+
+
+@pytest.mark.edge_case
+class TestResolveFailureReasons:
+    """A selection that cannot resolve is logged with its reason and omitted; its neighbours still resolve."""
+
+    @staticmethod
+    async def resolve_between_neighbours(world: World, setup_id: str, triggers: dict[str, bool]) -> list[str]:
+        ref = world.ref((DOCS, {"search": True}), (setup_id, triggers), (FILES, {"edit": True}))
+        with LogTap.capture() as logs:
+            result = await ref.resolve(world.registry, world.communication)
+        assert [(info.setup_id, [t.name for t in info.tools]) for info in result] == [
+            (DOCS, ["search"]),
+            (FILES, ["edit"]),
+        ]
+        return logs.problems()
+
+    async def test_unknown_setup(self, world: World) -> None:
+        assert await self.resolve_between_neighbours(world, GHOST, {"search": True}) == [
+            f"Tool resolve failed: setup_id={GHOST} reason=setup_not_found"
+        ]
+        assert sorted(world.registry.called("discover_by_id")) == ["modules:files", "modules:rag"]
+
+    @pytest.mark.parametrize("module_id", [None, ""], ids=["no-module", "empty-module"])
+    async def test_setup_without_a_module(self, world: World, module_id: str | None) -> None:
+        world.registry.setups[GHOST] = SetupInfo(setup_id=GHOST, name="Draft", module_id=module_id)
+
+        assert await self.resolve_between_neighbours(world, GHOST, {"search": True}) == [
+            f"Tool resolve failed: setup_id={GHOST} reason=setup_not_found"
+        ]
+
+    @pytest.mark.parametrize(
+        "answers_none",
+        [
+            pytest.param(False, id="registry-raises-not-found"),
+            pytest.param(True, id="registry-answers-none"),
+        ],
+    )
+    async def test_module_gone_from_the_registry(self, world: World, answers_none: bool) -> None:
+        world.registry.missing_module_answers_none = answers_none
+
+        assert await self.resolve_between_neighbours(world, ORPHAN, {"search": True}) == [
+            f"Tool resolve failed: setup_id={ORPHAN} tool_name=Orphan module_id=modules:gone reason=module_not_discovered"
+        ]
+        assert "modules:gone" not in [call[2] for call in world.communication.calls]
+
+    @pytest.mark.parametrize("answers_none", [False, True], ids=["registry-raises-not-found", "registry-answers-none"])
+    async def test_module_gone_is_omitted_and_reported_once_however_the_registry_says_it(
+        self, world: World, answers_none: bool
+    ) -> None:
+        world.registry.missing_module_answers_none = answers_none
+
+        problems = await self.resolve_between_neighbours(world, ORPHAN, {"search": True})
+
+        assert len(problems) == 1
+        assert problems[0].startswith(f"Tool resolve failed: setup_id={ORPHAN} ")
+        assert world.registry.called("discover_by_id").count("modules:gone") == 1
+        assert "modules:gone" not in [call[2] for call in world.communication.calls]
+
+    async def test_registry_outage_while_discovering_the_module(self, world: World) -> None:
+        world.registry.failing_modules["modules:legacy"] = RegistryServiceError("registry unavailable")
+
+        assert await self.resolve_between_neighbours(world, LEGACY, {"alpha": True}) == [
+            f"Tool resolve failed: setup_id={LEGACY} reason=resolve_exception"
+        ]
+        assert "modules:legacy" not in [call[2] for call in world.communication.calls]
+
+    async def test_access_to_the_setup_denied(self, world: World) -> None:
+        world.registry.denied.add(LEGACY)
+
+        assert await self.resolve_between_neighbours(world, LEGACY, {"alpha": True}) == [
+            f"Tool resolve failed: setup_id={LEGACY} reason=resolve_exception"
+        ]
+
+    async def test_module_not_answering_its_schema(self, world: World) -> None:
+        world.communication.failing["modules:legacy"] = ConnectionError("unreachable")
+
+        assert await self.resolve_between_neighbours(world, LEGACY, {"alpha": True}) == [
+            f"Tool resolve failed: setup_id={LEGACY} tool_name=Legacy Tool reason=schema_fetch_failed"
+        ]
+
+    async def test_module_exposing_no_trigger(self, world: World) -> None:
+        assert await self.resolve_between_neighbours(world, EMPTY, {"search": True}) == [
+            f"Tool '{EMPTY}' enables triggers the module does not expose: ['search'] (available: [])",
+            (
+                "Tool resolved with 0 functions, dropped: "
+                f"setup_id={EMPTY} slug=empty_tool reason=module_exposes_no_triggers user_enabled=1 module_available=0"
+            ),
+        ]
+
+    async def test_no_enabled_trigger_known_to_the_module(self, world: World) -> None:
+        triggers = {"zeta": True, "eta": True, "healthcheck_ping": True, "alpha_old": False}
+
+        assert await self.resolve_between_neighbours(world, LEGACY, triggers) == [
+            (
+                f"Tool '{LEGACY}' enables triggers the module does not expose: ['eta', 'zeta'] "
+                "(available: ['alpha', 'beta', 'gamma'])"
+            ),
+            (
+                "Tool resolved with 0 functions, dropped: "
+                f"setup_id={LEGACY} slug=legacy_tool reason=all_user_triggers_unknown user_enabled=2 module_available=3"
+            ),
+        ]
+
+
+@pytest.mark.concurrency
+class TestResolveDeadline:
+    """Each tool is bounded on its own by ``DIGITALKIN_MODULE_TOOL_RESOLVE_TIMEOUT`` and resolved concurrently."""
+
+    async def test_a_hanging_module_times_out_alone(self, world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("DIGITALKIN_MODULE_TOOL_RESOLVE_TIMEOUT", "0.2")
+        world.communication.hanging.add("modules:files")
+        ref = world.ref((DOCS, {"search": True}), (FILES, {"edit": True}), (LEGACY, {"beta": True}))
+
+        with LogTap.capture() as logs:
+            result = await asyncio.wait_for(ref.resolve(world.registry, world.communication), timeout=3)
+
+        assert [(info.setup_id, [t.name for t in info.tools]) for info in result] == [
+            (DOCS, ["search"]),
+            (LEGACY, ["beta"]),
+        ]
+        assert logs.problems() == [f"Tool resolve failed: setup_id={FILES} reason=resolve_timeout timeout_s=0.2"]
+
+    async def test_selections_are_resolved_concurrently(self, world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Every schema fetch waits for the two others to be in flight: a sequential resolver times all three out."""
+        monkeypatch.setenv("DIGITALKIN_MODULE_TOOL_RESOLVE_TIMEOUT", "1")
+        in_flight: set[str] = set()
+        all_in_flight = asyncio.Event()
+
+        class Rendezvous(SchemaCommunication):
+            async def get_module_schemas(
+                self, module_address: str, module_port: int, *, module_id: str, llm_format: bool = False
+            ) -> dict[str, dict]:
+                in_flight.add(module_id)
+                if len(in_flight) == 3:
+                    all_in_flight.set()
+                await all_in_flight.wait()
+                return await super().get_module_schemas(
+                    module_address, module_port, module_id=module_id, llm_format=llm_format
+                )
+
+        ref = world.ref((DOCS, {"search": True}), (FILES, {"edit": True}), (LEGACY, {"beta": True}))
+
+        result = await ref.resolve(world.registry, Rendezvous(world.communication.inputs))
+
+        assert [info.setup_id for info in result] == [DOCS, FILES, LEGACY]
+
+
+@pytest.mark.regression
+class TestResolveAudit:
+    """DEV-975: what is reported about a selection, and what is not."""
+
+    async def test_a_current_selection_resolves_silently_even_with_utility_protocols_enabled(
+        self, world: World
+    ) -> None:
+        ref = world.ref((
+            LEGACY,
+            {
+                "beta": True,
+                "alpha": False,
+                "healthcheck_ping": True,
+                "healthcheck_services": True,
+                "healthcheck_status": True,
+            },
+        ))
+
+        with LogTap.capture() as logs:
+            result = await ref.resolve(world.registry, world.communication)
+
+        assert world.names(result) == [["beta"]]
+        assert logs.problems() == []
+        assert logs.at(logging.DEBUG, "[perf] tool_resolve") == [
+            (
+                f"[perf] tool_resolve: setup_id={LEGACY} slug=legacy_tool user_triggers_enabled=1 user_triggers_total=5 "
+                "module_available=3 post_filter=1"
+            )
+        ]
+        assert logs.at(logging.DEBUG, "tool_resolve detail") == [
+            (
+                f"tool_resolve detail: setup_id={LEGACY} user_triggers="
+                "{'beta': True, 'alpha': False, 'healthcheck_ping': True, 'healthcheck_services': True, 'healthcheck_status': True}"
+                " available=['alpha', 'beta', 'gamma']"
+            )
+        ]
+
+    async def test_a_renamed_trigger_is_reported_with_the_triggers_it_turns_on(self, world: World) -> None:
+        ref = world.ref((LEGACY, {"gamma": True, "summary": True, "digest": False, "healthcheck_ping": True}))
+
+        with LogTap.capture() as logs:
+            result = await ref.resolve(world.registry, world.communication)
+
+        assert world.names(result) == [LEGACY_TRIGGERS]
+        assert logs.problems() == [
+            (
+                f"Tool '{LEGACY}' enables triggers the module does not expose: ['summary'] "
+                "(available: ['alpha', 'beta', 'gamma'])"
+            ),
+            (
+                f"[VALIDATE TRIGGER-DEFAULT-ON] Tool '{LEGACY}' selection predates the module's triggers: "
+                "['alpha', 'beta'] turned on (not in the kin's selection, on by default); "
+                "update the kin's selection to choose otherwise"
+            ),
+        ]
+        assert logs.at(logging.DEBUG, "[perf] tool_resolve") == [
+            (
+                f"[perf] tool_resolve: setup_id={LEGACY} slug=legacy_tool user_triggers_enabled=2 user_triggers_total=4 "
+                "module_available=3 post_filter=3"
+            )
+        ]
+
+    async def test_a_stale_name_with_nothing_left_to_turn_on_is_not_reported_as_a_default(self, world: World) -> None:
+        ref = world.ref((LEGACY, {"alpha": True, "beta": False, "gamma": True, "summary": False}))
+
+        with LogTap.capture() as logs:
+            result = await ref.resolve(world.registry, world.communication)
+
+        assert world.names(result) == [["alpha", "gamma"]]
+        assert logs.problems() == []
+
+
+class ToolWrapper(BaseModel):
+    label: str = "w"
+    tool: ToolReference = Field(default_factory=ToolReference)
+    children: list["ToolWrapper"] = Field(default_factory=list)
+
+
+class WalkSetup(SetupModel):
+    """Every place the setup walk has to look for a ToolReference."""
+
+    name: str = "agent"
+    direct: ToolReference = Field(default_factory=ToolReference)
+    optional: ToolReference | None = None
+    nested: ToolWrapper | None = None
+    listed: list[ToolReference] = Field(default_factory=list)
+    mapped: dict[str, ToolReference] = Field(default_factory=dict)
+    wrapped_list: list[ToolWrapper] = Field(default_factory=list)
+    wrapped_map: dict[str, ToolWrapper] = Field(default_factory=dict)
+    fixed: tuple[ToolReference, ...] = ()
+    grouped: dict[str, list[ToolReference]] = Field(default_factory=dict)
+    matrix: list[list[ToolReference]] = Field(default_factory=list)
+
+
+@pytest.mark.unit
+class TestBuildToolCacheWalk:
+    """``SetupModel.build_tool_cache`` finds every ToolReference of the setup, wherever it sits."""
+
+    @staticmethod
+    def one(setup_id: str) -> ToolReference:
+        return World.ref((setup_id, {"edit": True}))
+
+    @pytest.mark.parametrize(
+        "placement",
+        [
+            pytest.param(lambda one: {"direct": one(DOCS), "optional": one(FILES)}, id="fields"),
+            pytest.param(
+                lambda one: {
+                    "nested": ToolWrapper(children=[ToolWrapper(tool=one(DOCS)), ToolWrapper(tool=one(FILES))])
+                },
+                id="models-nested-two-levels",
+            ),
+            pytest.param(lambda one: {"listed": [ToolReference(), one(DOCS), one(FILES)]}, id="list"),
+            pytest.param(lambda one: {"mapped": {"none": ToolReference(), "a": one(DOCS), "b": one(FILES)}}, id="dict"),
+            pytest.param(
+                lambda one: {
+                    "wrapped_list": [ToolWrapper(), ToolWrapper(tool=one(DOCS)), ToolWrapper(tool=one(FILES))]
+                },
+                id="list-of-models",
+            ),
+            pytest.param(
+                lambda one: {"wrapped_map": {"x": ToolWrapper(tool=one(DOCS)), "y": ToolWrapper(tool=one(FILES))}},
+                id="dict-of-models",
+            ),
+            pytest.param(lambda one: {"fixed": (one(DOCS), one(FILES))}, id="tuple"),
+            pytest.param(lambda one: {"grouped": {"team": [one(DOCS), one(FILES)]}}, id="dict-of-lists"),
+            pytest.param(lambda one: {"matrix": [[one(DOCS)], [one(FILES)]]}, id="list-of-lists"),
+        ],
+    )
+    async def test_references_are_found_in(self, world: World, placement: Any) -> None:
+        setup = WalkSetup(**placement(self.one))
+
+        cache = await setup.build_tool_cache(world.registry, world.communication)
+
+        assert {sid: sorted(t.name for t in info.tools) for sid, info in cache.declared.items()} == {
+            DOCS: ["edit", "search"],
+            FILES: ["edit", "list_files", "search"],
+        }
+        assert cache.dynamic == {}
+        assert {sid: info is cache.declared[sid] for sid, info in setup.resolved_tools.items()} == {
+            DOCS: True,
+            FILES: True,
+        }
+
+    async def test_a_reference_below_one_already_resolved_still_caches_the_ids_it_adds(self, world: World) -> None:
+        """The nested walk runs after the top level: DOCS is resolved by then, LEGACY and FILES are not.
+
+        How often DOCS is asked again is ``TestSharedSetupIdAcrossAgents``' concern.
+        """
+        setup = WalkSetup(
+            direct=self.one(DOCS),
+            nested=ToolWrapper(
+                tool=World.ref((DOCS, {"search": True}), (LEGACY, {"beta": True})),
+                children=[ToolWrapper(tool=World.ref((FILES, {"edit": True}), (DOCS, {"edit": True})))],
+            ),
+        )
+
+        cache = await setup.build_tool_cache(world.registry, world.communication)
+
+        assert {sid: sorted(t.name for t in info.tools) for sid, info in cache.declared.items()} == {
+            DOCS: ["edit", "search"],
+            LEGACY: LEGACY_TRIGGERS,
+            FILES: ["edit", "list_files", "search"],
+        }
+        assert sorted(setup.resolved_tools) == sorted([DOCS, LEGACY, FILES])
+
+    async def test_a_reference_holding_only_ids_resolved_higher_up_asks_the_registry_nothing_more(
+        self, world: World
+    ) -> None:
+        """``resolved_tools`` dedups within one build: each id below was resolved once, by the top level."""
+        setup = WalkSetup(
+            direct=World.ref((DOCS, {"search": True}), (FILES, {"edit": True})),
+            nested=ToolWrapper(
+                tool=World.ref((FILES, {"list_files": True})),
+                children=[ToolWrapper(tool=World.ref((DOCS, {"edit": True}), (FILES, {"search": True})))],
+            ),
+            wrapped_list=[ToolWrapper(tool=self.one(DOCS))],
+        )
+
+        cache = await setup.build_tool_cache(world.registry, world.communication)
+
+        assert sorted(cache.declared) == sorted([DOCS, FILES])
+        assert sorted(world.registry.called("get_setup")) == sorted([DOCS, FILES])
+        assert sorted(call[2] for call in world.communication.calls) == ["modules:files", "modules:rag"]
+
+    async def test_a_blank_selection_next_to_ids_resolved_higher_up_is_not_an_id_left_to_resolve(
+        self, world: World
+    ) -> None:
+        """A blank setup_id (object form) never counts as uncached: the reference holding it asks nothing more."""
+        setup = WalkSetup(
+            direct=World.ref((DOCS, {"search": True}), (FILES, {"edit": True})),
+            nested=ToolWrapper(
+                tool=ToolReference.model_validate({
+                    "selected_tools": [
+                        {"setup_id": "", "triggers": {"search": True}},
+                        {"setup_id": DOCS, "triggers": {"edit": True}},
+                    ]
+                })
+            ),
+        )
+
+        with LogTap.capture() as logs:
+            cache = await setup.build_tool_cache(world.registry, world.communication)
+
+        assert sorted(cache.declared) == sorted([DOCS, FILES])
+        assert sorted(world.registry.called("get_setup")) == sorted([DOCS, FILES])
+        assert sorted(call[2] for call in world.communication.calls) == ["modules:files", "modules:rag"]
+        assert logs.problems() == []
+
+    async def test_a_blank_selection_is_neither_resolved_nor_reported_as_unresolved(self, world: World) -> None:
+        """The object form keeps a blank setup_id (only list input drops it): it must reach nothing."""
+        setup = WalkSetup(
+            direct=ToolReference.model_validate({
+                "selected_tools": [
+                    {"setup_id": "", "triggers": {"search": True}},
+                    {"setup_id": DOCS, "triggers": {"search": True}},
+                ]
+            }),
+            optional=ToolReference.model_validate({"selected_tools": [{"setup_id": "", "triggers": {"x": True}}]}),
+        )
+
+        with LogTap.capture() as logs:
+            cache = await setup.build_tool_cache(world.registry, world.communication)
+
+        assert list(cache.declared) == [DOCS]
+        assert world.registry.called("get_setup") == [DOCS]
+        assert logs.problems() == []
+
+    async def test_a_setup_without_any_selection_asks_nothing(self, world: World) -> None:
+        setup = WalkSetup(nested=ToolWrapper(), listed=[ToolReference()], mapped={"k": ToolReference()})
+
+        cache = await setup.build_tool_cache(world.registry, world.communication)
+
+        assert (cache.declared, cache.dynamic, setup.resolved_tools) == ({}, {}, {})
+        assert world.registry.calls == []
+
+    async def test_unresolved_ids_are_named_per_field_and_the_rest_is_cached(self, world: World) -> None:
+        setup = WalkSetup(
+            direct=World.ref((DOCS, {"search": True}), (GHOST, {"search": True}), (ORPHAN, {"x": True})),
+            listed=[World.ref((GHOST, {"search": True})), World.ref((FILES, {"edit": True}))],
+        )
+
+        with LogTap.capture() as logs:
+            cache = await setup.build_tool_cache(world.registry, world.communication)
+
+        assert sorted(cache.entries) == [DOCS, FILES]
+        assert sorted(setup.resolved_tools) == [DOCS, FILES]
+        assert sorted(logs.at(logging.WARNING, "unresolved setup_id(s)")) == [
+            (
+                f"ToolReference 'direct' has 2 unresolved setup_id(s): ['{GHOST}', '{ORPHAN}'] "
+                "(each has an upstream 'Tool resolve failed' log with the reason)"
+            ),
+            (
+                f"ToolReference 'listed' has 1 unresolved setup_id(s): ['{GHOST}'] "
+                "(each has an upstream 'Tool resolve failed' log with the reason)"
+            ),
+        ]
+        built = logs.at(logging.INFO, "Tool cache built")
+        assert len(built) == 1
+        assert built[0].startswith("Tool cache built: 2 entries [")
+        assert sorted(built[0].removeprefix("Tool cache built: 2 entries [").removesuffix("]").split()) == [
+            f"{DOCS}=2",
+            f"{FILES}=3",
+        ]
+
+    async def test_a_resolver_that_cannot_even_start_leaves_an_empty_cache_instead_of_raising(
+        self, world: World, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("DIGITALKIN_MODULE_TOOL_RESOLVE_TIMEOUT", "not-a-number")
+        setup = WalkSetup(direct=self.one(DOCS))
+
+        with LogTap.capture() as logs:
+            cache = await setup.build_tool_cache(world.registry, world.communication)
 
         assert cache.entries == {}
-        assert setup.resolved_tools == {}
-        ref_warnings = _warnings(mock_ref_logger)
-        assert any("does not expose" in w for w in ref_warnings), ref_warnings
-        assert any("reason=all_user_triggers_unknown" in w for w in ref_warnings), ref_warnings
-        setup_warnings = _warnings(mock_setup_logger)
-        assert any("unresolved setup_id" in w and "setup-search-001" in w for w in setup_warnings), setup_warnings
+        assert logs.at(logging.ERROR) == ["Failed to resolve ToolReference 'direct'"]
+        assert logs.at(logging.WARNING, "unresolved") == [
+            (
+                f"ToolReference 'direct' has 1 unresolved setup_id(s): ['{DOCS}'] "
+                "(each has an upstream 'Tool resolve failed' log with the reason)"
+            )
+        ]
 
-    @pytest.mark.asyncio
-    async def test_partial_match_emits_no_zero_warning(self, registry: FakeRegistry) -> None:
-        communication = _mock_communication_two_triggers()
-        ref = ToolReference(
-            selected_tools=[
-                ToolSelection(setup_id="setup-search-001", triggers={"search": True, "bogus": True}),
+
+@pytest.mark.regression
+class TestSharedSetupIdAcrossAgents:
+    """DEV-631: agents sharing a setup_id with disjoint triggers all see the full catalog in the cache."""
+
+    async def test_the_cache_entry_is_never_trimmed_by_any_agent_selection(self, world: World) -> None:
+        setup = WalkSetup(
+            direct=World.ref((LEGACY, {"alpha": True, "beta": False, "gamma": False})),
+            listed=[
+                World.ref((LEGACY, {"alpha": False, "beta": False, "gamma": True})),
+                World.ref((DOCS, {"search": True, "edit": False})),
             ],
         )
 
-        with patch("digitalkin.models.module.tool_reference.logger") as mock_logger:
-            result = await ref.resolve(registry, communication)
+        first = await setup.build_tool_cache(world.registry, world.communication)
+        second = await setup.build_tool_cache(world.registry, world.communication)
 
-        # 'bogus' is a stale name next to a current one: 'analyze', never saved by the kin, comes on (DEV-975).
-        assert [t.name for t in result[0].tools] == ["search", "analyze"]
-        warnings = _warnings(mock_logger)
-        assert any("[VALIDATE TRIGGER-DEFAULT-ON]" in w and "['analyze']" in w for w in warnings)
-        # The "unknown" warning still fires for 'bogus'.
-        assert any("does not expose" in w for w in warnings)
-        # But no zero-functions warning since post_filter=1.
-        assert not any("Tool resolved with 0 functions" in w for w in warnings)
+        for cache in (first, second):
+            assert [t.name for t in cache.entries[LEGACY].tools] == LEGACY_TRIGGERS
+            assert sorted(t.name for t in cache.entries[DOCS].tools) == ["edit", "search"]
+        assert [t.name for t in setup.resolved_tools[LEGACY].tools] == LEGACY_TRIGGERS
 
-    @pytest.mark.asyncio
-    async def test_debug_detail_gated_by_debug_level(self, registry: FakeRegistry) -> None:
-        """DEBUG ``tool_resolve detail`` line only emitted when the logger is at DEBUG."""
-        communication = _mock_communication_two_triggers()
-        ref = ToolReference(
-            selected_tools=[ToolSelection(setup_id="setup-search-001", triggers={"search": True})],
+    async def test_a_setup_id_shared_by_agents_is_resolved_once_per_build(self, world: World) -> None:
+        setup = WalkSetup(
+            direct=World.ref((LEGACY, {"alpha": True})),
+            listed=[World.ref((LEGACY, {"alpha": True})), World.ref((DOCS, {"search": True}))],
+            nested=ToolWrapper(tool=World.ref((LEGACY, {"alpha": True}), (FILES, {"edit": True}))),
         )
 
-        # DEBUG OFF.
-        with patch("digitalkin.models.module.tool_reference.logger") as mock_logger:
-            mock_logger.isEnabledFor.return_value = False
-            await ref.resolve(registry, communication)
-            debug_calls = mock_logger.debug.call_args_list
-            assert not any("tool_resolve detail" in (c.args[0] % c.args[1:]) for c in debug_calls)
+        cache = await setup.build_tool_cache(world.registry, world.communication)
 
-        # DEBUG ON.
-        with patch("digitalkin.models.module.tool_reference.logger") as mock_logger:
-            mock_logger.isEnabledFor.return_value = True
-            await ref.resolve(registry, communication)
-            debug_calls = mock_logger.debug.call_args_list
-            assert any("tool_resolve detail" in (c.args[0] % c.args[1:]) for c in debug_calls), debug_calls
+        assert sorted(cache.declared) == sorted([DOCS, FILES, LEGACY])
+        assert sorted(world.registry.called("get_setup")) == sorted([DOCS, FILES, LEGACY])
+        assert sorted(call[2] for call in world.communication.calls) == [
+            "modules:files",
+            "modules:legacy",
+            "modules:rag",
+        ]
 
-    @pytest.mark.asyncio
-    async def test_resolve_timeout_warns_with_reason(self, registry: FakeRegistry) -> None:
-        communication = create_mock_communication()
-        ref = ToolReference(
-            selected_tools=[ToolSelection(setup_id="setup-search-001", triggers={"search": True})],
+    async def test_a_failing_setup_id_is_resolved_once_and_the_failure_is_shared(self, world: World) -> None:
+        world.registry.failing_modules["modules:legacy"] = RegistryServiceError("registry unavailable")
+        setup = WalkSetup(
+            direct=World.ref((LEGACY, {"alpha": True})),
+            listed=[World.ref((LEGACY, {"alpha": True})), World.ref((DOCS, {"search": True}))],
         )
 
-        async def _slow(*_: object, **__: object) -> None:
-            await asyncio.sleep(60)
+        with LogTap.capture() as logs:
+            cache = await setup.build_tool_cache(world.registry, world.communication)
 
-        with (
-            patch.object(ToolReference, "_resolve_single", new=_slow),
-            patch("digitalkin.models.module.tool_reference.get_module_settings") as mock_settings,
-            patch("digitalkin.models.module.tool_reference.logger") as mock_logger,
-        ):
-            mock_settings.return_value.tool_resolve_timeout = 0.01
-            result = await ref.resolve(registry, communication)
+        assert list(cache.entries) == [DOCS]
+        assert world.registry.called("get_setup").count(LEGACY) == 1
+        assert len(logs.problems(LEGACY)) == 3  # one failure, one "unresolved" warning per reference sharing it
 
-        assert result == []
-        warnings = _warnings(mock_logger)
-        assert any("reason=resolve_timeout" in w for w in warnings), warnings
+    @pytest.mark.parametrize("off_first", [True, False], ids=["off-first", "on-first"])
+    async def test_a_selection_turning_everything_off_does_not_take_the_setup_from_another_agent(
+        self, world: World, off_first: bool
+    ) -> None:
+        off, on = World.ref((LEGACY, {"alpha": False})), World.ref((LEGACY, {"alpha": True}))
+        setup = WalkSetup(direct=off, listed=[on]) if off_first else WalkSetup(direct=on, listed=[off])
 
-    @pytest.mark.asyncio
-    async def test_resolve_exception_logs_with_reason(self, registry: FakeRegistry) -> None:
-        communication = create_mock_communication()
-        ref = ToolReference(
-            selected_tools=[ToolSelection(setup_id="setup-search-001", triggers={"search": True})],
+        cache = await setup.build_tool_cache(world.registry, world.communication)
+
+        assert list(cache.entries) == [LEGACY]
+        assert LEGACY in setup.resolved_tools
+        assert world.registry.called("get_setup").count(LEGACY) <= 2
+
+
+@pytest.mark.security
+class TestWrongSurfaceNeverCached:
+    """Staging incident: a misregistered address answering with another module's surface must stay out of the cache."""
+
+    async def test_a_module_answering_with_a_foreign_surface_is_dropped_next_to_a_healthy_tool(
+        self, world: World
+    ) -> None:
+        # The RAG tool's address now answers as the archetype itself.
+        world.communication.inputs["modules:rag"] = Schemas.handwritten("agui_stream")
+        setup = WalkSetup(
+            direct=World.ref((DOCS, {"text_search": True, "search": True, "edit": False})),
+            optional=World.ref((FILES, {"list_files": True})),
         )
 
-        async def _boom(*_: object, **__: object) -> None:  # noqa: RUF029
-            msg = "unexpected"
-            raise RuntimeError(msg)
+        with LogTap.capture() as logs:
+            cache = await setup.build_tool_cache(world.registry, world.communication)
 
-        with (
-            patch.object(ToolReference, "_resolve_single", new=_boom),
-            patch("digitalkin.models.module.tool_reference.logger") as mock_logger,
-        ):
-            result = await ref.resolve(registry, communication)
+        assert list(cache.entries) == [FILES]
+        assert list(setup.resolved_tools) == [FILES]
+        assert logs.problems(DOCS) == [
+            (
+                f"Tool '{DOCS}' enables triggers the module does not expose: ['search', 'text_search'] "
+                "(available: ['agui_stream'])"
+            ),
+            (
+                "Tool resolved with 0 functions, dropped: "
+                f"setup_id={DOCS} slug=doc_search reason=all_user_triggers_unknown user_enabled=2 module_available=1"
+            ),
+            (
+                f"ToolReference 'direct' has 1 unresolved setup_id(s): ['{DOCS}'] "
+                "(each has an upstream 'Tool resolve failed' log with the reason)"
+            ),
+        ]
 
-        assert result == []
-        exc_calls = mock_logger.exception.call_args_list
-        assert any("reason=resolve_exception" in (c.args[0] % c.args[1:]) for c in exc_calls), exc_calls
+    async def test_a_denied_setup_is_left_out_while_the_permitted_one_is_cached(self, world: World) -> None:
+        world.registry.denied.add(DOCS)
+        setup = WalkSetup(direct=World.ref((DOCS, {"search": True}), (FILES, {"edit": True})))
 
+        cache = await setup.build_tool_cache(world.registry, world.communication)
 
-class TestCollectFromToolRefLogs:
-    """``_collect_from_tool_ref`` aggregates unresolved setup_ids and the cache-built log carries counts."""
-
-    @pytest.mark.asyncio
-    async def test_missing_setup_ids_emit_aggregate_warning(self, registry: FakeRegistry) -> None:
-        """One known + one unknown setup_id → cache has 1 entry, log warns about the missing one."""
-
-        class ArchetypeSetup(SetupModel):
-            tools: ToolReference = Field(
-                default_factory=lambda: ToolReference(
-                    selected_tools=[
-                        ToolSelection(setup_id="setup-search-001", triggers={"search": True}),
-                        ToolSelection(setup_id="setup-missing-999", triggers={"search": True}),
-                    ]
-                ),
-            )
-
-        setup = ArchetypeSetup()
-        communication = create_mock_communication()
-
-        with patch("digitalkin.models.module.setup_types.logger") as mock_logger:
-            cache = await setup.build_tool_cache(registry, communication)
-
-        assert len(cache.entries) == 1
-        warnings = _warnings(mock_logger)
-        assert any("unresolved setup_id(s)" in w and "setup-missing-999" in w for w in warnings), warnings
-
-    @pytest.mark.asyncio
-    async def test_tool_cache_built_log_includes_per_entry_counts(self, registry: FakeRegistry) -> None:
-        """The ``Tool cache built`` log carries ``setup_id=N`` pairs."""
-
-        class ArchetypeSetup(SetupModel):
-            tools: ToolReference = Field(
-                default_factory=lambda: ToolReference(
-                    selected_tools=[
-                        ToolSelection(setup_id="setup-search-001", triggers={"search": True}),
-                    ]
-                ),
-            )
-
-        setup = ArchetypeSetup()
-        communication = create_mock_communication()
-
-        with patch("digitalkin.models.module.setup_types.logger") as mock_logger:
-            await setup.build_tool_cache(registry, communication)
-
-        infos = _infos(mock_logger)
-        built_lines = [i for i in infos if "Tool cache built:" in i]
-        assert len(built_lines) == 1, built_lines
-        assert "setup-search-001=1" in built_lines[0]
-
-
-class TestBlankToolSelectionHandling:
-    """Blank/incomplete tool selections are dropped at the input boundary; each drop is logged."""
-
-    def test_dict_missing_setup_id_is_dropped(self) -> None:
-        adapter = TypeAdapter(tool_reference_input())
-        ref = adapter.validate_python([
-            {"triggers": {"search": True}},  # missing setupId -> dropped (not kept as "")
-            {"setupId": "setup-123", "triggers": {"search": True}},
-        ])
-        assert [t.setup_id for t in ref.selected_tools] == ["setup-123"]
-
-    def test_explicit_empty_and_whitespace_setup_id_dropped(self) -> None:
-        adapter = TypeAdapter(tool_reference_input())
-        ref = adapter.validate_python([
-            {"setupId": "", "triggers": {"a": True}},
-            {"setupId": "   ", "triggers": {"a": True}},
-            {"setupId": "keep", "triggers": {"a": True}},
-        ])
-        assert [t.setup_id for t in ref.selected_tools] == ["keep"]
-
-    def test_each_dropped_row_is_logged_individually(self) -> None:
-        adapter = TypeAdapter(tool_reference_input())
-        with patch("digitalkin.models.module.tool_reference.logger") as mock_logger:
-            adapter.validate_python([
-                {"triggers": {"a": True}},
-                {"setupId": "", "triggers": {"b": True}},
-                {"setupId": "ok", "triggers": {"c": True}},
-            ])
-        drop_calls = [c for c in mock_logger.info.call_args_list if "dropped incomplete tool selection" in c.args[0]]
-        assert len(drop_calls) == 2  # one line per dropped row, not an aggregate count
-        logged = [c.args[1] for c in drop_calls]
-        assert {"triggers": {"a": True}} in logged
-        assert {"setupId": "", "triggers": {"b": True}} in logged
-
-    def test_min_tools_with_only_blank_rows_fails(self) -> None:
-        adapter = TypeAdapter(tool_reference_input(min_tools=1))
-        with pytest.raises(ValidationError):
-            adapter.validate_python([{"setupId": "", "triggers": {"a": True}}])
-
-    def test_min_tools_blank_plus_real_passes(self) -> None:
-        adapter = TypeAdapter(tool_reference_input(min_tools=1))
-        ref = adapter.validate_python([
-            {"setupId": "", "triggers": {"a": True}},
-            {"setupId": "real", "triggers": {"a": True}},
-        ])
-        assert len(ref.selected_tools) == 1
-
-    async def test_resolve_skips_blank_setup_id(self) -> None:
-        """Defensive: a directly-built blank selection never reaches get_setup('')."""
-
-        class RecordingRegistry(FakeRegistry):
-            def __init__(self) -> None:
-                super().__init__()
-                self.get_setup_calls: list[str] = []
-
-            async def get_setup(self, setup_id: str) -> SetupInfo | None:
-                self.get_setup_calls.append(setup_id)
-                return await FakeRegistry.get_setup(self, setup_id)
-
-        reg = RecordingRegistry()
-        reg.add_module(create_tool_module_info("mod-x", "X"))
-        reg.add_setup("x", "mod-x", "X")
-        ref = ToolReference(
-            selected_tools=[
-                ToolSelection(setup_id="", triggers={"search": True}),
-                ToolSelection(setup_id="x", triggers={"search": True}),
-            ]
-        )
-        await ref.resolve(reg, create_mock_communication())
-        assert "" not in reg.get_setup_calls
-        assert "x" in reg.get_setup_calls
+        assert list(cache.entries) == [FILES]
+        assert list(setup.resolved_tools) == [FILES]
+        assert "modules:rag" not in world.registry.called("discover_by_id")
+        assert [call[2] for call in world.communication.calls] == ["modules:files"]

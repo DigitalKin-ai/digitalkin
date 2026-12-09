@@ -67,13 +67,8 @@ class RequestContext:
         return [(f"x-{k.replace('_', '-')}", v) for k, v in cls._ids.get().items()]
 
 
-class RequestIdClientInterceptor(
-    grpc.aio.UnaryUnaryClientInterceptor,
-    grpc.aio.UnaryStreamClientInterceptor,
-    grpc.aio.StreamUnaryClientInterceptor,
-    grpc.aio.StreamStreamClientInterceptor,
-):
-    """Append ambient request IDs as ``x-*`` metadata on every outbound call."""
+class _RequestIdInjector:
+    """Append ambient request IDs as ``x-*`` metadata to an outbound call of any kind."""
 
     @staticmethod
     def _augment(details: grpc.aio.ClientCallDetails) -> grpc.aio.ClientCallDetails:
@@ -179,6 +174,40 @@ class RequestIdClientInterceptor(
             The downstream call.
         """
         return await continuation(self._augment(client_call_details), request_iterator)
+
+
+class RequestIdClientInterceptor(_RequestIdInjector, grpc.aio.UnaryUnaryClientInterceptor):
+    """Append ambient request IDs as ``x-*`` metadata on every outbound call.
+
+    grpc.aio files a channel interceptor under the first call kind its class matches, so one
+    instance covers unary-unary calls only: give a channel ``for_every_call()``.
+    """
+
+    @staticmethod
+    def for_every_call() -> list[grpc.aio.ClientInterceptor]:
+        """Return one request-ID interceptor per call kind, for a channel's ``interceptors``.
+
+        Returns:
+            The unary-unary, unary-stream, stream-unary and stream-stream interceptors.
+        """
+        return [
+            RequestIdClientInterceptor(),
+            _RequestIdUnaryStreamInterceptor(),
+            _RequestIdStreamUnaryInterceptor(),
+            _RequestIdStreamStreamInterceptor(),
+        ]
+
+
+class _RequestIdUnaryStreamInterceptor(_RequestIdInjector, grpc.aio.UnaryStreamClientInterceptor):
+    """Request-ID interceptor of unary-stream calls."""
+
+
+class _RequestIdStreamUnaryInterceptor(_RequestIdInjector, grpc.aio.StreamUnaryClientInterceptor):
+    """Request-ID interceptor of stream-unary calls."""
+
+
+class _RequestIdStreamStreamInterceptor(_RequestIdInjector, grpc.aio.StreamStreamClientInterceptor):
+    """Request-ID interceptor of stream-stream calls."""
 
 
 class RequestIdServerInterceptor(grpc.aio.ServerInterceptor):

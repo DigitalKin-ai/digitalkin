@@ -1,138 +1,205 @@
-"""Phase 2.C — full-duplex BiDi: unbounded input + unbounded output.
+"""Dial-back BiDi under load in both directions at once.
 
-The dial-back BiDi handles both directions concurrently for the lifetime
-of the task:
+Contract: ``docs/gateway_protocol.md`` (Server-initiated dial-back).
 
-- Consumer → Gateway: unlimited follow-up `StreamResponse` messages land
-  on `session.input_queue` after the first reply (which goes to the
-  ModuleRunner).
-- Gateway → Consumer: unlimited `StreamRequest` messages drain from
-  `task:{task_id}:stream` until the EOS marker.
-
-Both sides use the same in-process gRPC + fakeredis fixtures already
-exercised by `test_dial_consumer.py`.
+- Gateway → consumer: every entry of ``task:{id}:stream`` is pushed exactly once, in order, whatever
+  the number of ``XREAD`` batches (50 entries each) it takes; the drain writes no key.
+- Consumer → gateway: frames after the query are dropped; they must neither start a second run, nor
+  reach Redis, nor stall the pushes.
 """
 
 from __future__ import annotations
 
 import asyncio
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-import grpc.aio
 import pytest
-from agentic_mesh_protocol.gateway.v1 import gateway_service_pb2_grpc
-from google.protobuf import struct_pb2
 
 from tests.gateway.test_dial_consumer import (
+    QUERY,
     SKIP_NO_FAKEREDIS,
-    _FakeConsumerServicer,
-    _FakeModuleRunner,
-    _FakeRedisClient,
-    _mock_context,
-    _start_request,
+    _chunk,
+    _dial_stack,
+    _keys,
+    _Producer,
+    _protocol_of,
+    _reply,
+    _ScriptedConsumer,
+    _serving,
+    _settled,
+    _start,
+    _stream_entries,
+    _struct,
+    _until,
+    _wire,
 )
 
-pytestmark = [pytest.mark.timeout(30)]
+if TYPE_CHECKING:
+    from collections.abc import AsyncIterator, Callable
 
+    from digitalkin.grpc_servers.gateway_servicer import GatewayServicer
+    from tests.gateway.test_dial_consumer import _FakeRedisClient
 
-def _protocol_of(stream_msg: Any) -> str:
-    root = stream_msg.data.fields.get("root")
-    if root is None:
-        return ""
-    pf = root.struct_value.fields.get("protocol")
-    return pf.string_value if pf is not None else ""
+pytestmark = [pytest.mark.timeout(30), pytest.mark.comp_gateway, SKIP_NO_FAKEREDIS]
 
 
 @pytest.fixture
-async def gateway_with_runner():
-    from digitalkin.grpc_servers.gateway_servicer import GatewayServicer
-    from digitalkin.models.grpc_servers.models import ClientConfig
-    from digitalkin.models.settings.utils.channel import SecurityMode
-
-    redis = _FakeRedisClient()
-    cfg = ClientConfig(host="127.0.0.1", port=1, security=SecurityMode.INSECURE)
-    runner = _FakeModuleRunner()
-    servicer = GatewayServicer(
-        redis_client=redis,  # type: ignore[arg-type]
-        client_config=cfg,
-        module_runner=runner,  # type: ignore[arg-type]
-    )
-    servicer._fake_runner = runner  # type: ignore[attr-defined]
-    try:
-        yield servicer, redis
-    finally:
-        await servicer._registry.shutdown()  # cancel the background dial-back task before it re-dials a dead peer
-        await redis.close()
+async def stack() -> AsyncIterator[tuple[_FakeRedisClient, Callable[..., GatewayServicer]]]:
+    async with _dial_stack() as built:
+        yield built
 
 
-@SKIP_NO_FAKEREDIS
-class TestFullDuplex:
-    async def test_unbounded_upstream_inputs(self, gateway_with_runner) -> None:
-        """5 follow-up StreamResponse messages are dropped; nothing lands on a Redis input stream (R1)."""
-        gateway, redis = gateway_with_runner
-        n_followups = 5
-        servicer = _FakeConsumerServicer(
-            query_data={"q": "first"},
-            extra_upstream=[{"q": f"turn-{i}"} for i in range(1, n_followups + 1)],
-        )
-        server = grpc.aio.server()
-        gateway_service_pb2_grpc.add_GatewayServiceServicer_to_server(servicer, server)
-        port = server.add_insecure_port("127.0.0.1:0")
-        await server.start()
-        try:
-            task_id = "task_unbounded_in"
-            ctx = _mock_context({"x-client-address": f"127.0.0.1:{port}"})
-            await gateway.StartStream(_start_request(task_id), ctx)
+@pytest.mark.concurrency
+@pytest.mark.grpc
+class TestInterleavedDirections:
+    async def test_upstream_frame_per_output_never_stalls_or_duplicates_the_pushes(self, stack) -> None:
+        """120 outputs, each answered by a follow-up frame: one run, 120 pushes in order, nothing stored."""
+        redis, build = stack
+        total = 120
+        runner = _Producer(redis, (_Producer.now, range(1, total + 1)))
+        gateway = build(runner)
 
-            for _ in range(80):
-                if gateway._fake_runner.calls:
-                    break
-                await asyncio.sleep(0.05)
-            await asyncio.sleep(0.3)
+        async def _ping_pong(frames: AsyncIterator[Any], context: Any) -> AsyncIterator[Any]:
+            await anext(frames)
+            yield _reply(_struct(QUERY))
+            async for msg in frames:
+                if _protocol_of(msg) == "stream.end":
+                    return
+                yield _reply(_struct({"root": {"protocol": "agui_stream", "ack": msg.from_seq}}))
 
-            # First reply went to ModuleRunner (in-memory by-value).
-            assert len(gateway._fake_runner.calls) == 1
-            assert gateway._fake_runner.calls[0]["query"].fields["q"].string_value == "first"
-            assert await redis.exists(f"task:{task_id}:input") == 0
-        finally:
-            await server.stop(grace=0.1)
+        consumer = _ScriptedConsumer(_ping_pong)
+        async with _serving(consumer) as address:
+            await _start(gateway, "t-duplex", address)
+            await _until(_settled(gateway, "t-duplex"))
 
-    async def test_unbounded_outputs(self, gateway_with_runner) -> None:
-        """100 outputs pumped through task:{id}:stream all reach the consumer."""
-        gateway, redis = gateway_with_runner
-        n_outputs = 100
-        servicer = _FakeConsumerServicer(query_data={"q": "go"})
-        server = grpc.aio.server()
-        gateway_service_pb2_grpc.add_GatewayServiceServicer_to_server(servicer, server)
-        port = server.add_insecure_port("127.0.0.1:0")
-        await server.start()
-        try:
-            task_id = "task_unbounded_out"
+        frames = consumer.connections[0]
+        assert _wire(frames) == [
+            (0, "stream.init"),
+            (1, "stream.start"),
+            *[(i + 1, f"chunk:{i}") for i in range(1, total + 1)],
+            (total + 2, "stream.end"),
+        ]
+        assert [frame.data for frame in frames[2:-1]] == [_chunk(i) for i in range(1, total + 1)]
+        assert len(runner.calls) == 1
+        entries = await _stream_entries(redis, "t-duplex")
+        assert len(entries) == total + 2
+        assert await _keys(redis) == {"task:t-duplex:stream", "idem:t-duplex"}
 
-            ctx = _mock_context({"x-client-address": f"127.0.0.1:{port}"})
-            await gateway.StartStream(_start_request(task_id), ctx)
+    async def test_upstream_burst_before_any_output_is_dropped_whole(self, stack) -> None:
+        """300 follow-ups sent right after the query, while the module is still silent."""
+        redis, build = stack
+        consumer_done: list[bool] = []
+        runner = _Producer(redis, (lambda: bool(consumer_done), [1, 2, 3]))
+        gateway = build(runner)
 
-            # Outputs + EOS in the production xadd format, after StartStream reset the stream.
-            stream_key = f"task:{task_id}:stream"
-            for i in range(n_outputs):
-                s = struct_pb2.Struct()
-                s.update({"root": {"protocol": "tick", "i": i}})
-                await redis.xadd(stream_key, {"pb": s.SerializeToString(), "seq": str(i + 1)})
-            await redis.xadd(stream_key, {"eos": b"true"})
+        async def _burst(frames: AsyncIterator[Any], context: Any) -> AsyncIterator[Any]:
+            await anext(frames)
+            yield _reply(_struct(QUERY))
+            for turn in range(300):
+                yield _reply(_struct({"root": {"protocol": "agui_stream", "turn": turn, "pad": "x" * 512}}))
+            consumer_done.append(True)
+            async for msg in frames:
+                if _protocol_of(msg) == "stream.end":
+                    return
 
-            # Wait until the consumer sees stream.end on the wire.
-            for _ in range(200):
-                if any(_protocol_of(m) == "stream.end" for m in servicer.received):
-                    break
-                await asyncio.sleep(0.1)
+        consumer = _ScriptedConsumer(_burst)
+        async with _serving(consumer) as address:
+            await _start(gateway, "t-burst", address)
+            await _until(_settled(gateway, "t-burst"))
 
-            ticks = [
-                int(m.data.fields["root"].struct_value.fields["i"].number_value)
-                for m in servicer.received
-                if _protocol_of(m) == "tick"
-            ]
-            assert ticks == list(range(n_outputs))
-            protos = [_protocol_of(m) for m in servicer.received]
-            assert protos[-1] == "stream.end"
-        finally:
-            await server.stop(grace=0.1)
+        assert [call["query"] for call in runner.calls] == [_struct(QUERY)]
+        assert _wire(consumer.connections[0])[1:] == [
+            (1, "stream.start"),
+            (2, "chunk:1"),
+            (3, "chunk:2"),
+            (4, "chunk:3"),
+            (5, "stream.end"),
+        ]
+        assert len(await _stream_entries(redis, "t-burst")) == 5
+
+
+@pytest.mark.edge_case
+@pytest.mark.grpc
+class TestOutputBatchBoundaries:
+    @pytest.mark.parametrize("total", [48, 49, 50, 98, 99, 100, 101, 149])
+    async def test_every_output_is_pushed_once_across_xread_batches(self, stack, total: int) -> None:
+        """The whole stream is in Redis before the drain starts, so the batches are exact.
+
+        With ``stream.start`` in front, ``total`` = 49 / 99 fill a batch exactly; one more spills over.
+        """
+        redis, build = stack
+        gateway = build(_Producer(redis, eos=False))
+        seeded = asyncio.Event()
+
+        async def _late(frames: AsyncIterator[Any], context: Any) -> AsyncIterator[Any]:
+            await anext(frames)
+            await seeded.wait()
+            yield _reply(_struct(QUERY))
+            async for msg in frames:
+                if _protocol_of(msg) == "stream.end":
+                    return
+
+        consumer = _ScriptedConsumer(_late)
+        async with _serving(consumer) as address:
+            await _start(gateway, "t-batch", address)
+            for i in range(1, total + 1):
+                await redis.xadd("task:t-batch:stream", {"pb": _chunk(i).SerializeToString(), "seq": str(i)})
+            await redis.xadd("task:t-batch:stream", {"eos": b"true"})
+            seeded.set()
+            await _until(_settled(gateway, "t-batch"))
+
+        assert _wire(consumer.connections[0]) == [
+            (0, "stream.init"),
+            (1, "stream.start"),
+            *[(i + 1, f"chunk:{i}") for i in range(1, total + 1)],
+            (total + 2, "stream.end"),
+        ]
+
+
+@pytest.mark.wire
+@pytest.mark.grpc
+class TestEntriesNoReaderCanUse:
+    async def test_unusable_entries_are_skipped_and_everything_else_is_pushed_once_in_order(self, stack) -> None:
+        """Entries this SDK's runner never writes: truncated payload, no payload, non-numeric seq, ``eos`` not true.
+
+        None of them ends the stream or breaks the push; only the real EOS marker terminates it.
+        """
+        redis, build = stack
+        gateway = build(_Producer(redis, eos=False))
+        seeded = asyncio.Event()
+        key = "task:t-foreign:stream"
+
+        async def _late(frames: AsyncIterator[Any], context: Any) -> AsyncIterator[Any]:
+            await anext(frames)
+            await seeded.wait()
+            yield _reply(_struct(QUERY))
+            async for msg in frames:
+                if _protocol_of(msg) == "stream.end":
+                    return
+
+        consumer = _ScriptedConsumer(_late)
+        async with _serving(consumer) as address:
+            await _start(gateway, "t-foreign", address)
+            await redis.xadd(key, {"pb": _chunk(1).SerializeToString(), "seq": "1"})
+            await redis.xadd(key, {"pb": _chunk(2).SerializeToString()[:-3], "seq": "2"})
+            await redis.xadd(key, {"seq": "3"})
+            await redis.xadd(key, {"pb": _chunk(4).SerializeToString(), "seq": "four"})
+            await redis.xadd(key, {"pb": _chunk(5).SerializeToString(), "seq": "5", "eos": "false"})
+            await redis.xadd(key, {"pb": _chunk(6).SerializeToString(), "seq": "6"})
+            await redis.xadd(key, {"eos": b"true"})
+            seeded.set()
+            await _until(_settled(gateway, "t-foreign"))
+
+        frames = consumer.connections[0]
+        assert [ident for _seq, ident in _wire(frames)] == [
+            "stream.init",
+            "stream.start",
+            "chunk:1",
+            "chunk:5",
+            "chunk:6",
+            "stream.end",
+        ]
+        assert [frame.data for frame in frames[2:5]] == [_chunk(1), _chunk(5), _chunk(6)]
+        labels = [seq for seq, _ident in _wire(frames)]
+        assert labels == sorted(set(labels))
+        assert len(consumer.connections) == 1

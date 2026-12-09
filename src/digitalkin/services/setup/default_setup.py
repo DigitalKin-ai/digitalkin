@@ -5,12 +5,13 @@ import secrets
 import string
 from typing import Any
 
+from google.protobuf import json_format, struct_pb2
 from pydantic import ValidationError
 
 from digitalkin.logger import logger
 from digitalkin.models.services.registry import RegistrySetupStatus
 from digitalkin.models.services.storage import Visibility
-from digitalkin.services.setup.exceptions import SetupServiceError
+from digitalkin.services.setup.exceptions import SetupNotFoundError, SetupServiceError
 from digitalkin.services.setup.setup_strategy import (
     SetupData,
     SetupPage,
@@ -19,11 +20,18 @@ from digitalkin.services.setup.setup_strategy import (
     SetupVersionPage,
 )
 from digitalkin.utils.json_structure import JsonStructure
+from digitalkin.utils.proto_utils import ProtoUtils
 from digitalkin.utils.setup_content_validator import SetupContentValidator
 
 
 class DefaultSetup(SetupStrategy):
-    """In-memory implementation of the setup strategy (same contract as GrpcSetup)."""
+    """In-memory implementation of the setup strategy (same contract as GrpcSetup).
+
+    A write is held to the rules the backend enforces (a name of 1 to 255 characters, a version
+    label of at most 128, an object content a protobuf Struct can carry, a page offset of 0 or
+    more), is built whole before it changes anything, and stores its content as the Struct carries
+    it. Every answer is a copy: changing it, or the dict a write was given, leaves the store as is.
+    """
 
     setups: dict[str, SetupData]
     # Every version ever cut, oldest first, keyed by setup id — the local stand-in for
@@ -45,23 +53,100 @@ class DefaultSetup(SetupStrategy):
         """
         return "".join(secrets.choice(string.ascii_letters + string.digits) for _ in range(16))
 
-    def _get_or_raise(self, setup_id: str) -> SetupData:
+    @staticmethod
+    def _reject_over(field: str, text: str, cap: int) -> None:
+        """Refuse a text longer than the protocol carries, as the backend does.
+
+        Args:
+            field: The field name, for the message.
+            text: The text about to be written.
+            cap: The protocol's ``max_len`` on that field.
+
+        Raises:
+            ValueError: The text is over ``cap`` characters.
+        """
+        if len(text) > cap:
+            # TODO(validate): SETUP-LOCAL-PROTOCOL-RULES local mode refuses what the backend refuses
+            logger.info("[VALIDATE SETUP-LOCAL-PROTOCOL-RULES] %s of %d characters refused", field, len(text))
+            msg = f"{field} is {len(text)} characters; the protocol caps it at {cap}"
+            raise ValueError(msg)
+
+    @staticmethod
+    def _carried(content: Any) -> Any:
+        """Return ``content`` as the backend stores and serves it: through a protobuf Struct.
+
+        Every number comes back a double (``SetupVersionData`` reads a whole one below 2**53 back
+        as an int), a tuple a list, and the dict is the store's own. A non-object is returned as is,
+        for the caller's own check to refuse.
+
+        Args:
+            content: The content a write supplied.
+
+        Returns:
+            The content as the wire carries it.
+
+        Raises:
+            ValueError: The object holds what a Struct cannot carry (a set, a non-string key, NaN).
+        """
+        if not isinstance(content, dict):
+            return content
+        carried = struct_pb2.Struct()
+        try:
+            carried.update(content)
+            stored = ProtoUtils.proto_to_dict(carried)
+        except (TypeError, ValueError, json_format.Error) as error:
+            logger.info("[VALIDATE SETUP-LOCAL-PROTOCOL-RULES] content no Struct carries refused: %s", error)
+            msg = f"content is not JSON a Struct can carry: {error}"
+            raise ValueError(msg) from error
+        # TODO(validate): SETUP-LOCAL-AS-CARRIED local content reads back as the wire serves it (2**53+1, tuples)
+        logger.debug("[VALIDATE SETUP-LOCAL-AS-CARRIED] content stored as a Struct carries it")
+        return stored
+
+    def _cut(self, setup_id: str, label: str, setup_dict: dict[str, Any]) -> SetupVersionData:
+        """Build a new version from a write's revision, as the backend stores it.
+
+        Args:
+            setup_id: The setup the version belongs to.
+            label: The version label.
+            setup_dict: The write's payload: 'content', optional 'documentation' and 'structure'.
+
+        Returns:
+            The version, its map ``None`` when the write supplied none.
+        """
+        structure = setup_dict.get("structure")
+        # TODO(validate): SETUP-NO-MAP-NONE a version written without a map reads back structure None, not {}
+        logger.debug(
+            "[VALIDATE SETUP-NO-MAP-NONE] version %s cut %s a map", label, "without" if structure is None else "with"
+        )
+        return SetupVersionData(
+            id=self._new_id(),
+            setup_id=setup_id,
+            version=label,
+            # A revision carries only what its call supplied; an old text or map is not inherited.
+            documentation=setup_dict.get("documentation") or "",
+            content=self._carried(setup_dict.get("content")),
+            structure=None if structure is None else JsonStructure.clip(structure),
+            creation_date=dt.datetime.now(dt.timezone.utc),
+        )
+
+    def _get_or_raise(self, setup_id: str, *, archived: bool = False) -> SetupData:
         """Fetch a stored setup or raise.
 
         Args:
             setup_id: The setup identifier.
+            archived: Also answer an ARCHIVED setup, whose row the backend still renames and rescopes.
 
         Returns:
             The stored setup.
 
         Raises:
-            SetupServiceError: setup_id does not exist.
+            SetupNotFoundError: setup_id does not exist, or is ARCHIVED and ``archived`` is not set.
         """
         setup = self.setups.get(setup_id)
-        if setup is None:
+        if setup is None or (not archived and setup.status == RegistrySetupStatus.ARCHIVED):
             msg = f"setup_id = {setup_id}: DOESN'T EXIST"
             logger.error(msg)
-            raise SetupServiceError(msg)
+            raise SetupNotFoundError(msg)
         return setup
 
     def _find_version_or_raise(self, setup_version_id: str) -> tuple[SetupData, SetupVersionData]:
@@ -74,12 +159,13 @@ class DefaultSetup(SetupStrategy):
             The owning setup and the stored version.
 
         Raises:
-            SetupServiceError: setup_version_id does not exist.
+            SetupNotFoundError: setup_version_id does not exist, or its setup is ARCHIVED.
         """
         found = next(
             (
                 (self.setups[setup_id], version)
                 for setup_id, history in self.versions.items()
+                if self.setups[setup_id].status != RegistrySetupStatus.ARCHIVED
                 for version in history
                 if version.id == setup_version_id
             ),
@@ -87,7 +173,7 @@ class DefaultSetup(SetupStrategy):
         )
         if found is None:
             msg = f"setup_version_id = {setup_version_id}: DOESN'T EXIST"
-            raise SetupServiceError(msg)
+            raise SetupNotFoundError(msg)
         return found
 
     async def get_setup(self, setup_dict: dict[str, Any]) -> SetupData:
@@ -98,25 +184,39 @@ class DefaultSetup(SetupStrategy):
                 'structure_key'.
 
         Returns:
-            The setup; with a 'structure_key', a copy whose version content is projected to
-            that path, the stored record untouched.
+            A copy of the setup serving its current version or, with a 'version', the version
+            carrying that label; with a 'structure_key', its content projected to that path.
 
         Raises:
-            SetupServiceError: setup_id does not exist, or structure_key names a path the
-                content does not have — the backend answers NOT_FOUND there rather than the
-                whole document.
+            SetupNotFoundError: setup_id does not exist or is archived, no version carries the label, or
+                structure_key names a path the content does not have — the backend answers
+                NOT_FOUND there rather than the whole document.
         """
         setup = self._get_or_raise(setup_dict.get("setup_id", ""))
+        label = setup_dict.get("version")
+        version = (
+            next((v for v in self.versions.get(setup.id, ()) if v.version == label), None)
+            if label
+            else setup.current_setup_version
+        )
+        if version is None:
+            # TODO(validate): SETUP-LOCAL-VERSION-PIN a local read with a version label serves that version or refuses
+            logger.info(
+                "[VALIDATE SETUP-LOCAL-VERSION-PIN] unknown version refused: setup_id=%s version=%s", setup.id, label
+            )
+            msg = f"setup_id = {setup.id}: no version {label}"
+            raise SetupNotFoundError(msg)
         key = setup_dict.get("structure_key")
-        if not key:
-            return setup
-        version = setup.current_setup_version
-        content = JsonStructure.resolve(version.content, [key])
-        if not content:
-            logger.info("unresolved structure_key refused: setup_id=%s key=%s", setup.id, key)
-            msg = f"setup_id = {setup.id}: no path {key} in the configuration"
-            raise SetupServiceError(msg)
-        return setup.model_copy(update={"current_setup_version": version.model_copy(update={"content": content})})
+        if key:
+            content = JsonStructure.resolve(version.content, [key])
+            if not content:
+                logger.info("unresolved structure_key refused: setup_id=%s key=%s", setup.id, key)
+                msg = f"setup_id = {setup.id}: no path {key} in the configuration"
+                raise SetupNotFoundError(msg)
+            version = version.model_copy(update={"content": content})
+        # TODO(validate): SETUP-LOCAL-COPIES a local answer is a copy: changing it leaves the store as is
+        logger.debug("[VALIDATE SETUP-LOCAL-COPIES] setup %s served as a copy", setup.id)
+        return setup.model_copy(update={"current_setup_version": version.model_copy(deep=True)})
 
     async def list_setups(self, setup_dict: dict[str, Any]) -> SetupPage:
         """List setups, optionally filtered.
@@ -124,17 +224,24 @@ class DefaultSetup(SetupStrategy):
         Args:
             setup_dict: Dictionary with optional 'organization_id', 'owner_id' and
                 'module_id' filters, optional 'statuses' (``RegistrySetupStatus`` members or
-                their names) and optional 'limit' (clamped to 1..100, default 20) / 'offset'.
+                their names; without them, every status but ARCHIVED) and optional 'limit'
+                (0 asks for 20, above 100 gives 100) / 'offset'.
 
         Returns:
             The requested page, in creation order, and the total count of matching setups.
 
         Raises:
-            ValueError: If a status is UNSPECIFIED or unknown.
+            ValueError: If a status is UNSPECIFIED or unknown, or the limit or the offset is negative.
         """
         statuses = {RegistrySetupStatus(status) for status in setup_dict.get("statuses") or ()}
         if RegistrySetupStatus.UNSPECIFIED in statuses:
             msg = f"invalid statuses {setup_dict['statuses']!r}; each must name a defined setup status"
+            raise ValueError(msg)
+        limit = self.page_limit(setup_dict.get("limit"))
+        offset = int(setup_dict.get("offset") or 0)
+        if offset < 0:
+            logger.info("[VALIDATE SETUP-LOCAL-PROTOCOL-RULES] negative offset %d refused", offset)
+            msg = f"offset is {offset}; the protocol starts a page at 0 or more"
             raise ValueError(msg)
         organization_id = setup_dict.get("organization_id")
         owner_id = setup_dict.get("owner_id")
@@ -145,11 +252,12 @@ class DefaultSetup(SetupStrategy):
             if (not organization_id or setup.organisation_id == organization_id)
             and (not owner_id or setup.owner_id == owner_id)
             and (not module_id or setup.module_id == module_id)
-            and (not statuses or setup.status in statuses)
+            and (setup.status in statuses if statuses else setup.status != RegistrySetupStatus.ARCHIVED)
         ]
-        offset = int(setup_dict.get("offset") or 0)
-        limit = min(max(int(setup_dict.get("limit") or 20), 1), 100)
-        return SetupPage(setups=matching[offset : offset + limit], total_count=len(matching))
+        return SetupPage(
+            setups=[setup.model_copy(deep=True) for setup in matching[offset : offset + limit]],
+            total_count=len(matching),
+        )
 
     async def create_setup(self, setup_dict: dict[str, Any]) -> SetupData:
         """Create a new setup; identifiers are generated locally.
@@ -164,7 +272,8 @@ class DefaultSetup(SetupStrategy):
             The created setup with its initial version.
 
         Raises:
-            ValueError: If name or content is invalid, or documentation is over 300 characters.
+            ValueError: If name (1 to 255 characters) or content (an object a Struct carries) is
+                invalid, or documentation is over 300 characters.
         """
         SetupContentValidator.reject_oversized_output_format_spec(setup_dict.get("content") or {})
         SetupContentValidator.reject_oversized_documentation(setup_dict.get("documentation") or "")
@@ -178,15 +287,7 @@ class DefaultSetup(SetupStrategy):
                 module_id="local",
                 status=RegistrySetupStatus.READY,
                 visibility=Visibility.PRIVATE,
-                current_setup_version=SetupVersionData(
-                    id=self._new_id(),
-                    setup_id=setup_id,
-                    version="1.0.0",
-                    documentation=setup_dict.get("documentation") or "",
-                    content=setup_dict.get("content") or {},
-                    structure=JsonStructure.clip(setup_dict.get("structure") or {}),
-                    creation_date=dt.datetime.now(dt.timezone.utc),
-                ),
+                current_setup_version=self._cut(setup_id, "1.0.0", setup_dict),
             )
         except ValidationError as e:
             msg = f"Validation failed for SetupData: {e}"
@@ -195,10 +296,11 @@ class DefaultSetup(SetupStrategy):
         if not setup.name:
             msg = "name is required"
             raise ValueError(msg)
+        self._reject_over("name", setup.name, 255)
         self.setups[setup_id] = setup
         self.versions[setup_id] = [setup.current_setup_version]
         logger.debug("CREATE SETUP DATA %s:%s successful", setup_id, setup)
-        return setup
+        return setup.model_copy(deep=True)
 
     async def update_setup(self, setup_dict: dict[str, Any]) -> SetupData:
         """Update a setup's name and current version content.
@@ -216,49 +318,51 @@ class DefaultSetup(SetupStrategy):
 
         Raises:
             SetupServiceError: setup_id does not exist.
-            ValueError: If the update payload is invalid, or documentation is over 300 characters.
+            ValueError: If the update payload is invalid, the name is over 255 characters, or
+                documentation is over 300 characters.
         """
-        setup = self._get_or_raise(setup_dict.get("setup_id", ""))
+        setup = self._get_or_raise(setup_dict.get("setup_id", ""), archived=True)
         name = setup_dict.get("name", "")
         content = setup_dict.get("content")
         if not name or not isinstance(content, dict):
             msg = "setup_id, name and content (object) are required"
             raise ValueError(msg)
+        self._reject_over("name", name, 255)
         SetupContentValidator.reject_oversized_output_format_spec(content)
         SetupContentValidator.reject_oversized_documentation(setup_dict.get("documentation") or "")
-        setup.name = name
-        # A new revision rather than an in-place edit, matching UpdateSetup on the wire.
+        # A new revision rather than an in-place edit, matching UpdateSetup on the wire. It is
+        # built before the rename, so a refused revision leaves the setup as it was.
         history = self.versions.setdefault(setup.id, [setup.current_setup_version])
-        version = SetupVersionData(
-            id=self._new_id(),
-            setup_id=setup.id,
-            version=f"1.0.{len(history)}",
-            # A SetupRevision carries only what its call supplied; the old text is not inherited.
-            documentation=setup_dict.get("documentation") or "",
-            content=content,
-            structure=JsonStructure.clip(setup_dict.get("structure") or {}),
-            creation_date=dt.datetime.now(dt.timezone.utc),
+        version = self._cut(setup.id, f"1.0.{len(history)}", setup_dict)
+        # TODO(validate): SETUP-LOCAL-ATOMIC-WRITE a refused local update or edit leaves the setup as it was
+        logger.debug(
+            "[VALIDATE SETUP-LOCAL-ATOMIC-WRITE] setup %s renamed once its version %s is built", setup.id, version.id
         )
+        setup.name = name
         history.append(version)
         if setup_dict.get("set_as_current", True):
             setup.current_setup_version = version
-        return setup
+        return setup.model_copy(deep=True)
 
     async def delete_setup(self, setup_dict: dict[str, Any]) -> bool:
-        """Delete a setup by its unique identifier.
+        """Archive a setup, as the backend's soft delete does.
+
+        The setup and its versions are then not found, and drop out of ``list_setups`` unless its
+        ARCHIVED status is asked for; ``update_setup`` and ``change_visibility`` still reach it.
 
         Args:
             setup_dict: Dictionary with the 'setup_id'.
 
         Returns:
-            bool: True once deleted, False when the setup does not exist.
+            bool: True once archived, again for an archived setup; False when the setup does not exist.
         """
-        setup_id = setup_dict.get("setup_id", "")
-        if setup_id not in self.setups:
-            logger.debug("DELETE setup_id = %s: DOESN'T EXIST", setup_id)
+        setup = self.setups.get(setup_dict.get("setup_id", ""))
+        if setup is None:
+            logger.debug("DELETE setup_id = %s: DOESN'T EXIST", setup_dict.get("setup_id", ""))
             return False
-        del self.setups[setup_id]
-        self.versions.pop(setup_id, None)
+        setup.status = RegistrySetupStatus.ARCHIVED
+        # TODO(validate): SETUP-LOCAL-DELETE-ARCHIVES a local delete archives the setup; deleting it again is True
+        logger.info("[VALIDATE SETUP-LOCAL-DELETE-ARCHIVES] setup %s archived", setup.id)
         return True
 
     async def change_visibility(self, setup_dict: dict[str, Any]) -> SetupData:
@@ -275,13 +379,13 @@ class DefaultSetup(SetupStrategy):
             SetupServiceError: setup_id does not exist.
             ValueError: If visibility is not a valid scope.
         """
-        setup = self._get_or_raise(setup_dict.get("setup_id", ""))
+        setup = self._get_or_raise(setup_dict.get("setup_id", ""), archived=True)
         scope = str(setup_dict.get("visibility", "")).lower()
         if scope not in {"public", "private", "internal"}:
             msg = f"invalid visibility '{setup_dict.get('visibility')}'; use 'public', 'private' or 'internal'"
             raise ValueError(msg)
         setup.visibility = Visibility(scope)
-        return setup
+        return setup.model_copy(deep=True)
 
     async def create_setup_version(self, setup_dict: dict[str, Any]) -> SetupVersionData:
         """Cut a new version of a setup.
@@ -295,30 +399,23 @@ class DefaultSetup(SetupStrategy):
             The created version.
 
         Raises:
-            ValueError: If setup_id, version or content is missing, or output_format_spec or
-                documentation is oversized.
+            ValueError: If setup_id, version or content is missing, the version label is over 128
+                characters, or output_format_spec or documentation is oversized.
             SetupServiceError: setup_id does not exist.
         """
         content = setup_dict.get("content")
         if not setup_dict.get("setup_id") or not setup_dict.get("version") or not isinstance(content, dict):
             msg = "setup_id, version and content (object) are required"
             raise ValueError(msg)
+        self._reject_over("version", setup_dict["version"], 128)
         SetupContentValidator.reject_oversized_output_format_spec(content)
         SetupContentValidator.reject_oversized_documentation(setup_dict.get("documentation") or "")
         setup = self._get_or_raise(setup_dict["setup_id"])
-        version = SetupVersionData(
-            id=self._new_id(),
-            setup_id=setup.id,
-            version=setup_dict["version"],
-            documentation=setup_dict.get("documentation") or "",
-            content=content,
-            structure=JsonStructure.clip(setup_dict.get("structure") or {}),
-            creation_date=dt.datetime.now(dt.timezone.utc),
-        )
+        version = self._cut(setup.id, setup_dict["version"], setup_dict)
         self.versions.setdefault(setup.id, [setup.current_setup_version]).append(version)
         if setup_dict.get("set_as_current"):
             setup.current_setup_version = version
-        return version
+        return version.model_copy(deep=True)
 
     async def get_setup_version(self, setup_dict: dict[str, Any]) -> SetupVersionData:
         """Retrieve a setup version by its unique identifier.
@@ -332,7 +429,7 @@ class DefaultSetup(SetupStrategy):
         Raises:
             SetupServiceError: setup_version_id does not exist.
         """
-        return self._find_version_or_raise(setup_dict.get("setup_version_id", ""))[1]
+        return self._find_version_or_raise(setup_dict.get("setup_version_id", ""))[1].model_copy(deep=True)
 
     async def update_setup_version(self, setup_dict: dict[str, Any]) -> SetupVersionData:
         """Edit a setup version in place; only the supplied fields change.
@@ -346,8 +443,8 @@ class DefaultSetup(SetupStrategy):
             The updated version; the setup it is current on sees the edit too.
 
         Raises:
-            ValueError: If no field is supplied, content is not an object, or
-                output_format_spec or documentation is oversized.
+            ValueError: If no field is supplied, content is not an object, the version label is
+                over 128 characters, or output_format_spec or documentation is oversized.
             SetupServiceError: setup_version_id does not exist.
         """
         label = setup_dict.get("version") or None
@@ -360,18 +457,29 @@ class DefaultSetup(SetupStrategy):
         if content is not None and not isinstance(content, dict):
             msg = "content must be an object"
             raise ValueError(msg)
+        if label is not None:
+            self._reject_over("version", label, 128)
         SetupContentValidator.reject_oversized_output_format_spec(content or {})
         SetupContentValidator.reject_oversized_documentation(documentation or "")
-        version = self._find_version_or_raise(setup_dict.get("setup_version_id", ""))[1]
-        if label is not None:
-            version.version = label
-        if content is not None:
-            version.content = content
-        if documentation is not None:
-            version.documentation = documentation
-        if structure is not None:
-            version.structure = JsonStructure.clip(structure)
-        return version
+        setup, version = self._find_version_or_raise(setup_dict.get("setup_version_id", ""))
+        changes = {
+            "version": label,
+            "content": self._carried(content),
+            "documentation": documentation,
+            "structure": None if structure is None else JsonStructure.clip(structure),
+        }
+        # The edited version is built and validated whole before it replaces the stored one, so a
+        # refused field applies none of the others.
+        edited = SetupVersionData.model_validate({
+            **version.model_dump(),
+            **{field: value for field, value in changes.items() if value is not None},
+        })
+        logger.debug("[VALIDATE SETUP-LOCAL-ATOMIC-WRITE] version %s replaced once its edit is built", edited.id)
+        history = self.versions[setup.id]
+        history[history.index(version)] = edited
+        if setup.current_setup_version.id == edited.id:
+            setup.current_setup_version = edited
+        return edited.model_copy(deep=True)
 
     async def delete_setup_version(self, setup_dict: dict[str, Any]) -> bool:
         """Delete a setup version by its unique identifier.
@@ -399,20 +507,26 @@ class DefaultSetup(SetupStrategy):
         """List a setup's versions, most recent first.
 
         Args:
-            setup_dict: Dictionary with 'setup_id' and optional 'limit' / 'offset'.
+            setup_dict: Dictionary with 'setup_id' and optional 'limit' (0 asks for 20, above 100
+                gives 100) / 'offset'.
 
         Returns:
             The requested page, its total count and the currently active version id.
 
         Raises:
+            ValueError: If the limit or the offset is negative.
             SetupServiceError: setup_id does not exist.
         """
+        limit = self.page_limit(setup_dict.get("limit"))
+        offset = int(setup_dict.get("offset") or 0)
+        if offset < 0:
+            logger.info("[VALIDATE SETUP-LOCAL-PROTOCOL-RULES] negative offset %d refused", offset)
+            msg = f"offset is {offset}; the protocol starts a page at 0 or more"
+            raise ValueError(msg)
         setup = self._get_or_raise(setup_dict.get("setup_id", ""))
         history = list(reversed(self.versions.get(setup.id, [setup.current_setup_version])))
-        offset = int(setup_dict.get("offset") or 0)
-        limit = int(setup_dict.get("limit") or 20)
         return SetupVersionPage(
-            setup_versions=history[offset : offset + limit],
+            setup_versions=[version.model_copy(deep=True) for version in history[offset : offset + limit]],
             total_count=len(history),
             current_setup_version_id=setup.current_setup_version.id,
         )
@@ -427,7 +541,7 @@ class DefaultSetup(SetupStrategy):
             The setup with its newly activated version.
 
         Raises:
-            SetupServiceError: setup_id does not exist, or the version does not belong to it.
+            SetupNotFoundError: setup_id does not exist, or the version does not belong to it.
         """
         setup = self._get_or_raise(setup_dict.get("setup_id", ""))
         setup_version_id = setup_dict.get("setup_version_id", "")
@@ -435,6 +549,6 @@ class DefaultSetup(SetupStrategy):
         version = next((v for v in history if v.id == setup_version_id), None)
         if version is None:
             msg = f"setup version '{setup_version_id}' not found on setup '{setup.id}'"
-            raise SetupServiceError(msg)
+            raise SetupNotFoundError(msg)
         setup.current_setup_version = version
-        return setup
+        return setup.model_copy(deep=True)

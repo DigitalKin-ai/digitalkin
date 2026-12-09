@@ -109,7 +109,10 @@ class FilesystemMixin:
         *,
         include_content: bool = False,
     ) -> list[FilesystemRecord]:
-        """List files matching the given filters.
+        """List the first page of files matching the given filters (100 files, the service's maximum).
+
+        A match past the first page is left out with a warning naming both counts; read every match, one page in
+        memory at a time, with ``context.filesystem.iter_files(filters)``.
 
         Args:
             context: Module context containing the filesystem strategy
@@ -117,13 +120,22 @@ class FilesystemMixin:
             include_content: Whether to include file content in the response
 
         Returns:
-            Matching file records, empty when the lookup fails.
+            Matching file records of the first page, empty when the lookup fails.
         """
         try:
-            records, _total = await context.filesystem.get_files(filters, include_content=include_content)
+            records, total = await context.filesystem.get_files(filters, include_content=include_content)
         except Exception:
             logger.exception("Failed to list files", extra=context.session.current_ids())
             return []
+        if total > len(records):
+            # TODO(validate): FS-MIXIN-TRUNCATED a listing cut at one page says so instead of passing for complete
+            logger.warning(
+                "[VALIDATE FS-MIXIN-TRUNCATED] %d of %d matching files listed: read every one with "
+                "context.filesystem.iter_files",
+                len(records),
+                total,
+                extra=context.session.current_ids(),
+            )
         return records
 
     @staticmethod
@@ -212,9 +224,13 @@ class FilesystemMixin:
         Args:
             context: Module context containing the filesystem strategy
             file_id: Unique identifier for the file
-            visibility: The new read-access scope; UNSPECIFIED leaves it unchanged
+            visibility: The new read-access scope
 
         Returns:
             The updated file record.
+
+        Raises:
+            FilesystemServiceError: The update failed, or ``visibility`` is UNSPECIFIED: no change is requested, which
+                the filesystem service refuses.
         """
         return await context.filesystem.update_file(file_id, visibility=visibility)

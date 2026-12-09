@@ -189,10 +189,14 @@ class BaseServer(abc.ABC):
     def _create_server(self) -> GrpcServer:
         """Create a gRPC server from current settings.
 
+        grpc.aio binds a server to the current event loop when it is built, so in async mode a
+        new loop is set as current first when none is usable (a blocking ``start()``).
+
         Returns:
             A configured gRPC server instance.
 
         Raises:
+            SecurityError: If secure mode lacks its key, certificate or, under mTLS, root CA.
             ConfigurationError: If the server settings are invalid.
         """
         try:  # ruff: ignore[too-many-statements-in-try-clause]
@@ -220,6 +224,12 @@ class BaseServer(abc.ABC):
             )
 
             if get_server_settings().channel.communication_mode == ControlFlow.ASYNC:
+                try:
+                    unusable = asyncio.get_event_loop().is_closed()
+                except RuntimeError:
+                    unusable = True
+                if unusable:
+                    asyncio.set_event_loop(asyncio.new_event_loop())
                 server = grpc_aio.server(
                     options=get_server_settings().grpc.options,
                     compression=grpc_compression,
@@ -243,6 +253,10 @@ class BaseServer(abc.ABC):
             else:
                 self._add_insecure_port(server)
 
+        except SecurityError as e:
+            # TODO(validate): SECURE-START-SECURITY-ERROR a secure server without its files fails with SecurityError
+            logger.info("[VALIDATE SECURE-START-SECURITY-ERROR] secure server refused to start: %s", e)
+            raise
         except Exception as e:
             msg = f"Failed to create server: {e}"
             raise ConfigurationError(msg) from e
@@ -257,6 +271,7 @@ class BaseServer(abc.ABC):
 
         Raises:
             SecurityError: If credentials are missing or unreadable.
+            ConfigurationError: If the secure port cannot be added (address in use).
         """
         # Explicit SERVER_CHANNEL_CREDENTIALS__* paths, else the CERTIFICATE_CERT_VOLUME
         # directory; the resolution itself raises when the key or certificate is absent.
@@ -293,8 +308,9 @@ class BaseServer(abc.ABC):
 
             logger.debug("Added secure port %s", get_server_settings().channel.address)
         except Exception as e:
+            # A ConfigurationError, as for the insecure port: only missing credentials are a SecurityError.
             msg = f"Failed to configure with actual settings secure port: {e}"
-            raise SecurityError(msg) from e
+            raise ConfigurationError(msg) from e
 
     def _add_insecure_port(self, server: GrpcServer) -> None:  # ruff: ignore[no-self-use]
         """Add an insecure port.
@@ -332,10 +348,10 @@ class BaseServer(abc.ABC):
         logger.debug("Starting gRPC server on %s", get_server_settings().channel.address)
         try:  # ruff: ignore[too-many-statements-in-try-clause]
             if get_server_settings().channel.communication_mode == ControlFlow.ASYNC:
+                # _create_server set the loop the server is bound to as current.
                 loop = asyncio.get_event_loop()
-                if loop.is_closed():
-                    loop = asyncio.new_event_loop()
-                    asyncio.set_event_loop(loop)
+                # TODO(validate): START-ASYNC-ONE-LOOP blocking start() runs the async server on its build loop
+                logger.info("[VALIDATE START-ASYNC-ONE-LOOP] blocking start of the async server on %r", loop)
                 loop.run_until_complete(self._start_async())
             else:
                 sync_server = cast("grpc.Server", self.server)
@@ -394,38 +410,36 @@ class BaseServer(abc.ABC):
             return
 
         logger.debug("Stopping gRPC server...")
-        if get_server_settings().channel.communication_mode == ControlFlow.ASYNC:
-            try:  # ruff: ignore[too-many-statements-in-try-clause]
-                loop = asyncio.get_event_loop()
+        try:  # ruff: ignore[too-many-statements-in-try-clause]
+            loop = asyncio.get_event_loop()
 
-                if loop.is_running():
-                    logger.warning(
-                        "Called stop() on async server from a running event loop. "
-                        "Use await stop_async() in async contexts instead."
-                    )
-                    self.server = None
-                    logger.debug("✅ gRPC server marked as stopped")
-                    return
-                loop.run_until_complete(self._stop_async(grace))
-                loop.run_until_complete(GrpcClientWrapper.close_all_cached_channels())
-            except RuntimeError:
-                logger.debug("Creating new event loop for shutdown")
-                try:
-                    new_loop = asyncio.new_event_loop()
-                    asyncio.set_event_loop(new_loop)
-                    new_loop.run_until_complete(self._stop_async(grace))
-                    new_loop.run_until_complete(GrpcClientWrapper.close_all_cached_channels())
-                finally:
-                    new_loop.close()
-        else:
-            sync_server = cast("grpc.Server", self.server)
-            sync_server.stop(grace=grace)
+            if loop.is_running():
+                logger.warning(
+                    "Called stop() from a running event loop: cached channels stay open. "
+                    "Use await stop_async() in async contexts instead."
+                )
+                if get_server_settings().channel.communication_mode == ControlFlow.SYNC:
+                    cast("grpc.Server", self.server).stop(grace=grace)
+                self.server = None
+                logger.debug("✅ gRPC server marked as stopped")
+                return
+            loop.run_until_complete(self._stop_async(grace))
+            loop.run_until_complete(GrpcClientWrapper.close_all_cached_channels())
+        except RuntimeError:
+            logger.debug("Creating new event loop for shutdown")
+            try:
+                new_loop = asyncio.new_event_loop()
+                asyncio.set_event_loop(new_loop)
+                new_loop.run_until_complete(self._stop_async(grace))
+                new_loop.run_until_complete(GrpcClientWrapper.close_all_cached_channels())
+            finally:
+                new_loop.close()
 
         logger.debug("✅ gRPC server stopped")
         self.server = None
 
     async def _stop_async(self, grace: float | None = None) -> None:
-        """Stop the async gRPC server.
+        """Stop the gRPC server in either mode; a sync server's stop returns at once.
 
         Args:
             grace: Optional grace period in seconds.
@@ -433,8 +447,12 @@ class BaseServer(abc.ABC):
         if self.server is None:
             return
 
-        async_server = cast("grpc_aio.Server", self.server)
-        await async_server.stop(grace=grace)
+        if get_server_settings().channel.communication_mode == ControlFlow.ASYNC:
+            await cast("grpc_aio.Server", self.server).stop(grace=grace)
+            return
+        # TODO(validate): SYNC-SERVER-STOP a sync server's stop() and stop_async() run the whole shutdown
+        logger.info("[VALIDATE SYNC-SERVER-STOP] sync server stopping (grace %s); shutdown continues", grace)
+        cast("grpc.Server", self.server).stop(grace=grace)
 
     async def stop_async(self, grace: float | None = None) -> None:
         """Stop the gRPC server in an async context and close cached channels.
@@ -447,12 +465,7 @@ class BaseServer(abc.ABC):
             return
 
         logger.debug("Stopping gRPC server asynchronously...")
-        if get_server_settings().channel.communication_mode == ControlFlow.ASYNC:
-            await self._stop_async(grace)
-        else:
-            sync_server = cast("grpc.Server", self.server)
-            sync_server.stop(grace=grace)
-
+        await self._stop_async(grace)
         await GrpcClientWrapper.close_all_cached_channels()
         logger.debug("✅ gRPC server stopped")
         self.server = None

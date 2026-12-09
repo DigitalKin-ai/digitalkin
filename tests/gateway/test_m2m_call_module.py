@@ -1,375 +1,464 @@
-"""End-to-end M2M test: ``GrpcCommunication.call_module``.
+"""``GrpcCommunication.call_module``: the stream handed to the caller, over real gRPC.
 
-The sub-task id is minted by the **backend** GatewayService (``AssociateTask``), then the
-tool call is StartStream'd to the **target** module, which dials back with a canned output
-stream handled by the caller's real ``GatewayServicer``.
-
-Spins up three real gRPC servers:
-- **backend_gateway** — a fake ``GatewayService`` that only serves ``AssociateTask`` (mints the child).
-- **callee_gateway** — a fake target that accepts ``StartStream`` and dials back.
-- **caller_gateway** — a real ``GatewayServicer`` whose ``Stream`` handles the dial-back.
+Three real servers per test (see ``tests/gateway/m2m_harness.py``): the backend mints the child task, the scripted
+target dials back, and the caller's real ``GatewayServicer`` receives the dial-back. The target is a peer, so its
+scripts include what this SDK never emits.
 """
 
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator
+import contextlib
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock
 
 import grpc
-import grpc.aio
 import pytest
-from agentic_mesh_protocol.gateway.v1 import gateway_dto_pb2, gateway_messages_pb2, gateway_service_pb2_grpc
+from agentic_mesh_protocol.gateway.v1 import gateway_messages_pb2
 from google.protobuf import struct_pb2
 
-from digitalkin.grpc_servers.exceptions import ServerError
-from digitalkin.grpc_servers.gateway_servicer import GatewayServicer
-from digitalkin.grpc_servers.interceptors.request_ids import RequestContext
+from digitalkin.grpc_servers.exceptions import PermissionDeniedError, ServerError, TransientServerError
+from digitalkin.models.grpc_servers.circuit_breaker import CBState
 from digitalkin.models.grpc_servers.models import ClientConfig
+from digitalkin.models.settings.gateway import get_gateway_settings
 from digitalkin.models.settings.utils.channel import SecurityMode
+from digitalkin.services.communication.default_communication import DefaultCommunication
 from digitalkin.services.communication.grpc_communication import GrpcCommunication
+from tests.gateway.m2m_harness import Frames, M2MNet, Step
 
-pytestmark = [pytest.mark.timeout(15)]
+pytestmark = [pytest.mark.comp_gateway, pytest.mark.timeout(15)]
 
-
-def _client(host: str, port: int) -> ClientConfig:
-    return ClientConfig(host=host, port=port, security=SecurityMode.INSECURE)
-
-
-class _FakeBackendGateway(gateway_service_pb2_grpc.GatewayServiceServicer):
-    """Backend GatewayService: mints the child task id for AssociateTask."""
-
-    def __init__(self, *, child_task_id: str = "child-1", error: bool = False) -> None:
-        self._child = child_task_id
-        self._error = error
-        self.received_parent_task_id: str = ""
-        self.received_metadata: dict[str, str] = {}
-
-    async def AssociateTask(  # noqa: N802
-        self, request: Any, context: grpc.aio.ServicerContext
-    ) -> Any:
-        self.received_parent_task_id = request.parent_task_id
-        for k, v in context.invocation_metadata() or ():
-            self.received_metadata[k] = v if isinstance(v, str) else v.decode("utf-8")
-        if self._error:
-            await context.abort(grpc.StatusCode.INTERNAL, "mint boom")
-        return gateway_dto_pb2.AssociateTaskResponse(task_id=self._child, parent_task_id=request.parent_task_id)
-
-
-class _FakeCalleeGatewayServicer(gateway_service_pb2_grpc.GatewayServiceServicer):
-    """Target module: accepts StartStream, then dials back to the caller's gateway."""
-
-    def __init__(self, outputs: list[dict[str, Any]]) -> None:
-        self._outputs = outputs
-        self.received_start: gateway_dto_pb2.StartStreamRequest | None = None
-        self.received_metadata: dict[str, str] = {}
-        self._dial_tasks: list[asyncio.Task] = []
-
-    async def StartStream(  # noqa: N802
-        self, request: Any, context: grpc.aio.ServicerContext
-    ) -> Any:
-        self.received_start = request
-        for k, v in context.invocation_metadata() or ():
-            self.received_metadata[k] = v if isinstance(v, str) else v.decode("utf-8")
-
-        dial_back_addr = self.received_metadata.get("x-client-address", "")
-        self._dial_tasks.append(
-            asyncio.create_task(self._dial_back(dial_back_addr, request.task_id)),
-        )
-        return gateway_dto_pb2.StartStreamResponse(accepted=True, task_id=request.task_id)
-
-    async def SendSignal(  # noqa: N802
-        self,
-        request: Any,
-        context: grpc.aio.ServicerContext,  # noqa: ARG002
-    ) -> Any:
-        return gateway_dto_pb2.SendSignalResponse(success=True, task_id=request.cancel.task_id)
-
-    async def Stream(  # noqa: N802
-        self,
-        request_iterator: Any,
-        context: grpc.aio.ServicerContext,  # noqa: ARG002
-    ) -> AsyncIterator[Any]:
-        async for _msg in request_iterator:
-            return
-        return
-        yield  # pragma: no cover — generator typing
-
-    async def _dial_back(self, address: str, task_id: str) -> None:
-        async with grpc.aio.insecure_channel(address) as channel:
-            stub = gateway_service_pb2_grpc.GatewayServiceStub(channel)
-
-            async def _outgoing() -> AsyncIterator[Any]:
-                init = struct_pb2.Struct()
-                init.update({"root": {"protocol": "stream.init"}})
-                yield gateway_messages_pb2.StreamRequest(task_id=task_id, from_seq=0, data=init)
-                for i, payload in enumerate(self._outputs, start=1):
-                    out = struct_pb2.Struct()
-                    out.update(payload)
-                    yield gateway_messages_pb2.StreamRequest(task_id=task_id, from_seq=i, data=out)
-                end = struct_pb2.Struct()
-                end.update({"root": {"protocol": "stream.end"}})
-                yield gateway_messages_pb2.StreamRequest(task_id=task_id, from_seq=len(self._outputs) + 1, data=end)
-
-            responses = stub.Stream(_outgoing(), timeout=10.0)
-            try:
-                async for _reply in responses:
-                    pass  # caller's GatewayServicer yields the query as a StreamResponse; we don't need it
-            except grpc.aio.AioRpcError:
-                pass
+RICH = {
+    "root": {
+        "protocol": "transform",
+        "above_2_53": 2**53 + 1,
+        "fraction": 0.1,
+        "huge": -2.5e300,
+        "items": [1, "two", None, {"deep": [True, False]}],
+        "text": "héllo ☃",
+    }
+}
+A = Frames.domain("a")
+B = Frames.domain("b")
+BEAT = Frames.sentinel("stream.heartbeat")
+END = Frames.sentinel("stream.end")
+START = Frames.sentinel("stream.start", task_id="child-1", mission_id="missions:target", setup_id="setups:target")
+CANCELLED = Frames.sentinel("stream.cancelled", reason="cancelled")
+DIAGNOSTIC = Frames.sentinel("stream.error", code="MODULE_RUNTIME_ERROR", message="diagnostic")
+FATAL = Frames.sentinel("stream.error", code="SETUP_ACCESS_DENIED", message="denied", fatal=True)
 
 
 @pytest.fixture
-async def start_gateway() -> AsyncIterator[Any]:
-    """Factory that starts a GatewayService server and returns its port; auto-stopped."""
-    servers: list[grpc.aio.Server] = []
-
-    async def _start(servicer: gateway_service_pb2_grpc.GatewayServiceServicer) -> int:
-        server = grpc.aio.server()
-        gateway_service_pb2_grpc.add_GatewayServiceServicer_to_server(servicer, server)
-        port = server.add_insecure_port("127.0.0.1:0")
-        await server.start()
-        servers.append(server)
-        return port
-
-    yield _start
-    for s in servers:
-        await s.stop(grace=0.1)
+async def net(monkeypatch: pytest.MonkeyPatch) -> Any:
+    async with M2MNet(monkeypatch) as rig:
+        yield rig
 
 
-@pytest.fixture
-async def callee_server(start_gateway: Any) -> tuple[_FakeCalleeGatewayServicer, str, int]:
-    servicer = _FakeCalleeGatewayServicer(
-        outputs=[
-            {"root": {"protocol": "transform", "value": "hello-1"}},
-            {"root": {"protocol": "transform", "value": "hello-2"}},
-        ]
+@pytest.mark.contract
+@pytest.mark.grpc
+class TestDeliveredStream:
+    @pytest.mark.parametrize(
+        ("script", "delivered"),
+        [
+            pytest.param([A, RICH, B, END], [A, RICH, B, END], id="every-output-in-order-then-stream-end"),
+            pytest.param([BEAT, A, BEAT, BEAT, B, BEAT, END], [A, B, END], id="heartbeats-are-never-delivered"),
+            pytest.param([A, END, B], [A, END], id="nothing-after-stream-end"),
+            pytest.param([A, A, B, A, END], [A, A, B, A, END], id="a-peer-duplicate-is-delivered-as-sent"),
+            pytest.param(
+                [A, DIAGNOSTIC, B, END], [A, DIAGNOSTIC, B, END], id="an-error-without-fatal-does-not-cut-the-stream"
+            ),
+            pytest.param([A, CANCELLED, END], [A, CANCELLED, END], id="a-cancelled-target-is-reported-then-ended"),
+            pytest.param(
+                [
+                    gateway_messages_pb2.StreamRequest(task_id="child-1", from_seq=1),
+                    gateway_messages_pb2.StreamRequest(task_id="child-1", from_seq=2, data=struct_pb2.Struct()),
+                    A,
+                    END,
+                ],
+                [A, END],
+                id="frames-without-data-are-skipped",
+            ),
+            pytest.param([START, A, END], [A, END], id="stream-start-is-filtered"),
+        ],
     )
-    port = await start_gateway(servicer)
-    return servicer, "127.0.0.1", port
-
-
-@pytest.fixture
-async def backend_server(start_gateway: Any) -> tuple[_FakeBackendGateway, str, int]:
-    servicer = _FakeBackendGateway(child_task_id="child-1")
-    port = await start_gateway(servicer)
-    return servicer, "127.0.0.1", port
-
-
-@pytest.fixture
-async def caller_gateway() -> AsyncIterator[tuple[GatewayServicer, str, int]]:
-    fake_redis = MagicMock()
-    fake_redis.xadd = AsyncMock()
-    fake_redis.xlen = AsyncMock(return_value=0)
-    fake_redis.verify = AsyncMock(return_value=True)
-    fake_redis.close = AsyncMock()
-    runner = MagicMock()
-    runner.run = AsyncMock()
-    gw = GatewayServicer(
-        redis_client=fake_redis,
-        client_config=_client("127.0.0.1", 1),
-        module_runner=runner,
-    )
-    server = grpc.aio.server()
-    gateway_service_pb2_grpc.add_GatewayServiceServicer_to_server(gw, server)
-    port = server.add_insecure_port("127.0.0.1:0")
-    await server.start()
-    await gw.start()  # start the TTL sweeper
-    # Override the gateway's advertise to the actual bound port so dial-back lands here.
-    gw._m2m.effective_advertise_address = lambda: f"127.0.0.1:{port}"  # type: ignore[method-assign]
-    try:
-        yield gw, "127.0.0.1", port
-    finally:
-        await gw.stop()
-        await server.stop(grace=0.1)
-
-
-class TestM2MCallModule:
-    async def test_round_trip_mints_via_backend_then_streams(
-        self,
-        backend_server: tuple[_FakeBackendGateway, str, int],
-        callee_server: tuple[_FakeCalleeGatewayServicer, str, int],
-        caller_gateway: tuple[GatewayServicer, str, int],
+    async def test_the_caller_receives_exactly_the_peer_outputs(
+        self, net: M2MNet, script: list[Any], delivered: list[dict[str, Any]]
     ) -> None:
-        backend, backend_host, backend_port = backend_server
-        callee_servicer, callee_host, callee_port = callee_server
-        gw, _caller_host, _caller_port = caller_gateway
+        backend = await net.backend()
+        callee = await net.callee(script)
+        seen_by_callback: list[struct_pb2.Struct] = []
 
-        comm = GrpcCommunication(
-            mission_id="missions:test",
-            setup_id="setups:test",
-            setup_version_id="setup_versions:test",
-            client_config=_client(callee_host, callee_port),
-            m2m_calls=gw._m2m,
-            gateway_backend_config=_client(backend_host, backend_port),
-        )
+        async def callback(item: struct_pb2.Struct) -> None:  # ruff: ignore[unused-async]
+            seen_by_callback.append(item)
 
-        outputs: list[Any] = []
-        token = RequestContext.bind(task_id="task:parent")
-        try:
-            async for out_struct in comm.call_module(
-                module_address=callee_host,
-                module_port=callee_port,
-                input_data={"root": {"protocol": "transform", "text": "hello"}},
-                setup_id="setups:test",
-                mission_id="missions:test",
+        outputs = await net.drain(net.comm(backend), callee, callback=callback)
+
+        assert outputs == [Frames.struct(frame) for frame in delivered]
+        assert len(seen_by_callback) == len(outputs)
+        assert all(seen is out for seen, out in zip(seen_by_callback, outputs, strict=True))
+        assert (net.failures(callee), net.breaker(callee).state) == (0, CBState.CLOSED)
+        assert callee.signals == []  # only a cancelled call signals the target
+        assert net.is_clean()
+
+    async def test_a_fatal_error_is_delivered_last_and_charged_to_the_target(self, net: M2MNet) -> None:
+        backend = await net.backend()
+        callee = await net.callee([A, FATAL, B, END])
+
+        outputs = await net.drain(net.comm(backend), callee)
+
+        assert outputs == [Frames.struct(A), Frames.struct(FATAL)]
+        assert net.failures(callee) == 1
+        assert callee.signals == []  # the target ended the task itself: there is nothing left to cancel
+        assert net.is_clean()
+
+    async def test_the_callback_runs_before_the_output_is_yielded(self, net: M2MNet) -> None:
+        backend = await net.backend()
+        callee = await net.callee([A, B, END])
+        order: list[tuple[str, str]] = []
+
+        async def callback(item: struct_pb2.Struct) -> None:  # ruff: ignore[unused-async]
+            order.append(("callback", item.fields["root"].struct_value.fields["value"].string_value))
+
+        with net.parent():
+            async for out in net.comm(backend).call_module(
+                "127.0.0.1",
+                callee.port,
+                {"root": {"protocol": "transform"}},
+                "setups:target",
+                "missions:target",
+                callback,
             ):
-                outputs.append(out_struct)
-        finally:
-            RequestContext.reset(token)
-            await comm.close()
+                value = out.fields["root"].struct_value.fields["value"].string_value
+                order.append(("yield", value))
 
-        domain = [o for o in outputs if o.fields["root"].struct_value.fields["protocol"].string_value == "transform"]
-        assert [o.fields["root"].struct_value.fields["value"].string_value for o in domain] == [
-            "hello-1",
-            "hello-2",
+        assert order == [
+            ("callback", "a"),
+            ("yield", "a"),
+            ("callback", "b"),
+            ("yield", "b"),
+            ("callback", ""),
+            ("yield", ""),
         ]
 
-        # The BACKEND minted the child (parent propagated) with an idempotency key.
-        assert backend.received_parent_task_id == "task:parent"
-        assert "x-idempotency-key" in backend.received_metadata
+    @pytest.mark.edge_case
+    async def test_a_raising_callback_ends_the_call_and_leaves_nothing_behind(self, net: M2MNet) -> None:
+        backend = await net.backend()
+        callee = await net.callee([A, B, END])
+        outputs: list[struct_pb2.Struct] = []
 
-        # The backend-minted child — not a client uuid — drove StartStream on the TARGET.
-        assert callee_servicer.received_start is not None
-        assert callee_servicer.received_start.task_id == "child-1"
-        assert callee_servicer.received_metadata.get("x-client-address", "").startswith("127.0.0.1:")
+        async def callback(item: struct_pb2.Struct) -> None:  # ruff: ignore[unused-async]
+            if item == Frames.struct(B):
+                msg = "callback refused b"
+                raise ValueError(msg)
 
-        # Registry cleared, semaphore restored.
-        from digitalkin.models.settings.gateway import get_gateway_settings
+        with pytest.raises(ValueError, match="callback refused b"):
+            await net.drain(net.comm(backend), callee, outputs, callback=callback)
 
-        assert not gw._m2m.entries
-        assert gw._m2m._semaphore._value == get_gateway_settings().m2m.call_max_concurrent
+        assert outputs == [Frames.struct(A)]
+        assert net.is_clean()
 
-    async def test_heartbeat_frames_never_reach_the_caller(
-        self,
-        start_gateway: Any,
-        backend_server: tuple[_FakeBackendGateway, str, int],
-        caller_gateway: tuple[GatewayServicer, str, int],
-    ) -> None:
-        _backend, backend_host, backend_port = backend_server
-        gw, _caller_host, _caller_port = caller_gateway
-        callee_port = await start_gateway(
-            _FakeCalleeGatewayServicer(
-                outputs=[
-                    {"root": {"protocol": "stream.heartbeat"}},
-                    {"root": {"protocol": "transform", "value": "hello-1"}},
-                    {"root": {"protocol": "stream.heartbeat"}},
-                ]
-            )
+    @pytest.mark.lifecycle
+    async def test_a_caller_that_stops_reading_early_gives_back_its_slot_and_entry(self, net: M2MNet) -> None:
+        """Stopping early is the caller's choice: the target is not charged for it."""
+        backend = await net.backend()
+        callee = await net.callee([A, B, Step.HANG, END])
+        bystander = await net.callee([A, Step.HANG, END])
+        net.breaker(callee).record_failure()
+        comm = net.comm(backend)
+        other = asyncio.create_task(net.drain(comm, bystander))
+        await net.until(lambda: bystander.sent == {"child-1": 1})
+        stream = comm.call_module(
+            "127.0.0.1", callee.port, {"root": {"protocol": "transform"}}, "setups:target", "missions:target"
         )
-        comm = GrpcCommunication(
-            mission_id="missions:test",
-            setup_id="setups:test",
-            setup_version_id="setup_versions:test",
-            client_config=_client("127.0.0.1", callee_port),
-            m2m_calls=gw._m2m,
-            gateway_backend_config=_client(backend_host, backend_port),
+        seen: list[struct_pb2.Struct] = []
+
+        with net.parent():
+            async with contextlib.aclosing(stream):
+                async for out in stream:
+                    seen.append(out)
+                    if len(seen) == 2:
+                        break
+
+        assert seen == [Frames.struct(A), Frames.struct(B)]
+        assert list(net.registry.entries) == ["child-1"]  # only the bystander's call is still registered
+        assert net.free_slots() == get_gateway_settings().m2m.call_max_concurrent - 1
+        assert (net.failures(callee), net.breaker(callee).state) == (1, CBState.CLOSED)  # no outcome recorded
+        bystander.hang.set()
+        assert await other == [Frames.struct(A), Frames.struct(END)]
+        assert net.is_clean()
+
+
+@pytest.mark.wire
+@pytest.mark.grpc
+class TestQueryHandedToTheTarget:
+    @pytest.mark.parametrize(
+        "input_data",
+        [
+            pytest.param({"root": RICH["root"] | {"above_2_53": 4.5}}, id="dict"),
+            pytest.param(Frames.struct(RICH), id="struct"),
+        ],
+    )
+    async def test_the_dial_back_is_answered_once_with_the_query(self, net: M2MNet, input_data: Any) -> None:
+        backend = await net.backend()
+        callee = await net.callee([A, B, END])
+        expected = input_data if isinstance(input_data, struct_pb2.Struct) else Frames.struct(input_data)
+
+        await net.drain(net.comm(backend), callee, input_data=input_data)
+        await callee.settled()
+
+        assert callee.replies == {
+            "child-1": [gateway_messages_pb2.StreamResponse(seq=0, task_id="child-1", data=expected)]
+        }
+
+
+@pytest.mark.concurrency
+@pytest.mark.grpc
+class TestConcurrentCalls:
+    async def test_each_call_receives_only_the_outputs_of_its_own_child_task(self, net: M2MNet) -> None:
+        """Two calls share one target and one registry; a third runs against another target in between."""
+        backend = await net.backend()
+        shared = await net.callee(
+            lambda task_id: [Frames.domain(f"{task_id}-1"), 0.05, Frames.domain(f"{task_id}-2"), END]
+        )
+        other = await net.callee(lambda task_id: [Frames.domain(f"other-{task_id}"), END])
+        comm = net.comm(backend)
+
+        results = await asyncio.gather(
+            net.drain(comm, shared),
+            net.drain(comm, other),
+            net.drain(comm, shared),
+            net.drain(net.comm(backend), other),
         )
 
-        token = RequestContext.bind(task_id="task:parent")
-        try:
-            protocols = [
-                out.fields["root"].struct_value.fields["protocol"].string_value
-                async for out in comm.call_module(
-                    module_address="127.0.0.1",
-                    module_port=callee_port,
-                    input_data={"root": {"protocol": "transform", "text": "hello"}},
-                    setup_id="setups:test",
-                    mission_id="missions:test",
-                )
+        children = sorted(start.task_id for start, _ in shared.starts)
+        assert sorted(parent for parent, _, _ in backend.calls) == ["tasks:parent"] * 4
+        assert sorted([*children, *(start.task_id for start, _ in other.starts)]) == [
+            "child-1",
+            "child-2",
+            "child-3",
+            "child-4",
+        ]
+        by_first = {out[0].fields["root"].struct_value.fields["value"].string_value: out for out in results}
+        assert sorted(by_first) == sorted([
+            f"{children[0]}-1",
+            f"{children[1]}-1",
+            *(f"other-{start.task_id}" for start, _ in other.starts),
+        ])
+        for child in children:
+            assert by_first[f"{child}-1"] == [
+                Frames.struct(Frames.domain(f"{child}-1")),
+                Frames.struct(Frames.domain(f"{child}-2")),
+                Frames.struct(END),
             ]
+        for start, _ in other.starts:
+            assert by_first[f"other-{start.task_id}"] == [
+                Frames.struct(Frames.domain(f"other-{start.task_id}")),
+                Frames.struct(END),
+            ]
+        assert net.is_clean()
+
+    async def test_a_dial_back_that_lands_before_the_start_stream_answer_is_served(self, net: M2MNet) -> None:
+        """The target dials back while ``StartStream`` is still pending: the call must already be registered."""
+        backend = await net.backend()
+        callee = await net.callee([A, B, END], dial_first=True)
+        query = {"root": {"protocol": "transform", "text": "early"}}
+
+        outputs = await asyncio.wait_for(net.drain(net.comm(backend), callee, input_data=query), timeout=5.0)
+        await callee.settled()
+
+        assert outputs == [Frames.struct(A), Frames.struct(B), Frames.struct(END)]
+        assert callee.replies == {
+            "child-1": [gateway_messages_pb2.StreamResponse(seq=0, task_id="child-1", data=Frames.struct(query))]
+        }
+        assert net.is_clean()
+
+
+@pytest.mark.wire
+@pytest.mark.grpc
+class TestDialBackResume:
+    """The SDK gateway re-dials a consumer with ``stream.resume`` when its dial-back drops mid-stream."""
+
+    async def test_a_dial_back_dropped_mid_stream_is_resumed_by_the_targets_re_dial(self, net: M2MNet) -> None:
+        """``stream.resume``: "the consumer answers with its cursor in ``seq``": the ``from_seq`` of A, the last frame."""
+        backend = await net.backend()
+        callee = await net.callee([A, Step.REDIAL, B, END])
+        outputs: list[struct_pb2.Struct] = []
+
+        with contextlib.suppress(RuntimeError, grpc.aio.AioRpcError):
+            await net.drain(net.comm(backend), callee, outputs)
+        await callee.settled()
+
+        assert "stream.error" not in [Frames.protocol_of(reply.data) for reply in callee.replies["child-1"]]
+        assert callee.replies["child-1"][1:] == [gateway_messages_pb2.StreamResponse(seq=1, task_id="child-1")]
+        assert outputs == [Frames.struct(A), Frames.struct(B), Frames.struct(END)]
+        assert callee.signals == []
+        assert net.is_clean()
+
+
+@pytest.mark.edge_case
+@pytest.mark.grpc
+class TestMint:
+    """The backend mints the child task: nothing reaches the target unless it did."""
+
+    @staticmethod
+    async def refused(net: M2MNet, comm: GrpcCommunication, error: type[Exception], match: str, **options: Any) -> Any:
+        callee = await net.callee([A, END])
+        net.breaker(callee).record_failure()
+        with pytest.raises(error, match=match):
+            await net.drain(comm, callee, **options)
+        assert callee.starts == []
+        assert net.failures(callee) == 1  # the backend is not the target: its breaker is neither charged nor reset
+        assert net.is_clean()
+        return callee
+
+    async def test_an_empty_minted_id_fails_before_start_stream(self, net: M2MNet) -> None:
+        backend = await net.backend(child="")
+
+        await self.refused(
+            net, net.comm(backend), RuntimeError, r"no task_id from AssociateTask \(parent=tasks:parent\)"
+        )
+
+        assert len(backend.calls) == 1
+
+    @pytest.mark.parametrize(
+        ("code", "error"),
+        [
+            pytest.param(grpc.StatusCode.PERMISSION_DENIED, PermissionDeniedError, id="permission-denied"),
+            pytest.param(grpc.StatusCode.NOT_FOUND, ServerError, id="unknown-parent"),
+        ],
+    )
+    async def test_a_refused_mint_is_not_retried_and_fails_before_start_stream(
+        self, net: M2MNet, code: grpc.StatusCode, error: type[Exception]
+    ) -> None:
+        backend = await net.backend(failures=(code,))
+
+        await self.refused(net, net.comm(backend), error, "AssociateTask")
+
+        assert len(backend.calls) == 1
+
+    async def test_a_transient_mint_failure_is_retried_with_the_same_idempotency_key(self, net: M2MNet) -> None:
+        backend = await net.backend(failures=(grpc.StatusCode.UNAVAILABLE, grpc.StatusCode.INTERNAL))
+        callee = await net.callee([A, END])
+
+        outputs = await net.drain(net.comm(backend), callee)
+
+        assert outputs == [Frames.struct(A), Frames.struct(END)]
+        keys = [metadata["x-idempotency-key"] for _, metadata, _ in backend.calls]
+        assert len(keys) == 3
+        assert len(set(keys)) == 1
+        assert [start.task_id for start, _ in callee.starts] == ["child-1"]
+
+    @pytest.mark.idempotency
+    async def test_a_lost_mint_answer_is_retried_into_the_same_sub_task(self, net: M2MNet) -> None:
+        """The backend minted, then the answer was lost: the retry carries the key and names the same sub-task."""
+        backend = await net.backend(lost=(grpc.StatusCode.INTERNAL,))
+        callee = await net.callee([A, END])
+
+        outputs = await net.drain(net.comm(backend), callee)
+
+        assert outputs == [Frames.struct(A), Frames.struct(END)]
+        assert len(backend.calls) == 2
+        assert len({metadata["x-idempotency-key"] for _, metadata, _ in backend.calls}) == 1
+        assert backend.sub_tasks == {"tasks:parent": ["child-1"]}
+        assert [start.task_id for start, _ in callee.starts] == ["child-1"]
+
+    @pytest.mark.idempotency
+    async def test_an_unconfirmed_mint_fails_closed_before_start_stream(self, net: M2MNet) -> None:
+        """Every attempt ended on a transient status: no task id, so no call, and the error says it may be retried."""
+        backend = await net.backend(failures=(grpc.StatusCode.UNAVAILABLE,) * 3)
+
+        await self.refused(
+            net, net.comm(backend), TransientServerError, r"AssociateTask\] \[UNAVAILABLE\] .*\(after 3 attempts\)"
+        )
+
+        assert len(backend.calls) == 3
+        assert len({metadata["x-idempotency-key"] for _, metadata, _ in backend.calls}) == 1
+
+    async def test_an_answer_for_another_parent_fails_before_start_stream(self, net: M2MNet) -> None:
+        backend = await net.backend(echo="tasks:someone-else")
+
+        await self.refused(
+            net, net.comm(backend), RuntimeError, r"answered parent tasks:someone-else, not tasks:parent$"
+        )
+
+        assert len(backend.calls) == 1
+
+    async def test_a_backend_that_echoes_no_parent_is_accepted(self, net: M2MNet) -> None:
+        """A backend older than the echo leaves ``parent_task_id`` empty: the call goes on."""
+        backend = await net.backend(echo="")
+        callee = await net.callee([A, END])
+
+        outputs = await net.drain(net.comm(backend), callee)
+
+        assert outputs == [Frames.struct(A), Frames.struct(END)]
+        assert [start.task_id for start, _ in callee.starts] == ["child-1"]
+
+    async def test_a_call_outside_a_task_fails_before_any_associate_task(self, net: M2MNet) -> None:
+        """The protocol requires ``parent_task_id``: a call with no running task is refused locally, nothing sent."""
+        backend = await net.backend()
+
+        await self.refused(net, net.comm(backend), RuntimeError, "needs a running parent task", parent="")
+
+        assert backend.calls == []
+
+    async def test_without_a_backend_config_the_call_fails_closed(self, net: M2MNet) -> None:
+        await self.refused(
+            net, net.comm(None), RuntimeError, "gateway_backend_config is required for M2M AssociateTask"
+        )
+
+    async def test_without_a_call_registry_the_call_fails_before_any_io(self, net: M2MNet) -> None:
+        backend = await net.backend()
+        callee = await net.callee([A, END])
+        GrpcCommunication.set_m2m_call_registry(None)
+        comm = GrpcCommunication(
+            "missions:own",
+            "setups:own",
+            "setup_versions:own",
+            ClientConfig(host="127.0.0.1", port=1, security=SecurityMode.INSECURE),
+            gateway_backend_config=net.client(backend.port),
+        )
+        try:
+            with pytest.raises(RuntimeError, match="needs an M2MCallRegistry"):
+                await net.drain(comm, callee)
         finally:
-            RequestContext.reset(token)
             await comm.close()
 
-        assert "stream.heartbeat" not in protocols
-        assert "transform" in protocols
+        assert (backend.calls, callee.starts) == ([], [])
 
-    async def test_backend_mint_empty_raises(
-        self,
-        caller_gateway: tuple[GatewayServicer, str, int],
-        start_gateway: Any,
-    ) -> None:
-        """An empty backend mint aborts before StartStream and leaks nothing."""
-        gw, _host, _port = caller_gateway
-        backend = _FakeBackendGateway(child_task_id="")
-        backend_port = await start_gateway(backend)
-        comm = GrpcCommunication(
-            mission_id="missions:test",
-            setup_id="setups:test",
-            setup_version_id="setup_versions:test",
-            client_config=_client("127.0.0.1", 9),
-            m2m_calls=gw._m2m,
-            gateway_backend_config=_client("127.0.0.1", backend_port),
-        )
+    async def test_the_process_registry_is_used_by_clients_built_after_it_was_set(self, net: M2MNet) -> None:
+        backend = await net.backend()
+        callee = await net.callee([A, END])
+        GrpcCommunication.set_m2m_call_registry(net.registry)
+        try:
+            comm = GrpcCommunication(
+                "missions:own",
+                "setups:own",
+                "setup_versions:own",
+                ClientConfig(host="127.0.0.1", port=1, security=SecurityMode.INSECURE),
+                gateway_backend_config=net.client(backend.port),
+            )
+        finally:
+            GrpcCommunication.set_m2m_call_registry(None)
+        try:
+            outputs = await net.drain(comm, callee)
+        finally:
+            await comm.close()
 
-        with pytest.raises(RuntimeError, match="no task_id"):
-            async for _ in comm.call_module(
-                module_address="127.0.0.1",
-                module_port=9,
-                input_data={"root": {"protocol": "transform"}},
-                setup_id="setups:test",
-                mission_id="missions:test",
-            ):
-                pass
+        assert outputs == [Frames.struct(A), Frames.struct(END)]
 
-        assert not gw._m2m.entries
-        await comm.close()
 
-    async def test_backend_mint_error_raises(
-        self,
-        caller_gateway: tuple[GatewayServicer, str, int],
-        start_gateway: Any,
-    ) -> None:
-        """A backend mint RPC error surfaces as ServerError, before StartStream, leaking nothing."""
-        gw, _host, _port = caller_gateway
-        backend = _FakeBackendGateway(error=True)
-        backend_port = await start_gateway(backend)
-        comm = GrpcCommunication(
-            mission_id="missions:test",
-            setup_id="setups:test",
-            setup_version_id="setup_versions:test",
-            client_config=_client("127.0.0.1", 9),
-            m2m_calls=gw._m2m,
-            gateway_backend_config=_client("127.0.0.1", backend_port),
-        )
+@pytest.mark.parity
+class TestDefaultCommunication:
+    async def test_local_mode_yields_nothing_and_never_calls_back(self) -> None:
+        called: list[Any] = []
 
-        with pytest.raises(ServerError):
-            async for _ in comm.call_module(
-                module_address="127.0.0.1",
-                module_port=9,
-                input_data={"root": {"protocol": "transform"}},
-                setup_id="setups:test",
-                mission_id="missions:test",
-            ):
-                pass
+        async def callback(item: Any) -> None:  # ruff: ignore[unused-async]
+            called.append(item)
 
-        assert not gw._m2m.entries
-        await comm.close()
+        outputs = [
+            out
+            async for out in DefaultCommunication("missions:m", "setups:s", "setup_versions:v").call_module(
+                "127.0.0.1", 1, {"root": {"protocol": "transform"}}, "setups:s", "missions:m", callback
+            )
+        ]
 
-    async def test_missing_backend_config_raises(
-        self,
-        caller_gateway: tuple[GatewayServicer, str, int],
-    ) -> None:
-        """No gateway_backend_config → fail-closed before any network call."""
-        gw, _host, _port = caller_gateway
-        comm = GrpcCommunication(
-            mission_id="missions:test",
-            setup_id="setups:test",
-            setup_version_id="setup_versions:test",
-            client_config=_client("127.0.0.1", 9),
-            m2m_calls=gw._m2m,
-        )
-
-        with pytest.raises(RuntimeError, match="gateway_backend_config is required"):
-            async for _ in comm.call_module(
-                module_address="127.0.0.1",
-                module_port=9,
-                input_data={"root": {"protocol": "transform"}},
-                setup_id="setups:test",
-                mission_id="missions:test",
-            ):
-                pass
-
-        assert not gw._m2m.entries
+        assert (outputs, called) == ([], [])

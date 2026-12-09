@@ -4,12 +4,19 @@ from collections.abc import AsyncGenerator, Iterable
 from contextlib import asynccontextmanager
 from typing import Any
 
-from digitalkin.grpc_servers.exceptions import PermissionDeniedError, ServerError
+from digitalkin.grpc_servers.exceptions import PermissionDeniedError, ServerError, TransientServerError
 from digitalkin.logger import logger
 
 
 class GrpcErrorHandlerMixin:
-    """Mixin class providing common gRPC error handling functionality."""
+    """Mixin class providing common gRPC error handling functionality.
+
+    Attributes:
+        failed_call_as_service_error: Raise ``service_error_class`` for a failed call too, instead
+            of ``ServerError``, for a client whose methods document their own error class only.
+    """
+
+    failed_call_as_service_error: bool = False
 
     @staticmethod
     def raise_on_error(result: Any, service_error_class: type[Exception]) -> None:
@@ -54,7 +61,7 @@ class GrpcErrorHandlerMixin:
         return kept
 
     @asynccontextmanager
-    async def handle_grpc_errors(  # Mixin: self available for subclass overrides # ruff: ignore[no-self-use]
+    async def handle_grpc_errors(
         self,
         operation: str,
         service_error_class: type[Exception] | None = None,
@@ -71,7 +78,8 @@ class GrpcErrorHandlerMixin:
 
         Raises:
             PermissionDeniedError: Re-raised as-is so the authz status is never masked.
-            ServerError: For gRPC-related errors.
+            TransientServerError: No answer confirmed the call, unless ``failed_call_as_service_error`` is set.
+            ServerError: For gRPC-related errors, unless ``failed_call_as_service_error`` is set.
             service_error_class: For service-specific errors if provided.
         """
         if service_error_class is None:
@@ -81,6 +89,13 @@ class GrpcErrorHandlerMixin:
             yield
         except PermissionDeniedError:
             raise
+        except TransientServerError as e:
+            # Kept apart from a refusal: the caller may resend the call, a write only under the same key.
+            msg = f"gRPC {operation} failed: {e}"
+            logger.exception(msg)
+            # TODO(validate): GRPC-TRANSIENT-KEPT an unconfirmed call leaves the handler as TransientServerError
+            logger.info("[VALIDATE GRPC-TRANSIENT-KEPT] %s unconfirmed, raised as transient", operation)
+            raise (service_error_class if self.failed_call_as_service_error else TransientServerError)(msg) from e
         except service_error_class as e:
             # Re-raise service-specific errors as-is
             msg = f"{service_error_class.__name__} in {operation}: {e}"
@@ -90,6 +105,12 @@ class GrpcErrorHandlerMixin:
             # Handle gRPC server errors
             msg = f"gRPC {operation} failed: {e}"
             logger.exception(msg)
+            if self.failed_call_as_service_error:
+                # TODO(validate): GRPC-FAILED-CALL-SERVICE-ERROR a failed call raises the service error class
+                logger.info(
+                    "[VALIDATE GRPC-FAILED-CALL-SERVICE-ERROR] %s raised as %s", operation, service_error_class.__name__
+                )
+                raise service_error_class(msg) from e
             raise ServerError(msg) from e
         except Exception as e:
             # Handle unexpected errors

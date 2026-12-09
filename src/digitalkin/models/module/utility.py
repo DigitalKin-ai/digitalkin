@@ -4,6 +4,7 @@ These protocols are automatically available to all modules and don't need to be
 explicitly included in module output unions.
 """
 
+import json
 from datetime import datetime, timezone
 from typing import Any, ClassVar, Literal
 
@@ -62,21 +63,27 @@ class EndOfStreamOutput(UtilityProtocol):
 
 
 class StreamErrorOutput(UtilityProtocol):
-    """Failure event; ``fatal`` is always followed by ``stream.end``."""
+    """Failure event; ``fatal`` is always followed by ``stream.end``.
+
+    A frame without ``fatal`` is a diagnostic, as older peers send it: only ``fatal=true`` ends the stream, so every
+    emitter sets it.
+    """
 
     protocol: Literal["stream.error"] = "stream.error"
     code: StreamErrorCode
     message: str
-    fatal: bool = True
+    # TODO(validate): STREAM-ERROR-FATAL-DEFAULT a stream.error without fatal no longer ends a tool call
+    fatal: bool = False
 
     def failure_text(self) -> str:
         """Agent-facing text of the error.
 
         Returns:
-            ``[CODE] message``.
+            ``[CODE] message``; without a message, a default one; without a code, no ``[]`` prefix.
         """
         code = self.code.value if isinstance(self.code, StreamErrorCode) else self.code
-        return f"[{code}] {self.message}"
+        message = self.message or "No successful response received from module"
+        return f"[{code}] {message}" if code else message
 
 
 class StreamCancelledOutput(UtilityProtocol):
@@ -183,14 +190,14 @@ class HealthcheckStatusOutput(UtilityProtocol):
 
     protocol: Literal["healthcheck_status"] = "healthcheck_status"
     module_name: str = Field(..., description="Name of the module")
-    module_status: str = Field(..., description="Current status of the module")
+    module_status: str = Field(..., description="Status of the task that answers: always RUNNING")
     uptime_seconds: float | None = Field(
         default=None,
         description="Module uptime in seconds",
     )
     active_jobs: int = Field(
         default=0,
-        description="Number of currently active jobs",
+        description="Jobs of the task that answers (always 1); the module's other tasks are not counted",
     )
     metadata: dict[str, Any] = Field(
         default_factory=dict,
@@ -212,13 +219,15 @@ class StreamFrame:
     }
 
     @classmethod
-    def classify(
+    def classify(  # ruff: ignore[complex-structure, too-many-branches] - one case per encoding and frame kind
         cls, frame: dict[str, Any] | struct_pb2.Struct
     ) -> UtilityProtocol | ModuleCodeModel | dict[str, Any] | struct_pb2.Struct:
         """Parse one frame; only sentinels and failures are converted, domain frames come back as given.
 
         A sentinel or failure that does not validate (a code from a newer peer) is logged and built
         unvalidated (a missing required field set to ``""``), so it is never mistaken for a domain frame.
+        A null ``root`` reads as no ``root`` in both encodings. A Struct holding Infinity or NaN, which
+        ``MessageToDict`` refuses, is read from the model's own fields.
 
         Args:
             frame: A frame as a ``MessageToDict`` dict or as the wire Struct.
@@ -229,33 +238,71 @@ class StreamFrame:
         model: type[UtilityProtocol | ModuleCodeModel] | None = None
         data: dict[str, Any] = {}
         if isinstance(frame, struct_pb2.Struct):
+            holder = frame
             root_value = frame.fields.get("root")
-            if root_value is None:
+            if root_value is None or root_value.WhichOneof("kind") == "null_value":
                 code_value = frame.fields.get("code")
                 if code_value is not None and code_value.WhichOneof("kind") == "string_value":
-                    model, data = ModuleCodeModel, json_format.MessageToDict(frame)
+                    model = ModuleCodeModel
+                    if root_value is not None:
+                        # TODO(validate): STREAM-FRAME-NULL-ROOT a Struct failure frame with root null fails, as a dict
+                        logger.info(
+                            "[VALIDATE STREAM-FRAME-NULL-ROOT] Struct frame with a null root read as a failure: "
+                            "code=%s bytes=%d",
+                            code_value.string_value,
+                            frame.ByteSize(),
+                        )
             else:
                 protocol_value = root_value.struct_value.fields.get("protocol")
                 if protocol_value is not None and protocol_value.string_value in cls._sentinels:
-                    model = cls._sentinels[protocol_value.string_value]
-                    data = json_format.MessageToDict(root_value.struct_value)
+                    model, holder = cls._sentinels[protocol_value.string_value], root_value.struct_value
+            if model is not None:
+                try:
+                    data = json_format.MessageToDict(holder)
+                except ValueError:
+                    # TODO(validate): STREAM-FRAME-NON-FINITE a peer sentinel or failure holding Infinity/NaN classifies
+                    logger.warning(
+                        "[VALIDATE STREAM-FRAME-NON-FINITE] %s frame read from its own fields only "
+                        "(non-finite number): fields=%s bytes=%d",
+                        model.__name__,
+                        sorted(holder.fields),
+                        holder.ByteSize(),
+                    )
+                    data = {name: holder[name] for name in model.model_fields if name in holder.fields}
         else:
             root = frame.get("root")
             if root is None and isinstance(frame.get("code"), str):
                 model, data = ModuleCodeModel, frame
-            elif isinstance(root, dict) and root.get("protocol") in cls._sentinels:
-                model, data = cls._sentinels[root["protocol"]], root
+            elif isinstance(root, dict):
+                protocol = root.get("protocol")
+                if isinstance(protocol, list | dict):
+                    # TODO(validate): STREAM-FRAME-STRUCTURED-PROTOCOL a list/object root.protocol is a domain frame
+                    logger.info(
+                        "[VALIDATE STREAM-FRAME-STRUCTURED-PROTOCOL] Frame with a list or object protocol read as a "
+                        "domain frame: protocol type=%s bytes=%d",
+                        type(protocol).__name__,
+                        len(json.dumps(frame, default=str)),
+                    )
+                elif protocol in cls._sentinels:
+                    model, data = cls._sentinels[protocol], root
         if model is None:
             return frame
+        if model is StreamErrorOutput and "fatal" not in data:
+            logger.info(
+                "[VALIDATE STREAM-ERROR-FATAL-DEFAULT] stream.error without fatal read as non-fatal: code=%s",
+                data.get("code"),
+            )
         try:
             return model.model_validate(data)
         except ValidationError as exc:
             # TODO(validate): STREAM-FRAME-SCHEMA every peer's stream.* sentinels and failure frames validate
+            # The error locations and kinds, never the values: a frame can hold secrets.
             logger.warning(
-                "[VALIDATE STREAM-FRAME-SCHEMA] Malformed %s frame kept unvalidated: %s frame=%s",
+                "[VALIDATE STREAM-FRAME-SCHEMA] Malformed %s frame kept unvalidated: errors=%s fields=%s bytes=%d",
                 model.__name__,
-                exc,
-                data,
+                [(".".join(map(str, e["loc"])), e["type"]) for e in exc.errors(include_url=False, include_input=False)],
+                sorted(data),
+                len(json.dumps(data, default=str)),
             )
             missing = [name for name, field in model.model_fields.items() if field.is_required() and name not in data]
             return model.model_construct(**{**dict.fromkeys(missing, ""), **data})

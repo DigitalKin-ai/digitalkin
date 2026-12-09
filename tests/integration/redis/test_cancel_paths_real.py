@@ -1,268 +1,239 @@
-"""L1 integration: cancel paths end-to-end against real Redis.
+"""Cancel paths end to end against real Redis.
 
-Pairs the ``_FakePubSub`` unit tests of the Phase-1 stop/cancel hardening:
-cancel before register, cancel mid-run, SendSignal without a local session,
-repeated cancels and the bounded ``_last_seen`` map.
+Contract (``docs/gateway_protocol.md`` Cancelling, ``CLAUDE.md`` Signal Flow): a cancelled
+task's stream ends with ``stream.cancelled`` then ``stream.end`` — exactly one of each;
+repeated cancels are no-ops; a cancel sent before ``StartStream`` binds a task started by the
+same mission (or any task when it carried no mission) and that task never runs; a foreign
+mission's cancel changes nothing; a server shutdown cancels live tasks with reason
+``shutdown``. Every stream ends with exactly one ``stream.end``, no exceptions.
 
-Run with: ``docker compose up -d tests-redis`` then
-``uv run pytest tests/integration/redis -m integration``.
+``SendSignal`` → Lua → pub/sub → ``SharedRedisListener`` → ``TaskExecutor`` →
+``TaskSession`` → ``BaseModule.stop()`` → ``ModuleRunner`` → Redis → dial-back: all real.
 """
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
-import json
-import time
 from typing import TYPE_CHECKING, Any
-from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from agentic_mesh_protocol.gateway.v1 import gateway_dto_pb2, gateway_messages_pb2
-from google.protobuf import struct_pb2
 
-from digitalkin.core.job_manager.single_job_manager import SingleJobManager
-from digitalkin.core.task_manager.local_task_manager import LocalTaskManager
-from digitalkin.core.task_manager.module_runner import ModuleRunner
-from digitalkin.core.task_manager.redis.redis_signal import SharedRedisListener
-from digitalkin.grpc_servers.gateway_servicer import GatewayServicer
-from digitalkin.grpc_servers.interceptors.request_ids import RequestContext
-from digitalkin.services.task_manager.redis_task_manager import RedisTaskManager
-from tests.modules.test_base_module_lifecycle import _instantiate, _make_module_cls
+from tests.integration.redis._sdk_stack import MISSION_ID, SETUP_ID, Consumer, RtGate, SdkStack, Wire
 
 if TYPE_CHECKING:
     from digitalkin.core.task_manager.redis.redis_client import RedisClient
 
-pytestmark = [pytest.mark.integration, pytest.mark.timeout(30)]
+pytestmark = [pytest.mark.integration, pytest.mark.comp_core, pytest.mark.timeout(30)]
 
 
-@pytest.fixture(autouse=True)
-def _clear_listeners() -> Any:
-    SharedRedisListener._instances.clear()
-    yield
-    SharedRedisListener._instances.clear()
-
-
-def _job_manager(redis_client: RedisClient) -> SingleJobManager:
-    mgr = object.__new__(SingleJobManager)
-    mgr._task_manager = LocalTaskManager(default_timeout=5.0)
-    mgr._redis_client = redis_client
-    mgr._redis_task_manager = RedisTaskManager(redis_client)
-    return mgr
-
-
-def _servicer(job_manager: SingleJobManager) -> MagicMock:
-    setup_version = MagicMock(content={}, setup_id="setups:s1", id="setup_versions:v1")
-    servicer = MagicMock()
-    servicer.resolve_setup = AsyncMock(return_value=setup_version)
-    servicer.module_class.create_setup_model = AsyncMock(return_value=MagicMock())
-    servicer.get_tool_cache = MagicMock(return_value=MagicMock())
-    servicer.module_class.create_input_model = MagicMock(return_value=MagicMock())
-    servicer.job_manager = job_manager
-    return servicer
-
-
-async def _stream_protocols(redis_client: RedisClient, task_id: str) -> list[tuple[str, str]]:
-    entries = await redis_client._client.xrange(f"task:{task_id}:stream")
-    out: list[tuple[str, str]] = []
-    for _, fields in entries:
-        if fields.get(b"eos") == b"true":
-            out.append(("<eos>", ""))
-            continue
-        s = struct_pb2.Struct()
-        s.ParseFromString(fields[b"pb"])
-        root = s.fields["root"].struct_value.fields
-        out.append((root["protocol"].string_value, root["reason"].string_value if "reason" in root else ""))
-    return out
-
-
-async def _send_cancel(gateway: GatewayServicer, task_id: str) -> Any:
-    request = gateway_dto_pb2.SendSignalRequest(cancel=gateway_messages_pb2.CancelSignal(task_id=task_id))
-    return await gateway.SendSignal(request, MagicMock())
-
-
-async def _run_runner(runner: ModuleRunner, task_id: str) -> None:
-    async def _on_fatal(code: str, message: str) -> None:  # noqa: RUF029
-        pytest.fail(f"unexpected on_fatal {code}: {message}")
-
-    with patch("digitalkin.core.task_manager.module_runner.TaskProfiler"):
-        await runner.run(
-            struct_pb2.Struct(),
-            task_id=task_id,
-            setup_id="setups:s1",
-            mission_id="missions:m1",
-            on_fatal=_on_fatal,
-        )
-
-
-class TestCancelPathsReal:
-    """SendSignal → Redis → listener/tombstone → stream.cancelled + stream.end."""
-
-    async def test_cancel_before_register_emits_cancelled_then_end(self, redis_client: RedisClient) -> None:
-        jm = _job_manager(redis_client)
-        servicer = _servicer(jm)
-        servicer.job_manager.preload_instance = AsyncMock()
-        gateway = GatewayServicer(redis_client=redis_client)
-        await redis_client.set("idem:rc_pre", "owner", ex=60)
-
-        resp = await _send_cancel(gateway, "rc_pre")
-        assert resp.success is True
-        assert await redis_client._client.ttl("cancel:rc_pre") > 0
-
-        await _run_runner(ModuleRunner(redis_client=redis_client, servicer=servicer), "rc_pre")
-
-        servicer.job_manager.preload_instance.assert_not_awaited()
-        assert await _stream_protocols(redis_client, "rc_pre") == [
-            ("stream.cancelled", "signal_service_cancel"),
-            ("<eos>", ""),
+class _Seen:
+    @staticmethod
+    def frames(consumer: Consumer) -> list[str]:
+        """Protocols pushed to the consumer, with the reason appended to ``stream.cancelled``."""
+        return [
+            f"{protocol}:{data['root']['reason']}" if protocol == "stream.cancelled" else protocol
+            for _, protocol, data in consumer.frames
         ]
-        await jm._redis_task_manager.close()
 
-    async def test_cancel_mid_run_emits_cancelled_then_end(self, redis_client: RedisClient) -> None:
-        jm = _job_manager(redis_client)
-        listener = SharedRedisListener.singleton_or_none()
-        assert listener is not None
-        await listener.start()
-        servicer = _servicer(jm)
-        running = asyncio.Event()
-        module = _instantiate(_make_module_cls())
 
-        async def _run(*_: Any) -> None:
-            running.set()
-            await asyncio.sleep(30)
-
-        async def _preload(setup_data: Any, **kwargs: Any) -> tuple[Any, str, Any]:  # noqa: RUF029
-            module.context.task_manager = jm._redis_task_manager
-            module.context.callbacks.send_message = kwargs["callback"]
-            module._prepared = True
-            module.trigger_handlers = {}
-            return module, kwargs["job_id"], kwargs["callback"]
-
-        servicer.job_manager.preload_instance = _preload
-        gateway = GatewayServicer(redis_client=redis_client)
-        await redis_client.set("idem:rc_mid", "owner", ex=60)
-
-        try:
-            with patch.object(module, "run", side_effect=_run):
-                await _run_runner(ModuleRunner(redis_client=redis_client, servicer=servicer), "rc_mid")
-                await asyncio.wait_for(running.wait(), timeout=5)
-                task = jm.tasks["rc_mid"]
-
-                resp = await _send_cancel(gateway, "rc_mid")
-                assert resp.success is True
-                with contextlib.suppress(asyncio.CancelledError):
-                    await asyncio.wait_for(task, timeout=5)
-                for _ in range(40):
-                    if "rc_mid" not in jm.tasks_sessions:
-                        break
-                    await asyncio.sleep(0.05)
-
-            assert await _stream_protocols(redis_client, "rc_mid") == [
-                ("stream.cancelled", "signal_service_cancel"),
-                ("<eos>", ""),
-            ]
-            assert "rc_mid" not in jm.tasks_sessions
-            assert jm._task_manager._active_slots == 0
-        finally:
-            await jm._redis_task_manager.close()
-
-    @pytest.mark.parametrize(
-        ("caller_mission", "accepted", "tombstone"),
-        [("missions:owner", True, b"missions:owner"), ("missions:intruder", False, None), ("", True, b"")],
-        ids=["owner", "foreign", "no-mission"],
-    )
-    async def test_cancel_is_tied_to_the_owning_mission(
-        self, redis_client: RedisClient, caller_mission: str, accepted: bool, tombstone: bytes | None
+@pytest.mark.e2e
+class TestCancelBeforeStart:
+    @pytest.mark.parametrize("cancel_mission", [MISSION_ID, ""], ids=["same-mission", "mission-less"])
+    async def test_a_binding_tombstone_ends_the_task_before_the_module_is_built(
+        self, redis_client: RedisClient, monkeypatch: pytest.MonkeyPatch, cancel_mission: str
     ) -> None:
-        """The owner's cancel lands; a foreign mission's is refused untouched; a mission-less one passes (logged)."""
-        gateway = GatewayServicer(redis_client=redis_client)
-        await redis_client.set("idem:rc_owned", "proc|missions:owner", ex=60)
-        pubsub = redis_client.pubsub()
-        await pubsub.subscribe("signal_ch:rc_owned")
-        await pubsub.get_message(timeout=0.5)
-        token = RequestContext.bind(mission_id=caller_mission)
-        try:
-            resp = await _send_cancel(gateway, "rc_owned")
-            msg = None
-            for _ in range(5):
-                msg = await pubsub.get_message(ignore_subscribe_messages=True, timeout=0.1)
-                if msg is not None:
-                    break
-        finally:
-            RequestContext.reset(token)
-            await pubsub.aclose()
+        query = {"root": {"protocol": "rt_emit", "count": 3}}
+        async with SdkStack.running(redis_client) as stack, Consumer.serving(query) as consumer:
+            built: list[str] = []
+            real_preload = stack.job_manager.preload_instance
 
-        assert resp.success is accepted
-        assert await redis_client.get("cancel:rc_owned") == tombstone
-        assert (msg is not None) is accepted
+            async def _preload(*args: Any, **kwargs: Any) -> Any:
+                built.append(kwargs["job_id"])
+                return await real_preload(*args, **kwargs)
 
-    async def test_send_signal_without_local_session_publishes(self, redis_client: RedisClient) -> None:
-        gateway = GatewayServicer(redis_client=redis_client)
-        assert gateway._registry.get("rc_remote") is None
-        await redis_client.set("idem:rc_remote", "other-replica", ex=60)
-        pubsub = redis_client.pubsub()
-        await pubsub.subscribe("signal_ch:rc_remote")
-        await pubsub.get_message(timeout=0.5)
-        try:
-            resp = await _send_cancel(gateway, "rc_remote")
-            assert resp.success is True
-            msg = None
-            for _ in range(20):
-                msg = await pubsub.get_message(ignore_subscribe_messages=True, timeout=0.1)
-                if msg is not None:
-                    break
-            assert msg is not None
-            assert json.loads(msg["data"])["action"] == "cancel"
-            assert await redis_client.get("cancel:rc_remote") == b""
+            monkeypatch.setattr(stack.job_manager, "preload_instance", _preload)
+            early = await stack.cancel("pre", mission_id=cancel_mission)
+            await stack.run_to_end("pre", consumer)
+            entries = await Wire.entries(redis_client, "pre")
+            slots = stack.job_manager._task_manager._active_slots
 
-            unknown = await _send_cancel(gateway, "rc_nobody")
-            assert unknown.success is False
-        finally:
-            await pubsub.aclose()
+        assert early.success is False  # no claim yet: reported, but the tombstone binds
+        assert _Seen.frames(consumer) == ["stream.start", "stream.cancelled:signal_service_cancel", "stream.end"]
+        assert consumer.seqs() == [1, 2, 3]
+        assert [(seq, protocol) for seq, protocol, _ in entries] == [
+            ("0", "stream.start"),
+            ("1", "stream.cancelled"),
+            (None, "<eos>"),
+        ]
+        assert stack.setup.resolved == [(SETUP_ID, MISSION_ID)]
+        assert built == []  # the tombstone is read before any module instance is built
+        assert slots == 0
+
+    @pytest.mark.security
+    async def test_another_missions_early_cancel_does_not_stop_the_task(self, redis_client: RedisClient) -> None:
+        query = {"root": {"protocol": "rt_emit", "count": 2}}
+        async with SdkStack.running(redis_client) as stack, Consumer.serving(query) as consumer:
+            await stack.cancel("pre-foreign", mission_id="missions:intruder")
+            await stack.run_to_end("pre-foreign", consumer)
+
+            assert await redis_client.exists("cancel:pre-foreign") == 0
+        assert _Seen.frames(consumer) == ["stream.start", "rt_chunk", "rt_chunk", "stream.end"]
 
 
-class TestListenerRepeatedCancelReal:
-    """Real pub/sub: only the first cancel lands; foreign task ids are not remembered."""
+@pytest.mark.e2e
+class TestCancelMidRun:
+    async def test_only_the_cancelled_task_stops_and_its_slot_is_released(self, redis_client: RedisClient) -> None:
+        """Three tasks run; the middle one is cancelled. Ids extend one another on purpose."""
+        query = {"root": {"protocol": "rt_emit", "count": 2, "hold": True, "tail": 1}}
+        async with (
+            SdkStack.running(redis_client) as stack,
+            Consumer.serving(query) as first,
+            Consumer.serving(query) as middle,
+            Consumer.serving(query) as last,
+        ):
+            consumers = {"mid": first, "mid:1": middle, "mid:12": last}
+            for task_id, consumer in consumers.items():
+                assert (await stack.start_stream(task_id, consumer.address)).accepted is True
+            for consumer in consumers.values():
+                await consumer.wait_frames(3)
+            await asyncio.sleep(0.1)
+            assert stack.job_manager._task_manager._active_slots == 3
 
-    async def test_repeated_cancel_lands_once(self, redis_client: RedisClient) -> None:
-        listener = SharedRedisListener(redis_client)
-        session = MagicMock()
-        session.pending_signal_action = ""
-        session.last_signal_published_ns = 0
-        session.cancelled = False
-        task = MagicMock()
-        task.done.return_value = False
-        try:
-            await listener.start()
-            listener.register("rr1", session, task)
-            for action in ("cancel", "stop", "cancel"):
-                await redis_client.publish(
-                    "signal_ch:rr1",
-                    json.dumps({"action": action, "task_id": "rr1", "published_at_ns": time.time_ns()}),
-                )
-            for _ in range(40):
-                await asyncio.sleep(0.05)
-                if listener._counters["received"] >= 3:
-                    break
-            assert session.pending_signal_action == "cancel"
-            task.cancel.assert_called_once()
-        finally:
-            await listener.close()
+            resp = await stack.cancel("mid:1", mission_id=MISSION_ID)
+            await asyncio.wait_for(middle.done.wait(), 5)
+            await stack.wait_idle("mid:1")
+            await asyncio.sleep(0.2)
 
-    async def test_last_seen_ignores_foreign_tasks(self, redis_client: RedisClient) -> None:
-        listener = SharedRedisListener(redis_client)
-        try:
-            await listener.start()
-            for i in range(20):
-                await redis_client.publish(
-                    f"signal_ch:foreign_{i}",
-                    json.dumps({"action": "cancel", "task_id": f"foreign_{i}", "published_at_ns": time.time_ns()}),
-                )
-            for _ in range(40):
-                await asyncio.sleep(0.05)
-                if listener._counters["received"] >= 20:
-                    break
-            assert listener._counters["received"] >= 20
-            assert listener._last_seen == {}
-        finally:
-            await listener.close()
+            assert (resp.success, resp.task_id) == (True, "mid:1")
+            assert (first.done.is_set(), last.done.is_set()) == (False, False)
+            assert stack.job_manager._task_manager._active_slots == 2
+            assert set(stack.job_manager.tasks_sessions) == {"mid", "mid:12"}
+
+            RtGate.release.set()
+            await asyncio.wait_for(first.done.wait(), 5)
+            await asyncio.wait_for(last.done.wait(), 5)
+            await stack.wait_idle("mid")
+            await stack.wait_idle("mid:12")
+            entries = await Wire.entries(redis_client, "mid:1")
+            slots = stack.job_manager._task_manager._active_slots
+
+        assert _Seen.frames(middle) == [
+            "stream.start",
+            "rt_chunk",
+            "rt_chunk",
+            "stream.cancelled:signal_service_cancel",
+            "stream.end",
+        ]
+        assert [(seq, protocol) for seq, protocol, _ in entries] == [
+            ("0", "stream.start"),
+            ("1", "rt_chunk"),
+            ("2", "rt_chunk"),
+            ("3", "stream.cancelled"),
+            (None, "<eos>"),
+        ]
+        for untouched in (first, last):
+            assert _Seen.frames(untouched) == ["stream.start", "rt_chunk", "rt_chunk", "rt_chunk", "stream.end"]
+        assert slots == 0
+
+    @pytest.mark.idempotency
+    async def test_repeated_cancels_produce_one_cancelled_and_one_end(self, redis_client: RedisClient) -> None:
+        query = {"root": {"protocol": "rt_emit", "count": 1, "hold": True, "tail": 4}}
+        async with SdkStack.running(redis_client) as stack, Consumer.serving(query) as consumer:
+            assert (await stack.start_stream("again", consumer.address)).accepted is True
+            await asyncio.wait_for(RtGate.held.wait(), 5)
+
+            burst = await asyncio.gather(*[stack.cancel("again", mission_id=MISSION_ID) for _ in range(5)])
+            await asyncio.wait_for(consumer.done.wait(), 5)
+            await stack.wait_idle("again")
+            # The task is over; its claim is still there, so a late cancel is accepted and changes nothing.
+            late = await stack.cancel("again", mission_id=MISSION_ID)
+            await asyncio.sleep(0.3)
+            entries = await Wire.entries(redis_client, "again")
+
+        assert [r.success for r in burst] == [True] * 5
+        assert late.success is True
+        assert _Seen.frames(consumer) == [
+            "stream.start",
+            "rt_chunk",
+            "stream.cancelled:signal_service_cancel",
+            "stream.end",
+        ]
+        assert [protocol for _, protocol, _ in entries] == ["stream.start", "rt_chunk", "stream.cancelled", "<eos>"]
+
+    @pytest.mark.security
+    async def test_a_foreign_missions_cancel_is_refused_and_the_task_finishes(self, redis_client: RedisClient) -> None:
+        query = {"root": {"protocol": "rt_emit", "count": 1, "hold": True, "tail": 2}}
+        async with SdkStack.running(redis_client) as stack, Consumer.serving(query) as consumer:
+            assert (await stack.start_stream("owned", consumer.address)).accepted is True
+            await asyncio.wait_for(RtGate.held.wait(), 5)
+
+            refused = await stack.cancel("owned", mission_id="missions:intruder")
+            await asyncio.sleep(0.3)
+            still_running = "owned" in stack.job_manager.tasks_sessions
+            tombstone = await redis_client.exists("cancel:owned")
+            RtGate.release.set()
+            await asyncio.wait_for(consumer.done.wait(), 5)
+
+        assert (refused.success, refused.task_id) == (False, "owned")
+        assert (still_running, tombstone) == (True, 0)
+        assert _Seen.frames(consumer) == ["stream.start", "rt_chunk", "rt_chunk", "rt_chunk", "stream.end"]
+
+
+@pytest.mark.lifecycle
+class TestCancelDuringStop:
+    async def test_a_cancel_landing_while_the_module_stops_still_ends_the_stream(
+        self, redis_client: RedisClient
+    ) -> None:
+        """The run is over and ``stop()`` is in ``cleanup()`` when the user cancels."""
+        query = {"root": {"protocol": "rt_emit", "count": 2}}
+        async with SdkStack.running(redis_client) as stack, Consumer.serving(query) as consumer:
+            RtGate.block_cleanup = True
+            assert (await stack.start_stream("stopping", consumer.address)).accepted is True
+            await asyncio.wait_for(RtGate.cleanup_entered.wait(), 5)
+
+            resp = await stack.cancel("stopping", mission_id=MISSION_ID)
+            await asyncio.sleep(0.3)
+            RtGate.cleanup_release.set()
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(consumer.done.wait(), 2)
+            entries = await Wire.entries(redis_client, "stopping")
+
+        assert resp.success is True
+        protocols = [protocol for _, protocol, _ in entries]
+        assert protocols[:3] == ["stream.start", "rt_chunk", "rt_chunk"]
+        assert protocols[-1] == "<eos>"
+        assert protocols.count("<eos>") == 1
+        assert consumer.protocols()[-1] == "stream.end"
+
+
+@pytest.mark.lifecycle
+class TestServerShutdown:
+    async def test_job_manager_stop_cancels_live_tasks_with_reason_shutdown(self, redis_client: RedisClient) -> None:
+        query = {"root": {"protocol": "rt_emit", "count": 1, "hold": True, "tail": 3}}
+        async with (
+            SdkStack.running(redis_client) as stack,
+            Consumer.serving(query) as one,
+            Consumer.serving(query) as two,
+        ):
+            assert (await stack.start_stream("down:1", one.address)).accepted is True
+            assert (await stack.start_stream("down:2", two.address)).accepted is True
+            await one.wait_frames(2)
+            await two.wait_frames(2)
+            await asyncio.sleep(0.1)
+
+            await stack.job_manager.stop()
+            await asyncio.wait_for(one.done.wait(), 5)
+            await asyncio.wait_for(two.done.wait(), 5)
+
+            assert stack.job_manager.tasks_sessions == {}
+            assert stack.job_manager._task_manager._active_slots == 0
+            ttls = await Wire.ttls(redis_client)
+
+        for consumer in (one, two):
+            assert _Seen.frames(consumer) == ["stream.start", "rt_chunk", "stream.cancelled:shutdown", "stream.end"]
+        assert all(ttl > 0 for ttl in ttls.values())
+        assert {key for key in ttls if key.startswith("task:") and key.endswith(":stream")} == {
+            "task:down:1:stream",
+            "task:down:2:stream",
+        }

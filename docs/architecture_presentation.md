@@ -187,7 +187,7 @@ No per-job service init (pool reuse). Redis adds ~2ms but enables reconnection +
 |----------|----------|---------------|------------|
 | **+1ms per state transition** | 6 transitions × ~1ms = **~6ms per task lifecycle** | Every `session.status = "running"` writes to Redis **before** memory (P1 invariant). If process crashes after Redis write, state is recoverable. | `HSET + EXPIRE` pipelined in 1 round-trip (was 2). Fire-and-forget via tracked asyncio.Task. |
 | **+1ms per output chunk** | ~1ms per XADD | Module A's output persisted to Redis Stream for durability + reconnection. Without this, process crash = lost tokens. | `RedisStreamBatchWriter` flushes 20 items in 1 pipeline (50ms window). |
-| **+1ms per XREAD** | ~1ms per batch read | Module B reads from Redis Stream (not in-memory queue). Enables `from_seq` reconnection — client disconnects, reconnects, no data lost. | Batched: 50 entries per XREAD call. Cursor persisted for recovery. |
+| **+1ms per XREAD** | ~1ms per batch read | Module B reads from Redis Stream (not in-memory queue). Enables `from_seq` reconnection — client disconnects, reconnects, no data lost. | Batched: 50 entries per XREAD call. A reconnect resumes from the consumer's last seq. |
 | **+0.5ms per heartbeat** | every 500ms idle | Gateway sends heartbeat to Module B during idle periods to detect stale connections. | Was 2000ms — reduced to 500ms for faster detection. |
 
 ---
@@ -282,7 +282,7 @@ src/digitalkin/
 │   ├── task_manager/redis/        Infrastructure
 │   │   ├── redis_client.py        Ref-counted pool
 │   │   ├── redis_signal.py        Listener + SendBuffer
-│   │   ├── redis_streams.py       XADD + XREAD + cursor
+│   │   ├── redis_streams.py       XADD + XREAD
 │   │   ├── redis_checkpoint.py    Checkpoint + index
 │   │   └── redis_idempotency.py   Lua atomic claims
 │   ├── task_manager/task_wrapper.py  TRACE_CTX

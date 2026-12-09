@@ -1,347 +1,923 @@
-"""Tests for the concrete create_service_setup on the strategy ABC."""
+"""DefaultSetup: the in-memory strategy a module runs against when no backend is wired.
+
+A method of this class returns the live record it stores, so asserting on the returned object
+alone passes for a method that never stored anything. Each test therefore reads the outcome back
+through another call, and a refused write is checked against what the store held before it.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import datetime as dt
+import operator
+from typing import Any
 
 import pytest
 
 from digitalkin.models.services.registry import RegistrySetupStatus
+from digitalkin.models.services.storage import Visibility
 from digitalkin.services.setup.default_setup import DefaultSetup
-from digitalkin.services.setup.exceptions import SetupServiceError
-from digitalkin.services.setup.setup_strategy import SetupPage
+from digitalkin.services.setup.exceptions import SetupNotFoundError, SetupServiceError
+
+pytestmark = [pytest.mark.comp_services]
 
 
-class TestCreateServiceSetup:
-    """create_service_setup delegates to create_setup with name + content only."""
+class Stored:
+    """What a ``DefaultSetup`` holds, as plain data."""
 
-    async def test_creates_service_setup(self) -> None:
-        setup = await DefaultSetup().create_service_setup("Nikita", {"branding": True})
-        assert setup.name == "Nikita"
-        assert setup.current_setup_version.content == {"branding": True}
-        assert not setup.current_setup_version.documentation
-
-    async def test_forwards_documentation(self) -> None:
-        setup = await DefaultSetup().create_service_setup("Nikita", {"branding": True}, "brand voice service")
-        assert setup.current_setup_version.documentation == "brand voice service"
+    @staticmethod
+    def snapshot(store: DefaultSetup) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Every setup and every version of the store, detached from the live records."""
+        return (
+            {setup_id: setup.model_dump() for setup_id, setup in store.setups.items()},
+            {setup_id: [version.model_dump() for version in history] for setup_id, history in store.versions.items()},
+        )
 
 
-class TestDocumentation:
-    """documentation rides on the version it was cut with."""
+@pytest.fixture
+def store() -> DefaultSetup:
+    return DefaultSetup()
 
-    async def test_create_stores_documentation(self) -> None:
-        setup = await DefaultSetup().create_setup({"name": "n", "content": {}, "documentation": "what it does"})
-        assert setup.current_setup_version.documentation == "what it does"
 
-    async def test_update_replaces_documentation(self) -> None:
-        strategy = DefaultSetup()
-        setup = await strategy.create_setup({"name": "n", "content": {}, "documentation": "old"})
+@pytest.mark.unit
+class TestCreateAndRead:
+    """A created setup is stored whole, under ids of its own."""
 
-        await strategy.update_setup({"setup_id": setup.id, "name": "n", "content": {}, "documentation": "new"})
-        assert setup.current_setup_version.documentation == "new"
+    async def test_a_setup_is_stored_with_local_identity_and_its_first_version(self, store: DefaultSetup) -> None:
+        before = dt.datetime.now(dt.timezone.utc)
+        await store.create_setup({"name": "first", "content": {"which": "first"}})
+        created = await store.create_setup({
+            "name": "Brand voice",
+            "content": {"llm": {"provider": "litellm"}, "tools": [{"name": "a"}]},
+            "documentation": "the house voice",
+            "structure": {"llm.provider": "which backend routes the call", "absent.key": "kept unjudged"},
+        })
+        after = dt.datetime.now(dt.timezone.utc)
 
-    async def test_get_reads_the_documentation_back(self) -> None:
-        strategy = DefaultSetup()
-        created = await strategy.create_setup({"name": "n", "content": {}, "documentation": "what it does"})
+        read = await store.get_setup({"setup_id": created.id})
 
-        fetched = await strategy.get_setup({"setup_id": created.id})
-        assert fetched.current_setup_version.documentation == "what it does"
-
-    async def test_get_reads_back_the_documentation_of_the_active_version(self) -> None:
-        """After an update the read follows the newly activated revision, not the first one."""
-        strategy = DefaultSetup()
-        created = await strategy.create_setup({"name": "n", "content": {}, "documentation": "first"})
-        await strategy.update_setup({"setup_id": created.id, "name": "n", "content": {}, "documentation": "second"})
-
-        fetched = await strategy.get_setup({"setup_id": created.id})
-        assert fetched.current_setup_version.documentation == "second"
-
-    async def test_a_staged_version_does_not_change_what_get_returns(self) -> None:
-        """set_as_current=False stages the text with the version; the active one is unchanged."""
-        strategy = DefaultSetup()
-        created = await strategy.create_setup({"name": "n", "content": {}, "documentation": "live"})
-        await strategy.update_setup({
+        version = read.current_setup_version
+        assert read.model_dump(exclude={"id", "current_setup_version"}) == {
+            "name": "Brand voice",
+            "organisation_id": "local",
+            "owner_id": "local",
+            "module_id": "local",
+            "status": RegistrySetupStatus.READY,
+            "visibility": Visibility.PRIVATE,
+        }
+        assert version.model_dump(exclude={"id", "creation_date"}) == {
             "setup_id": created.id,
+            "version": "1.0.0",
+            "documentation": "the house voice",
+            "content": {"llm": {"provider": "litellm"}, "tools": [{"name": "a"}]},
+            "structure": {"llm.provider": "which backend routes the call", "absent.key": "kept unjudged"},
+        }
+        assert before <= version.creation_date <= after
+        assert version.creation_date.utcoffset() == dt.timedelta(0)
+        ids = [*store.setups, *(v.id for history in store.versions.values() for v in history)]
+        assert len(set(ids)) == 4
+        assert all(len(identifier) == 16 and identifier.isalnum() for identifier in ids)
+        assert [v.id for v in store.versions[created.id]] == [version.id]
+
+    async def test_create_service_setup_stores_its_four_arguments(self, store: DefaultSetup) -> None:
+        created = await store.create_service_setup(
+            "Nikita", {"branding": True}, "brand voice service", {"branding": "on or off"}
+        )
+        bare = await store.create_service_setup("Bare", {"k": 1})
+
+        read = (await store.get_setup({"setup_id": created.id})).current_setup_version
+        assert (read.content, read.documentation, read.structure) == (
+            {"branding": True},
+            "brand voice service",
+            {"branding": "on or off"},
+        )
+        assert (await store.get_setup({"setup_id": created.id})).name == "Nikita"
+        bare_version = (await store.get_setup({"setup_id": bare.id})).current_setup_version
+        assert (bare_version.content, bare_version.documentation) == ({"k": 1}, "")
+
+    @pytest.mark.parametrize(("length", "stored_length", "ends"), [(512, 512, "x"), (513, 512, "…")])
+    @pytest.mark.parametrize("method", ["create_setup", "update_setup", "create_setup_version", "update_setup_version"])
+    async def test_a_description_is_bounded_to_512_characters_on_every_write(
+        self, store: DefaultSetup, method: str, length: int, stored_length: int, ends: str
+    ) -> None:
+        seeded = await store.create_setup({"name": "seeded", "content": {"a": 1}})
+
+        await operator.methodcaller(
+            method,
+            {
+                "setup_id": seeded.id,
+                "setup_version_id": seeded.current_setup_version.id,
+                "name": "n",
+                "version": "2.0.0",
+                "content": {"a": 2},
+                "structure": {"a": "x" * length, "b": "short"},
+                "set_as_current": True,
+            },
+        )(store)
+
+        target = seeded.id if method != "create_setup" else list(store.setups)[-1]
+        structure = (await store.get_setup({"setup_id": target})).current_setup_version.structure
+        assert structure is not None
+        assert (len(structure["a"]), structure["a"][-1], structure["b"]) == (stored_length, ends, "short")
+
+    @pytest.mark.parametrize("method", ["create_setup", "update_setup", "create_setup_version"])
+    async def test_a_version_written_without_a_map_has_none(self, store: DefaultSetup, method: str) -> None:
+        """``SetupVersionData``: "None means the version was cut without one, as opposed to {}"."""
+        seeded = await store.create_setup({"name": "seeded", "content": {"a": 1}, "structure": {"a": "knob"}})
+
+        await operator.methodcaller(
+            method,
+            {"setup_id": seeded.id, "name": "n", "version": "2.0.0", "content": {"a": 2}, "set_as_current": True},
+        )(store)
+
+        target = seeded.id if method != "create_setup" else list(store.setups)[-1]
+        assert (await store.get_setup({"setup_id": target})).current_setup_version.structure is None
+
+
+@pytest.mark.contract
+class TestProjection:
+    """``get_setup`` with a ``structure_key`` narrows the content to that one path."""
+
+    @pytest.mark.parametrize(
+        ("key", "value"),
+        [
+            ("llm.provider", "litellm"),
+            ("llm", {"provider": "litellm", "a": {"b": 2}}),
+            ('limits["max.tokens"]', 8000),
+            ("tools[1].name", "second"),
+            ("tools[1]", {"name": "second"}),
+            # A dotted key and the nested path spelled the same way are two different places.
+            ('["a.b"]', 1),
+            ("llm.a.b", 2),
+            ('["quote\\"d"]', "escaped"),
+            ('[""]', "empty key"),
+            # A falsy value is a value: only a missing path is refused.
+            ("enabled", False),
+            ("count", 0),
+            ("note", None),
+            ("empty", {}),
+        ],
+    )
+    async def test_a_path_of_the_grammar_reads_exactly_that_value(
+        self, store: DefaultSetup, key: str, value: object
+    ) -> None:
+        content = {
+            "llm": {"provider": "litellm", "a": {"b": 2}},
+            "limits": {"max.tokens": 8000},
+            "tools": [{"name": "first"}, {"name": "second"}],
+            "a.b": 1,
+            'quote"d': "escaped",
+            "": "empty key",
+            "enabled": False,
+            "count": 0,
+            "note": None,
+            "empty": {},
+        }
+        await store.create_setup({"name": "decoy", "content": {"llm": {"provider": "decoy"}, "count": 9}})
+        created = await store.create_setup({"name": "n", "content": content, "structure": {"llm.provider": "which"}})
+        held = Stored.snapshot(store)
+
+        read = await store.get_setup({"setup_id": created.id, "structure_key": key})
+
+        assert read.current_setup_version.content == {key: value}
+        assert read.model_dump(exclude={"current_setup_version": {"content"}}) == created.model_dump(
+            exclude={"current_setup_version": {"content"}}
+        )
+        # The projection is a copy: the next plain read still holds the whole document.
+        assert Stored.snapshot(store) == held
+        assert (await store.get_setup({"setup_id": created.id})).current_setup_version.content == content
+
+    @pytest.mark.parametrize("key", ["llm.model", "tools[2]", "tools.name", "llm.provider.deep", "a.b", "nope"])
+    async def test_a_path_the_content_lacks_is_refused_as_not_found(self, store: DefaultSetup, key: str) -> None:
+        created = await store.create_setup({
             "name": "n",
-            "content": {},
+            "content": {"llm": {"provider": "litellm"}, "tools": [{"name": "first"}, {"name": "second"}]},
+        })
+
+        with pytest.raises(SetupServiceError) as refused:
+            await store.get_setup({"setup_id": created.id, "structure_key": key})
+
+        assert str(refused.value) == f"setup_id = {created.id}: no path {key} in the configuration"
+
+    @pytest.mark.parametrize("payload", [{}, {"structure_key": ""}, {"structure_key": None}])
+    async def test_no_key_is_the_whole_document(self, store: DefaultSetup, payload: dict[str, Any]) -> None:
+        created = await store.create_setup({"name": "n", "content": {"a": {"b": 1}, "c": [1, 2]}})
+
+        read = await store.get_setup({"setup_id": created.id, **payload})
+
+        assert read.current_setup_version.content == {"a": {"b": 1}, "c": [1, 2]}
+
+    async def test_a_version_label_pins_the_read_to_the_version_carrying_it(self, store: DefaultSetup) -> None:
+        """``get_setup`` takes an optional 'version'; the wire sends it as the label to read."""
+        created = await store.create_setup({"name": "n", "content": {"v": 0}})
+        await store.update_setup({"setup_id": created.id, "name": "n", "content": {"v": 1}})
+        await store.update_setup({"setup_id": created.id, "name": "n", "content": {"v": 2}})
+
+        pinned = await store.get_setup({"setup_id": created.id, "version": "1.0.1"})
+
+        assert (pinned.current_setup_version.version, pinned.current_setup_version.content) == ("1.0.1", {"v": 1})
+
+    async def test_a_label_no_version_carries_is_refused(self, store: DefaultSetup) -> None:
+        created = await store.create_setup({"name": "n", "content": {"v": 0}})
+
+        with pytest.raises(SetupServiceError):
+            await store.get_setup({"setup_id": created.id, "version": "9.9.9"})
+
+
+@pytest.mark.lifecycle
+class TestVersionHistory:
+    """Cutting, staging, activating, editing and deleting versions."""
+
+    async def test_an_update_cuts_a_version_that_inherits_nothing(self, store: DefaultSetup) -> None:
+        """A revision carries only what its own call supplied: no documentation, no map."""
+        other = await store.create_setup({"name": "other", "content": {"which": "other"}})
+        created = await store.create_setup({
+            "name": "old",
+            "content": {"v": 0},
+            "documentation": "first",
+            "structure": {"v": "the v knob"},
+        })
+
+        await store.update_setup({"setup_id": created.id, "name": "new", "content": {"v": 1}})
+        await store.update_setup({
+            "setup_id": created.id,
+            "name": "newer",
+            "content": {"v": 2},
+            "documentation": "third",
+            "structure": {"v": "rewritten"},
+        })
+
+        read = await store.get_setup({"setup_id": created.id})
+        page = await store.list_setup_versions({"setup_id": created.id})
+        assert read.name == "newer"
+        assert [(v.version, v.content, v.documentation, v.structure) for v in page.setup_versions] == [
+            ("1.0.2", {"v": 2}, "third", {"v": "rewritten"}),
+            ("1.0.1", {"v": 1}, "", None),
+            ("1.0.0", {"v": 0}, "first", {"v": "the v knob"}),
+        ]
+        assert (page.total_count, page.current_setup_version_id) == (3, read.current_setup_version.id)
+        assert len({v.id for v in page.setup_versions}) == 3
+        assert {v.setup_id for v in page.setup_versions} == {created.id}
+        untouched = await store.get_setup({"setup_id": other.id})
+        assert (untouched.name, untouched.current_setup_version.content) == ("other", {"which": "other"})
+        assert (await store.list_setup_versions({"setup_id": other.id})).total_count == 1
+
+    async def test_a_staged_update_renames_at_once_but_keeps_serving_the_old_version(self, store: DefaultSetup) -> None:
+        created = await store.create_setup({"name": "old", "content": {"v": 0}, "documentation": "first"})
+        first = created.current_setup_version.id
+
+        await store.update_setup({
+            "setup_id": created.id,
+            "name": "new",
+            "content": {"v": 1},
             "documentation": "staged",
             "set_as_current": False,
         })
 
-        fetched = await strategy.get_setup({"setup_id": created.id})
-        assert fetched.current_setup_version.documentation == "live"
-        page = await strategy.list_setup_versions({"setup_id": created.id})
-        assert [v.documentation for v in page.setup_versions] == ["staged", "live"]
+        read = await store.get_setup({"setup_id": created.id})
+        page = await store.list_setup_versions({"setup_id": created.id})
+        assert (read.name, read.current_setup_version.id, read.current_setup_version.content) == (
+            "new",
+            first,
+            {"v": 0},
+        )
+        assert read.current_setup_version.documentation == "first"
+        assert [v.content for v in page.setup_versions] == [{"v": 1}, {"v": 0}]
+        assert page.current_setup_version_id == first
 
-    async def test_update_without_documentation_leaves_the_new_version_empty(self) -> None:
-        """A new revision carries only what the call supplied; it does not inherit."""
-        strategy = DefaultSetup()
-        setup = await strategy.create_setup({"name": "n", "content": {}, "documentation": "old"})
+    @pytest.mark.parametrize(("flag", "serves"), [({}, {"v": 0}), ({"set_as_current": True}, {"v": 9})])
+    async def test_a_cut_version_is_staged_unless_activated(
+        self, store: DefaultSetup, flag: dict[str, bool], serves: dict[str, int]
+    ) -> None:
+        created = await store.create_setup({"name": "n", "content": {"v": 0}})
 
-        await strategy.update_setup({"setup_id": setup.id, "name": "n", "content": {}})
-        assert not setup.current_setup_version.documentation
+        cut = await store.create_setup_version({
+            "setup_id": created.id,
+            "version": "9.0.0",
+            "content": {"v": 9},
+            "documentation": "ninth",
+            "structure": {"v": "the v knob"},
+            **flag,
+        })
 
+        fetched = await store.get_setup_version({"setup_version_id": cut.id})
+        assert fetched.model_dump(exclude={"id", "creation_date"}) == {
+            "setup_id": created.id,
+            "version": "9.0.0",
+            "documentation": "ninth",
+            "content": {"v": 9},
+            "structure": {"v": "the v knob"},
+        }
+        assert (await store.get_setup({"setup_id": created.id})).current_setup_version.content == serves
+        assert [v.version for v in (await store.list_setup_versions({"setup_id": created.id})).setup_versions] == [
+            "9.0.0",
+            "1.0.0",
+        ]
 
-class TestOutputFormatSpecGuard:
-    """An oversized output_format_spec is refused on both write paths, not just update."""
+    @pytest.mark.parametrize(
+        ("edit", "expected"),
+        [
+            ({"version": "2.0.1"}, ("2.0.1", {"v": 1}, "staged text", {"v": "knob"})),
+            ({"content": {"w": 5}}, ("2.0.0", {"w": 5}, "staged text", {"v": "knob"})),
+            ({"content": {}}, ("2.0.0", {}, "staged text", {"v": "knob"})),
+            ({"documentation": ""}, ("2.0.0", {"v": 1}, "", {"v": "knob"})),
+            ({"structure": {}}, ("2.0.0", {"v": 1}, "staged text", {})),
+            ({"structure": {"w": "new"}, "documentation": None}, ("2.0.0", {"v": 1}, "staged text", {"w": "new"})),
+            # An empty label is no label; the other supplied field is still applied.
+            ({"version": "", "documentation": "relabelled"}, ("2.0.0", {"v": 1}, "relabelled", {"v": "knob"})),
+            (
+                {"version": "3", "content": {"x": 1}, "documentation": "all", "structure": {"x": "y"}},
+                ("3", {"x": 1}, "all", {"x": "y"}),
+            ),
+        ],
+    )
+    async def test_an_edit_changes_only_the_supplied_fields_of_that_one_version(
+        self, store: DefaultSetup, edit: dict[str, Any], expected: tuple[Any, ...]
+    ) -> None:
+        created = await store.create_setup({"name": "n", "content": {"v": 0}, "documentation": "serving text"})
+        staged = await store.create_setup_version({
+            "setup_id": created.id,
+            "version": "2.0.0",
+            "content": {"v": 1},
+            "documentation": "staged text",
+            "structure": {"v": "knob"},
+        })
+        serving = (await store.get_setup({"setup_id": created.id})).current_setup_version.model_dump()
 
-    async def test_create_refuses_an_oversized_spec(self) -> None:
-        strategy = DefaultSetup()
-        with pytest.raises(ValueError, match="must stay under 4096"):
-            await strategy.create_setup({"name": "n", "content": {"output_format_spec": "x" * 4096}})
-        assert strategy.setups == {}, "nothing may be stored when the guard trips"
+        await store.update_setup_version({"setup_version_id": staged.id, **edit})
 
-    async def test_update_refuses_an_oversized_spec(self) -> None:
-        strategy = DefaultSetup()
-        setup = await strategy.create_setup({"name": "n", "content": {"output_format_spec": "ok"}})
+        read = await store.get_setup_version({"setup_version_id": staged.id})
+        assert (read.version, read.content, read.documentation, read.structure) == expected
+        # Edited in place: no version was cut, and the serving one did not move.
+        page = await store.list_setup_versions({"setup_id": created.id})
+        assert [v.id for v in page.setup_versions] == [staged.id, created.current_setup_version.id]
+        assert (await store.get_setup({"setup_id": created.id})).current_setup_version.model_dump() == serving
 
-        with pytest.raises(ValueError, match="must stay under 4096"):
-            await strategy.update_setup({
-                "setup_id": setup.id,
-                "name": "n",
-                "content": {"output_format_spec": "x" * 4096},
-            })
-        # The guard runs before the revision is cut, so no half-written version survives.
-        assert setup.current_setup_version.content == {"output_format_spec": "ok"}
-        assert (await strategy.list_setup_versions({"setup_id": setup.id})).total_count == 1
+    async def test_an_edit_of_the_serving_version_is_what_the_setup_serves(self, store: DefaultSetup) -> None:
+        created = await store.create_setup({"name": "n", "content": {"v": 0}})
 
+        await store.update_setup_version({
+            "setup_version_id": created.current_setup_version.id,
+            "content": {"v": 10},
+        })
 
-class TestDocumentationGuard:
-    """Documentation over the protocol's 300-character cap is refused on both write paths."""
+        read = await store.get_setup({"setup_id": created.id})
+        assert (read.current_setup_version.id, read.current_setup_version.content) == (
+            created.current_setup_version.id,
+            {"v": 10},
+        )
 
-    async def test_create_refuses_oversized_documentation(self) -> None:
-        strategy = DefaultSetup()
-        with pytest.raises(ValueError, match="documentation is 301 characters"):
-            await strategy.create_setup({"name": "n", "content": {"a": 1}, "documentation": "x" * 301})
-        assert strategy.setups == {}, "nothing may be stored when the guard trips"
+    async def test_a_rollback_moves_only_the_serving_id(self, store: DefaultSetup) -> None:
+        created = await store.create_setup({"name": "n", "content": {"v": 0}, "structure": {"v": "first map"}})
+        first = created.current_setup_version.id
+        for value in (1, 2):
+            await store.update_setup({"setup_id": created.id, "name": "n", "content": {"v": value}})
 
-    async def test_update_refuses_oversized_documentation(self) -> None:
-        strategy = DefaultSetup()
-        setup = await strategy.create_setup({"name": "n", "content": {"a": 1}, "documentation": "x" * 300})
+        await store.set_current_setup_version({"setup_id": created.id, "setup_version_id": first})
 
-        with pytest.raises(ValueError, match="documentation is 301 characters"):
-            await strategy.update_setup({
-                "setup_id": setup.id,
-                "name": "renamed",
-                "content": {"a": 2},
-                "documentation": "x" * 301,
-            })
-        assert setup.name == "n"
-        assert (await strategy.list_setup_versions({"setup_id": setup.id})).total_count == 1
+        read = await store.get_setup({"setup_id": created.id})
+        page = await store.list_setup_versions({"setup_id": created.id, "limit": 2})
+        assert (read.current_setup_version.content, read.current_setup_version.structure) == (
+            {"v": 0},
+            {"v": "first map"},
+        )
+        # Still most recent first: activating an old version does not reorder the history.
+        assert [v.content for v in page.setup_versions] == [{"v": 2}, {"v": 1}]
+        assert (page.total_count, page.current_setup_version_id) == (3, first)
 
+    async def test_a_version_of_another_setup_is_not_activated(self, store: DefaultSetup) -> None:
+        mine = await store.create_setup({"name": "mine", "content": {"owner": "me"}})
+        theirs = await store.create_setup({"name": "theirs", "content": {"owner": "them"}})
 
-class TestVersionHistory:
-    """The local strategy keeps a version history so the two version RPCs are meaningful."""
-
-    async def test_update_cuts_a_new_version_and_activates_it(self) -> None:
-        strategy = DefaultSetup()
-        setup = await strategy.create_setup({"name": "n", "content": {"v": 1}})
-        first = setup.current_setup_version.id
-
-        await strategy.update_setup({"setup_id": setup.id, "name": "n", "content": {"v": 2}})
-
-        assert setup.current_setup_version.id != first
-        assert setup.current_setup_version.content == {"v": 2}
-        assert (await strategy.list_setup_versions({"setup_id": setup.id})).total_count == 2
-
-    async def test_update_can_leave_the_new_version_inactive(self) -> None:
-        strategy = DefaultSetup()
-        setup = await strategy.create_setup({"name": "n", "content": {"v": 1}})
-        first = setup.current_setup_version.id
-
-        await strategy.update_setup({"setup_id": setup.id, "name": "n", "content": {"v": 2}, "set_as_current": False})
-
-        assert setup.current_setup_version.id == first
-        assert (await strategy.list_setup_versions({"setup_id": setup.id})).total_count == 2
-
-    async def test_list_is_most_recent_first_and_paginates(self) -> None:
-        strategy = DefaultSetup()
-        setup = await strategy.create_setup({"name": "n", "content": {"v": 0}})
-        for i in (1, 2):
-            await strategy.update_setup({"setup_id": setup.id, "name": "n", "content": {"v": i}})
-
-        page = await strategy.list_setup_versions({"setup_id": setup.id})
-        assert [v.content for v in page.setup_versions] == [{"v": 2}, {"v": 1}, {"v": 0}]
-        assert page.current_setup_version_id == setup.current_setup_version.id
-
-        window = await strategy.list_setup_versions({"setup_id": setup.id, "limit": 1, "offset": 2})
-        assert [v.content for v in window.setup_versions] == [{"v": 0}]
-        assert window.total_count == 3
-
-    async def test_set_current_rolls_back_to_an_earlier_version(self) -> None:
-        strategy = DefaultSetup()
-        setup = await strategy.create_setup({"name": "n", "content": {"v": 0}})
-        first = setup.current_setup_version.id
-        await strategy.update_setup({"setup_id": setup.id, "name": "n", "content": {"v": 1}})
-
-        rolled = await strategy.set_current_setup_version({"setup_id": setup.id, "setup_version_id": first})
-
-        assert rolled.current_setup_version.id == first
-        assert rolled.current_setup_version.content == {"v": 0}
-
-    async def test_set_current_carries_the_activated_version_structure(self) -> None:
-        """SetupVersion carries structure, so the rolled-back version brings its own map back."""
-        strategy = DefaultSetup()
-        setup = await strategy.create_setup({"name": "n", "content": {"v": 0}, "structure": {"v": "the v knob"}})
-        first = setup.current_setup_version.id
-        await strategy.update_setup({"setup_id": setup.id, "name": "n", "content": {"v": 1}})
-
-        rolled = await strategy.set_current_setup_version({"setup_id": setup.id, "setup_version_id": first})
-
-        assert rolled.current_setup_version.structure == {"v": "the v knob"}
-
-    async def test_set_current_rejects_a_version_from_another_setup(self) -> None:
-        strategy = DefaultSetup()
-        mine = await strategy.create_setup({"name": "mine", "content": {}})
-        theirs = await strategy.create_setup({"name": "theirs", "content": {}})
-
-        with pytest.raises(SetupServiceError, match="not found on setup"):
-            await strategy.set_current_setup_version({
+        with pytest.raises(SetupServiceError) as refused:
+            await store.set_current_setup_version({
                 "setup_id": mine.id,
                 "setup_version_id": theirs.current_setup_version.id,
             })
 
-    async def test_delete_drops_the_history_too(self) -> None:
-        strategy = DefaultSetup()
-        setup = await strategy.create_setup({"name": "n", "content": {}})
+        assert str(refused.value) == (
+            f"setup version '{theirs.current_setup_version.id}' not found on setup '{mine.id}'"
+        )
+        assert (await store.get_setup({"setup_id": mine.id})).current_setup_version.content == {"owner": "me"}
 
-        assert await strategy.delete_setup({"setup_id": setup.id}) is True
-        assert setup.id not in strategy.versions
+    @pytest.mark.parametrize(
+        ("offset", "limit", "labels"),
+        [
+            (None, None, ["4", "3", "2", "1", "1.0.0"]),
+            (0, 2, ["4", "3"]),
+            (1, 3, ["3", "2", "1"]),
+            (4, 5, ["1.0.0"]),
+            (5, 5, []),
+            (0, 0, ["4", "3", "2", "1", "1.0.0"]),
+        ],
+    )
+    async def test_versions_are_paged_most_recent_first_with_the_total_and_the_serving_id(
+        self, store: DefaultSetup, offset: int | None, limit: int | None, labels: list[str]
+    ) -> None:
+        created = await store.create_setup({"name": "n", "content": {}})
+        cut = [
+            await store.create_setup_version({"setup_id": created.id, "version": str(n), "content": {"n": n}})
+            for n in (1, 2, 3, 4)
+        ]
+        await store.set_current_setup_version({"setup_id": created.id, "setup_version_id": cut[1].id})
 
-    async def test_delete_an_unknown_setup_is_false(self) -> None:
-        """Mirrors the gRPC strategy, which reads an OperationError result as False."""
-        assert await DefaultSetup().delete_setup({"setup_id": "setups:gone"}) is False
+        page = await store.list_setup_versions({"setup_id": created.id, "offset": offset, "limit": limit})
 
+        assert [v.version for v in page.setup_versions] == labels
+        # The serving version is neither the newest nor the first of the page.
+        assert (page.total_count, page.current_setup_version_id) == (5, cut[1].id)
 
-class TestAuthoredStructure:
-    """A supplied key map is stored exactly as written; the SDK judges none of it."""
+    async def test_only_a_staged_version_can_be_deleted_and_only_that_one_goes(self, store: DefaultSetup) -> None:
+        created = await store.create_setup({"name": "n", "content": {"v": 0}})
+        first = created.current_setup_version.id
+        staged = [
+            await store.create_setup_version({"setup_id": created.id, "version": str(n), "content": {"n": n}})
+            for n in (1, 2)
+        ]
 
-    async def test_create_stores_the_authored_map(self) -> None:
-        setup = await DefaultSetup().create_setup({
-            "name": "n",
-            "content": {"llm": {"provider": "litellm"}, "region": "eu-west"},
-            "structure": {"llm.provider": "which backend routes the call", "region": "where it runs"},
-        })
+        assert await store.delete_setup_version({"setup_version_id": first}) is False
+        assert await store.delete_setup_version({"setup_version_id": staged[0].id}) is True
+        assert await store.delete_setup_version({"setup_version_id": staged[0].id}) is False
+        assert await store.delete_setup_version({"setup_version_id": "never-existed"}) is False
 
-        assert setup.current_setup_version.structure == {
-            "llm.provider": "which backend routes the call",
-            "region": "where it runs",
-        }
+        page = await store.list_setup_versions({"setup_id": created.id})
+        assert ([v.id for v in page.setup_versions], page.total_count) == ([staged[1].id, first], 2)
+        with pytest.raises(SetupServiceError, match=f"^setup_version_id = {staged[0].id}: DOESN'T EXIST$"):
+            await store.get_setup_version({"setup_version_id": staged[0].id})
 
-    async def test_a_map_is_stored_unjudged(self) -> None:
-        """An entry naming a key the content lacks is kept — the agent owns the map."""
-        authored = {"region": "where it runs", "llm.provider": "not in this document"}
-        setup = await DefaultSetup().create_setup({
-            "name": "n",
-            "content": {"region": "eu-west"},
-            "structure": authored,
-        })
+        # Once another version serves, the former serving one can go.
+        await store.set_current_setup_version({"setup_id": created.id, "setup_version_id": staged[1].id})
+        assert await store.delete_setup_version({"setup_version_id": first}) is True
+        assert [v.id for v in (await store.list_setup_versions({"setup_id": created.id})).setup_versions] == [
+            staged[1].id
+        ]
 
-        assert setup.current_setup_version.structure == authored
+    async def test_a_version_is_judged_against_its_own_setup_not_the_first_one_stored(
+        self, store: DefaultSetup
+    ) -> None:
+        """The serving check and the removal both use the setup the version belongs to.
 
-    async def test_update_replaces_the_map_with_the_one_supplied(self) -> None:
-        strategy = DefaultSetup()
-        setup = await strategy.create_setup({"name": "n", "content": {"a": "one"}, "structure": {"a": "the a knob"}})
-
-        updated = await strategy.update_setup({
-            "setup_id": setup.id,
-            "name": "n",
-            "content": {"a": "two", "b": "new"},
-            "structure": {"a": "the a knob", "b": "the b knob"},
-        })
-
-        assert updated.current_setup_version.structure == {"a": "the a knob", "b": "the b knob"}
-
-    async def test_update_without_a_map_leaves_the_new_revision_without_one(self) -> None:
-        """A revision carries only the map its own call supplied; nothing is derived."""
-        strategy = DefaultSetup()
-        setup = await strategy.create_setup({"name": "n", "content": {"a": "one"}, "structure": {"a": "the a knob"}})
-
-        updated = await strategy.update_setup({"setup_id": setup.id, "name": "n", "content": {"a": "two"}})
-
-        assert updated.current_setup_version.structure == {}
-
-    async def test_create_service_setup_forwards_the_map(self) -> None:
-        setup = await DefaultSetup().create_service_setup("n", {"a": 1}, structure={"a": "the a knob"})
-
-        assert setup.current_setup_version.structure == {"a": "the a knob"}
-
-
-class TestStructure:
-    """With no map supplied none is stored, and reads project content down to a key."""
-
-    async def test_create_without_a_map_stores_none(self) -> None:
-        setup = await DefaultSetup().create_setup({
-            "name": "n",
-            "content": {"llm": {"provider": "litellm"}, "region": "eu-west"},
-        })
-
-        assert setup.current_setup_version.structure == {}
-
-    async def test_get_without_keys_returns_the_whole_document(self) -> None:
-        strategy = DefaultSetup()
-        content = {"llm": {"provider": "litellm", "model": "gpt-4o"}, "region": "eu"}
-        setup = await strategy.create_setup({"name": "n", "content": content})
-
-        fetched = await strategy.get_setup({"setup_id": setup.id})
-
-        assert fetched.current_setup_version.content == content
-
-    async def test_get_with_a_key_projects_content_to_that_path(self) -> None:
-        strategy = DefaultSetup()
-        setup = await strategy.create_setup({
-            "name": "n",
-            "content": {"llm": {"provider": "litellm", "model": "gpt-4o"}, "region": "eu"},
-        })
-
-        fetched = await strategy.get_setup({"setup_id": setup.id, "structure_key": "llm.provider"})
-
-        assert fetched.current_setup_version.content == {"llm.provider": "litellm"}
-
-    async def test_projection_does_not_mutate_the_stored_setup(self) -> None:
-        strategy = DefaultSetup()
-        content = {"llm": {"provider": "litellm"}, "region": "eu"}
-        setup = await strategy.create_setup({"name": "n", "content": content})
-
-        await strategy.get_setup({"setup_id": setup.id, "structure_key": "region"})
-        fetched = await strategy.get_setup({"setup_id": setup.id})
-
-        assert fetched.current_setup_version.content == content
-
-    async def test_unresolvable_key_is_refused(self) -> None:
-        """The backend answers NOT_FOUND for a key the content does not have. Mirror that.
-
-        Returning the whole document instead would let a mistyped key pass locally and
-        fail in production.
+        The target is the second setup stored, behind a bystander with a staged version of its own.
         """
-        strategy = DefaultSetup()
-        setup = await strategy.create_setup({"name": "n", "content": {"a": 1, "b": 2}})
+        bystander = await store.create_setup({"name": "bystander", "content": {"b": 0}})
+        bystander_staged = await store.create_setup_version({"setup_id": bystander.id, "version": "2", "content": {}})
+        target = await store.create_setup({"name": "target", "content": {"t": 0}})
+        serving = target.current_setup_version.id
+        staged = await store.create_setup_version({"setup_id": target.id, "version": "2", "content": {"t": 1}})
 
-        with pytest.raises(SetupServiceError, match="no path nope"):
-            await strategy.get_setup({"setup_id": setup.id, "structure_key": "nope"})
+        assert await store.delete_setup_version({"setup_version_id": serving}) is False
+        assert await store.delete_setup_version({"setup_version_id": staged.id}) is True
 
-    async def test_get_carries_the_stored_structure(self) -> None:
-        """SetupVersion carries structure, so a read returns the map the version was cut with."""
-        strategy = DefaultSetup()
-        setup = await strategy.create_setup({"name": "n", "content": {"a": 1}, "structure": {"a": "the a knob"}})
+        target_page = await store.list_setup_versions({"setup_id": target.id})
+        bystander_page = await store.list_setup_versions({"setup_id": bystander.id})
+        assert ([v.id for v in target_page.setup_versions], target_page.current_setup_version_id) == (
+            [serving],
+            serving,
+        )
+        assert [v.id for v in bystander_page.setup_versions] == [
+            bystander_staged.id,
+            bystander.current_setup_version.id,
+        ]
 
-        fetched = await strategy.get_setup({"setup_id": setup.id})
-        projected = await strategy.get_setup({"setup_id": setup.id, "structure_key": "a"})
+    async def test_deleting_a_setup_archives_it_with_its_versions_and_nothing_else(self, store: DefaultSetup) -> None:
+        """As the backend's soft delete: the setup stays ARCHIVED, and deleting it again is True."""
+        kept = await store.create_setup({"name": "kept", "content": {"k": 1}})
+        gone = await store.create_setup({"name": "gone", "content": {"g": 1}})
+        staged = await store.create_setup_version({"setup_id": gone.id, "version": "2", "content": {}})
 
-        assert fetched.current_setup_version.structure == {"a": "the a knob"}
-        assert projected.current_setup_version.structure == {"a": "the a knob"}
+        assert await store.delete_setup({"setup_id": gone.id}) is True
+        assert await store.delete_setup({"setup_id": gone.id}) is True
+        assert await store.delete_setup({"setup_id": "never-existed"}) is False
 
-    async def test_empty_key_returns_the_whole_document(self) -> None:
-        """An empty structure_key is sent unset by the gRPC strategy, so it means the whole document."""
-        strategy = DefaultSetup()
-        setup = await strategy.create_setup({"name": "n", "content": {"a": 1}})
+        assert [s.name for s in (await store.list_setups({})).setups] == ["kept"]
+        assert [s.name for s in (await store.list_setups({"statuses": [RegistrySetupStatus.ARCHIVED]})).setups] == [
+            "gone"
+        ]
+        with pytest.raises(SetupServiceError, match=f"^setup_id = {gone.id}: DOESN'T EXIST$"):
+            await store.get_setup({"setup_id": gone.id})
+        assert (
+            await store.change_visibility({"setup_id": gone.id, "visibility": "public"})
+        ).status == RegistrySetupStatus.ARCHIVED
+        assert (await store.get_setup({"setup_id": kept.id})).current_setup_version.content == {"k": 1}
+        for version_id in (gone.current_setup_version.id, staged.id):
+            with pytest.raises(SetupServiceError, match=r"DOESN'T EXIST$"):
+                await store.get_setup_version({"setup_version_id": version_id})
+        with pytest.raises(SetupServiceError, match=f"^setup_id = {gone.id}: DOESN'T EXIST$"):
+            await store.list_setup_versions({"setup_id": gone.id})
 
-        fetched = await strategy.get_setup({"setup_id": setup.id, "structure_key": ""})
 
-        assert fetched.current_setup_version.content == {"a": 1}
+@pytest.mark.edge_case
+class TestListing:
+    """Filters and page bounds of ``list_setups``, over a store where most setups do not match."""
 
-    async def test_every_stored_key_is_resolvable(self) -> None:
-        strategy = DefaultSetup()
-        content = {"llm": {"provider": "litellm"}, "limits": {"max.tokens": 8000}, "tools": [{"n": 1}]}
-        setup = await strategy.create_setup({"name": "n", "content": content})
-        keys = list(setup.current_setup_version.structure)
+    @pytest.fixture
+    async def populated(self, store: DefaultSetup) -> DefaultSetup:
+        """Six setups in creation order; five differ from the local defaults in exactly one field."""
+        for name in ("plain", "org", "owner", "module", "paused", "draft"):
+            await store.create_setup({"name": name, "content": {"name": name}})
+        by_name = {setup.name: setup for setup in store.setups.values()}
+        by_name["org"].organisation_id = "organizations:other"
+        by_name["owner"].owner_id = "users:other"
+        by_name["module"].module_id = "modules:other"
+        by_name["paused"].status = RegistrySetupStatus.PAUSED
+        by_name["draft"].status = RegistrySetupStatus.DRAFT
+        return store
 
-        for key in keys:
-            fetched = await strategy.get_setup({"setup_id": setup.id, "structure_key": key})
-            assert list(fetched.current_setup_version.content) == [key]
+    @pytest.mark.parametrize(
+        ("filters", "names"),
+        [
+            ({}, ["plain", "org", "owner", "module", "paused", "draft"]),
+            ({"organization_id": "organizations:other"}, ["org"]),
+            ({"organization_id": "local"}, ["plain", "owner", "module", "paused", "draft"]),
+            ({"owner_id": "users:other"}, ["owner"]),
+            ({"module_id": "modules:other"}, ["module"]),
+            ({"module_id": "local", "owner_id": "local"}, ["plain", "org", "paused", "draft"]),
+            ({"owner_id": "users:other", "module_id": "modules:other"}, []),
+            ({"statuses": [RegistrySetupStatus.PAUSED]}, ["paused"]),
+            ({"statuses": ["draft", "PAUSED"]}, ["paused", "draft"]),
+            ({"statuses": ["Ready"], "organization_id": "local"}, ["plain", "owner", "module"]),
+            ({"statuses": ["archived"]}, []),
+            # An empty filter is no filter.
+            (
+                {"organization_id": "", "owner_id": None, "statuses": []},
+                ["plain", "org", "owner", "module", "paused", "draft"],
+            ),
+        ],
+    )
+    async def test_a_filter_keeps_exactly_the_matching_setups_in_creation_order(
+        self, populated: DefaultSetup, filters: dict[str, Any], names: list[str]
+    ) -> None:
+        page = await populated.list_setups(filters)
+
+        assert ([s.name for s in page.setups], page.total_count) == (names, len(names))
+
+    @pytest.mark.parametrize(
+        ("limit", "offset", "names", "total"),
+        [
+            (2, 0, ["plain", "org"], 3),
+            (2, 2, ["draft"], 3),
+            (1, 1, ["org"], 3),
+            (5, 3, [], 3),
+        ],
+    )
+    async def test_a_page_is_a_window_of_the_filtered_setups_and_the_total_counts_them_all(
+        self, populated: DefaultSetup, limit: int, offset: int, names: list[str], total: int
+    ) -> None:
+        """The filter leaves plain, org and draft: the window is cut from those, not from the store."""
+        page = await populated.list_setups({
+            "owner_id": "local",
+            "module_id": "local",
+            "statuses": ["ready", "draft"],
+            "limit": limit,
+            "offset": offset,
+        })
+
+        assert ([s.name for s in page.setups], page.total_count) == (names, total)
+
+    @pytest.mark.parametrize(
+        ("limit", "served"),
+        [(None, 20), (0, 20), (1, 1), (100, 100), (101, 100), (5000, 100), ("7", 7)],
+    )
+    async def test_the_limit_is_clamped_to_one_hundred_and_defaults_to_twenty(
+        self, store: DefaultSetup, limit: object, served: int
+    ) -> None:
+        for index in range(103):
+            await store.create_setup({"name": f"s{index:03d}", "content": {}})
+
+        page = await store.list_setups({"limit": limit, "offset": 2})
+
+        assert [s.name for s in page.setups] == [f"s{index:03d}" for index in range(2, 2 + served)]
+        assert page.total_count == 103
+
+    @pytest.mark.parametrize(
+        ("limit", "served"),
+        [(None, 20), (0, 20), (1, 1), (100, 100), (101, 100), (5000, 100), ("7", 7)],
+    )
+    async def test_the_version_page_is_clamped_to_one_hundred_and_defaults_to_twenty(
+        self, store: DefaultSetup, limit: object, served: int
+    ) -> None:
+        """AIP-158, as on the wire: 101 no longer returns every version."""
+        created = await store.create_setup({"name": "n", "content": {}})
+        for index in range(1, 103):
+            await store.create_setup_version({"setup_id": created.id, "version": f"{index}", "content": {}})
+
+        page = await store.list_setup_versions({"setup_id": created.id, "limit": limit, "offset": 1})
+
+        assert [v.version for v in page.setup_versions] == [f"{index}" for index in range(101, 101 - served, -1)]
+        assert page.total_count == 103
+
+    @pytest.mark.parametrize("limit", [-1, -3, "-7"])
+    @pytest.mark.parametrize("method", ["list_setups", "list_setup_versions"])
+    async def test_a_negative_limit_is_refused(self, store: DefaultSetup, method: str, limit: object) -> None:
+        """-1 used to serve every version but the oldest."""
+        created = await store.create_setup({"name": "n", "content": {}})
+        await store.create_setup_version({"setup_id": created.id, "version": "2", "content": {}})
+
+        with pytest.raises(ValueError, match=r"^limit is -\d+; a page holds 1 to 100 items"):
+            await operator.methodcaller(method, {"setup_id": created.id, "limit": limit})(store)
+
+    @pytest.mark.parametrize(
+        "statuses",
+        [
+            [RegistrySetupStatus.READY, RegistrySetupStatus.UNSPECIFIED],
+            ["ready", "bogus"],
+            ["unspecified"],
+            ["ready "],
+            # A proto number is not a name.
+            [3],
+            # A bare string is not a list of names.
+            "ready",
+        ],
+    )
+    async def test_an_undefined_status_is_refused_rather_than_widening_the_filter(
+        self, populated: DefaultSetup, statuses: object
+    ) -> None:
+        with pytest.raises(ValueError, match="each must name a defined setup status") as refused:
+            await populated.list_setups({"statuses": statuses})
+
+        assert type(refused.value) is ValueError
+
+
+@pytest.mark.validation
+class TestRefusedWrites:
+    """An invalid write is refused and the store holds exactly what it held before."""
+
+    @pytest.mark.parametrize(
+        ("method", "payload", "error", "message"),
+        [
+            ("create_setup", {"content": {"a": 1}}, ValueError, "name is required"),
+            ("create_setup", {"name": "", "content": {"a": 1}}, ValueError, "name is required"),
+            ("create_setup", {"name": "x", "content": '{"a": 1}'}, ValueError, "Validation failed for SetupData"),
+            ("create_setup", {"name": 7, "content": {}}, ValueError, "Validation failed for SetupData"),
+            (
+                "create_setup",
+                {
+                    "name": "x",
+                    "content": {"agents": [{"output_format_spec": "ok"}, {"output_format_spec": "x" * 4096}]},
+                },
+                ValueError,
+                "content field 'agents.output_format_spec' is 4096 characters; it must stay under 4096",
+            ),
+            (
+                "create_setup",
+                {"name": "x", "content": {}, "documentation": "d" * 301},
+                ValueError,
+                "documentation is 301 characters; the protocol caps it at 300",
+            ),
+            (
+                "update_setup",
+                {"setup_id": "{setup}", "name": "", "content": {}},
+                ValueError,
+                "setup_id, name and content (object) are required",
+            ),
+            (
+                "update_setup",
+                {"setup_id": "{setup}", "name": "renamed"},
+                ValueError,
+                "setup_id, name and content (object) are required",
+            ),
+            (
+                "update_setup",
+                {"setup_id": "{setup}", "name": "renamed", "content": [1]},
+                ValueError,
+                "setup_id, name and content (object) are required",
+            ),
+            (
+                "update_setup",
+                {"setup_id": "{setup}", "name": "renamed", "content": {"output_format_spec": "x" * 4096}},
+                ValueError,
+                "it must stay under 4096",
+            ),
+            (
+                "update_setup",
+                {"setup_id": "{setup}", "name": "renamed", "content": {}, "documentation": "d" * 301},
+                ValueError,
+                "the protocol caps it at 300",
+            ),
+            (
+                "update_setup",
+                {"setup_id": "never-existed", "name": "renamed", "content": {}},
+                SetupNotFoundError,
+                "setup_id = never-existed: DOESN'T EXIST",
+            ),
+            (
+                "change_visibility",
+                {"setup_id": "{setup}", "visibility": "unspecified"},
+                ValueError,
+                "invalid visibility 'unspecified'; use 'public', 'private' or 'internal'",
+            ),
+            (
+                "change_visibility",
+                {"setup_id": "{setup}", "visibility": "org"},
+                ValueError,
+                "invalid visibility 'org'; use 'public', 'private' or 'internal'",
+            ),
+            (
+                "change_visibility",
+                {"setup_id": "{setup}"},
+                ValueError,
+                "invalid visibility 'None'; use 'public', 'private' or 'internal'",
+            ),
+            (
+                "change_visibility",
+                {"setup_id": "never-existed", "visibility": "public"},
+                SetupNotFoundError,
+                "setup_id = never-existed: DOESN'T EXIST",
+            ),
+            (
+                "create_setup_version",
+                {"setup_id": "{setup}", "content": {}},
+                ValueError,
+                "setup_id, version and content (object) are required",
+            ),
+            (
+                "create_setup_version",
+                {"setup_id": "{setup}", "version": "2", "content": "text"},
+                ValueError,
+                "setup_id, version and content (object) are required",
+            ),
+            (
+                "create_setup_version",
+                {"version": "2", "content": {}},
+                ValueError,
+                "setup_id, version and content (object) are required",
+            ),
+            (
+                "create_setup_version",
+                {"setup_id": "{setup}", "version": "2", "content": {"output_format_spec": "x" * 4096}},
+                ValueError,
+                "it must stay under 4096",
+            ),
+            (
+                "create_setup_version",
+                {"setup_id": "{setup}", "version": "2", "content": {}, "documentation": "d" * 301},
+                ValueError,
+                "the protocol caps it at 300",
+            ),
+            (
+                "create_setup_version",
+                {"setup_id": "never-existed", "version": "2", "content": {}},
+                SetupNotFoundError,
+                "setup_id = never-existed: DOESN'T EXIST",
+            ),
+            (
+                "update_setup_version",
+                {"setup_version_id": "{version}"},
+                ValueError,
+                "at least one of version, content, documentation or structure is required",
+            ),
+            (
+                "update_setup_version",
+                {"setup_version_id": "{version}", "version": "", "content": None},
+                ValueError,
+                "at least one of version, content, documentation or structure is required",
+            ),
+            (
+                "update_setup_version",
+                {"setup_version_id": "{version}", "version": "9", "content": "text"},
+                ValueError,
+                "content must be an object",
+            ),
+            (
+                "update_setup_version",
+                {"setup_version_id": "{version}", "version": "9", "content": {"output_format_spec": "x" * 4096}},
+                ValueError,
+                "it must stay under 4096",
+            ),
+            (
+                "update_setup_version",
+                {"setup_version_id": "{version}", "version": "9", "documentation": "d" * 301},
+                ValueError,
+                "the protocol caps it at 300",
+            ),
+            (
+                "update_setup_version",
+                {"setup_version_id": "never-existed", "version": "9"},
+                SetupNotFoundError,
+                "setup_version_id = never-existed: DOESN'T EXIST",
+            ),
+            (
+                "set_current_setup_version",
+                {"setup_id": "{setup}", "setup_version_id": "never-existed"},
+                SetupNotFoundError,
+                "setup version 'never-existed' not found on setup",
+            ),
+            (
+                "set_current_setup_version",
+                {"setup_id": "never-existed", "setup_version_id": "{version}"},
+                SetupNotFoundError,
+                "setup_id = never-existed: DOESN'T EXIST",
+            ),
+        ],
+    )
+    async def test_a_refused_write_changes_nothing(
+        self, store: DefaultSetup, method: str, payload: dict[str, Any], error: type[Exception], message: str
+    ) -> None:
+        await store.create_setup({"name": "bystander", "content": {"b": 1}})
+        seeded = await store.create_setup({"name": "seeded", "content": {"a": 1}, "documentation": "kept"})
+        staged = await store.create_setup_version({"setup_id": seeded.id, "version": "2", "content": {"a": 2}})
+        held = Stored.snapshot(store)
+        ids = {"{setup}": seeded.id, "{version}": staged.id}
+
+        with pytest.raises(error) as refused:
+            await operator.methodcaller(
+                method,
+                {key: ids.get(value, value) if isinstance(value, str) else value for key, value in payload.items()},
+            )(store)
+
+        assert type(refused.value) is error
+        assert message in str(refused.value)
+        assert Stored.snapshot(store) == held
+
+    @pytest.mark.parametrize("method", ["create_setup", "update_setup", "create_setup_version", "update_setup_version"])
+    async def test_the_largest_spec_and_documentation_are_stored_as_given(
+        self, store: DefaultSetup, method: str
+    ) -> None:
+        """One character under each cap is not refused; a non-string spec is not this guard's concern."""
+        seeded = await store.create_setup({"name": "seeded", "content": {"a": 1}})
+        content = {"output_format_spec": "s" * 4095, "nested": [{"output_format_spec": ["x"] * 5000}]}
+
+        await operator.methodcaller(
+            method,
+            {
+                "setup_id": seeded.id,
+                "setup_version_id": seeded.current_setup_version.id,
+                "name": "n",
+                "version": "2.0.0",
+                "content": content,
+                "documentation": "d" * 300,
+                "set_as_current": True,
+            },
+        )(store)
+
+        target = seeded.id if method != "create_setup" else list(store.setups)[-1]
+        version = (await store.get_setup({"setup_id": target})).current_setup_version
+        assert (version.content, version.documentation) == (content, "d" * 300)
+
+    @pytest.mark.parametrize(
+        ("scope", "expected"),
+        [("public", Visibility.PUBLIC), ("Internal", Visibility.INTERNAL), ("PRIVATE", Visibility.PRIVATE)],
+    )
+    async def test_a_visibility_change_touches_that_setup_only(
+        self, store: DefaultSetup, scope: str, expected: Visibility
+    ) -> None:
+        bystander = await store.create_setup({"name": "bystander", "content": {}})
+        target = await store.create_setup({"name": "target", "content": {"a": 1}})
+        await store.change_visibility({"setup_id": target.id, "visibility": "public"})
+        await store.change_visibility({"setup_id": bystander.id, "visibility": "internal"})
+
+        await store.change_visibility({"setup_id": target.id, "visibility": scope})
+
+        read = await store.get_setup({"setup_id": target.id})
+        assert (read.visibility, read.name, read.current_setup_version.content) == (expected, "target", {"a": 1})
+        assert (await store.get_setup({"setup_id": bystander.id})).visibility is Visibility.INTERNAL
+
+
+@pytest.mark.regression
+class TestAFailedWriteLeavesNoTrace:
+    """A write that raises part-way must not have applied its first half."""
+
+    @pytest.mark.parametrize(
+        "broken",
+        [
+            pytest.param({"content": {1: "an int key is not JSON"}}, id="content-refused-by-the-model"),
+            pytest.param({"content": {"a": 2}, "structure": {"a": 5}}, id="description-not-text"),
+            pytest.param({"content": {"a": 2}, "structure": ["a"]}, id="map-not-an-object"),
+        ],
+    )
+    async def test_an_update_whose_version_is_refused_does_not_rename_the_setup(
+        self, store: DefaultSetup, broken: dict[str, Any]
+    ) -> None:
+        seeded = await store.create_setup({"name": "seeded", "content": {"a": 1}})
+        held = Stored.snapshot(store)
+
+        with contextlib.suppress(ValueError, TypeError, AttributeError):
+            await store.update_setup({"setup_id": seeded.id, "name": "renamed", **broken})
+
+        assert Stored.snapshot(store) == held
+
+    async def test_an_edit_whose_map_is_refused_applies_none_of_its_fields(self, store: DefaultSetup) -> None:
+        seeded = await store.create_setup({"name": "seeded", "content": {"a": 1}, "documentation": "kept"})
+        held = Stored.snapshot(store)
+
+        with pytest.raises((TypeError, ValueError)):
+            await store.update_setup_version({
+                "setup_version_id": seeded.current_setup_version.id,
+                "version": "9",
+                "content": {"a": 9},
+                "documentation": "overwritten",
+                "structure": {"a": 5},
+            })
+
+        assert Stored.snapshot(store) == held
+
+    async def test_a_creation_whose_version_is_refused_stores_no_setup(self, store: DefaultSetup) -> None:
+        """Creation builds the whole record before storing it: the same broken inputs leave nothing."""
+        await store.create_setup({"name": "seeded", "content": {"a": 1}})
+        held = Stored.snapshot(store)
+
+        for broken in ({"content": {1: "x"}}, {"content": {"a": 2}, "structure": {"a": 5}}):
+            with contextlib.suppress(ValueError, TypeError, AttributeError):
+                await store.create_setup({"name": "refused", **broken})
+
+        assert Stored.snapshot(store) == held

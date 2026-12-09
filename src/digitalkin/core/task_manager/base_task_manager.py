@@ -1,7 +1,6 @@
 """Base task manager with common lifecycle management."""
 
 import asyncio
-import contextlib
 import types
 from abc import ABC, abstractmethod
 from collections.abc import Coroutine
@@ -153,12 +152,20 @@ class BaseTaskManager(ABC):
             coro: The coroutine to close if admission is denied.
 
         Raises:
-            RuntimeError: If the system is at full capacity.
+            RuntimeError: If the system is at full capacity, or the manager was shut down.
         """
         if get_task_manager_settings().max_queued_tasks > 0:
             await self._acquire_with_queue(coro)
         else:
             await self._acquire_direct(coro)
+        if self._shutdown_event.is_set():
+            # A caller that waited for a slot through shutdown would start a task nothing cancels any more.
+            self._release_admission()
+            coro.close()
+            # TODO(validate): SHUTDOWN-REFUSES-NEW-TASK a create_task admitted after shutdown never starts its task
+            logger.warning("[VALIDATE SHUTDOWN-REFUSES-NEW-TASK] task refused: the task manager was shut down")
+            msg = "Task manager is shut down"
+            raise RuntimeError(msg)
 
     async def _acquire_direct(self, coro: Coroutine[Any, Any, None]) -> None:
         """Legacy path: single semaphore with timeout (DIGITALKIN_TASK_MANAGER_MAX_QUEUED_TASKS=0).
@@ -176,6 +183,11 @@ class BaseTaskManager(ABC):
                 f"waited {settings.task_wait_timeout}s"
             )
             raise RuntimeError(msg) from None
+        except BaseException:
+            coro.close()
+            # TODO(validate): DIRECT-ADMISSION-CLOSES-CORO a caller cancelled while waiting leaves no unawaited coro
+            logger.info("[VALIDATE DIRECT-ADMISSION-CLOSES-CORO] wait for a slot interrupted; coroutine closed")
+            raise
 
         self._active_slots += 1
         max_conc = settings.max_concurrent_tasks
@@ -348,73 +360,81 @@ class BaseTaskManager(ABC):
     async def cancel_task(self, task_id: str, mission_id: str, timeout: float | None = None) -> bool:
         """Cancel a task with graceful shutdown and fallback.
 
+        The cancel signal is published first; a task still running after ``timeout`` is cancelled locally and
+        recorded as ``TIMEOUT`` unless a cause was already set, then waited for at most ``timeout`` again. A
+        signal that cannot be published cancels the task locally at once. A task that swallows the cancel is
+        abandoned: its session and slot stay, and its own end releases them.
+
         Args:
             task_id: The ID of the task to cancel
             mission_id: The ID of the mission
-            timeout: Optional timeout for cancellation
+            timeout: Optional timeout of each of the two waits, so the call lasts at most twice this
 
         Returns:
-            True if the task was cancelled successfully, False otherwise
+            True once the task ended (or was unknown) and its session and slot were released; False when the
+            task still runs 2 x ``timeout`` after the request.
         """
-        if task_id not in self.tasks:
-            logger.warning(
-                "Cannot cancel - task not found: '%s'", task_id, extra={"mission_id": mission_id, "task_id": task_id}
-            )
+        ids = {"mission_id": mission_id, "task_id": task_id}
+        task = self.tasks.get(task_id)
+        if task is None:
+            if task_id in self.tasks_sessions:
+                # No local asyncio task (a remote worker runs it): the signal is the only way to reach it.
+                try:
+                    sent = await self.send_signal(task_id, mission_id, "cancel", {})
+                except Exception:
+                    logger.exception("Cancel signal not published for task '%s'", task_id, extra=ids)
+                else:
+                    # TODO(validate): REMOTE-CANCEL-SIGNALLED cancelling a registered remote task publishes its cancel
+                    logger.info(
+                        "[VALIDATE REMOTE-CANCEL-SIGNALLED] cancel signal for a task without a local run: %s",
+                        sent,
+                        extra=ids,
+                    )
+            else:
+                logger.warning("Cannot cancel - task not found: '%s'", task_id, extra=ids)
             await self._cleanup_task(task_id, mission_id)
             return True
 
         timeout = timeout or self.default_timeout
-        task = self.tasks[task_id]
-
-        logger.info(
-            "Initiating task cancellation: '%s', timeout: %.1fs",
-            task_id,
-            timeout,
-            extra={"mission_id": mission_id, "task_id": task_id, "timeout": timeout},
-        )
+        logger.info("Initiating task cancellation: '%s', timeout: %.1fs", task_id, timeout, extra=ids)
 
         try:
             await self.send_signal(task_id, mission_id, "cancel", {})
-            await asyncio.wait_for(task, timeout=timeout)
-
-            logger.info(
-                "Task cancelled gracefully: '%s'", task_id, extra={"mission_id": mission_id, "task_id": task_id}
-            )
-        except asyncio.TimeoutError:
-            if task_id in self.tasks_sessions:
-                session = self.tasks_sessions[task_id]
-                if session.cancellation_reason == CancellationReason.UNKNOWN:
-                    session.cancellation_reason = CancellationReason.TIMEOUT
-
-            logger.warning(
-                "Graceful cancellation timed out for task '%s', forcing cancellation",
-                task_id,
-                extra={"mission_id": mission_id, "task_id": task_id},
-            )
-
+        except Exception:
+            # Releasing the session here would leave the task running without it: cancel it locally instead.
+            logger.exception("Cancel signal not published for task '%s'; cancelling it locally", task_id, extra=ids)
+            session = self.tasks_sessions.get(task_id)
+            if session is not None and not session.pending_signal_action:
+                session.pending_signal_action = "cancel"
+            # TODO(validate): CANCEL-WITHOUT-SIGNAL a signal outage still ends the task before its session is released
+            logger.info("[VALIDATE CANCEL-WITHOUT-SIGNAL] task cancelled locally", extra=ids)
             task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await task
 
-            logger.warning(
-                "Task force-cancelled: '%s' (%s)",
-                task_id,
-                CancellationReason.TIMEOUT.value,
-                extra={"mission_id": mission_id, "task_id": task_id},
-            )
-            return True
+        # asyncio.wait never cancels the task nor raises its CancelledError: a timeout is told apart from an end.
+        await asyncio.wait({task}, timeout=timeout)
+        if task.done():
+            logger.info("Task cancelled gracefully: '%s'", task_id, extra=ids)
+        else:
+            session = self.tasks_sessions.get(task_id)
+            if session is not None and session.cancellation_reason == CancellationReason.UNKNOWN:
+                session.cancellation_reason = CancellationReason.TIMEOUT
+                # TODO(validate): CANCEL-TIMEOUT-RECORDED a cancel that times out ends the task as timeout
+                logger.info("[VALIDATE CANCEL-TIMEOUT-RECORDED] cancel timed out; recorded as timeout", extra=ids)
+            logger.warning("Graceful cancellation timed out for task '%s', forcing cancellation", task_id, extra=ids)
+            task.cancel()
+            await asyncio.wait({task}, timeout=timeout)
+            if not task.done():
+                # TODO(validate): CANCEL-ABANDONED a task that swallows the forced cancel is left running, session kept
+                logger.error(
+                    "[VALIDATE CANCEL-ABANDONED] task '%s' still runs %.1fs after the forced cancel; abandoned",
+                    task_id,
+                    timeout,
+                    extra=ids,
+                )
+                return False
+            logger.warning("Task force-cancelled: '%s'", task_id, extra=ids)
 
-        except Exception as e:
-            logger.error(
-                "Error during task cancellation '%s': %s",
-                task_id,
-                e,
-                extra={"mission_id": mission_id, "task_id": task_id},
-                exc_info=True,
-            )
-            return False
-        finally:
-            await self._cleanup_task(task_id, mission_id)
+        await self._cleanup_task(task_id, mission_id)
         return True
 
     async def clean_session(self, task_id: str, mission_id: str) -> bool:
@@ -425,7 +445,8 @@ class BaseTaskManager(ABC):
             mission_id: The ID of the mission
 
         Returns:
-            True if the task session was cleaned successfully, False otherwise.
+            True if the session was cleaned; False when the task is unknown, or when it swallowed the cancel and
+            was abandoned (``cancel_task`` returned False): its own end then releases the session.
         """
         if task_id not in self.tasks_sessions:
             logger.warning(
@@ -436,7 +457,8 @@ class BaseTaskManager(ABC):
             return False
 
         if (task := self.tasks.get(task_id)) is not None and not task.done():
-            await self.cancel_task(mission_id=mission_id, task_id=task_id)
+            if not await self.cancel_task(mission_id=mission_id, task_id=task_id):
+                return False
         else:
             await self._cleanup_task(task_id, mission_id)
 
@@ -451,7 +473,7 @@ class BaseTaskManager(ABC):
             timeout: Optional timeout for cancellation
 
         Returns:
-            Dictionary mapping task_id to cancellation success status
+            Dictionary mapping task_id to True (ended, session released) or False (abandoned, or the cancel raised)
         """
         timeout = timeout or self.default_timeout
         task_ids = list(self.running_tasks)
@@ -546,8 +568,18 @@ class BaseTaskManager(ABC):
                     "remaining_count": len(remaining_sessions),
                 },
             )
-            cleanup_coros = [self._cleanup_task(task_id, mission_id) for task_id in remaining_sessions]
-            await asyncio.gather(*cleanup_coros, return_exceptions=True)
+            # asyncio.wait, not wait_for: a cleanup is shielded, so cancelling its wait would wait on it again.
+            cleanups = asyncio.gather(
+                *[self._cleanup_task(task_id, mission_id) for task_id in remaining_sessions], return_exceptions=True
+            )
+            _, stuck = await asyncio.wait({cleanups}, timeout=timeout)
+            if stuck:
+                logger.error(
+                    "Session cleanup of %s still running %.1fs after shutdown; left behind",
+                    remaining_sessions,
+                    timeout,
+                    extra={"mission_id": mission_id},
+                )
 
         logger.info(
             "TaskManager shutdown completed, cancelled: %d, failed: %d",

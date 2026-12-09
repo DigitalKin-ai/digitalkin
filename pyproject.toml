@@ -40,7 +40,7 @@
         "pydantic>=2.12.4",
         "redis[hiredis]>=7.4.0,<9",
     ]
-    version = "1.0.7.dev7"
+    version = "1.0.7.dev8"
 
     [project.optional-dependencies]
         agno = [ "agno>=3.1.8,<4", "semantic-text-splitter>=0.27" ]
@@ -319,8 +319,24 @@
     timeout        = 10
     timeout_method = "signal" # More reliable for asyncio tests on Linux
 
-    # Custom markers
+    addopts = "--strict-markers"
+
+    # Custom markers: every test carries one component marker (what it covers) and at least one kind marker.
     markers = [
+        "comp_community: component - community adapters (agno, litellm, langfuse)",
+        "comp_core: component - task and job managers, module runner, Redis client",
+        "comp_gateway: component - gateway servicer, streams, dial-back, M2M",
+        "comp_grpc_server: component - gRPC servers, servicers, interceptors, client wrapper",
+        "comp_mixins: component - mixins (AG-UI, file history, filesystem)",
+        "comp_models: component - models, events, exceptions, protocol docs",
+        "comp_modules: component - modules, trigger handlers, tool HTTP client, tool references",
+        "comp_services: component - service strategies (Default* and Grpc*)",
+        "comp_utils: component - utilities (schemas, JSON structure, env)",
+        "lifecycle: marks tests of start/stop/cancel/cleanup ordering and outcomes",
+        "parity: marks tests that hold a Default* strategy or a fake to the production (gRPC, Redis) behaviour",
+        "performance: marks timing or memory budget tests",
+        "security: marks tests of credential handling, redaction, SSRF, authorization and cross-tenant guards",
+        "wire: marks tests of frames or responses produced by a peer or a backend, not by this SDK",
         "chaos: marks fault injection tests (Redis outage, gRPC failure simulation)",
         "concurrency: marks tests for race conditions and concurrent access",
         "contract: marks gRPC proto contract verification tests",

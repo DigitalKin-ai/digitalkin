@@ -166,6 +166,7 @@ class BaseModule(  # Module SDK base class requires many public methods # ruff: 
                 "job_id": job_id,
             },
             borrowed=self.services_config._stateless_strategies,  # ruff: ignore[private-member-access]
+            metadata={"name": self.name},
             callbacks={"logger": logger},
             request_metadata=request_metadata,
             shared=self._shared,
@@ -199,7 +200,7 @@ class BaseModule(  # Module SDK base class requires many public methods # ruff: 
                 result_json, result_ui = SchemaSplitter.split(cls.secret_format.model_json_schema())
                 return json.dumps({"json_schema": result_json, "ui_schema": result_ui}, indent=2)
             return json.dumps(cls.secret_format.model_json_schema(), indent=2)
-        msg = f"{cls.__name__}' class does not define a 'secret_format'."
+        msg = f"'{cls.__name__}' class does not define a 'secret_format'."
         raise NotImplementedError(msg)
 
     @classmethod
@@ -217,7 +218,7 @@ class BaseModule(  # Module SDK base class requires many public methods # ruff: 
             NotImplementedError: If the `input_format` class attribute is not defined.
         """
         if cls.input_format is None:
-            msg = f"{cls.__name__}' class does not define an 'input_format'."
+            msg = f"'{cls.__name__}' class does not define an 'input_format'."
             raise NotImplementedError(msg)
 
         extended_model = UtilitySchemaExtender.create_extended_input_model(cls.input_format)
@@ -370,7 +371,7 @@ class BaseModule(  # Module SDK base class requires many public methods # ruff: 
                 result_json, result_ui = SchemaSplitter.split(setup_format.model_json_schema())
                 return json.dumps({"json_schema": result_json, "ui_schema": result_ui}, indent=2)
             return json.dumps(setup_format.model_json_schema(), indent=2)
-        msg = "'%s' class does not define an 'config_setup_format'."
+        msg = f"'{cls.__name__}' class does not define a 'setup_format'."
         raise NotImplementedError(msg)
 
     @classmethod
@@ -400,7 +401,7 @@ class BaseModule(  # Module SDK base class requires many public methods # ruff: 
                 result_json, _ = SchemaSplitter.split(setup_format.model_json_schema())
                 return json.dumps({"json_schema": result_json}, indent=2)
             return json.dumps(setup_format.model_json_schema(), indent=2)
-        msg = "'%s' class does not define an 'setup_format'."
+        msg = f"'{cls.__name__}' class does not define a 'setup_format'."
         raise NotImplementedError(msg)
 
     @classmethod
@@ -567,10 +568,15 @@ class BaseModule(  # Module SDK base class requires many public methods # ruff: 
         model_cls = self._extended_input_format or self.input_format
         input_instance = model_cls.model_validate(input_data)
 
-        if (
-            cost_limits := input_instance.model_dump().get("cost_limits")
-        ) is not None and self.context.cost is not None:
+        # The parsed CostLimit models, not their dump: set_limits reads limit.name.
+        if (cost_limits := vars(input_instance).get("cost_limits")) is not None and self.context.cost is not None:
             await self.context.cost.set_limits(cost_limits)
+            # TODO(validate): COST-LIMITS-PARSED an input carrying cost_limits runs under them instead of failing
+            logger.info(
+                "[VALIDATE COST-LIMITS-PARSED] cost limits set: %s",
+                [(limit.name, limit.limit_type, limit.max_value) for limit in cost_limits],
+                extra=self.context.session.current_ids(),
+            )
 
         handler_instance = self.triggers_discoverer.get_trigger(
             self.trigger_handlers,
@@ -644,8 +650,21 @@ class BaseModule(  # Module SDK base class requires many public methods # ruff: 
                 message, retryable = ToolError.redact(e.message), e.retryable
                 logger.warning("Module %s failed: %s", self.name, message, extra=self.context.session.current_ids())
             else:
-                message, retryable = ToolError.redact(f"{type(e).__name__}: {e}" if str(e) else type(e).__name__), None
-                logger.exception("Error inside module %s", self.name, extra=self.context.session.current_ids())
+                # The traceback keeps the frames of every link of the cause chain, each with its redacted text.
+                traced = ToolError.redact_exception(e)
+                message, retryable = str(traced), None
+                # TODO(validate): MODULE-ERROR-LOG-REDACT an unexpected failure is logged with its frames and the
+                # redacted text only, in the run, init and config-setup paths
+                # TODO(validate): MODULE-ERROR-LOG-CHAIN the logged traceback shows every cause and context of the
+                # failure (type, redacted text, frames), and no TaskSession or module outlives a failed run
+                logger.error(
+                    "[VALIDATE MODULE-ERROR-LOG-REDACT] [VALIDATE MODULE-ERROR-LOG-CHAIN] Error inside module %s",
+                    self.name,
+                    exc_info=traced,
+                    extra=self.context.session.current_ids(),
+                )
+                # The copy's traceback holds this frame: unbound, no cycle keeps the task's objects past the log call.
+                del traced
             logger.info(
                 "module %s failed; stop() still writes stream.end",
                 self.name,
@@ -776,8 +795,16 @@ class BaseModule(  # Module SDK base class requires many public methods # ruff: 
                 message, retryable = ToolError.redact(e.message), e.retryable
                 logger.warning("Error initializing module: %s", message, extra=self.context.session.current_ids())
             else:
-                message, retryable = ToolError.redact(f"{type(e).__name__}: {e}" if str(e) else type(e).__name__), None
-                logger.exception("Error initializing module: %s", message, extra=self.context.session.current_ids())
+                traced = ToolError.redact_exception(e)
+                message, retryable = str(traced), None
+                logger.error(
+                    "[VALIDATE MODULE-ERROR-LOG-REDACT] [VALIDATE MODULE-ERROR-LOG-CHAIN] Error initializing module: "
+                    "%s",
+                    message,
+                    exc_info=traced,
+                    extra=self.context.session.current_ids(),
+                )
+                del traced
             # TODO(validate): MODULE-INIT-FAILED-REDACT init failure message is redacted and a ToolError keeps retryable
             logger.info(
                 "[VALIDATE MODULE-INIT-FAILED-REDACT] MODULE_INIT_FAILED sent redacted, retryable=%s",
@@ -807,7 +834,7 @@ class BaseModule(  # Module SDK base class requires many public methods # ruff: 
             timer.log("module.start", task_id=self.context.session.current_ids().get("job_id", ""))
             await self.stop()
 
-    async def stop(self, cancel_reason: str | None = None) -> None:  # ruff: ignore[complex-structure]
+    async def stop(self, cancel_reason: str | None = None) -> None:  # ruff: ignore[complex-structure, too-many-branches, too-many-statements]
         """Stop the module. Idempotent — second call is a no-op.
 
         A cancelled module (status ``CANCELLED`` or a ``cancel_reason`` given) closes its AG-UI run,
@@ -815,21 +842,40 @@ class BaseModule(  # Module SDK base class requires many public methods # ruff: 
         ends the run as ``RUN_FINISHED`` cancelled; any other cause (shutdown, timeout, unknown)
         as a retryable ``RUN_ERROR`` ``RUN_INTERRUPTED``.
 
+        A ``cleanup()`` that raises, or a cancel landing in it, still ends the stream; the cancel ends it
+        as cancelled.
+
         Args:
             cancel_reason: Cancellation reason carried by ``stream.cancelled``; read from the task
                 session when the module was cancelled without one.
+
+        Raises:
+            asyncio.CancelledError: A cancel that landed in ``cleanup()``, raised again once the stream ended.
         """
         t0 = time.perf_counter_ns()
         if self._stopped:
             return
         self._stopped = True
         failed = self._status == ModuleStatus.FAILED
-        if cancel_reason is None and self._status == ModuleStatus.CANCELLED:
-            cause = self.task_session.cancel_cause() if self.task_session is not None else CancellationReason.UNKNOWN
-            cancel_reason = cause.value
+        cancelled = self._status == ModuleStatus.CANCELLED
+        cut: asyncio.CancelledError | None = None
         try:  # ruff: ignore[too-many-statements-in-try-clause]
             self._status = ModuleStatus.FAILED if failed else ModuleStatus.STOPPING
-            await self.cleanup()
+            try:
+                await self.cleanup()
+            except asyncio.CancelledError as e:
+                # A retried stop() is a no-op, so this call still ends the stream, then re-raises the cancel.
+                cut = e
+            except Exception:
+                logger.exception("Error stopping module", extra=self.context.session.current_ids())
+                # TODO(validate): STOP-ERROR-KEEPS-OUTCOME a cleanup error after a successful run ends completed
+                # TODO(validate): STOP-ERROR-KEEPS-EOS a cleanup error still ends the stream on stream.end
+                logger.info(
+                    "[VALIDATE STOP-ERROR-KEEPS-OUTCOME] [VALIDATE STOP-ERROR-KEEPS-EOS] cleanup() raised; the run's "
+                    "outcome stays %s and the stream still ends",
+                    ModuleStatus.FAILED.name if failed else ModuleStatus.STOPPED.name,
+                    extra=self.context.session.current_ids(),
+                )
             t1 = time.perf_counter_ns()
             cleanup_ms = (t1 - t0) / 1e6
             if cleanup_ms > 1000:  # ruff: ignore[magic-value-comparison] — one-off log threshold, not a tunable
@@ -849,6 +895,27 @@ class BaseModule(  # Module SDK base class requires many public methods # ruff: 
                         await handler.flush_file_history(self.context)
             except Exception:
                 logger.warning("Failed to flush handler history during stop", exc_info=True)
+            try:
+                # Before stream.end: once the backend closes the run it refuses every cost of its task.
+                await self.context.cost.flush()
+            except asyncio.CancelledError as e:
+                cut = cut or e
+            except Exception:
+                logger.warning(
+                    "Failed to flush parked costs during stop", exc_info=True, extra=self.context.session.current_ids()
+                )
+            if cancel_reason is None and (cancelled or cut is not None):
+                cause = (
+                    self.task_session.cancel_cause() if self.task_session is not None else CancellationReason.UNKNOWN
+                )
+                cancel_reason = cause.value
+            if cut is not None:
+                # TODO(validate): STOP-CANCEL-KEEPS-EOS a cancel in cleanup() still ends on stream.cancelled + end
+                logger.info(
+                    "[VALIDATE STOP-CANCEL-KEEPS-EOS] cancel landed in cleanup(); ending the stream as cancelled (%s)",
+                    cancel_reason,
+                    extra=self.context.session.current_ids(),
+                )
             if "send_message" in vars(self.context.callbacks):
                 if cancel_reason is not None:
                     run = self.context.agui_run
@@ -885,8 +952,18 @@ class BaseModule(  # Module SDK base class requires many public methods # ruff: 
                 logger.debug("send_message not registered; skipping end-of-stream (config-setup path)")
             self._status = ModuleStatus.FAILED if failed else ModuleStatus.STOPPED
         except Exception:
-            self._status = ModuleStatus.FAILED
+            # The status tells the run's outcome, which the task reads: a run that delivered its output stays a
+            # success when ending its stream raises afterwards.
+            self._status = ModuleStatus.FAILED if failed else ModuleStatus.STOPPED
             logger.exception("Error stopping module", extra=self.context.session.current_ids())
+            # TODO(validate): STOP-ERROR-KEEPS-OUTCOME a stream.end write error after a successful run ends completed
+            logger.info(
+                "[VALIDATE STOP-ERROR-KEEPS-OUTCOME] stop() raised; the run's outcome stays %s",
+                self._status.name,
+                extra=self.context.session.current_ids(),
+            )
+        if cut is not None:
+            raise cut
 
     async def _resolve_tools(self, config_setup_data: SetupModelT) -> None:
         """Resolve tool references and build cache.
@@ -935,11 +1012,18 @@ class BaseModule(  # Module SDK base class requires many public methods # ruff: 
             self._status = ModuleStatus.STOPPING
         except Exception as e:
             self._status = ModuleStatus.FAILED
-            logger.exception("Error during config setup lifecycle", extra=self.context.session.current_ids())
+            message = ToolError.redact(f"config setup failed: {e}")
+            logger.error(
+                "[VALIDATE MODULE-ERROR-LOG-REDACT] [VALIDATE MODULE-ERROR-LOG-CHAIN] Error during config setup "
+                "lifecycle",
+                exc_info=ToolError.redact_exception(e),
+                extra=self.context.session.current_ids(),
+            )
             # Without a reply the servicer waits out the whole config-setup timeout.
-            await callback(ModuleCodeModel(code="INTERNAL", message=f"config setup failed: {e}"))
+            await callback(ModuleCodeModel(code="INTERNAL", message=message))
+            # TODO(validate): CONFIG-SETUP-FAILED-REDACT the config setup failure reaches the caller redacted
             logger.info(
-                "config setup failure reported to the caller: %s",
-                e,
+                "[VALIDATE CONFIG-SETUP-FAILED-REDACT] config setup failure reported to the caller: %s",
+                message,
                 extra=self.context.session.current_ids(),
             )

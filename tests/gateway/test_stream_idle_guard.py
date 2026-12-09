@@ -1,55 +1,119 @@
-"""Regression: a consumer reading an EOS-less Redis stream must not hang.
+"""Regression: a consumer reading a stream whose producer died without an ``eos`` marker must not hang.
 
-``TaskExecutor`` closes only the in-memory stream on a module crash/cancel —
-it never writes an ``eos`` marker to Redis. ``ProtoStreamReader`` blocks
-forever on such a stream, so the gateway wraps the read with an idle deadline
-(``_consume_guarded``) that emits ``stream.error(STREAM_IDLE_TIMEOUT)`` +
-``stream.end`` instead of hanging the consumer's RPC.
+The Redis reader only stops on ``eos``. ``_consume_guarded`` bounds the wait for the *next* entry by
+``read_idle_timeout_s`` and then closes the call in-band with ``stream.error(STREAM_IDLE_TIMEOUT)`` +
+``stream.end``.
 """
 
 from __future__ import annotations
 
 import asyncio
+import time
+from typing import TYPE_CHECKING
 
 import pytest
 
-from digitalkin.grpc_servers.gateway_servicer import GatewayServicer
-from digitalkin.models.grpc_servers.stream_error_codes import StreamErrorCode
-from digitalkin.models.settings.gateway import get_gateway_settings
+from tests.gateway.gateway_stream_support import FakeServicerContext, Harness, RequestStream
 
-pytestmark = [pytest.mark.timeout(15), pytest.mark.regression]
+if TYPE_CHECKING:
+    from collections.abc import AsyncIterator
 
+    from digitalkin.core.task_manager.redis.redis_client import RedisClient
 
-class _NeverEosRedis:
-    """Fake RedisClient whose stream blocks then yields no entry, ever."""
-
-    async def get(self, name: str) -> bytes | None:  # noqa: ARG002
-        return None
-
-    async def xread(self, streams, *, count: int = 50, block: int = 1000) -> list:  # noqa: ARG002
-        await asyncio.sleep(block / 1000.0)  # mimic XREAD BLOCK with no data
-        return []
-
-    async def xlen(self, name: str) -> int:  # noqa: ARG002
-        return 1
+pytestmark = [pytest.mark.comp_gateway, pytest.mark.timeout(15), pytest.mark.regression]
 
 
-async def test_consume_guarded_terminates_without_eos(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("DIGITALKIN_GATEWAY_STREAM_READ_IDLE_TIMEOUT_S", "0.3")
-    monkeypatch.setenv("DIGITALKIN_GATEWAY_STREAM_STREAM_READ_BLOCK_MS", "20")
-    get_gateway_settings.cache_clear()
+@pytest.fixture
+async def redis() -> AsyncIterator[RedisClient]:
+    client = Harness.redis()
+    yield client
+    await client.close()
 
-    servicer = GatewayServicer(redis_client=_NeverEosRedis())  # type: ignore[arg-type]
 
-    outs = [msg async for msg in servicer._consume_guarded("task_x", 0)]  # noqa: SLF001
+@pytest.mark.edge_case
+class TestProducerDiedWithoutEos:
+    async def test_retained_frames_are_delivered_then_the_call_ends_on_an_idle_timeout(
+        self, redis: RedisClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The deadline is ``read_idle_timeout_s`` itself: a frame landing at 2.5x of it is never delivered.
 
-    protocols = [
-        m.data.fields["root"].struct_value.fields["protocol"].string_value for m in outs
-    ]
-    assert protocols == ["stream.error", "stream.end"]
+        The margin absorbs a loaded run noticing the silence late; a deadline of about twice the setting still fails.
+        """
+        monkeypatch.setenv("DIGITALKIN_GATEWAY_STREAM_READ_IDLE_TIMEOUT_S", "1")
+        monkeypatch.setenv("DIGITALKIN_GATEWAY_STREAM_STREAM_READ_BLOCK_MS", "20")
+        await Harness.write_output(redis, "idle-1", 0, {"root": {"protocol": "stream.start", "task_id": "idle-1"}})
+        await Harness.write_output(redis, "idle-1", 1, {"root": {"protocol": "text_chunk", "text": "last words"}})
+        servicer, _dial = Harness.gateway(redis)
 
-    err = outs[0].data.fields["root"].struct_value.fields
-    assert err["code"].string_value == StreamErrorCode.STREAM_IDLE_TIMEOUT.value
-    assert err["fatal"].bool_value is True
+        async def _too_late() -> None:
+            await asyncio.sleep(2.5)
+            await Harness.write_output(redis, "idle-1", 2, {"root": {"protocol": "text_chunk", "text": "too late"}})
 
-    get_gateway_settings.cache_clear()
+        late = asyncio.create_task(_too_late())
+        started = time.monotonic()
+        responses = [
+            r async for r in servicer.Stream(RequestStream([Harness.stream_request("idle-1")]), FakeServicerContext())
+        ]
+        elapsed = time.monotonic() - started
+        await late
+
+        assert Harness.sentinels(responses) == [
+            (1, {"protocol": "stream.start", "task_id": "idle-1"}),
+            (2, {"protocol": "text_chunk", "text": "last words"}),
+            (
+                0,
+                {
+                    "protocol": "stream.error",
+                    "code": "STREAM_IDLE_TIMEOUT",
+                    "message": "no stream output or EOS within 1s",
+                    "fatal": True,
+                },
+            ),
+            (0, {"protocol": "stream.end"}),
+        ]
+        assert {r.task_id for r in responses} == {"idle-1"}
+        assert 1.0 <= elapsed < 2.5
+
+
+@pytest.mark.lifecycle
+class TestSlowButAliveProducer:
+    async def test_the_deadline_is_re_armed_by_every_frame_not_spent_over_the_whole_call(
+        self, redis: RedisClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A producer that writes every 0.25 s for 1.25 s outlives a 0.6 s idle deadline."""
+        monkeypatch.setenv("DIGITALKIN_GATEWAY_STREAM_READ_IDLE_TIMEOUT_S", "0.6")
+        monkeypatch.setenv("DIGITALKIN_GATEWAY_STREAM_STREAM_READ_BLOCK_MS", "20")
+        servicer, _dial = Harness.gateway(redis)
+        accepted = await servicer.StartStream(
+            Harness.start_request("idle-alive"), FakeServicerContext([("x-client-address", "10.0.0.5:50080")])
+        )
+
+        async def _produce() -> None:
+            for seq in range(1, 6):
+                await asyncio.sleep(0.25)
+                await Harness.write_output(redis, "idle-alive", seq, {"root": {"protocol": "text_chunk", "n": seq}})
+            await asyncio.sleep(0.25)
+            await Harness.write_eos(redis, "idle-alive")
+
+        producer = asyncio.create_task(_produce())
+        started = time.monotonic()
+        responses = [
+            r
+            async for r in servicer.Stream(
+                RequestStream([Harness.stream_request("idle-alive")], hold_open=True), FakeServicerContext()
+            )
+        ]
+        elapsed = time.monotonic() - started
+        await producer
+
+        assert accepted.accepted is True
+        assert [(seq, root["protocol"], root.get("n")) for seq, root in Harness.sentinels(responses)] == [
+            (1, "stream.start", None),
+            (2, "text_chunk", 1.0),
+            (3, "text_chunk", 2.0),
+            (4, "text_chunk", 3.0),
+            (5, "text_chunk", 4.0),
+            (6, "text_chunk", 5.0),
+            (7, "stream.end", None),
+        ]
+        assert elapsed > 1.2
