@@ -68,6 +68,8 @@ class StreamValidator:
         active: set[str] = set()
         finished: set[str] = set()
         started_tools: set[str] = set()
+        run_calls: list[str] = []
+        answered: set[str] = set()
         message_ids: set[str] = set()
         activities: dict[str, Any] = {}
         terminal: str | None = None
@@ -99,6 +101,7 @@ class StreamValidator:
                     out.append(f"#{i} RUN_STARTED protocolVersion={ev.get('protocolVersion')}")
                 terminal = None
                 texts, tools, reasonings, spans, active, finished = {}, {}, {}, set(), set(), set()
+                run_calls, answered = [], set()
             elif kind == "SUBAGENT_STARTED":
                 if sub in active or sub in finished:
                     out.append(f"#{i} subagent id {sub} reused")
@@ -130,6 +133,7 @@ class StreamValidator:
                 if ev["toolCallId"] in started_tools:
                     out.append(f"#{i} tool call id {ev['toolCallId']} reused")
                 started_tools.add(ev["toolCallId"])
+                run_calls.append(ev["toolCallId"])
                 tools[ev["toolCallId"]] = sub
             elif kind in {"TOOL_CALL_ARGS", "TOOL_CALL_END"}:
                 if ev["toolCallId"] not in tools:
@@ -139,6 +143,7 @@ class StreamValidator:
                     if kind == "TOOL_CALL_END":
                         del tools[ev["toolCallId"]]
             elif kind == "TOOL_CALL_RESULT":
+                answered.add(ev["toolCallId"])
                 if ev["toolCallId"] not in started_tools or ev["toolCallId"] in tools:
                     out.append(f"#{i} result for a tool call not started and ended: {ev['toolCallId']}")
             elif kind == "REASONING_START":
@@ -168,6 +173,10 @@ class StreamValidator:
                     out.append(f"#{i} activity id collides with a text/reasoning message")
                 activities[ev["messageId"]] = sub
             elif kind == "RUN_FINISHED":
+                # AG-UI 1.0: a named pending list is exactly the run's calls left without a result, in order.
+                pending = (ev.get("outcome") or {}).get("pendingToolCallIds")
+                if pending and pending != [call for call in run_calls if call not in answered]:
+                    out.append(f"#{i} pendingToolCallIds {pending} != unanswered calls of the run")
                 for name, still_open in (
                     ("text", texts),
                     ("tool", tools),
@@ -301,7 +310,7 @@ class TestStreamInvariants:
         assert closed
         assert closed[0]["subagentRunId"] == "m1"
         assert events[-1]["type"] == "RUN_FINISHED"
-        assert events[-1]["outcome"]["type"] == "interrupt"
+        assert events[-1]["outcome"] == {"type": "success", "pendingToolCallIds": ["ext1"]}
 
     async def test_member_pause_leaves_its_sibling_streaming(self) -> None:
         events = await _stream(

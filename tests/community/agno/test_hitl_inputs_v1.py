@@ -134,6 +134,50 @@ class TestHandleAgUiInput:
         kwargs = runner.continue_paused_run.await_args.kwargs
         assert kwargs["tool_results"] == {"c1": "22°C"}
         assert (kwargs["run_id"], kwargs["agui_tools"]) == ("r1", [])
+        assert (kwargs["user_message"], kwargs["user_images"]) == (None, None)
+
+
+class TestResumeWithAUserMessage:
+    """The user answered in the chat instead of the widget: the front sends the tool results, then the message."""
+
+    @staticmethod
+    def _runner() -> AgnoHitlRunner:
+        runner = _runner(PausedRunRecord(thread_id="t1", run_id="agno-r", pending_tool_call_ids=["c1"]))
+        runner.continue_paused_run = AsyncMock(return_value=None)  # type: ignore[method-assign]
+        return runner
+
+    async def test_the_message_and_its_inline_images_reach_the_resumed_run(self) -> None:
+        runner = self._runner()
+        data = _input(
+            ToolMessage(id="tm1", tool_call_id="c1", content='{"cancelled": true}'),
+            UserMessage(id="u1", content=[TextPart(text="other"), ImagePart(source=DataSource(value=PNG, mime_type="image/png"))]),
+        )
+
+        await runner.handle_agui_input(data, send=AsyncMock())
+
+        kwargs = runner.continue_paused_run.await_args.kwargs
+        assert kwargs["tool_results"] == {"c1": '{"cancelled": true}'}
+        assert kwargs["user_message"] == "other"
+        assert [i.content for i in kwargs["user_images"]] == [b"\x89PNG-bytes"]
+
+    async def test_the_archetype_prompt_replaces_the_message_text(self) -> None:
+        """An archetype builds the prompt itself (attached files, documents) and passes it with its images."""
+        runner = self._runner()
+        data = _input(ToolMessage(id="tm1", tool_call_id="c1", content="x"), UserMessage(id="u1", content="other"))
+        image = object()
+
+        await runner.handle_agui_input(data, send=AsyncMock(), message="other\n[file: report.pdf]", images=[image])
+
+        kwargs = runner.continue_paused_run.await_args.kwargs
+        assert (kwargs["user_message"], kwargs["user_images"]) == ("other\n[file: report.pdf]", [image])
+
+    async def test_a_message_before_the_tool_results_is_not_a_new_one(self) -> None:
+        runner = self._runner()
+        data = _input(UserMessage(id="u0", content="old"), ToolMessage(id="tm1", tool_call_id="c1", content="x"))
+
+        await runner.handle_agui_input(data, send=AsyncMock(), message="old")
+
+        assert runner.continue_paused_run.await_args.kwargs["user_message"] is None
 
 
 class TestPartialToolResults:

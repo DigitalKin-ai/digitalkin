@@ -14,7 +14,7 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 from ag_ui.core.types import Tool as AgUiTool
-from ag_ui.core.types import ToolMessage
+from ag_ui.core.types import ToolMessage, UserMessage
 from agno.agent import Agent
 from agno.db.in_memory import InMemoryDb
 from agno.models.base import Model
@@ -505,6 +505,48 @@ class TestLeaderReadsTheMembersAnswer:
 
     async def test_delegating_in_the_same_turn_as_a_question(self, loads: dict[str, Any]) -> None:
         assert await self._final_reading(TestMemberAcrossAHumanPause._leader) == ["sunny"]
+
+
+class TestLeaderReadsAUserMessageSentWithTheAnswer:
+    """The user answers in the chat while a member is mid-load: the leader reads the tool results, then the message."""
+
+    async def test_the_message_follows_every_answer_of_the_paused_turn(self, loads: dict[str, Any]) -> None:
+        seen: list[list[Message]] = []
+
+        def recording(messages: list[Message], tools: list[str]) -> ModelResponse:
+            seen.append(list(messages))
+            return TestMemberAcrossAHumanPause._leader(messages, tools)
+
+        team = Team(
+            name="team",
+            model=ScriptedModel(recording),
+            members=[_member("analyst", _two_loads_script)],
+            tools=[ask_user],
+            db=InMemoryDb(),
+        )
+        runner = AgnoHitlRunner(agent=team, storage=FakeStorage())
+        assert await runner.run("go", send=AsyncMock(), thread_id="thread-1") is not None
+        answer = SimpleNamespace(
+            thread_id="thread-1",
+            run_id="run2",
+            messages=[
+                ToolMessage(id="m1", role="tool", tool_call_id="call-ask", content='{"cancelled": true}'),
+                UserMessage(id="u1", role="user", content="ORNITHORYNQUE-47"),
+            ],
+            tools=[],
+        )
+
+        assert await runner.try_resume(answer, send=AsyncMock()) == (True, None)  # type: ignore[arg-type]
+
+        final = seen[-1]
+        turn = max(i for i, m in enumerate(final) if m.role == "assistant" and m.tool_calls)
+        assert [(m.role, m.tool_call_id) for m in final[turn + 1 :]] == [
+            ("tool", "call-delegate"),
+            ("tool", "call-ask"),
+            ("user", None),
+        ]
+        assert "sunny" in str(final[turn + 1].content)
+        assert final[-1].content == "ORNITHORYNQUE-47"
 
 
 class TestFanOutDelegation:

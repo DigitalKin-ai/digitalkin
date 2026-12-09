@@ -108,7 +108,7 @@ class AgUiRunState:
 
     The front only renders it: ``snapshot`` replaces its state, ``update`` sends the
     matching JSON Patch. Shape: ``run`` (status, error, heartbeatAt), ``tools`` and
-    ``subagents`` keyed by id (name, status, startedAt, error), ``interrupts``.
+    ``subagents`` keyed by id (name, status, startedAt, error).
 
     It is also the single writer of the run's ``sources`` activity messages: one per owner
     (the agent, or each subagent), so a subagent's list never replaces its parent's.
@@ -144,7 +144,6 @@ class AgUiRunState:
             "run": {"status": "running", "error": None, "heartbeatAt": None},
             "tools": {},
             "subagents": {},
-            "interrupts": [],
         }
 
     async def snapshot(self, context: ModuleContext) -> None:
