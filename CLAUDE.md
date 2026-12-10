@@ -44,7 +44,7 @@ Tests need the docker compose stack (Redis). `uv run pytest` alone will skip or 
 - Never edit version strings. `task bump-version` is the user's call alone; `__version__.py` and `.bumpversion.toml` are deny-listed.
 - Commit or push only when the user asks.
 - A behavior-changing bug fix emits a `[VALIDATE <id>]` log plus a `# TODO(validate)` comment. Sweep them with `rg "TODO\(validate\)"` after production validation.
-- When dropping or filtering data, log every dropped item with its content, not an aggregate count.
+- When dropping or filtering data, log every dropped item by identity (id, type, seq) and size, never its content or secret values, and never as an aggregate count.
 
 ## Review tooling
 
@@ -60,7 +60,7 @@ Tests need the docker compose stack (Redis). `uv run pytest` alone will skip or 
 - `ModuleRunner`: Gateway-side driver of one task — resolves setup, preloads the module, checks the `cancel:{id}` tombstone, writes every output to Redis via `_on_output`
 - `TaskExecutor`: Runs the module coroutine as a single asyncio task; a cancel arrives as `task.cancel()` from `SharedRedisListener` and is handled in its `except CancelledError`
 - `TaskSession`: Per-task state (status, cancellation reason, `pending_signal_action`); `cleanup()` runs `module.stop()` before `context.cleanup()`
-- `redis/`: `RedisClient`, `SharedRedisListener` (one `psubscribe signal_ch:*` per process), `proto_streams` (stream read/write + cursor), `redis_idempotency` (`idem:{id}` claim)
+- `redis/`: `RedisClient`, `SharedRedisListener` (one `psubscribe signal_ch:*` per process), `proto_streams` (stream read/write), `redis_idempotency` (`idem:{id}` claim)
 
 **Service Strategies** (`src/digitalkin/services/`)
 - Strategy pattern with dependency injection
@@ -218,7 +218,7 @@ Use `pytest.mark.asyncio` for async tests. The `asyncio_mode = "auto"` setting i
 
 ## Integration Points
 
-- **Redis**: Output streams (`task:{id}:stream`, `task:{id}:cursor`), idempotency claims (`idem:{id}`), cancel tombstones (`cancel:{id}`), signal pub/sub (`signal_ch:{id}`). Every key carries a TTL
+- **Redis**: Output streams (`task:{id}:stream`), idempotency claims (`idem:{id}`), cancel tombstones (`cancel:{id}`), signal pub/sub (`signal_ch:{id}`). Every key carries a TTL
 - **gRPC**: All inter-service communication
 - **Protobuf**: Message definitions and stubs from the `agentic-mesh-protocol` package (`agentic_mesh_protocol.<service>.v1`)
 
@@ -265,13 +265,3 @@ Documentation is built with MkDocs Material and supports versioning via mike. Th
 - LLM-friendly text output via llmstxt plugin
 
 Documentation files are in `docs/` and are deployed to GitHub Pages.
-
-## graphify
-
-This project has a knowledge graph at graphify-out/ with god nodes, community structure, and cross-file relationships.
-
-Rules:
-- For codebase questions, first run `graphify query "<question>"` when graphify-out/graph.json exists. Use `graphify path "<A>" "<B>"` for relationships and `graphify explain "<concept>"` for focused concepts. These return a scoped subgraph, usually much smaller than GRAPH_REPORT.md or raw grep output.
-- If graphify-out/wiki/index.md exists, use it for broad navigation instead of raw source browsing.
-- Read graphify-out/GRAPH_REPORT.md only for broad architecture review or when query/path/explain do not surface enough context.
-- After modifying code, run `graphify update .` to keep the graph current (AST-only, no API cost).

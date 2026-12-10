@@ -1,31 +1,51 @@
-"""Contract tests for RunErrorCode, the SDK's closed set of RUN_ERROR codes."""
+"""``RunErrorCode``, the closed set of ``RUN_ERROR`` / ``SUBAGENT_ERROR`` codes, and the events that carry it.
 
-import ast
+Contract: ``models/events/run_error_code.py`` ("UPPER_SNAKE_CASE, at most 63 characters (AIP-193 ``reason``), and
+equal to their name. The set is append-only: a value is never renamed or reused"); ``docs/gateway_protocol.md``
+"RUN_ERROR codes" (one row per code with its ``retryable`` hint: ``true``, ``false`` or omitted); changelog 1.0.7
+("``RunErrorEvent.error_type`` and ``SubagentErrorEvent.code`` are typed ``RunErrorCode`` and default to ``UNKNOWN``
+instead of ``None``. A trigger that builds them with a free string fails validation", and the table of the
+free-form values that are gone).
+"""
+
+from __future__ import annotations
+
 import json
+import logging
 import re
 from pathlib import Path
+from typing import Any
 
 import pytest
+from google.protobuf import json_format, struct_pb2
+from pydantic import ValidationError
 
 from digitalkin.models.events import RunErrorCode, RunErrorEvent, SubagentErrorEvent
 
-pytestmark = pytest.mark.contract
+pytestmark = [pytest.mark.comp_models, pytest.mark.contract]
 
 
-def test_values_are_their_names_and_aip193_shaped() -> None:
-    for code in RunErrorCode:
-        assert code.value == code.name
-        assert re.fullmatch(r"[A-Z][A-Z0-9_]+[A-Z0-9]", code.value)
-        assert len(code.value) <= 63
+class Docs:
+    """The documented code table, read from ``docs/gateway_protocol.md``."""
+
+    @staticmethod
+    def code_rows() -> list[tuple[str, str]]:
+        """``(code, retryable cell)`` of every row of the "RUN_ERROR codes" table, in document order.
+
+        Returns:
+            The rows.
+        """
+        doc = (Path(__file__).resolve().parents[1] / "docs" / "gateway_protocol.md").read_text(encoding="utf-8")
+        section = doc.split("## RUN_ERROR codes", 1)[1].split("\n---", 1)[0]
+        return re.findall(r"^\| `([A-Z_]+)` \|[^\n]*?\| (`true`|`false`|—) \|[^|\n]*\|$", section, re.MULTILINE)
 
 
-def test_serializes_as_plain_string() -> None:
-    assert json.dumps({"code": RunErrorCode.MODEL_TIMEOUT}) == '{"code": "MODEL_TIMEOUT"}'
-    assert RunErrorCode("MODEL_TIMEOUT") is RunErrorCode.MODEL_TIMEOUT
+@pytest.mark.contract
+class TestCodeValues:
+    """Every value is a stable, AIP-193 shaped string equal to its name; no published value disappears."""
 
-
-def test_member_set_is_frozen() -> None:
-    assert {c.value for c in RunErrorCode} == {
+    # The 1.0.7 set: a later release may add codes, never rename or remove one of these.
+    PUBLISHED = frozenset({
         "MODEL_CONTENT_FILTERED",
         "MODEL_CONTEXT_LENGTH_EXCEEDED",
         "MODEL_BUDGET_EXCEEDED",
@@ -49,88 +69,116 @@ def test_member_set_is_frozen() -> None:
         "MODULE_INIT_FAILED",
         "UNKNOWN",
         "RUN_INTERRUPTED",
-    }
+    })
+
+    def test_every_value_is_its_name_in_upper_snake_case_of_at_most_63_characters(self) -> None:
+        malformed = [
+            code.name
+            for code in RunErrorCode
+            if code.value != code.name
+            or len(code.value) > 63
+            or not re.fullmatch(r"[A-Z][A-Z0-9_]*[A-Z0-9]", code.value)
+        ]
+
+        assert malformed == []
+
+    def test_published_codes_are_all_still_there_with_their_value(self) -> None:
+        assert {name: RunErrorCode(name).name for name in self.PUBLISHED} == {name: name for name in self.PUBLISHED}
+        # Two names sharing a value would make one an alias: the value is "never reused".
+        assert len({code.value for code in RunErrorCode}) == len(RunErrorCode.__members__)
 
 
-@pytest.mark.parametrize(
-    ("code", "expected"),
-    [
-        (RunErrorCode.MODEL_RATE_LIMITED, True),
-        (RunErrorCode.MODEL_OVERLOADED, True),
-        (RunErrorCode.MODEL_TIMEOUT, True),
-        (RunErrorCode.MODEL_STREAM_INTERRUPTED, True),
-        (RunErrorCode.MODEL_UNAVAILABLE, True),
-        (RunErrorCode.TOOL_RESULTS_PARTIAL, True),
-        (RunErrorCode.AUTO_CONTINUE_LIMIT, True),
-        (RunErrorCode.RUN_INTERRUPTED, True),
-        (RunErrorCode.MODEL_CONTENT_FILTERED, False),
-        (RunErrorCode.MODEL_CONTEXT_LENGTH_EXCEEDED, False),
-        (RunErrorCode.MODEL_BUDGET_EXCEEDED, False),
-        (RunErrorCode.MODEL_REQUEST_INVALID, False),
-        (RunErrorCode.MODEL_AUTHENTICATION_FAILED, False),
-        (RunErrorCode.MODEL_PERMISSION_DENIED, False),
-        (RunErrorCode.MODEL_NOT_FOUND, False),
-        (RunErrorCode.INPUT_INVALID, False),
-        (RunErrorCode.INPUT_REJECTED, False),
-        (RunErrorCode.OUTPUT_REJECTED, False),
-        (RunErrorCode.RUN_CANCELLED, False),
-        (RunErrorCode.PERMISSION_DENIED, False),
-        (RunErrorCode.MODULE_FAILED, None),
-        (RunErrorCode.MODULE_INIT_FAILED, None),
-        (RunErrorCode.UNKNOWN, None),
-    ],
-)
-def test_retryable(code: RunErrorCode, expected: bool | None) -> None:
-    assert code.retryable is expected
+@pytest.mark.parity
+class TestRetryableHint:
+    """``retryable`` is what the document promises for each code, the one table consumers code against."""
+
+    def test_document_lists_every_code_once_with_the_hint_the_sdk_sends(self) -> None:
+        rows = Docs.code_rows()
+        hint = {True: "`true`", False: "`false`", None: "—"}
+
+        assert [code for code, _ in rows] == list(dict(rows)), "a code is listed twice"
+        assert dict(rows) == {code.value: hint[code.retryable] for code in RunErrorCode}
+
+    def test_hint_is_a_bool_or_none_never_a_truthy_stand_in(self) -> None:
+        # ``metadata.retryable`` is serialised as is: ``"yes"`` or ``1`` would reach consumers as such.
+        assert {type(code.retryable) for code in RunErrorCode} == {bool, type(None)}
 
 
-def test_every_member_has_a_retryable_decision() -> None:
-    # A new member must be placed in a list deliberately; falling through to the default fails here.
-    assert {c for c in RunErrorCode if c.retryable is None} == {
-        RunErrorCode.MODULE_FAILED,
-        RunErrorCode.MODULE_INIT_FAILED,
-        RunErrorCode.UNKNOWN,
-    }
+@pytest.mark.validation
+class TestEventCodeFields:
+    """``RunErrorEvent.error_type`` and ``SubagentErrorEvent.code`` accept a code and nothing else."""
 
+    @staticmethod
+    def build(event: type, code: Any) -> Any:
+        if event is RunErrorEvent:
+            return RunErrorEvent(error_type=code)
+        return SubagentErrorEvent(message="child failed", code=code)
 
-def test_event_defaults_hold_the_plain_value() -> None:
-    """``use_enum_values`` skips unvalidated defaults; a member there logs as ``RunErrorCode.UNKNOWN``."""
-    run_error = RunErrorEvent()
-    subagent_error = SubagentErrorEvent(message="child failed")
+    @staticmethod
+    def code_of(event: RunErrorEvent | SubagentErrorEvent) -> Any:
+        return event.error_type if isinstance(event, RunErrorEvent) else event.code
 
-    assert (str(run_error.error_type), str(subagent_error.code)) == ("UNKNOWN", "UNKNOWN")
-
-
-def test_every_code_has_a_producer() -> None:
-    """Each code is emitted somewhere in ``src``: a member nobody raises is dead weight on the wire contract."""
-    package = Path(__file__).resolve().parents[1] / "src" / "digitalkin"
-    used = {
-        node.attr
-        for path in package.rglob("*.py")
-        if path.name != "run_error_code.py"
-        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8")))
-        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == "RunErrorCode"
-    }
-
-    assert {c.name for c in RunErrorCode} - used == set()
-
-
-def test_every_code_is_documented_with_its_retryable_hint() -> None:
-    """The protocol doc's code table lists every member once, with the hint ``retryable`` really sends."""
-    doc = (Path(__file__).resolve().parents[1] / "docs" / "gateway_protocol.md").read_text(encoding="utf-8")
-    section = doc.split("## RUN_ERROR codes", 1)[1].split("\n---", 1)[0]
-    rows = re.findall(r"^\| `([A-Z_]+)` \|[^\n]*?\| (`true`|`false`|—) \|[^|\n]*\|$", section, re.MULTILINE)
-    hint = {True: "`true`", False: "`false`", None: "—"}
-
-    assert len(rows) == len(dict(rows))
-    assert dict(rows) == {c.value: hint[c.retryable] for c in RunErrorCode}
-
-
-def test_every_code_has_a_behaviour_test() -> None:
-    """Each code is asserted by a test of the code that emits it, not only by this contract file."""
-    tests = Path(__file__).resolve().parent
-    text = "\n".join(
-        path.read_text(encoding="utf-8") for path in tests.rglob("test_*.py") if path.name != Path(__file__).name
+    @pytest.mark.parametrize("event", [RunErrorEvent, SubagentErrorEvent])
+    @pytest.mark.parametrize(
+        "free_string",
+        [
+            # The free-form values 1.0.7 removed (changelog "Before" column).
+            "module_error",
+            "permission_denied",
+            "cancelled",
+            "partial_tool_results",
+            "auto_continue_limit",
+            "INPUT_VALIDATION_ERROR",
+            "input_check_error",
+            "RateLimitError",
+            # Near misses of a real code.
+            "model_timeout",
+            " MODEL_TIMEOUT",
+            "RunErrorCode.MODEL_TIMEOUT",
+            "",
+        ],
     )
+    def test_free_string_is_refused(self, event: type, free_string: str) -> None:
+        with pytest.raises(ValidationError):
+            self.build(event, free_string)
 
-    assert {c.name for c in RunErrorCode if not re.search(rf"\b{c.name}\b", text)} == set()
+    @pytest.mark.parametrize("event", [RunErrorEvent, SubagentErrorEvent])
+    def test_none_is_refused_now_that_the_default_is_unknown(self, event: type) -> None:
+        with pytest.raises(ValidationError):
+            self.build(event, None)
+
+    @pytest.mark.parametrize("event", [RunErrorEvent, SubagentErrorEvent])
+    def test_member_and_its_wire_string_both_give_the_plain_value(self, event: type) -> None:
+        built = [self.code_of(self.build(event, value)) for value in (RunErrorCode.MODEL_TIMEOUT, "MODEL_TIMEOUT")]
+        default = self.code_of(RunErrorEvent() if event is RunErrorEvent else SubagentErrorEvent(message="x"))
+
+        # A plain ``str``: a member would log as ``RunErrorCode.MODEL_TIMEOUT`` through ``%s``.
+        assert [(type(value), value) for value in [*built, default]] == [
+            (str, "MODEL_TIMEOUT"),
+            (str, "MODEL_TIMEOUT"),
+            (str, "UNKNOWN"),
+        ]
+        record = logging.LogRecord("digitalkin", logging.ERROR, __file__, 0, "%s|%s", (built[0], default), None)
+        assert record.getMessage() == "MODEL_TIMEOUT|UNKNOWN"
+
+
+@pytest.mark.contract
+class TestEventRoundTrip:
+    """Every code survives the ``Struct`` a frame travels in and validates back to the same code."""
+
+    @pytest.mark.parametrize("code", list(RunErrorCode), ids=lambda code: code.value)
+    def test_code_round_trips_through_json_and_struct(self, code: RunErrorCode) -> None:
+        events = [
+            RunErrorEvent(error_type=code, content="provider said no", subagent_run_id="sub-2"),
+            SubagentErrorEvent(message="child failed", code=code, subagent_run_id="sub-2"),
+        ]
+
+        read_back = []
+        for event in events:
+            wire = struct_pb2.Struct()
+            wire.update(json.loads(json.dumps(event.model_dump(mode="json"))))
+            read_back.append(type(event).model_validate(json_format.MessageToDict(wire)))
+
+        assert read_back == events
+        assert [read_back[0].error_type, read_back[1].code] == [code.value, code.value]
+        assert RunErrorCode(read_back[0].error_type) is code

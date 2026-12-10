@@ -85,10 +85,12 @@ class BaseJobManager(abc.ABC, Generic[InputModelT, OutputModelT, SetupModelT]):
         Args:
             task_id: Unique identifier for the task.
             mission_id: Mission identifier.
-            timeout: Optional timeout in seconds to wait for the cancellation to complete.
+            timeout: Optional timeout in seconds of each of the two waits (graceful, then forced), so the call
+                lasts at most twice this.
 
         Returns:
-            bool: True if the task was successfully cancelled, False otherwise.
+            bool: True if the task ended and its session and slot were released; False if it still runs after
+                the forced cancel (it swallows the cancel): its session and slot stay until its own end.
         """
         return await self._task_manager.cancel_task(task_id, mission_id, timeout)
 

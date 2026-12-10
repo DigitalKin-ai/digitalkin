@@ -19,7 +19,6 @@ class GatewayStreamSettings(BaseSettings):
         default=600, description="Sliding stream TTL (s) before EOS, re-armed on every output"
     )
     redis_stream_maxlen: int = Field(default=1000, gt=0, description="Approximate max entries before trimming")
-    redis_cursor_ttl: int = Field(default=360, description="Cursor key TTL in seconds")
     stream_read_block_ms: int = Field(default=50, description="XREAD block timeout in milliseconds")
     read_idle_timeout_s: float = Field(
         default=300.0,
@@ -29,20 +28,6 @@ class GatewayStreamSettings(BaseSettings):
             "cancellation) so the consumer's RPC can't hang forever."
         ),
     )
-    from_seq_multiplier: int = Field(
-        default=10,
-        gt=0,
-        description=(
-            "Upper bound on a client's resume `seq` value, expressed as a multiple "
-            "of ``redis_stream_maxlen``. Seq values above ``redis_stream_maxlen * "
-            "from_seq_multiplier`` are rejected as obviously out-of-range."
-        ),
-    )
-
-    @property
-    def from_seq_limit(self) -> int:
-        """Hard ceiling on a client-supplied resume cursor."""
-        return self.redis_stream_maxlen * self.from_seq_multiplier
 
 
 class GatewayM2MSettings(BaseSettings):
@@ -50,8 +35,8 @@ class GatewayM2MSettings(BaseSettings):
 
     Wraps every ``GrpcCommunication.call_module`` invocation with a
     TTL'd registry entry, a per-target circuit breaker, a process-wide
-    concurrency cap, and per-call deadlines. All fields are
-    env-overridable under the ``DIGITALKIN_M2M_`` prefix.
+    concurrency cap, per-call deadlines and a resume window for a cut
+    dial-back. All fields are env-overridable under the ``DIGITALKIN_M2M_`` prefix.
     """
 
     model_config = SettingsConfigDict(env_prefix="DIGITALKIN_M2M_", case_sensitive=False)
@@ -59,9 +44,10 @@ class GatewayM2MSettings(BaseSettings):
     call_ttl_s: float = Field(
         default=300.0,
         description=(
-            "Maximum lifetime of an outbound registry entry. A periodic sweeper "
-            "drops + signals entries past their TTL even if the call's finally "
-            "block never ran."
+            "Maximum time an outbound call may go with no reader: the lease is renewed every time the caller "
+            "consumes an item (heartbeats included), so a live call is never reaped whatever its duration. A "
+            "periodic sweeper drops the entry and cancels the target once the lease lapsed, even if the call's "
+            "finally block never ran."
         ),
     )
     call_sweeper_interval_s: float = Field(
@@ -72,6 +58,15 @@ class GatewayM2MSettings(BaseSettings):
         default=120.0,
         description=(
             "Per-output deadline on the queue. Trips on producers that go silent without emitting stream.end."
+        ),
+    )
+    call_resume_grace_s: float = Field(
+        default=10.0,
+        ge=0,
+        description=(
+            "How long a call whose dial-back was cut before stream.end waits for the target's stream.resume "
+            "re-dial: 2 x the target's DIGITALKIN_GATEWAY_DIAL_BACK_RECONNECT_BACKOFF_MAX_S (5 s). Without a "
+            "re-dial the call fails and the target task is cancelled. Keep below call_timeout_s."
         ),
     )
     call_max_concurrent: int = Field(
@@ -130,9 +125,10 @@ class GatewayDialReconnectSettings(BaseSettings):
     window_s: float = Field(
         default=300.0,
         description=(
-            "Total time, measured from the first detected disconnect, that the gateway keeps "
+            "Total time, measured from the first detected disconnect of an outage, that the gateway keeps "
             "re-dialing a dead consumer so a client that lost internet or rebooted can re-attach "
-            "and resume from its cursor. Keep <= the post-EOS stream TTL."
+            "and resume from its cursor. A consumer that answers a re-dial ends the outage: its next "
+            "cut gets a whole window. Keep <= the post-EOS stream TTL."
         ),
     )
     backoff_base_s: float = Field(default=3.0, description="Base delay between re-dial attempts (full-jittered).")
@@ -159,6 +155,26 @@ class GatewaySettings(BaseSettings):
             "Absolute safety ceiling on a single dial-back BiDi. Applied as the "
             "gRPC RPC deadline; guards against runaway streams even if the idle "
             "timeout keeps resetting."
+        ),
+    )
+    dial_back_handshake_timeout_s: float = Field(
+        default=30.0,
+        gt=0,
+        description=(
+            "Max seconds the gateway waits for the consumer's first reply on a dial-back BiDi. A fresh dial "
+            "that gets none fails as DIAL_BACK_NO_QUERY and releases its claim; a resume that gets none is "
+            "cut and re-dialed (see dial_back_silent_resume_redials)."
+        ),
+    )
+    dial_back_silent_resume_redials: int = Field(
+        default=1,
+        ge=0,
+        description=(
+            "Consecutive resumes left unanswered for dial_back_handshake_timeout_s that are cut and re-dialed "
+            "before the next unanswered one delivers the stream from its start. The Horizon backend is silent "
+            "when it stored no event (a replay from the start is right) but also when its init failed or "
+            "outlasted the timeout (a replay would duplicate what it holds): a re-dial lets it answer its "
+            "cursor. 0 delivers from the start at the first silence."
         ),
     )
     dial_back_close_grace_s: float = Field(

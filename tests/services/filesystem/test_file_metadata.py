@@ -1,73 +1,143 @@
-"""Tests locking the canonical file format shared by every producer of a file."""
+"""The canonical file models: ``FileType``, ``FileMetadata``, ``FileUploadMetadata``, ``UploadFileData``.
 
+Expected values are written out (wire numbers, wire names, dumped keys) so a change on either side
+of the protocol shows up here instead of being compared with itself. How the two filesystem
+backends carry these models is in ``test_filesystem_backend_parity.py``.
+"""
+
+import tempfile
 from pathlib import Path
+from typing import Any
 
 import pytest
-from agentic_mesh_protocol.filesystem.v1 import filesystem_enums_pb2, filesystem_messages_pb2
-from pydantic import BaseModel, ConfigDict
+from agentic_mesh_protocol.filesystem.v1 import filesystem_enums_pb2
+from pydantic import ValidationError
 
 from digitalkin.models.services.filesystem import FileMetadata, FileType, FileUploadMetadata
-from digitalkin.services.filesystem import DefaultFilesystem, GrpcFilesystem, UploadFileData
-from digitalkin.services.filesystem.exceptions import FilesystemServiceError
+from digitalkin.services.filesystem import DefaultFilesystem, UploadFileData
+
+pytestmark = [pytest.mark.comp_services]
 
 
+@pytest.mark.validation
 class TestFileTypeCoercion:
-    """`FileType` accepts every spelling in circulation, and rejects the rest."""
+    """``FileType`` accepts every spelling in circulation and rejects everything else."""
 
-    @pytest.mark.parametrize("value", ["IMAGE", "image", "Image", "FILE_TYPE_IMAGE", "file_type_image", " image "])
-    def test_every_spelling_lands_on_the_same_member(self, value: str) -> None:
-        """Bare, prefixed and mixed-case names all resolve to one member."""
-        assert FileType(value) is FileType.IMAGE
+    @pytest.mark.parametrize(
+        ("spelling", "member"),
+        [
+            ("IMAGE", FileType.IMAGE),
+            ("image", FileType.IMAGE),
+            (" Image ", FileType.IMAGE),
+            ("FILE_TYPE_IMAGE", FileType.IMAGE),
+            ("file_type_image", FileType.IMAGE),
+            ("File_Type_Code", FileType.CODE),
+            ("\tother\n", FileType.OTHER),
+            ("archive", FileType.ARCHIVE),
+            ("", FileType.UNSPECIFIED),
+            ("   ", FileType.UNSPECIFIED),
+            ("FILE_TYPE_", FileType.UNSPECIFIED),
+            ("unspecified", FileType.UNSPECIFIED),
+        ],
+    )
+    def test_a_known_spelling_resolves_to_its_member(self, spelling: str, member: FileType) -> None:
+        assert FileType(spelling) is member
+        # The same coercion applies where a model field is typed with the enum.
+        assert FileMetadata(id="files:1", type=spelling).type is member
 
-    def test_empty_is_unspecified(self) -> None:
-        """An empty string means the type was never set."""
-        assert FileType("") is FileType.UNSPECIFIED
+    @pytest.mark.parametrize(
+        "value",
+        ["NOT_A_TYPE", "IMAGES", "IMAG", "FILE_TYPE_FILE_TYPE_IMAGE", "IMAGE/PNG", "image png", 2, None, b"IMAGE"],
+    )
+    def test_anything_else_is_an_error_not_a_silent_unspecified(self, value: Any) -> None:
+        with pytest.raises(ValueError, match="is not a valid FileType"):
+            FileType(value)
+        with pytest.raises(ValidationError):
+            FileMetadata(id="files:1", type=value)
 
-    def test_unknown_raises(self) -> None:
-        """An unrecognised type is an error, not a silent UNSPECIFIED."""
-        with pytest.raises(ValueError, match="NOT_A_TYPE"):
-            FileType("NOT_A_TYPE")
 
-    def test_every_member_matches_the_proto_enum(self) -> None:
-        """The SDK enum and the wire enum cannot drift apart."""
-        assert {t.name for t in FileType} == {
-            name.removeprefix("FILE_TYPE_") for name in filesystem_enums_pb2.FileType.DESCRIPTOR.values_by_name
+@pytest.mark.contract
+class TestFileTypeMirrorsTheProtocol:
+    """The SDK enum mirrors the protocol's ``FileType`` by value; both sides are spelled out."""
+
+    def test_the_protocol_enum_has_exactly_these_numbers(self) -> None:
+        assert {
+            name: value.number for name, value in filesystem_enums_pb2.FileType.DESCRIPTOR.values_by_name.items()
+        } == {
+            "FILE_TYPE_UNSPECIFIED": 0,
+            "DOCUMENT": 1,
+            "IMAGE": 2,
+            "VIDEO": 3,
+            "AUDIO": 4,
+            "ARCHIVE": 5,
+            "CODE": 6,
+            "OTHER": 7,
+        }
+
+    def test_the_sdk_enum_has_exactly_these_members_and_wire_names(self) -> None:
+        assert {member.name: member.value for member in FileType} == {
+            "UNSPECIFIED": "FILE_TYPE_UNSPECIFIED",
+            "DOCUMENT": "FILE_TYPE_DOCUMENT",
+            "IMAGE": "FILE_TYPE_IMAGE",
+            "VIDEO": "FILE_TYPE_VIDEO",
+            "AUDIO": "FILE_TYPE_AUDIO",
+            "ARCHIVE": "FILE_TYPE_ARCHIVE",
+            "CODE": "FILE_TYPE_CODE",
+            "OTHER": "FILE_TYPE_OTHER",
         }
 
 
+@pytest.mark.unit
 class TestFileTypeFromContentType:
-    """MIME classification, previously duplicated in module code."""
+    """MIME classification: exact types first, then families, parameters and case ignored."""
 
     @pytest.mark.parametrize(
         ("content_type", "expected"),
         [
             ("application/pdf", FileType.DOCUMENT),
             ("application/pdf; charset=utf-8", FileType.DOCUMENT),
-            ("text/plain", FileType.DOCUMENT),
-            ("application/json", FileType.DOCUMENT),
-            ("image/png", FileType.IMAGE),
-            ("image/jpeg; charset=utf-8", FileType.IMAGE),
+            (" text/plain ; q=1", FileType.DOCUMENT),
+            ("text/csv", FileType.DOCUMENT),
             ("text/html", FileType.DOCUMENT),
-            ("application/gzip", FileType.ARCHIVE),
-            ("application/weird", FileType.OTHER),
+            ("application/json", FileType.DOCUMENT),
+            ("application/xml", FileType.DOCUMENT),
+            ("application/vnd.openxmlformats-officedocument.wordprocessingml.document", FileType.DOCUMENT),
+            ("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", FileType.DOCUMENT),
+            ("application/vnd.oasis.opendocument.text", FileType.DOCUMENT),
+            ("image/png", FileType.IMAGE),
+            ("IMAGE/PNG", FileType.IMAGE),
+            ("image/jpeg; charset=utf-8", FileType.IMAGE),
+            ("image/svg+xml", FileType.IMAGE),
             ("audio/mpeg", FileType.AUDIO),
             ("video/mp4", FileType.VIDEO),
             ("application/zip", FileType.ARCHIVE),
+            ("application/gzip", FileType.ARCHIVE),
+            ("application/x-tar", FileType.ARCHIVE),
+            # Exact code types win over the text/ family they belong to.
             ("text/x-python", FileType.CODE),
-            ("application/vnd.openxmlformats-officedocument.wordprocessingml.document", FileType.DOCUMENT),
+            ("TEXT/X-PYTHON; charset=utf-8", FileType.CODE),
+            ("text/javascript", FileType.CODE),
+            ("application/javascript", FileType.CODE),
+            ("application/x-sh", FileType.CODE),
+            # Only the part before the first ';' is classified.
+            ("application/json;image/png", FileType.DOCUMENT),
             ("application/octet-stream", FileType.OTHER),
+            ("application/weird", FileType.OTHER),
+            ("multipart/form-data", FileType.OTHER),
+            ("image", FileType.OTHER),
+            ("", FileType.OTHER),
+            (";charset=utf-8", FileType.OTHER),
         ],
     )
-    def test_classification(self, content_type: str, expected: FileType) -> None:
-        """A MIME type maps to exactly one category."""
+    def test_a_mime_type_maps_to_one_category(self, content_type: str, expected: FileType) -> None:
         assert FileType.from_content_type(content_type) is expected
 
 
+@pytest.mark.contract
 class TestCanonicalShape:
-    """The serialised format is fixed, and records carry it unchanged."""
+    """The serialized file format is fixed, and a filesystem record carries it."""
 
-    def test_dumps_exactly_the_agreed_keys(self) -> None:
-        """The JSON form is the contract the front-end file widget round-trips."""
+    def test_a_file_dumps_exactly_the_agreed_keys(self) -> None:
         dumped = FileMetadata(
             id="files:01m1",
             name="rapport.pdf",
@@ -76,6 +146,7 @@ class TestCanonicalShape:
             size_bytes=21923,
             file_url="https://example.test/v1/files/files:01m1",
         ).model_dump(mode="json")
+
         assert dumped == {
             "id": "files:01m1",
             "name": "rapport.pdf",
@@ -84,129 +155,88 @@ class TestCanonicalShape:
             "size_bytes": 21923,
             "file_url": "https://example.test/v1/files/files:01m1",
         }
+        assert FileMetadata.model_validate(dumped).model_dump(mode="json") == dumped
 
-    def test_accepts_the_pre_unification_field_names(self) -> None:
-        """File-history rows written before the rename still validate."""
-        parsed = FileMetadata.model_validate({"file_id": "files:9", "name": "a.txt", "file_type": "FILE_TYPE_IMAGE"})
-        assert parsed.id == "files:9"
-        assert parsed.type is FileType.IMAGE
+    @pytest.mark.regression
+    def test_rows_written_with_the_former_field_names_still_validate(self) -> None:
+        parsed = FileMetadata.model_validate({"file_id": "files:9", "name": "a.mp3", "file_type": "audio"})
+
+        assert parsed.model_dump(mode="json") == {
+            "id": "files:9",
+            "name": "a.mp3",
+            "type": "FILE_TYPE_AUDIO",
+            "content_type": "",
+            "size_bytes": 0,
+            "file_url": "",
+        }
+
+    @pytest.mark.regression
+    def test_the_current_names_win_over_the_former_ones(self) -> None:
+        parsed = FileMetadata.model_validate({
+            "file_id": "files:old",
+            "id": "files:new",
+            "file_type": "IMAGE",
+            "type": "CODE",
+        })
+
+        assert (parsed.id, parsed.type) == ("files:new", FileType.CODE)
+
+    def test_a_file_without_an_id_is_refused(self) -> None:
+        with pytest.raises(ValidationError, match="id"):
+            FileMetadata.model_validate({"name": "a.txt", "type": "DOCUMENT"})
+
+    async def test_a_record_read_from_a_filesystem_validates_as_the_canonical_file(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+        filesystem = DefaultFilesystem("missions:m1", "setups:s1", "setup_versions:sv1")
+        records, _uploaded, _failed = await filesystem.upload_files([
+            UploadFileData(content=b"decoy", name="decoy.txt", type=FileType.DOCUMENT),
+            UploadFileData(content=b"\x89PNG", name="a.png", type=FileType.IMAGE, content_type="image/png"),
+        ])
+
+        canonical = FileMetadata.model_validate(records[1].model_dump(mode="json", exclude={"content"}))
+
+        assert canonical.model_dump(mode="json") == {
+            "id": records[1].id,
+            "name": "a.png",
+            "type": "FILE_TYPE_IMAGE",
+            "content_type": "image/png",
+            "size_bytes": 4,
+            "file_url": records[1].file_url,
+        }
 
 
+@pytest.mark.validation
 class TestUploadMetadata:
-    """The imposed metadata schema validates without inflating the payload."""
+    """The default metadata schema types its reserved keys and adds nothing to the payload."""
 
-    def test_validating_adds_nothing_the_caller_did_not_set(self) -> None:
-        """Unset defaults must not leak onto the wire."""
-        assert FileUploadMetadata.model_validate({"key": "value"}).model_dump(exclude_unset=True) == {"key": "value"}
+    def test_validating_keeps_only_the_keys_the_caller_set(self) -> None:
+        validated = FileUploadMetadata.model_validate({"free_key": {"nested": [1, 2]}, "filename": "orig.pdf"})
 
-    def test_declared_fields_survive(self) -> None:
-        """Reserved keys are typed, not dropped."""
-        meta = FileUploadMetadata(sdk_created=True, filename="a.pdf")
-        assert meta.model_dump(exclude_unset=True) == {"sdk_created": True, "filename": "a.pdf"}
+        assert validated.model_dump(mode="json", exclude_unset=True) == {
+            "free_key": {"nested": [1, 2]},
+            "filename": "orig.pdf",
+        }
+        assert FileUploadMetadata.model_validate({}).model_dump(mode="json", exclude_unset=True) == {}
 
-    def test_a_model_may_be_passed_instead_of_a_dict(self) -> None:
-        """`UploadFileData.metadata` accepts the model form too."""
+    def test_reserved_keys_are_typed(self) -> None:
+        assert FileUploadMetadata.model_validate({"sdk_created": "yes"}).sdk_created is True
+        with pytest.raises(ValidationError, match="source_url"):
+            FileUploadMetadata.model_validate({"source_url": 123})
+        with pytest.raises(ValidationError, match="sdk_created"):
+            FileUploadMetadata.model_validate({"sdk_created": "perhaps"})
+
+    def test_an_upload_keeps_a_mapping_or_no_metadata_as_given(self) -> None:
+        given = {"sdk_created": True, "free_key": 1}
+
+        assert UploadFileData(content=b"x", name="a.pdf", type="document", metadata=given).metadata == given
+        assert UploadFileData(content=b"x", name="a.pdf", type=FileType.DOCUMENT).metadata is None
+        assert UploadFileData(content=b"x", name="a.pdf", type="FILE_TYPE_CODE").type is FileType.CODE
+
+    def test_an_upload_given_a_model_keeps_only_the_keys_the_caller_set(self) -> None:
         upload = UploadFileData(
-            content=b"x",
-            name="a.pdf",
-            type=FileType.DOCUMENT,
-            metadata=FileUploadMetadata(sdk_created=True),
+            content=b"x", name="a.pdf", type=FileType.DOCUMENT, metadata=FileUploadMetadata(sdk_created=True)
         )
-        assert upload.metadata == {"sdk_created": True, "source_url": None, "filename": None}
 
-
-class TestRoundTrip:
-    """A record read back must be usable as an upload, on both backends."""
-
-    @pytest.mark.asyncio
-    async def test_local_record_feeds_straight_back_into_an_upload(self) -> None:
-        """The defect this replaces: a read record could not be re-uploaded."""
-        filesystem = DefaultFilesystem("missions:m1", "setup:1", "setup_version:1")
-        records, _uploaded, _failed = await filesystem.upload_files([
-            UploadFileData(content=b"hello", name="a.txt", type=FileType.DOCUMENT, content_type="text/plain")
-        ])
-        fetched = await filesystem.get_file(records[0].id)
-
-        again, uploaded, failed = await filesystem.upload_files([
-            UploadFileData(
-                content=b"hello again",
-                name=fetched.name,
-                type=fetched.type,
-                content_type=fetched.content_type,
-                replace_if_exists=True,
-            )
-        ])
-        assert (uploaded, failed) == (1, 0)
-        assert again[0].type is FileType.DOCUMENT
-
-    def test_the_wire_conversion_is_symmetric(self) -> None:
-        """Encoding then decoding a type returns the same member, for every member."""
-        for file_type in FileType:
-            proto = filesystem_messages_pb2.File(
-                id="files:1",
-                context="missions:m1",
-                name="a.txt",
-                type=GrpcFilesystem._file_type_to_enum(file_type),
-                storage_uri="gs://b/a.txt",
-                url="https://example.test/a.txt",
-            )
-            assert GrpcFilesystem._file_proto_to_data(proto).type is file_type
-
-    @pytest.mark.asyncio
-    async def test_local_and_remote_agree_on_the_value(self) -> None:
-        """Local and gRPC backends used to return different strings for one type."""
-        filesystem = DefaultFilesystem("missions:m1", "setup:1", "setup_version:1")
-        records, _uploaded, _failed = await filesystem.upload_files([
-            UploadFileData(content=b"x", name="a.png", type=FileType.IMAGE, content_type="image/png")
-        ])
-        remote = GrpcFilesystem._file_proto_to_data(
-            filesystem_messages_pb2.File(
-                id="files:1",
-                context="missions:m1",
-                name="a.png",
-                type=filesystem_enums_pb2.IMAGE,
-                storage_uri="gs://b/a.png",
-                url="https://example.test/a.png",
-            )
-        )
-        assert records[0].type is remote.type
-
-
-class TestRegisteredMetadataModel:
-    """A module may impose its own metadata schema, as storage collections do."""
-
-    @pytest.mark.asyncio
-    async def test_a_registered_model_is_enforced(self) -> None:
-        """Metadata that does not match the registered schema is refused."""
-
-        class ReportMetadata(BaseModel):
-            """Metadata every report upload must carry."""
-
-            model_config = ConfigDict(extra="forbid")
-
-            author: str
-
-        filesystem = DefaultFilesystem("missions:m1", "setup:1", "setup_version:1")
-        filesystem.config = {"metadata_model": ReportMetadata}
-
-        records, uploaded, _failed = await filesystem.upload_files([
-            UploadFileData(content=b"x", name="ok.txt", type=FileType.DOCUMENT, metadata={"author": "gmx"})
-        ])
-        assert uploaded == 1
-        assert records[0].metadata == {"author": "gmx"}
-
-        with pytest.raises(FilesystemServiceError, match=r"Invalid metadata for file 'bad\.txt'"):
-            await filesystem.upload_files([
-                UploadFileData(content=b"x", name="bad.txt", type=FileType.DOCUMENT, metadata={"nope": 1})
-            ])
-        assert not (Path(filesystem.temp_root) / "missions:m1" / "bad.txt").exists()
-
-    @pytest.mark.asyncio
-    async def test_without_registration_the_sdk_schema_applies(self) -> None:
-        """`FileUploadMetadata` allows extras, so unregistered modules keep working."""
-        filesystem = DefaultFilesystem("missions:m1", "setup:1", "setup_version:1")
-        records, uploaded, _failed = await filesystem.upload_files([
-            UploadFileData(content=b"x", name="a.txt", type=FileType.DOCUMENT, metadata={"anything": True})
-        ])
-        assert uploaded == 1
-        assert records[0].metadata == {"anything": True}
+        assert upload.metadata == {"sdk_created": True}

@@ -93,16 +93,6 @@ class ServicesConfig(BaseModel):
         if not self._configs.get("secret"):
             self._configs["secret"] = self._configs.get("user_profile") or {}
 
-        # AssociateTask is minted by the backend (same services-provider as user_profile /
-        # CheckResourceAccess). In REMOTE mode, give the communication client that backend
-        # address so it can dial AssociateTask for M2M tool calls. Skipped in LOCAL (no backend,
-        # and DefaultCommunication takes no such arg).
-        if self.mode == ServicesMode.REMOTE:
-            up_client_config = (self._configs.get("user_profile") or {}).get("client_config") or (
-                EnvManager.client_config()
-            )
-            self._configs["communication"].setdefault("gateway_backend_config", up_client_config)
-
     @classmethod
     def valid_strategy_names(cls) -> set[str]:
         """Get the list of valid strategy names.
@@ -115,13 +105,33 @@ class ServicesConfig(BaseModel):
     def get_strategy_config(self, name: str) -> dict[str, Any]:
         """Get the configuration for a specific strategy.
 
+        In REMOTE mode, communication also gets the AssociateTask backend, unless the module
+        names its own: the user_profile client config, else the environment's.
+
         Args:
             name: The name of the strategy to retrieve the configuration for
 
         Returns:
             The configuration for the specified strategy, or empty dict if not found
         """
-        return self._configs.get(name, {})
+        config = self._configs.get(name, {})
+        # AssociateTask is minted by the backend (same services-provider as user_profile /
+        # CheckResourceAccess). Derived per call for the current mode, never written into the
+        # module's params (a shared class attribute). Skipped in LOCAL (no backend, and
+        # DefaultCommunication takes no such arg).
+        if name != "communication" or self.mode != ServicesMode.REMOTE or "gateway_backend_config" in config:
+            return config
+        backend = self._configs["user_profile"].get("client_config") or EnvManager.client_config()
+        # TODO(validate): COMMUNICATION-BACKEND-PER-MODE REMOTE communication dials AssociateTask on this
+        # config's user_profile backend, the module's communication params keep no gateway_backend_config
+        logger.info(
+            "[VALIDATE COMMUNICATION-BACKEND-PER-MODE] REMOTE communication dials AssociateTask on %s:%d; "
+            "module communication params %s left as declared",
+            backend.host,
+            backend.port,
+            sorted(config),
+        )
+        return {**config, "gateway_backend_config": backend}
 
     def init_strategy(self, name: str, mission_id: str, setup_id: str, setup_version_id: str) -> Any:
         """Initialize a specific strategy.
@@ -143,6 +153,11 @@ class ServicesConfig(BaseModel):
             msg = f"Strategy {name} not found in ServicesConfig."
             raise ValueError(msg)
 
+        # Only the stateless strategies are cached: a hit skips building their config.
+        cached = self._singleton_cache.get(name)
+        if cached is not None:
+            return cached
+
         strategy_class = strategy[self.mode.value]
 
         # Every remote strategy dials the services provider and takes a required
@@ -153,15 +168,10 @@ class ServicesConfig(BaseModel):
         if issubclass(strategy_class, GrpcClientWrapper) and "client_config" not in config:
             config = {**config, "client_config": EnvManager.client_config()}
 
+        instance = strategy_class(mission_id, setup_id, setup_version_id, **config)
         if name in self._stateless_strategies:
-            cached = self._singleton_cache.get(name)
-            if cached is not None:
-                return cached
-            instance = strategy_class(mission_id, setup_id, setup_version_id, **config)
             self._singleton_cache[name] = instance
-            return instance
-
-        return strategy_class(mission_id, setup_id, setup_version_id, **config)
+        return instance
 
     @property
     def storage(self) -> type[StorageStrategy]:

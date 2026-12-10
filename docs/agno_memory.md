@@ -32,6 +32,9 @@ agent = Agent(
   session db, so resuming needs a `db`.
 - **Module tools** (`ModuleToolkit`): only the last result frame and the last error frame of
   a tool call are kept. The tool's input arguments are not echoed back to the model.
+- **Sessions over the record cap** (`StorageDb`, `max_session_bytes`, 4 MiB like the storage service): the oldest
+  runs of the session are dropped until it fits, each logged with its id and size (`[VALIDATE AGNO-SESSION-CAP]`).
+  The newest run is never dropped; a newest run over the cap on its own is refused and logged with its size.
 
 ## ChatHistoryTools limits
 

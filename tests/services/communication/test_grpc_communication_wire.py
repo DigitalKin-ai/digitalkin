@@ -1,122 +1,212 @@
-"""GrpcCommunication.call_module wire contract against agentic-mesh-protocol 1.2.0 messages.
+"""Requests ``GrpcCommunication.call_module`` puts on the wire, read by the servers that receive them.
 
-``call_module`` sends ``AssociateTaskRequest`` to the backend and ``StartStreamRequest`` to the target.
-Schema reads are covered by ``tests/gateway/test_grpc_communication_schemas.py``.
+``AssociateTaskRequest`` goes to the backend, ``StartStreamRequest`` to the target, both through real gRPC servers
+(``tests/gateway/m2m_harness.py``), so headers are asserted as the peer reads them, not as the client built them.
+The stream handed back to the caller is covered by ``tests/gateway/test_m2m_call_module.py``, schema reads by
+``tests/gateway/test_grpc_communication_schemas.py``.
 """
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
+import gc
+import logging
+import re
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from agentic_mesh_protocol.gateway.v1 import gateway_dto_pb2
-from google.protobuf import json_format, struct_pb2
+from tests.gateway.m2m_harness import Frames, M2MNet
 
-from digitalkin.grpc_servers.interceptors.request_ids import RequestContext
-from digitalkin.grpc_servers.m2m_call_registry import M2MCallRegistry
-from digitalkin.models.grpc_servers.models import ClientConfig
-from digitalkin.models.settings.gateway import get_gateway_settings
-from digitalkin.models.settings.utils.channel import SecurityMode
-from digitalkin.services.communication.grpc_communication import GrpcCommunication
+pytestmark = [pytest.mark.comp_gateway, pytest.mark.wire, pytest.mark.grpc, pytest.mark.timeout(15)]
 
-pytestmark = [pytest.mark.timeout(10), pytest.mark.grpc]
+A = Frames.domain("a")
+END = Frames.sentinel("stream.end")
 
 
-def _struct(d: dict[str, Any]) -> struct_pb2.Struct:
-    s = struct_pb2.Struct()
-    s.update(d)
-    return s
+@pytest.mark.wire
+class TestAssociateTaskRequest:
+    async def test_each_call_mints_under_its_ambient_parent_with_a_fresh_idempotency_key(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        async with M2MNet(monkeypatch) as net:
+            backend = await net.backend()
+            callee = await net.callee([A, END])
+            comm = net.comm(backend)
+
+            await net.drain(comm, callee, parent="tasks:parent-1")
+            await net.drain(comm, callee, parent="tasks:parent-2")
+
+            assert [parent for parent, _, _ in backend.calls] == ["tasks:parent-1", "tasks:parent-2"]
+            keys = [metadata["x-idempotency-key"] for _, metadata, _ in backend.calls]
+            assert all(re.fullmatch(r"[0-9a-f]{32}", key) for key in keys)
+            assert keys[0] != keys[1]
+            # The key is a nonce, never the task id: the backend mints the id.
+            assert not {"tasks:parent-1", "tasks:parent-2", "child-1", "child-2"} & set(keys)
+
+    async def test_the_mint_carries_the_m2m_associate_deadline_not_the_client_default(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("CLIENT_TIMEOUT", "30")
+        async with M2MNet(monkeypatch, {"DIGITALKIN_M2M_CALL_ASSOCIATE_TIMEOUT_S": "3"}) as net:
+            backend = await net.backend()
+            callee = await net.callee([A, END])
+
+            await net.drain(net.comm(backend), callee)
+
+            ((_, _, remaining),) = backend.calls
+            assert 2.0 < remaining < 3.5
 
 
-def _comm(m2m: M2MCallRegistry | None = None) -> GrpcCommunication:
-    config = ClientConfig(host="127.0.0.1", port=1, security=SecurityMode.INSECURE)
-    return GrpcCommunication(
-        "missions:m",
-        "setups:s",
-        "setup_versions:v",
-        config,
-        m2m_calls=m2m,
-        gateway_backend_config=config if m2m is not None else None,
-    )
+@pytest.mark.wire
+class TestStartStreamRequest:
+    @staticmethod
+    def headers(callee: Any, *names: str) -> list[tuple[str, str]]:
+        (_, metadata) = callee.starts[-1]
+        return [(key, value) for key, value in metadata if key in names]
 
+    async def test_it_names_the_minted_child_and_the_call_ids_not_the_clients_own(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        async with M2MNet(monkeypatch) as net:
+            backend = await net.backend(child="tasks:minted-9")
+            callee = await net.callee([A, END])
 
-class _FakeGatewayStub:
-    """Target GatewayService stub: records StartStream, then feeds the caller's registered queue."""
+            await net.drain(net.comm(backend), callee, setup_id="setups:tool", mission_id="missions:running")
 
-    def __init__(self, m2m: M2MCallRegistry, outputs: list[dict[str, Any]]) -> None:
-        self._m2m = m2m
-        self._outputs = outputs
-        self.start_requests: list[gateway_dto_pb2.StartStreamRequest] = []
-        self.start_metadata: list[dict[str, str]] = []
-        self.registered_queries: list[dict[str, Any]] = []
+            ((request, _),) = callee.starts
+            assert (request.task_id, request.setup_id, request.mission_id) == (
+                "tasks:minted-9",
+                "setups:tool",
+                "missions:running",
+            )
 
-    async def StartStream(
-            self, request: gateway_dto_pb2.StartStreamRequest, metadata: tuple[tuple[str, str], ...] = ()
-    ) -> gateway_dto_pb2.StartStreamResponse:
-        self.start_requests.append(request)
-        self.start_metadata.append(dict(metadata))
-        entry = self._m2m.get(request.task_id)
-        assert entry is not None
-        self.registered_queries.append(json_format.MessageToDict(entry.query))
-        for out in self._outputs:
-            entry.output_queue.put_nowait(_struct(out))
-        entry.output_queue.put_nowait(None)
-        return gateway_dto_pb2.StartStreamResponse(accepted=True, task_id=request.task_id)
+    async def test_caller_headers_are_forwarded_next_to_the_advertised_dial_back_address(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        async with M2MNet(monkeypatch) as net:
+            backend = await net.backend()
+            callee = await net.callee([A, END])
 
+            await net.drain(
+                net.comm(backend), callee, metadata={"x-trace": "trace-1", "x-tenant": "organizations:acme"}
+            )
 
-class TestCallModuleWire:
-    async def test_associate_then_start_stream_requests(self) -> None:
-        m2m = M2MCallRegistry()
-        comm = _comm(m2m)
-        backend_query = AsyncMock(
-            return_value=gateway_dto_pb2.AssociateTaskResponse(task_id="tasks:child", parent_task_id="tasks:parent")
-        )
-        comm._gateway_backend.exec_grpc_query = backend_query  # type: ignore[union-attr, method-assign]
-        gateway = _FakeGatewayStub(m2m, [{"root": {"protocol": "transform", "value": "out-1"}}])
-        comm._get_or_create_channel = MagicMock()  # type: ignore[method-assign]
-        comm._get_or_create_stub = MagicMock(return_value=gateway)  # type: ignore[method-assign]
-
-        token = RequestContext.bind(task_id="tasks:parent")
-        try:
-            outputs = [
-                json_format.MessageToDict(out)
-                async for out in comm.call_module(
-                    module_address="10.0.0.7",
-                    module_port=50061,
-                    input_data={"root": {"protocol": "transform", "text": "hi"}},
-                    setup_id="setups:target",
-                    mission_id="missions:target",
-                    metadata={"x-trace": "abc", "x-client-address": "spoofed:1"},
-                )
+            assert sorted(self.headers(callee, "x-trace", "x-tenant", "x-client-address")) == [
+                ("x-client-address", f"127.0.0.1:{net.port}"),
+                ("x-tenant", "organizations:acme"),
+                ("x-trace", "trace-1"),
             ]
-        finally:
-            RequestContext.reset(token)
-            await comm.close()
 
-        assert outputs == [{"root": {"protocol": "transform", "value": "out-1"}}]
+    async def test_without_caller_headers_the_dial_back_address_is_still_sent(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        async with M2MNet(monkeypatch) as net:
+            backend = await net.backend()
+            callee = await net.callee([A, END])
 
-        backend_query.assert_awaited_once()
-        rpc_name, assoc_request = backend_query.await_args.args
-        assert rpc_name == "AssociateTask"
-        assert isinstance(assoc_request, gateway_dto_pb2.AssociateTaskRequest)
-        assert assoc_request.parent_task_id == "tasks:parent"
-        assert backend_query.await_args.kwargs["timeout"] == get_gateway_settings().m2m.call_associate_timeout_s
-        ((idem_header, idem_key),) = backend_query.await_args.kwargs["metadata"]
-        assert idem_header == "x-idempotency-key"
-        assert len(idem_key) == 32
-        int(idem_key, 16)
+            await net.drain(net.comm(backend), callee, metadata=None)
+            await net.drain(net.comm(backend), callee, metadata={})
 
-        (start_request,) = gateway.start_requests
-        assert isinstance(start_request, gateway_dto_pb2.StartStreamRequest)
-        assert (start_request.task_id, start_request.setup_id, start_request.mission_id) == (
-            "tasks:child",
-            "setups:target",
-            "missions:target",
-        )
-        assert gateway.start_metadata == [
-            {"x-trace": "abc", "x-client-address": m2m.effective_advertise_address()},
-        ]
-        assert gateway.registered_queries == [{"root": {"protocol": "transform", "text": "hi"}}]
-        comm._get_or_create_channel.assert_called_once_with("10.0.0.7", 50061)
-        assert not m2m.entries
+            assert [
+                [(key, value) for key, value in metadata if key == "x-client-address"] for _, metadata in callee.starts
+            ] == [[("x-client-address", f"127.0.0.1:{net.port}")]] * 2
+
+    @pytest.mark.security
+    async def test_a_caller_supplied_dial_back_address_never_reaches_the_target(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """One value only: a target reading the first ``x-client-address`` must not dial a caller-chosen host."""
+        async with M2MNet(monkeypatch, {"DIGITALKIN_M2M_CALL_TIMEOUT_S": "2"}) as net:
+            backend = await net.backend()
+            callee = await net.callee([A, END])
+            outputs: list[Any] = []
+
+            # 127.0.0.1:9 refuses the connection at once: a dial-back sent there fails without leaving this host.
+            with contextlib.suppress(RuntimeError):
+                await net.drain(
+                    net.comm(backend),
+                    callee,
+                    outputs,
+                    metadata={"x-client-address": "127.0.0.1:9", "x-trace": "trace-1"},
+                )
+
+            assert self.headers(callee, "x-client-address") == [("x-client-address", f"127.0.0.1:{net.port}")]
+            assert self.headers(callee, "x-trace") == [("x-trace", "trace-1")]
+            assert outputs == [Frames.struct(A), Frames.struct(END)]  # the dial-back landed on the real caller
+
+    @pytest.mark.security
+    async def test_a_dial_back_address_under_another_letter_case_never_reaches_the_target_either(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """HTTP/2 header names are case-insensitive. Whether the call fails or goes on, that value is not sent."""
+        async with M2MNet(monkeypatch) as net:
+            backend = await net.backend()
+            callee = await net.callee([A, END])
+
+            outputs = await asyncio.wait_for(
+                net.drain(net.comm(backend), callee, metadata={"X-Client-Address": "127.0.0.1:9"}), timeout=5.0
+            )
+
+            gc.collect()
+            sent = [(name.lower(), value) for _, metadata in callee.starts for name, value in metadata]
+            assert ("x-client-address", "127.0.0.1:9") not in sent
+            assert self.headers(callee, "x-client-address") == [("x-client-address", f"127.0.0.1:{net.port}")]
+            assert outputs == [Frames.struct(A), Frames.struct(END)]
+            assert net.is_clean()
+
+    @pytest.mark.edge_case
+    async def test_a_header_name_in_upper_case_reaches_the_target_lower_cased(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """HTTP/2 header names are lower case: ``X-Trace`` is sent as ``x-trace``, not refused."""
+        async with M2MNet(monkeypatch) as net:
+            backend = await net.backend()
+            callee = await net.callee([A, END])
+            outputs: list[Any] = []
+
+            await asyncio.wait_for(
+                net.drain(net.comm(backend), callee, outputs, metadata={"X-Trace": "trace-1"}), timeout=5.0
+            )
+
+            gc.collect()
+            assert self.headers(callee, "x-trace") == [("x-trace", "trace-1")]
+            assert outputs == [Frames.struct(A), Frames.struct(END)]
+            assert net.is_clean()
+
+    @pytest.mark.edge_case
+    @pytest.mark.security
+    @pytest.mark.parametrize(
+        ("name", "value", "part"),
+        [
+            ("bad key", "v", "name"),
+            ("x-bad", "line\nbreak", "value"),
+            ("x-bad", "caf\u00e9", "value"),
+            ("", "v", "name"),
+            ("authorization", "Bearer SECRET-TOKEN\n", "value"),
+        ],
+    )
+    async def test_a_header_grpc_cannot_carry_is_dropped_and_logged_by_name_never_by_value(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, name: str, value: str, part: str
+    ) -> None:
+        async with M2MNet(monkeypatch) as net:
+            backend = await net.backend()
+            callee = await net.callee([A, END])
+            outputs: list[Any] = []
+
+            with caplog.at_level(logging.WARNING, logger="digitalkin"):
+                await asyncio.wait_for(
+                    net.drain(net.comm(backend), callee, outputs, metadata={name: value, "x-ok": "kept"}), timeout=5.0
+                )
+
+            gc.collect()
+            assert self.headers(callee, "x-ok") == [("x-ok", "kept")]
+            assert self.headers(callee, name.lower()) == []
+            assert [r.getMessage() for r in caplog.records if "M2M-METADATA-DROPPED" in r.getMessage()] == [
+                f"[VALIDATE M2M-METADATA-DROPPED] header {name!r} dropped, gRPC cannot carry its {part} (value not logged)"
+            ]
+            if part == "value":
+                # The value (a token, a key) reaches no log line, whatever its level.
+                assert [r.getMessage() for r in caplog.records if value.strip() in r.getMessage()] == []
+            assert outputs == [Frames.struct(A), Frames.struct(END)]
+            assert net.is_clean()

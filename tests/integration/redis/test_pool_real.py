@@ -1,156 +1,196 @@
-"""L1 — Connection pool behavior on real Redis.
+"""``RedisClient``'s split pools against real Redis.
 
-Verifies:
-- Split pool isolation (blocking XREAD doesn't starve non-blocking writes)
-- Verify health check (ping) works through the pool
-
-Requires: real Redis via docker-compose --profile redis up -d
+Contract (module docstring and ``verify``/``xread`` docstrings): blocking ``XREAD`` runs on its
+own pool so parked readers cannot starve writers; ``verify`` pings *both* pools and answers
+``False`` if either is unreachable; pool sizes come from ``RedisPoolSettings``.
 """
 
 from __future__ import annotations
 
 import asyncio
+import socket
 import time
+from typing import TYPE_CHECKING
 
 import pytest
+import redis.asyncio as aioredis
 
 from digitalkin.core.task_manager.redis.redis_client import RedisClient
+from tests.integration.redis._sdk_stack import Knobs
 
-pytestmark = [pytest.mark.integration, pytest.mark.timeout(30)]
+if TYPE_CHECKING:
+    from collections.abc import AsyncIterator
+
+pytestmark = [pytest.mark.integration, pytest.mark.comp_core, pytest.mark.timeout(30)]
 
 
+class _Pool:
+    @staticmethod
+    def connections(client: aioredis.Redis) -> int:
+        """Live connections a pool currently holds (idle or in use)."""
+        pool = client.connection_pool
+        return sum(conn.is_connected for conn in (*pool._available_connections, *pool._in_use_connections))
+
+    @staticmethod
+    def closed_port() -> int:
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            return int(sock.getsockname()[1])
+
+
+@pytest.fixture
+async def one_per_pool(redis_client: RedisClient, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[RedisClient]:
+    """A client allowed exactly one connection in each pool: sharing a pool cannot go unnoticed."""  # ruff: ignore[docstring-missing-yields]
+    monkeypatch.setenv("DIGITALKIN_REDIS_POOL_SIZE_DEFAULT", "1")
+    monkeypatch.setenv("DIGITALKIN_REDIS_POOL_SIZE_BLOCKING", "1")
+    Knobs.reload()
+    client = RedisClient(redis_client.url)
+    yield client
+    await client.close()
+
+
+@pytest.mark.concurrency
 class TestSplitPoolIsolation:
-    """Blocking XREAD uses separate pool from non-blocking writes."""
-
-    async def test_xread_does_not_block_xadd(self, redis_client: RedisClient) -> None:
-        """Concurrent XREAD (blocking pool) + XADD (default pool) don't deadlock."""
-        # Start an XREAD that blocks for 500ms
-        async def blocking_read():
-            return await redis_client.xread({"pool:test:stream": "0-0"}, count=1, block=500)
-
-        # Write while read is blocking
-        async def concurrent_write():
-            await asyncio.sleep(0.1)  # let read start first
-            t0 = time.monotonic()
-            await redis_client.xadd("pool:test:write", {"data": "hello"})
-            return (time.monotonic() - t0) * 1000
-
-        read_result, write_ms = await asyncio.gather(blocking_read(), concurrent_write())
-
-        # Write should complete in <500ms (not blocked by XREAD)
-        assert write_ms < 500, f"Write took {write_ms:.1f}ms — blocked by XREAD pool"
-
-    async def test_concurrent_xread_and_hset(self, redis_client: RedisClient) -> None:
-        """Multiple concurrent XREAD + HSET operations don't interfere."""
-        async def xread_task(i: int):
-            return await redis_client.xread({f"pool:r{i}": "0-0"}, count=1, block=200)
-
-        async def hset_task(i: int):
-            await redis_client.hset(f"pool:h{i}", {"status": f"ok_{i}"})
-            return await redis_client.hgetall(f"pool:h{i}")
-
-        # 5 blocking reads + 5 hash writes concurrently
-        tasks = [xread_task(i) for i in range(5)] + [hset_task(i) for i in range(5)]
-        results = await asyncio.gather(*tasks)
-
-        # All hash writes should succeed (last 5 results)
-        for result in results[5:]:
-            assert isinstance(result, dict)
-            assert len(result) == 1
-
-
-class TestHealthCheck:
-    """verify() and ping() health check."""
-
-    async def test_verify_returns_true(self, redis_client: RedisClient) -> None:
-        result = await redis_client.verify()
-        assert result is True
-
-    async def test_ping_returns_true(self, redis_client: RedisClient) -> None:
-        result = await redis_client.ping()
-        assert result is True
-
-    async def test_verify_warms_both_pools(self, redis_client: RedisClient) -> None:
-        """After verify(), both XADD (default pool) and XREAD (blocking pool) are warm.
-
-        Pair to ``test_verify_pings_both_pools`` in the unit suite: that test
-        proves the *call shape* against a mock; this test proves the *effect*
-        against real Redis — namely that the first XADD and first XREAD after
-        verify() complete in trivial time (no cold connection penalty).
-        """
-        # Fresh sub-pool: connect a brand-new RedisClient so we can measure cold-then-warm.
-        cold_client = RedisClient(redis_client.url)
-        try:
-            assert await cold_client.verify() is True
-            t0 = time.monotonic()
-            await cold_client.xadd("pool:warmup:stream", {"k": "v"})
-            xadd_ms = (time.monotonic() - t0) * 1000
-            t1 = time.monotonic()
-            await cold_client.xread({"pool:warmup:stream": "0-0"}, count=1, block=10)
-            xread_ms = (time.monotonic() - t1) * 1000
-            # After pre-warm both pools should respond in well under 100ms even on slow CI.
-            assert xadd_ms < 100, f"XADD took {xadd_ms:.1f}ms after verify() — pool not warmed"
-            assert xread_ms < 100, f"XREAD took {xread_ms:.1f}ms after verify() — blocking pool not warmed"
-        finally:
-            await cold_client.close()
-
-
-class TestStreamRealBehavior:
-    """Stream operations on real Redis — verifies behavior not testable with fakeredis."""
-
-    async def test_xread_returns_on_new_data(self, redis_client: RedisClient) -> None:
-        """XREAD unblocks immediately when data is added during block."""
-        async def writer():
-            await asyncio.sleep(0.1)
-            await redis_client.xadd("real:stream:1", {"msg": "hello"})
-
-        async def reader():
-            t0 = time.monotonic()
-            result = await redis_client.xread({"real:stream:1": "0-0"}, count=1, block=5000)
-            elapsed = (time.monotonic() - t0) * 1000
-            return result, elapsed
-
-        writer_task = asyncio.create_task(writer())
-        result, elapsed = await reader()
-        await writer_task
-
-        # Should unblock well before 5s timeout
-        assert elapsed < 2000, f"XREAD took {elapsed:.0f}ms — didn't unblock on write"
-        assert result is not None
-        assert len(result) > 0
-
-    async def test_xadd_maxlen_trims(self, redis_client: RedisClient) -> None:
-        """XADD with maxlen trims stream approximately."""
-        for i in range(200):
-            await redis_client.xadd("real:trimmed", {"i": str(i)}, maxlen=50)
-
-        length = await redis_client.xlen("real:trimmed")
-        # Approximate trimming: Redis may keep slightly more
-        assert length <= 100, f"Stream should be trimmed to ~50, got {length}"
-        assert length >= 40, f"Stream too aggressively trimmed to {length}"
-
-    async def test_xrevrange_count_1_returns_last(self, redis_client: RedisClient) -> None:
-        """XREVRANGE COUNT 1 returns only the newest entry (restore_seq pattern)."""
-        for i in range(10):
-            await redis_client.xadd("real:rev", {"seq": str(i + 1)})
-
-        result = await redis_client.xrevrange("real:rev", count=1)
-        assert len(result) == 1
-        _entry_id, fields = result[0]
-        assert fields[b"seq"] == b"10"
-
-
-class TestTtlRealAccuracy:
-    """TTL timing accuracy on real Redis."""
-
-    async def test_pttl_accuracy(self, redis_client: RedisClient) -> None:
-        """PTTL should be accurate within ±50ms over a 200ms sleep."""
-        await redis_client.set("ttl:accuracy", b"v", ex=10)
-
-        pttl_before = await redis_client._client.pttl("ttl:accuracy")
+    async def test_a_parked_xread_does_not_take_the_writers_connection(self, one_per_pool: RedisClient) -> None:
+        """With one connection per pool, a write issued while an XREAD is parked only works on a second pool."""
+        parked = asyncio.create_task(one_per_pool.xread({"pool:empty": "0-0"}, count=1, block=1500))
         await asyncio.sleep(0.2)
-        pttl_after = await redis_client._client.pttl("ttl:accuracy")
+        assert not parked.done()
 
-        delta = pttl_before - pttl_after
-        # Should be approximately 200ms elapsed (wide tolerance for CI load)
-        assert 100 < delta < 500, f"PTTL delta {delta}ms over 200ms sleep — inaccurate"
+        started = time.monotonic()
+        entry_id = await one_per_pool.xadd("pool:written", {"k": "v"})
+        await one_per_pool.set("pool:key", "v", ex=30)
+        elapsed = time.monotonic() - started
+
+        assert elapsed < 0.5
+        assert not parked.done()
+        assert await one_per_pool.xlen("pool:written") == 1
+        assert isinstance(entry_id, bytes)
+        assert await parked == []
+        assert _Pool.connections(one_per_pool._client) == 1
+        assert _Pool.connections(one_per_pool._blocking_client) == 1
+
+    async def test_a_parked_xread_returns_as_soon_as_its_stream_is_written(self, one_per_pool: RedisClient) -> None:
+        started = time.monotonic()
+        parked = asyncio.create_task(one_per_pool.xread({"pool:live": "0-0"}, count=5, block=5000))
+        await asyncio.sleep(0.2)
+        await one_per_pool.xadd("pool:other", {"n": "not for the reader"})
+        first = await one_per_pool.xadd("pool:live", {"n": "1"})
+
+        result = await asyncio.wait_for(parked, 2)
+
+        assert time.monotonic() - started < 2
+        assert result == [[b"pool:live", [(first, {b"n": b"1"})]]]
+
+
+@pytest.mark.lifecycle
+class TestVerifyAndClose:
+    async def test_verify_opens_a_connection_in_both_pools_and_close_drops_both(
+        self, redis_client: RedisClient
+    ) -> None:
+        client = RedisClient(redis_client.url)
+        assert (_Pool.connections(client._client), _Pool.connections(client._blocking_client)) == (0, 0)
+
+        assert await client.verify() is True
+        assert (_Pool.connections(client._client), _Pool.connections(client._blocking_client)) == (1, 1)
+
+        await client.close()
+        assert (_Pool.connections(client._client), _Pool.connections(client._blocking_client)) == (0, 0)
+
+    @pytest.mark.parametrize("dead", ["blocking", "default"])
+    async def test_verify_is_false_when_either_pool_is_unreachable(
+        self, redis_client: RedisClient, monkeypatch: pytest.MonkeyPatch, dead: str
+    ) -> None:
+        """Pinging only one pool would report a healthy gateway whose reads (or writes) all fail."""
+        monkeypatch.setenv("DIGITALKIN_REDIS_HEALTH_CHECK_TIMEOUT", "1.0")
+        Knobs.reload()
+        client = RedisClient(redis_client.url)
+        broken = aioredis.Redis.from_url(f"redis://127.0.0.1:{_Pool.closed_port()}/0")
+        healthy = client._blocking_client if dead == "blocking" else client._client
+        if dead == "blocking":
+            client._blocking_client = broken
+        else:
+            client._client = broken
+        try:
+            assert await client.verify() is False
+            assert await healthy.ping() is True
+        finally:
+            await healthy.aclose()
+            await broken.aclose()
+
+    async def test_verify_gives_up_after_the_health_check_timeout(
+        self, redis_client: RedisClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A server that accepts the connection and never answers must not hang the boot."""
+        monkeypatch.setenv("DIGITALKIN_REDIS_HEALTH_CHECK_TIMEOUT", "0.3")
+        Knobs.reload()
+        accepted: list[asyncio.StreamWriter] = []
+
+        async def _mute(_: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            accepted.append(writer)
+            await asyncio.sleep(30)
+
+        server = await asyncio.start_server(_mute, "127.0.0.1", 0)
+        client = RedisClient(f"redis://127.0.0.1:{server.sockets[0].getsockname()[1]}/0")
+        try:
+            started = time.monotonic()
+            assert await client.verify() is False
+            assert time.monotonic() - started < 2.0
+            assert len(accepted) == 2  # both pools were tried
+        finally:
+            for writer in accepted:
+                writer.close()
+            server.close()
+            await client.close()
+
+
+@pytest.mark.validation
+class TestPoolSizing:
+    @pytest.mark.parametrize(
+        ("env", "default_size", "blocking_size"),
+        [
+            ({"DIGITALKIN_REDIS_POOL_SIZE": "9"}, 4, 4),
+            ({"DIGITALKIN_REDIS_POOL_SIZE": "40", "DIGITALKIN_REDIS_POOL_SIZE_BLOCKING": "7"}, 20, 7),
+            ({"DIGITALKIN_REDIS_POOL_SIZE": "40", "DIGITALKIN_REDIS_POOL_SIZE_DEFAULT": "3"}, 3, 20),
+        ],
+    )
+    async def test_each_pool_is_capped_by_its_own_setting(
+        self,
+        redis_client: RedisClient,
+        monkeypatch: pytest.MonkeyPatch,
+        env: dict[str, str],
+        default_size: int,
+        blocking_size: int,
+    ) -> None:
+        for name, value in env.items():
+            monkeypatch.setenv(name, value)
+        Knobs.reload()
+        client = RedisClient(redis_client.url)
+        try:
+            assert client._client.connection_pool.max_connections == default_size
+            assert client._blocking_client.connection_pool.max_connections == blocking_size
+            # The cap is real: one more concurrent write than the pool holds is refused, not queued.
+            results = await asyncio.gather(
+                *[client.xadd("pool:cap", {"n": str(n)}) for n in range(default_size + 1)],
+                return_exceptions=True,
+            )
+        finally:
+            await client.close()
+
+        refused = [r for r in results if isinstance(r, Exception)]
+        assert len(refused) == 1
+        assert type(refused[0]).__name__ == "MaxConnectionsError"
+
+
+@pytest.mark.contract
+class TestKeyCommands:
+    async def test_delete_removes_every_named_key_and_counts_only_the_ones_that_existed(
+        self, redis_client: RedisClient
+    ) -> None:
+        await redis_client.set("del:a", "1", ex=60)
+        await redis_client.set("del:b", "1", ex=60)
+
+        removed = await redis_client.delete("del:a", "del:missing", "del:b")
+
+        assert removed == 2
+        assert await redis_client.exists("del:a", "del:b") == 0

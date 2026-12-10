@@ -9,6 +9,7 @@ the in-memory queue (for local consumers) and a Redis Stream
 from __future__ import annotations
 
 import asyncio
+import json
 import uuid
 from typing import TYPE_CHECKING, Any
 
@@ -18,12 +19,15 @@ from digitalkin.core.common import ModuleFactory
 from digitalkin.core.job_manager.base_job_manager import BaseJobManager
 from digitalkin.core.profiling.step_timer import StepTimer
 from digitalkin.core.task_manager.local_task_manager import LocalTaskManager
+from digitalkin.core.task_manager.redis.redis_outbox import RedisOutbox
 from digitalkin.core.task_manager.task_session import TaskSession
 from digitalkin.logger import logger
 from digitalkin.models.core.job_manager_models import BackpressureStrategy
+from digitalkin.models.grpc_servers.stream_error_codes import StreamErrorCode
 from digitalkin.models.module.base_types import DataModel, InputModelT, OutputModelT, SetupModelT
 from digitalkin.models.module.module import ModuleCodeModel
 from digitalkin.models.settings.task_manager import get_job_manager_settings
+from digitalkin.modules.tool_error import ToolError
 from digitalkin.services.task_manager.redis_task_manager import RedisTaskManager
 
 if TYPE_CHECKING:
@@ -76,12 +80,30 @@ class SingleJobManager(BaseJobManager[InputModelT, OutputModelT, SetupModelT]):
         self._config_sessions = {}
         # task-id-stateless; safe to share across preload_instance calls.
         self._redis_task_manager = RedisTaskManager(self._redis_client)
+        self._outbox = RedisOutbox(self._redis_client)
+        self._recovery: asyncio.Task[None] | None = None
 
     async def start(self) -> None:
-        """Start manager (no-op, no external connections needed)."""
+        """Start resending, in the background, the costs a stopped process left in the outbox."""
+        self._recovery = asyncio.create_task(self._recover_costs(), name="cost-outbox-recovery")
+
+    async def _recover_costs(self) -> None:
+        """Resend the outbox's costs through a cost strategy of this module's services; never raises."""
+        try:  # ruff: ignore[too-many-statements-in-try-clause]
+            cost = self.module_class.services_config.init_strategy("cost", "", "", "")
+            cost.outbox = self._outbox
+            try:
+                await cost.recover()
+            finally:
+                await cost.close()
+        except Exception:
+            logger.warning("Cost outbox recovery failed; what was not resent stays in the outbox", exc_info=True)
 
     async def stop(self) -> None:
-        """Cancel every running task, then release the shared Redis signal listener."""
+        """Stop the outbox recovery, cancel every running task, then release the shared Redis signal listener."""
+        if self._recovery is not None:
+            self._recovery.cancel()
+            await asyncio.gather(self._recovery, return_exceptions=True)
         try:
             await self.shutdown(mission_id="server_shutdown", timeout=10.0)
         finally:
@@ -155,12 +177,25 @@ class SingleJobManager(BaseJobManager[InputModelT, OutputModelT, SetupModelT]):
         self._config_sessions[job_id] = session
         logger.info("config session tracked outside task slots", extra={"task_id": job_id})
 
+        timeout = get_job_manager_settings().config_setup_timeout
         try:
-            await module.start_config_setup(
-                config_setup_data,
-                await self.job_specific_callback(self.add_to_queue, job_id),
-            )
+            # The answer is queued as the module gives it: a ``ModuleCodeModel`` is a failure, a setup model never
+            # is, whatever its fields (a dumped dict could not tell them apart).
+            await asyncio.wait_for(module.start_config_setup(config_setup_data, session.queue.put), timeout=timeout)
             logger.debug("Module %s (%s) started successfully", job_id, module.name)
+        except asyncio.TimeoutError:  # not the builtin before Python 3.11
+            # TODO(validate): CONFIG-SETUP-TIMEOUT a module that does not answer is DEADLINE_EXCEEDED after the timeout
+            logger.warning(
+                "[VALIDATE CONFIG-SETUP-TIMEOUT] config setup did not answer within %ss",
+                timeout,
+                extra={"task_id": job_id},
+            )
+            session.queue.put_nowait(
+                ModuleCodeModel(
+                    code=str(grpc.StatusCode.DEADLINE_EXCEEDED),
+                    message=f"Module {job_id} did not respond within {timeout} seconds",
+                )
+            )
         except BaseException:
             self._config_sessions.pop(job_id, None)
             try:
@@ -171,11 +206,13 @@ class SingleJobManager(BaseJobManager[InputModelT, OutputModelT, SetupModelT]):
             raise
         return job_id
 
-    async def add_to_queue(self, job_id: str, output_data: DataModel | ModuleCodeModel) -> None:
+    async def add_to_queue(  # ruff: ignore[complex-structure]
+        self, job_id: str, output_data: DataModel | ModuleCodeModel
+    ) -> None:
         """Add output data to the queue for a specific job.
 
         Behavior depends on the configured backpressure strategy:
-        - BLOCK: await with timeout, raise TimeoutError if queue stays full.
+        - BLOCK: await with timeout, raise a ``BACKPRESSURE_TIMEOUT`` ToolError if the queue stays full.
         - DROP_OLDEST: wait briefly, then drop oldest message to make room.
         - REJECT: attempt non-blocking put, discard new message if full.
 
@@ -186,7 +223,8 @@ class SingleJobManager(BaseJobManager[InputModelT, OutputModelT, SetupModelT]):
             output_data: The output data produced by the job.
 
         Raises:
-            asyncio.TimeoutError: When using BLOCK strategy and the queue remains full past the timeout.
+            ToolError: ``BACKPRESSURE_TIMEOUT`` (retryable) when using BLOCK strategy and the queue remains full past
+                the timeout.
         """
         session = self.tasks_sessions.get(job_id) or self._config_sessions.get(job_id)
         if session is None:
@@ -209,7 +247,23 @@ class SingleJobManager(BaseJobManager[InputModelT, OutputModelT, SetupModelT]):
         jm_settings = get_job_manager_settings()
         strategy = jm_settings.backpressure_strategy
         if strategy == BackpressureStrategy.BLOCK:
-            await asyncio.wait_for(session.queue.put(data), timeout=jm_settings.backpressure_timeout)
+            try:
+                await asyncio.wait_for(session.queue.put(data), timeout=jm_settings.backpressure_timeout)
+            except asyncio.TimeoutError:  # not the builtin before Python 3.11
+                # TODO(validate): QUEUE-BLOCK-TIMEOUT-CODED a queue full past the BLOCK timeout fails the output as
+                # BACKPRESSURE_TIMEOUT, not as a bare TimeoutError a module cannot tell from its own
+                logger.warning(
+                    "[VALIDATE QUEUE-BLOCK-TIMEOUT-CODED] queue full for %ss, output dropped: %s bytes=%d",
+                    jm_settings.backpressure_timeout,
+                    type(output_data).__name__,
+                    len(json.dumps(data, default=str)),
+                    extra={"task_id": job_id},
+                )
+                msg = (
+                    f"{StreamErrorCode.BACKPRESSURE_TIMEOUT.value}: the output queue stayed full for "
+                    f"{jm_settings.backpressure_timeout}s"
+                )
+                raise ToolError(msg, retryable=True) from None
         elif strategy == BackpressureStrategy.DROP_OLDEST:
             try:
                 await asyncio.wait_for(session.queue.put(data), timeout=5.0)
@@ -217,10 +271,13 @@ class SingleJobManager(BaseJobManager[InputModelT, OutputModelT, SetupModelT]):
                 try:
                     dropped = session.queue.get_nowait()
                     session.queue.task_done()
+                    # Named, never dumped: an output can hold what a user typed or a tool returned.
+                    # TODO(validate): QUEUE-DROP-OLDEST-BY-SIZE a dropped queue head is logged by protocol and size
                     logger.warning(
-                        "Queue full, DROPPED oldest message (content=%s)",
-                        repr(dropped)[:2048],
-                        extra={"job_id": job_id},
+                        "[VALIDATE QUEUE-DROP-OLDEST-BY-SIZE] queue full, oldest output dropped: protocol=%s bytes=%d",
+                        (dropped.get("root") or {}).get("protocol") if isinstance(dropped, dict) else None,
+                        len(json.dumps(dropped, default=str)),
+                        extra={"task_id": job_id},
                     )
                 except asyncio.QueueEmpty:
                     pass
@@ -229,10 +286,12 @@ class SingleJobManager(BaseJobManager[InputModelT, OutputModelT, SetupModelT]):
             try:
                 session.queue.put_nowait(data)
             except asyncio.QueueFull:
+                # TODO(validate): QUEUE-REJECT-BY-SIZE a rejected output is logged by type and size
                 logger.warning(
-                    "Queue full, REJECTED new message (content=%s)",
-                    repr(data)[:2048],
-                    extra={"job_id": job_id},
+                    "[VALIDATE QUEUE-REJECT-BY-SIZE] queue full, new output rejected: %s bytes=%d",
+                    type(output_data).__name__,
+                    len(json.dumps(data, default=str)),
+                    extra={"task_id": job_id},
                 )
 
     async def preload_instance(
@@ -284,6 +343,7 @@ class SingleJobManager(BaseJobManager[InputModelT, OutputModelT, SetupModelT]):
         timer.mark("factory_create")
 
         module.context.task_manager = self._redis_task_manager
+        module.context.cost.outbox = self._outbox
         # Borrowed services must be wired before prepare(): initialize() runs
         # inside prepare() and is where modules build their toolkits.
         if setup is not None:

@@ -20,6 +20,7 @@ mapped into estimate units, the units Agno sizes the kept tail in.
 from __future__ import annotations
 
 import asyncio
+import math
 from dataclasses import dataclass, field
 from enum import Enum
 from functools import lru_cache
@@ -106,11 +107,22 @@ class TokenCalibration:
         Returns:
             The calibration; empty when nothing usable is stored.
         """
-        samples = [
-            (int(pair[0]), int(pair[1]))
-            for pair in value or []
-            if isinstance(pair, list | tuple) and len(pair) == 2 and pair[0] > 0 and pair[1] > 0  # ruff: ignore[magic-value-comparison]
-        ]
+        if not isinstance(value, list | tuple):
+            if value is not None:
+                # TODO(validate): CALIBRATION-STORED-MALFORMED a foreign token_samples value is dropped, never raised
+                logger.warning("[VALIDATE CALIBRATION-STORED-MALFORMED] Stored token_samples dropped: %.100r", value)
+            return cls()
+        samples: list[tuple[int, int]] = []
+        for pair in value:
+            if (
+                isinstance(pair, list | tuple)
+                and len(pair) == 2  # ruff: ignore[magic-value-comparison]
+                and all(isinstance(count, int | float) and 0 < count < math.inf for count in pair)
+            ):
+                samples.append((int(pair[0]), int(pair[1])))
+            else:
+                # TODO(validate): CALIBRATION-STORED-MALFORMED a malformed stored sample is dropped, never raised
+                logger.warning("[VALIDATE CALIBRATION-STORED-MALFORMED] Stored token sample dropped: %.100r", pair)
         return cls(samples[-cls.max_samples :])
 
     def add(self, estimated: int, provider: int) -> None:

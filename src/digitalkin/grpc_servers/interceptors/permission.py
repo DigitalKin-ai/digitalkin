@@ -91,13 +91,23 @@ class PermissionClientInterceptor(grpc.aio.UnaryUnaryClientInterceptor):
             request: Request message.
 
         Returns:
-            The downstream call, or a terminal call raising PermissionDeniedError on await.
+            The downstream call (a failed one raises its own error when the caller awaits it), or a terminal call
+            raising PermissionDeniedError on await.
         """
         call = await continuation(client_call_details, request)
-        if await call.code() == grpc.StatusCode.PERMISSION_DENIED:
+        # Awaiting the call, not ``call.code()``: a call grpc refuses before starting (an illegal metadata key)
+        # never gets a status, but its await raises the error.
+        try:
+            await call
+        except Exception as exc:
+            if not isinstance(exc, grpc.aio.AioRpcError) or exc.code() != grpc.StatusCode.PERMISSION_DENIED:
+                # The caller awaits the same call and gets the same error.
+                # TODO(validate): CLIENT-REFUSED-CALL-SURFACES a call grpc refuses before starting fails its caller
+                logger.debug("[VALIDATE CLIENT-REFUSED-CALL-SURFACES] call failed in the interceptor: %r", exc)
+                return call
             method = client_call_details.method
             method_name = method.decode() if isinstance(method, bytes) else method
-            details = await call.details()
-            logger.warning("permission denied on %s: %s", method_name, details or "")
+            details = exc.details() or ""
+            logger.warning("permission denied on %s: %s", method_name, details)
             return _DeniedUnaryUnaryCall(method_name, details)
         return call

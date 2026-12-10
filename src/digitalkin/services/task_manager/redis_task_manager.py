@@ -12,6 +12,7 @@ import json
 from typing import TYPE_CHECKING, Any
 
 from digitalkin.core.task_manager.redis.redis_signal import SharedRedisListener
+from digitalkin.logger import logger
 from digitalkin.services.task_manager.task_manager_strategy import TaskManagerStrategy
 
 if TYPE_CHECKING:
@@ -32,7 +33,7 @@ class RedisTaskManager(TaskManagerStrategy):
     """
 
     _redis_client: RedisClient
-    _listener: SharedRedisListener
+    _listener: SharedRedisListener | None
     _redis_url: str
 
     def __init__(self, redis_client: RedisClient, redis_url: str = "default") -> None:
@@ -61,5 +62,12 @@ class RedisTaskManager(TaskManagerStrategy):
         return data
 
     async def close(self) -> None:
-        """Release the shared listener reference."""
+        """Release the shared listener reference once; a repeated close is a no-op."""
+        if self._listener is None:
+            # TODO(validate): REDIS-TASK-MANAGER-CLOSE-ONCE a repeated close keeps other managers' listener alive
+            logger.info(
+                "[VALIDATE REDIS-TASK-MANAGER-CLOSE-ONCE] Repeated close ignored: listener ref already released"
+            )
+            return
+        self._listener = None
         await SharedRedisListener.release(self._redis_url)

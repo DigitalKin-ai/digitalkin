@@ -4,26 +4,27 @@ External clients (web UI, modules, any gRPC caller) talk to a producer module th
 
 ## TL;DR
 
-Three client-facing RPCs (plus `AssociateTask` for nested runs), one BiDi data channel, in-band lifecycle:
+Three client-facing RPCs (plus `AssociateTask` for nested runs), one BiDi data channel, in-band lifecycle. A task
+starts only through the **dial-back**: the consumer hosts its own `GatewayService.Stream` and the gateway calls it.
 
 ```
-  Client                      Gateway                       SDK module
+  Consumer                    Gateway                       SDK module
    │                             │                              │
-   │ ── StartStream ────────────►│                              │
+   │ ── StartStream ────────────►│  (x-client-address: consumer) │
    │ ◄────────── ack ────────────│                              │
-   │                             │ ── dispatch (Redis) ────────►│
-   │                             │                              │
-   │ ── Stream(StreamRequest) ──►│                              │
+   │ ◄── Stream: stream.init ────│  (gateway dials the consumer) │
+   │ ── reply: <query> ─────────►│ ── run (query) ─────────────►│
    │                             │ ◄── output (Redis) ──────────│
-   │ ◄── StreamResponse{stream.start}──                          │
-   │ ◄── StreamResponse{<output>}──                             │
+   │ ◄── StreamRequest{stream.start}──                           │
+   │ ◄── StreamRequest{<output>}──                              │
    │      ...                    │                              │
-   │ ◄── StreamResponse{stream.end}──                            │
+   │ ◄── StreamRequest{stream.end}──                             │
 ```
 
-1. **`StartStream`** — unary. Claims the task (`idem:{task_id}`), seeds its stream and dials the consumer back; the module process admits it to a task slot afterwards. Returns `{ accepted, task_id }`.
-2. **`Stream`** — BiDi. Client sends `StreamRequest` messages (the first carries the **query**, in `data`). Server
-   yields `StreamResponse` messages until the stream closes cleanly.
+1. **`StartStream`** — unary, with the `x-client-address` header. Claims the task (`idem:{task_id}`), seeds its stream and dials the consumer back; the module process admits it to a task slot afterwards. Returns `{ accepted, task_id }`.
+2. **`Stream`** — BiDi, used two ways. The gateway calls the **consumer's** `Stream` (the dial-back): the consumer's
+   first reply is the **query**, then the gateway pushes the outputs. A client may also open the **gateway's** `Stream`
+   to replay or attach to a task's output from `from_seq`; it never starts a task.
 3. **`SendSignal`** — unary. Out-of-band controls: cancel a task, or invalidate caches.
 
 Lifecycle and errors travel **inside the data channel** as Struct sentinels (`stream.start`, `stream.end`, `stream.error`). gRPC status codes are not used to signal stream-level events on `Stream`.
@@ -55,19 +56,33 @@ rejected that way — a bad frame surfaces in-band as `stream.error`.
 | `setup_id` | `string` | Required. Must start with `setups:`. |
 | `mission_id` | `string` | Required. Must start with `missions:`. |
 
-Returns `{ accepted: bool, task_id: string }`. `accepted=false` means the gateway is at capacity, the IDs are invalid, or the `task_id` is already claimed; do not open `Stream`. If the dial-back fails before the module starts (unreachable consumer, no reply), the gateway writes `stream.error` + `stream.end` and releases the claim, so the same `task_id` can be started again.
+The `x-client-address: host:port` metadata header is required: it is the consumer `Stream` endpoint the gateway dials
+(see [Dial-back](#dial-back-how-a-task-starts)). Without it, or with an address that cannot be dialed (wildcard host,
+no port, port out of range), the answer is `accepted=false` and nothing is claimed.
+
+Returns `{ accepted: bool, task_id: string }`. `accepted=false` means the address is missing or invalid, the gateway is at capacity, the IDs are invalid, or the `task_id` is already claimed. If the dial-back fails before the module starts (unreachable consumer, no reply), the gateway writes `stream.error` + `stream.end` and releases the claim, so the same `task_id` can be started again.
 Malformed IDs are refused with `INVALID_ARGUMENT`.
 
-### `Stream` — `StreamRequest` (client → gateway)
+### `Stream` on the gateway — replay and attach
+
+A client opens the gateway's `Stream` to read a task's output from Redis: a task another flow started (still running,
+or finished within the post-EOS retention), from `from_seq` on. It does not start a task.
+
+`StreamRequest` (client → gateway):
 
 ```
 { uint64 from_seq, string task_id, google.protobuf.Struct data }
 ```
 
-- **First message** (mandatory): `task_id` set, `data` carries the **query** that becomes the SDK module's first input.
-- **Subsequent messages**: accepted but not used yet — no module consumes mid-run input. The gateway logs their size and top-level keys (never their content) and drops them. `task_id` and `from_seq` are ignored after the first.
+- **First message** (mandatory): `task_id` and the resume cursor `from_seq` (`0` replays the whole stream). Its `data`
+  is not used: the gateway logs its size and top-level keys (never its content) and drops it.
+- **Subsequent messages**: accepted but not used — no module consumes mid-run input. They are logged the same way and
+  dropped. `task_id` and `from_seq` are ignored after the first.
 
-### `Stream` — `StreamResponse` (gateway → client)
+A `task_id` that has neither a live session nor a retained Redis stream is answered `stream.error(NOT_FOUND)` +
+`stream.end`.
+
+`StreamResponse` (gateway → client):
 
 ```
 { uint64 seq, string task_id, google.protobuf.Struct data }
@@ -117,7 +132,7 @@ Domain output from the module uses **non-prefixed** protocols (`text_chunk`, `to
 |---|---|---|---|
 | `stream.start` | `StreamStartOutput` | `task_id, mission_id, setup_id, started_at` | First entry on every stream. Seeded by the gateway. |
 | `stream.end` | `EndOfStreamOutput` | — | **Last** entry on every stream. Always present, no exceptions. |
-| `stream.error` | `StreamErrorOutput` | `code, message, fatal` | Failure event. Always emitted with `fatal=true`, immediately followed by `stream.end`. |
+| `stream.error` | `StreamErrorOutput` | `code, message, fatal` | Failure event. The SDK always emits it with `fatal=true`, immediately followed by `stream.end`. A frame without `fatal` is read as non-fatal (a diagnostic): only `fatal=true` ends a call. |
 | `stream.cancelled` | `StreamCancelledOutput` | `reason` | The task was cancelled (`SendSignal(CANCEL)`, server shutdown, …). Emitted by the module, immediately followed by `stream.end`. |
 | `stream.heartbeat` | `StreamHeartbeatOutput` | — | The task is alive but has been silent for `DIGITALKIN_MODULE_HEARTBEAT_INTERVAL_S` (30s). Keeps the idle guards from closing the stream; **ignore it**. A task with an open AG-UI run beats as a `STATE_DELTA` on `/run/heartbeatAt` instead. Never forwarded to M2M callers. |
 | `stream.init` | `StreamInitHandshake` | — | First `StreamRequest` of a dial-back: the consumer answers with its query. |
@@ -129,7 +144,14 @@ A module failure frame has no `root`: `{code, message, short_description, retrya
 
 **Invariant:** every stream ends with exactly one `stream.end`. Fatal errors are *two* writes — `stream.error(fatal=true)` then `stream.end` — because the diagnostic event and the structural terminator have separate jobs.
 
-`stream.error` `code` values come from `StreamErrorCode` (`models/grpc_servers/stream_error_codes.py`, append-only): `DIAL_BACK_UNREACHABLE`, `STREAM_IDLE_TIMEOUT`, `REDIS_UNAVAILABLE`, `MODULE_RUNTIME_ERROR`, `INPUT_VALIDATION_ERROR`, `INVALID_ARGUMENT`, `NOT_FOUND`, … A code the reader does not know is kept as a string, never dropped.
+`stream.error` `code` values come from `StreamErrorCode` (`models/grpc_servers/stream_error_codes.py`, append-only): `DIAL_BACK_UNREACHABLE`, `STREAM_IDLE_TIMEOUT`, `REDIS_UNAVAILABLE`, `MODULE_RUNTIME_ERROR`, `INPUT_VALIDATION_ERROR`, `INVALID_ARGUMENT`, `NOT_FOUND`, `SETUP_ACCESS_CHECK_FAILED`, … A code the reader does not know is kept as a string, never dropped.
+
+Two codes end a run before its module is built. `NOT_FOUND` with `setup not found: <setup_id>`: the setup service
+answered that the setup is missing or archived (a retry fails the same way). `SETUP_ACCESS_CHECK_FAILED` with
+`access check of setup <setup_id> failed`: the user-profile service failed or refused `CheckResourceAccess`
+(`UNAUTHENTICATED` for a task it does not know), so the access is unknown. It is not a denial (`SETUP_ACCESS_DENIED`).
+The gRPC status and details stay in the module's log (`[VALIDATE RUNNER-ACCESS-CHECK-FAILED]`): they can name
+internal addresses.
 
 ---
 
@@ -171,6 +193,8 @@ A run the user stops (`SendSignal(CANCEL)` or `STOP`) did not fail: it ends on `
 
 ## Resume semantics — `from_seq`
 
+This is the cursor of a `Stream` a client opens on the gateway (replay or attach). On the dial-back the gateway
+resumes on its own, from the `seq` the consumer answers to `stream.resume` (see [Buffer and recovery](#buffer-and-recovery)).
 Two profiles, no extra fields needed:
 
 **Stateless** (web UIs, simple callers)
@@ -184,18 +208,17 @@ Two profiles, no extra fields needed:
 - On reconnect: send `from_seq = highest_seq`. Server delivers `seq > from_seq` only.
 - Optional gap detection: if `next.seq != prev.seq + 1`, an upstream truncation happened (Redis stream trim).
 
-The resume window is bounded by Redis stream retention. If `from_seq` predates the oldest retained entry, the server delivers from the oldest available — the client sees a seq jump.
+The resume window is bounded by Redis stream retention. If `from_seq` predates the oldest retained entry, the server delivers from the oldest available — the client sees a seq jump. A `from_seq` past the stream's real last seq (the newest entries are read when `from_seq > 0`) is refused with `stream.error` `INVALID_ARGUMENT` `seq out of range`; every cursor up to it, however long the stream, is served once. The same bound applies to the cursor of a `stream.resume` (a refused one is logged and the stream left intact). A stream whose newest entries carry no seq cannot be measured: any cursor is served.
 
 ---
 
-## Server-initiated dial-back (callback flow)
+## Dial-back: how a task starts
 
-Two ways to consume a task's output:
+The dial-back is the only way to start a task. The consumer (the backend, a web BFF, another module making a tool
+call) runs its own `GatewayService` server (same proto, no extra service definition) and tells the gateway where to
+dial. The gateway's own `Stream` only replays or attaches to output that a dial-back started.
 
-1. **Client opens `Stream`** (default). Module-to-module callers fit this — they're already long-lived, can hold a BiDi connection, and prefer to pull.
-2. **Server dials the client** (callback). External clients (web UI / chainlit) that prefer to be pushed to. The client runs its own `GatewayService` server (same proto, no extra service definition) and tells the gateway where to dial.
-
-### How to opt in
+### How to start
 
 Add the gRPC metadata header `x-client-address: host:port` to the `StartStream` call. The gateway acks the unary, then opens a BiDi to the address you advertised.
 
@@ -221,7 +244,14 @@ Gateway (gRPC client)                              Consumer (gRPC server)
         │ ── StreamRequest(data={protocol:"stream.end"}) ──►│  ← terminator
 ```
 
-The query payload from the consumer is delivered to the SDK module exactly like the first message in the client-initiated `Stream` flow. The module starts only once that query has arrived. From there, the producer's lifecycle is identical to the standard path.
+The query payload from the consumer becomes the SDK module's first input. The module starts only once that query has arrived.
+
+The gateway waits `DIGITALKIN_GATEWAY_DIAL_BACK_HANDSHAKE_TIMEOUT_S` (30 s) for that first reply. Without one it writes
+`stream.error` `DIAL_BACK_NO_QUERY` (`consumer sent no reply within 30s`) + `stream.end`, closes the BiDi and releases
+the claim. A first reply that is a `stream.*` sentinel (an SDK consumer answers `stream.error` + `stream.end` for a
+task it does not know) is a refusal, never the query: the module is not started, the stream gets `stream.error`
+`DIAL_BACK_NO_QUERY` (`consumer refused the dial (<protocol>)`) + `stream.end`, and the claim is released. A reply with
+no `data` is neither: the gateway keeps waiting.
 
 ### Field semantics in the dial-back direction
 
@@ -230,153 +260,213 @@ extra service definition. The semantics on the **gateway → consumer** push dir
 
 - `StreamRequest.task_id` — repeated on every message; the consumer can multiplex many concurrent pushes by task.
 - `StreamRequest.from_seq` — repurposed as the **per-message seq** (the originating `seq` from `_consume_from_redis`).
-  On the client-initiated flow `from_seq` is the resume point; here it's the per-frame counter.
+  On a `Stream` a client opens on the gateway, `from_seq` is the resume point; here it's the per-frame counter.
 - `StreamRequest.data` — the actual output payload, identical to what `Stream`'s `StreamResponse.data` would carry.
 
 On the **consumer → gateway** upstream direction:
 
 - `StreamResponse.data` — first message is the query, handed to the module by value. Subsequent upstream messages are not used yet: the gateway logs their size and keys (never their content) and drops them.
 
+The `message` of a dial-back `stream.error` names the failure, never the peer's own text, which can name internal
+hosts or certificate paths: `dial-back BiDi failed: [<gRPC status>]`, `dial-back channel build failed: <error type>`,
+`redis unavailable during stream read: <error type>`. The gateway log keeps the details.
+
 ### Buffer and recovery
 
 Outputs are persisted to the Redis stream `task:<task_id>:stream` with a sliding TTL of `DIGITALKIN_GATEWAY_STREAM_REDIS_STREAM_INITIAL_TTL` (600 s, re-armed on every output), cut to `DIGITALKIN_GATEWAY_STREAM_REDIS_STREAM_TTL` (360 s) after `stream.end`. If the dial-back BiDi drops mid-stream:
 
 - The producer keeps writing to Redis (no back-pressure on the producer from a flaky consumer).
-- The consumer can recover by re-issuing `StartStream` (server dedups on existing `task_id`) and either re-advertising `x-client-address` for another push attempt, or opening `Stream` BiDi directly with `from_seq=<last_seq>` to pull the rest.
+- The gateway re-dials the same address with `stream.resume` (jittered backoff of `DIGITALKIN_GATEWAY_DIAL_BACK_RECONNECT_BACKOFF_BASE_S`–`_MAX_S`, 3–5 s, within `_WINDOW_S`, 300 s, counted from the first disconnect of an outage: a consumer that answers a re-dial re-arms it for its next cut); the consumer answers with the highest `seq` it received and the push resumes after it. The module is never re-run.
+- A `stream.resume` left unanswered for the handshake timeout is a cut: the gateway cancels the call and re-dials a
+  resume (backoff and window as above; a silent re-dial does not re-arm the window). The Horizon backend is silent
+  when its init fails or outlasts the timeout, and stores every event it gets without checking its tail: its next
+  connection answers its cursor and the push resumes after it, with no duplicate. After
+  `DIGITALKIN_GATEWAY_DIAL_BACK_SILENT_RESUME_REDIALS` (1) silent re-dials in a row, the next silent resume gets the
+  stream from its start: the backend also stays silent when it stored no event (a null tail), and then nothing is
+  duplicated. An answered resume restarts the count. A null-tail resume so waits up to two handshake timeouts plus
+  two backoffs (70 s with the defaults) after the cut before the replay starts; `0` replays at the first silence (a
+  backend whose init failed then stores the replayed events twice). A cursor sent after the replay started is logged
+  and ignored.
+- `FAILED_PRECONDITION`, `NOT_FOUND` and `INVALID_ARGUMENT` from the consumer end the dial-back for good: they are
+  never re-dialed (the run ended, or the consumer does not know the task).
+- When the dial-back gives up before `stream.end` (the window elapsed, the stream expired or is unreadable, a terminal
+  status, a refused resume cursor, an idle or Redis failure pushed in band), nothing reads the task any more: the
+  gateway cancels it locally (no signal), with reason `grpc_service_error`. Its stream ends with `stream.cancelled`
+  then `stream.end` (an AG-UI run ends on `RUN_ERROR` `RUN_INTERRUPTED`). The claim is kept: the task is not started
+  again. A task a client is reading through `Stream` at that moment is not cancelled: it runs on for that reader.
+- An idle dial-back, fresh or resumed, ends the consumer's call and the stream on `DIAL_BACK_IDLE_TIMEOUT`
+  `stream.error` + `stream.end` and is not re-dialed: the task is cancelled at once and its own `stream.cancelled` +
+  `stream.end` are dropped, so nothing follows that end.
+- A consumer can also open the gateway's `Stream` with `from_seq=<last_seq>` to read the rest. A second `StartStream` for the same `task_id` is refused (`accepted=false`): the claim already holds it.
 - Data remains available for the configured retention window.
+
+A module that calls another module (`call_module`, every tool call) is such a consumer: the target dials back into
+the caller's gateway. When that dial-back is cut before `stream.end`, the caller keeps the call open for
+`DIGITALKIN_M2M_CALL_RESUME_GRACE_S` (10 s) and answers the target's `stream.resume` with the last `seq` it received.
+Without a re-dial in that window the call fails and the caller sends `SendSignal(cancel)` to the target, so the
+target task does not run on orphaned. A call silent past `DIGITALKIN_M2M_CALL_TIMEOUT_S` is cancelled the same way. The
+call is leased for `DIGITALKIN_M2M_CALL_TTL_S` (300 s) of "no reader", renewed by every output the caller reads
+(heartbeats included): a live call is never reaped whatever its duration, an abandoned one is reaped and cancelled. The
+headers handed to `call_module` are lower-cased; one gRPC cannot carry (illegal key or value characters) is dropped and
+logged by name, never by value (a header is often a credential).
 
 ### Consumer-side skeleton (Python)
 
 ```python
 class ConsumerCallback(gateway_service_pb2_grpc.GatewayServiceServicer):
+    def __init__(self):
+        self.highest_seq = {}  # task_id -> highest seq received, the cursor a re-dial is answered with
+
     async def Stream(self, request_iterator, context):
-        # 1. First incoming StreamRequest should be stream.init.
+        # 1. The first incoming StreamRequest is stream.init (fresh dial) or stream.resume (re-dial after a cut).
         first = await anext(request_iterator)
-        # (sanity-check: first.data.fields["root"].struct_value.fields["protocol"] == "stream.init")
+        handshake = first.data.fields["root"].struct_value.fields["protocol"].string_value
+        if handshake == "stream.resume":
+            # 2a. Re-dial: answer with the cursor, no data. The push resumes after it; the module is not re-run.
+            yield gateway_messages_pb2.StreamResponse(seq=self.highest_seq.get(first.task_id, 0), task_id=first.task_id)
+        else:
+            # 2b. stream.init: send the query as the first StreamResponse reply.
+            query = struct_pb2.Struct()
+            query.update({
+                "root": {
+                    "protocol": "agui_stream",
+                    "thread_id": "thread-1",
+                    "run_id": "run-1",
+                    "messages": [{"id": "msg-1", "role": "user", "content": "Hello"}],
+                },
+            })
+            yield gateway_messages_pb2.StreamResponse(seq=0, task_id=first.task_id, data=query)
 
-        # 2. Send the query as the first StreamResponse reply.
-        query = struct_pb2.Struct()
-        query.update({
-            "root": {
-                "protocol": "agui_stream",
-                "thread_id": "thread-1",
-                "run_id": "run-1",
-                "messages": [{"id": "msg-1", "role": "user", "content": "Hello"}],
-            },
-        })
-        yield gateway_messages_pb2.StreamResponse(seq=0, task_id=first.task_id, data=query)
-
-        # 3. Read pushed outputs.
+        # 3. Read pushed outputs; from_seq is the frame's seq.
         async for msg in request_iterator:
+            self.highest_seq[msg.task_id] = msg.from_seq
             proto = msg.data.fields.get("root")
             if proto and proto.struct_value.fields["protocol"].string_value == "stream.end":
                 return
             handle(msg.data)
-            # Optional: yield more StreamResponse messages for additional upstream input
 ```
 
 The consumer does not implement `StartStream` or `SendSignal` (those are gateway-only); only `Stream` is needed. Most gRPC servers let you implement just one method of a service.
 
-### When to use which flow
+### Replay and attach
 
-- **Use `Stream` BiDi (client-initiated)** if your consumer is a module or any long-lived process that can hold an outbound gRPC stream open.
-- **Use callback dial-back (server-initiated)** if your consumer is a web UI/edge service that prefers receiving pushes, can run a small gRPC server, and is reachable from the gateway (no NAT/firewall blocks the gateway → consumer direction).
+A consumer that lost its output (it restarted, or the re-dial window elapsed) reads it back by opening the gateway's
+`Stream` with the task's `task_id` and the highest `seq` it holds as `from_seq` (`0` for everything). The answer is
+the retained frames labelled above `from_seq`, then `stream.end`; while the task runs, the read follows its output
+live. This does not start a task, and the `data` of the first `StreamRequest` is dropped.
 
-The two flows coexist on the same gateway. A consumer that doesn't pass `x-client-address` is not affected by the callback path.
+There is no start without a dial-back. A consumer that cannot accept a connection from the gateway (behind NAT or a
+firewall) cannot start a task.
 
 ---
 
 ## Quick start — Python
 
 ```python
+import asyncio
 import uuid
 import grpc
 from google.protobuf import struct_pb2
 from agentic_mesh_protocol.gateway.v1 import gateway_dto_pb2, gateway_messages_pb2, gateway_service_pb2_grpc
 
-async def call(host, setup_id, mission_id, query):
-    channel = grpc.aio.insecure_channel(host)
-    stub = gateway_service_pb2_grpc.GatewayServiceStub(channel)
+class Consumer(gateway_service_pb2_grpc.GatewayServiceServicer):
+    """The dial-back target: answers stream.init with the query, then reads the pushed outputs."""
 
-    task_id = str(uuid.uuid4())
+    def __init__(self, query):
+        self.query = query
+        self.done = asyncio.Event()
 
-    # 1. StartStream — get the ack.
-    ack = await stub.StartStream(gateway_dto_pb2.StartStreamRequest(
-        task_id=task_id, setup_id=setup_id, mission_id=mission_id,
-    ))
+    async def Stream(self, request_iterator, context):
+        first = await anext(request_iterator)  # stream.init (see the skeleton above for stream.resume)
+        data = struct_pb2.Struct()
+        data.update({"root": {"protocol": "agui_stream", "messages": [self.query]}})
+        yield gateway_messages_pb2.StreamResponse(seq=0, task_id=first.task_id, data=data)
+        async for msg in request_iterator:
+            proto = msg.data.fields["root"].struct_value.fields["protocol"].string_value
+            if proto == "stream.start":
+                continue
+            if proto == "stream.error":
+                err = msg.data.fields["root"].struct_value.fields
+                print(f"ERROR {err['code'].string_value}: {err['message'].string_value}")
+                continue  # if fatal, stream.end follows
+            if proto == "stream.end":
+                break
+            handle(msg.data)  # domain output
+        self.done.set()
+
+async def call(gateway_host, consumer_address, setup_id, mission_id, query):
+    # 1. Serve GatewayService.Stream where the gateway can reach it.
+    consumer = Consumer(query)
+    server = grpc.aio.server()
+    gateway_service_pb2_grpc.add_GatewayServiceServicer_to_server(consumer, server)
+    server.add_insecure_port(consumer_address)
+    await server.start()
+
+    # 2. StartStream with the address to dial back.
+    async with grpc.aio.insecure_channel(gateway_host) as channel:
+        stub = gateway_service_pb2_grpc.GatewayServiceStub(channel)
+        ack = await stub.StartStream(
+            gateway_dto_pb2.StartStreamRequest(task_id=str(uuid.uuid4()), setup_id=setup_id, mission_id=mission_id),
+            metadata=(("x-client-address", consumer_address),),
+        )
     if not ack.accepted:
         raise RuntimeError("rejected")
 
-    # 2. Build the query Struct.
-    data = struct_pb2.Struct()
-    data.update({"root": {"protocol": "agui_stream", "messages": [query]}})
-
-    # 3. Open Stream BiDi — first message carries the query.
-    async def client_stream():
-        yield gateway_messages_pb2.StreamRequest(task_id=task_id, from_seq=0, data=data)
-
-    async for msg in stub.Stream(client_stream()):
-        proto = msg.data.fields["root"].struct_value.fields["protocol"].string_value
-        if proto == "stream.start":
-            continue
-        if proto == "stream.error":
-            err = msg.data.fields["root"].struct_value.fields
-            print(f"ERROR {err['code'].string_value}: {err['message'].string_value}")
-            # If fatal, stream.end follows; we just keep iterating.
-            continue
-        if proto == "stream.end":
-            break
-        # Domain output — handle as needed
-        handle(msg.data)
-
-    await channel.close()
+    # 3. The gateway dials Consumer.Stream: wait for stream.end.
+    await consumer.done.wait()
+    await server.stop(grace=1)
 ```
 
 ## Quick start — TypeScript / Node
 
 ```ts
+import * as grpc from "@grpc/grpc-js";
 import { v4 as uuid } from "uuid";
 import { Struct } from "google-protobuf/google/protobuf/struct_pb";
-import { GatewayServiceClient } from "./gen/gateway_service_grpc_pb";
+import { GatewayServiceClient, GatewayServiceService } from "./gen/gateway_service_grpc_pb";
 import { StartStreamRequest } from "./gen/gateway_dto_pb";
-import { StreamRequest } from "./gen/gateway_messages_pb";
+import { StreamResponse } from "./gen/gateway_messages_pb";
 
-async function call(host: string, setupId: string, missionId: string, query: any) {
-  const client = new GatewayServiceClient(host, /* credentials */);
-  const taskId = uuid();
+function protocolOf(data: Struct): string {
+  return data.getFieldsMap().get("root").getStructValue().getFieldsMap().get("protocol").getStringValue();
+}
 
-  // 1. StartStream
-  const ack = await new Promise<any>((resolve, reject) => {
-    const req = new StartStreamRequest()
-      .setTaskId(taskId).setSetupId(setupId).setMissionId(missionId);
-    client.startStream(req, (err, resp) => err ? reject(err) : resolve(resp));
+async function call(gatewayHost: string, consumerAddress: string, setupId: string, missionId: string, query: any) {
+  // 1. Serve GatewayService.Stream: the gateway dials it with stream.init, the first reply is the query.
+  const server = new grpc.Server();
+  server.addService(GatewayServiceService, {
+    stream: (call: any) => {
+      let first = true;
+      call.on("data", (msg: any) => {
+        const proto = protocolOf(msg.getData());
+        if (first) {
+          first = false;  // stream.init (a stream.resume is answered with the highest seq instead)
+          const data = Struct.fromJavaScript({ root: { protocol: "agui_stream", messages: [query] } });
+          call.write(new StreamResponse().setTaskId(msg.getTaskId()).setData(data));
+          return;
+        }
+        if (proto === "stream.start") return;
+        if (proto === "stream.error") {
+          const err = msg.getData().getFieldsMap().get("root").getStructValue().getFieldsMap();
+          console.error(`ERROR ${err.get("code").getStringValue()}: ${err.get("message").getStringValue()}`);
+          return;  // if fatal, stream.end follows
+        }
+        if (proto === "stream.end") { call.end(); return; }
+        handle(msg.getData());  // domain output
+      });
+    },
   });
+  await new Promise((resolve, reject) =>
+    server.bindAsync(consumerAddress, grpc.ServerCredentials.createInsecure(), (e, port) => e ? reject(e) : resolve(port)));
+
+  // 2. StartStream with the address to dial back.
+  const client = new GatewayServiceClient(gatewayHost, grpc.credentials.createInsecure());
+  const metadata = new grpc.Metadata();
+  metadata.set("x-client-address", consumerAddress);
+  const req = new StartStreamRequest().setTaskId(uuid()).setSetupId(setupId).setMissionId(missionId);
+  const ack = await new Promise<any>((resolve, reject) =>
+    client.startStream(req, metadata, (err, resp) => err ? reject(err) : resolve(resp)));
   if (!ack.getAccepted()) throw new Error("rejected");
-
-  // 2. Build query Struct
-  const data = Struct.fromJavaScript({ root: { protocol: "agui_stream", messages: [query] } });
-
-  // 3. Open Stream BiDi — first message carries the query
-  const call = client.stream();
-  const first = new StreamRequest().setTaskId(taskId).setFromSeq(0).setData(data);
-  call.write(first);
-
-  for await (const msg of call) {
-    const proto = msg.getData().getFieldsMap().get("root")
-                     .getStructValue().getFieldsMap().get("protocol").getStringValue();
-    switch (proto) {
-      case "stream.start": continue;
-      case "stream.error":
-        const err = msg.getData().getFieldsMap().get("root").getStructValue().getFieldsMap();
-        console.error(`ERROR ${err.get("code").getStringValue()}: ${err.get("message").getStringValue()}`);
-        continue;
-      case "stream.end":
-        call.end();
-        return;
-      default:
-        handle(msg.getData());
-    }
-  }
 }
 ```
 
@@ -388,17 +478,18 @@ async function call(host: string, setupId: string, missionId: string, query: any
 
 Each task is its own gRPC stream. Don't multiplex multiple tasks onto one `Stream` call — `task_id` is bound on the first message.
 
-### The first `StreamRequest` carries the query
+### The query is the consumer's first reply on the dial-back
 
-There is no separate "init" message. The first frame is **both** the registration (task_id + from_seq) **and** the query (data). The server delivers `data` to the SDK module as its first input.
+`StartStream` carries no query, and neither does the gateway's `Stream`: the module's first input is the consumer's
+first `StreamResponse` on the dial-back, after `stream.init`.
 
 ### No upstream input after the query
 
-Frames sent after the first one are logged (size and keys, never content) and dropped. A new turn is a new task.
+Upstream frames after the query (on the dial-back) or after the first frame (on the gateway's `Stream`) are logged (size and keys, never content) and dropped. A new turn is a new task.
 
 ### Cancelling
 
-`SendSignal(cancel=CancelSignal(task_id=<tid>))`. The gateway publishes on `signal_ch:<tid>`; the SDK module receives the signal and shuts down. Your `Stream` call ends with `stream.cancelled` then `stream.end`, so a cancel is distinguishable from a normal finish. Repeated cancels are no-ops. A cancel is tied to the caller's `x-mission-id`: it is refused when another mission owns the task. A cancel without `x-mission-id` is accepted unchecked (logged) — forward the header. A cancel sent before `StartStream` leaves a `cancel:<tid>` tombstone (600 s) that binds a task started by the same mission (or any task, when the cancel carried no mission), so that `task_id` stays cancelled for those 600 s — use a fresh `task_id` per attempt. There is no graceful stop: the SDK's internal `stop` signal is a hard cancel that only records a different reason.
+`SendSignal(cancel=CancelSignal(task_id=<tid>))`. The gateway publishes on `signal_ch:<tid>`; the SDK module receives the signal and shuts down. The dial-back (and any attached `Stream`) ends with `stream.cancelled` then `stream.end`, so a cancel is distinguishable from a normal finish. Repeated cancels are no-ops. A cancel is tied to the caller's `x-mission-id`: it is refused when another mission owns the task. A cancel without `x-mission-id` is accepted unchecked (logged) — forward the header. A cancel sent before `StartStream` leaves a `cancel:<tid>` tombstone (600 s) that binds a task started by the same mission (or any task, when the cancel carried no mission), so that `task_id` stays cancelled for those 600 s — use a fresh `task_id` per attempt. There is no graceful stop: the SDK's internal `stop` signal is a hard cancel that only records a different reason.
 
 ### Cache invalidation
 
@@ -423,8 +514,8 @@ end-to-end latency server-side.
 StartStreamRequest  := { task_id, setup_id, mission_id }
 StartStreamResponse := { accepted, task_id }
 
-StreamRequest   := { from_seq, task_id, data: Struct }   // client → server
-StreamResponse  := { seq, task_id, data: Struct }        // server → client
+StreamRequest   := { from_seq, task_id, data: Struct }   // gRPC client → server (the gateway, on a dial-back)
+StreamResponse  := { seq, task_id, data: Struct }        // gRPC server → client (the consumer, on a dial-back)
 
 SendSignalRequest  := { oneof signal { cancel: { task_id } | invalidate: { scope: CacheScope } } }
 SendSignalResponse := { success, task_id }
@@ -441,7 +532,9 @@ For repos migrating from the previous shape:
 - `ProduceStream` RPC and all `ProduceStream*` messages → **deleted**. Producer modules write directly to Redis; no gRPC connection from module to gateway.
 - `ConsumeStream` → renamed `Stream`.
 - `GatewayResponse` envelope, `StreamStatus`, `StreamError`, `ServerHeartbeat`, `Checkpoint` → **deleted**. Use `stream.*` sentinels instead.
-- `StartStreamRequest.input` field → **deleted**. The query lives on the first `StreamRequest.data`.
+- `StartStreamRequest.input` field → **deleted**. The query is the consumer's first reply on the dial-back.
+- Client-initiated start (`StartStream` without `x-client-address`, query on the first `Stream` frame) → **removed**:
+  it answered `accepted=false`. The dial-back is the only start; the gateway's `Stream` replays or attaches.
 - `feat/validation-proto`: stream frames renamed after their direction — `StreamClient` → `StreamRequest`,
   `StreamServer` → `StreamResponse` (same field numbers, wire-compatible).
   `ClientSignalRequest{task_id, action: SignalAction}` → `SendSignalRequest{oneof cancel | invalidate}`;

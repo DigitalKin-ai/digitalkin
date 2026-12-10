@@ -14,9 +14,10 @@
   with a note, giving Claude the user-first transcript it expects.
 - Recovery: an empty reply is retried once with a continuation prompt, then replaced by a notice; a
   400 blaming the request's images is retried once without them and later requests drop images; a
-  transient failure (connection error, 429, 5xx) is resent once, a timeout never (litellm resends
-  nothing itself: a request the proxy cut at 120 s would take as long again). An SSE error frame
-  sent after a keepalive ping is classified by its ``code`` the same way.
+  transient failure (connection error, 429, 5xx) is resent once, a timeout, a spent budget or a
+  denied permission never (litellm resends nothing itself: a request the proxy cut at 120 s would
+  take as long again). An SSE error frame sent after a keepalive ping is classified by its ``code``
+  the same way, an overflow frame folded like an overflow answer.
 - Diagnosis: a streamed call that fails, or lasts a minute or more, logs what it received
   (first chunk, longest silence, text, reasoning and tool-call argument sizes).
 - Cancellation: no request starts once ``cancel_event`` is set.
@@ -50,6 +51,7 @@ from digitalkin.community.agno.stream_progress import StreamProgress
 from digitalkin.community.litellm.cost import CostTrackingLogger
 from digitalkin.community.litellm.registry import LiteLLMRegistry
 from digitalkin.community.litellm.settings import get_litellm_settings
+from digitalkin.exceptions import DigitalKinError
 from digitalkin.logger import logger
 from digitalkin.models.events import ModelInfo, RunErrorCode
 
@@ -63,7 +65,7 @@ if TYPE_CHECKING:
     from digitalkin.community.litellm.model_specs import ModelSpec
 
 
-class ModelCallError(Exception):
+class ModelCallError(DigitalKinError):
     """A provider failure classified into a :class:`RunErrorCode`.
 
     agno's ``error_type_of`` reads ``type``, so the code reaches ``RUN_ERROR`` as the event's
@@ -82,7 +84,7 @@ class ModelCallError(Exception):
         self.type = code.value
 
 
-class ContentFilteredError(OutputCheckError):
+class ContentFilteredError(DigitalKinError, OutputCheckError):
     """A response the provider's content filter stopped; never retried, like any output check."""
 
     def __init__(self, message: str) -> None:
@@ -293,7 +295,9 @@ class SafeLiteLLM(LiteLLM):
         """Classify a provider failure; subclasses are matched before their parents.
 
         litellm erases a 529 into a 500 ``InternalServerError``, so an overload is recognised by
-        its text.
+        its text. litellm has no class for a proxy's 402 or 403: they arrive as a bare ``APIError``
+        carrying the status. A spent proxy budget is recognised by its ``budget_exceeded`` type,
+        whatever status the proxy answers it with (400, 422 or 429).
 
         Args:
             exc: The exception a request raised.
@@ -306,7 +310,12 @@ class SafeLiteLLM(LiteLLM):
                 return RunErrorCode.MODEL_CONTENT_FILTERED
             case litellm.exceptions.ContextWindowExceededError():
                 return RunErrorCode.MODEL_CONTEXT_LENGTH_EXCEEDED
-            case litellm.exceptions.PaymentRequiredError() | litellm.exceptions.BudgetExceededError():
+            case (
+                litellm.exceptions.PaymentRequiredError()
+                | litellm.exceptions.BudgetExceededError()
+                | litellm.exceptions.APIError(status_code=HTTPStatus.PAYMENT_REQUIRED)
+                | openai.APIError(body={"type": "budget_exceeded"})
+            ):
                 return RunErrorCode.MODEL_BUDGET_EXCEEDED
             case openai.BadRequestError() if SafeLiteLLM._is_overflow(exc):
                 return RunErrorCode.MODEL_CONTEXT_LENGTH_EXCEEDED
@@ -314,7 +323,7 @@ class SafeLiteLLM(LiteLLM):
                 return RunErrorCode.MODEL_REQUEST_INVALID
             case openai.AuthenticationError():
                 return RunErrorCode.MODEL_AUTHENTICATION_FAILED
-            case openai.PermissionDeniedError():
+            case openai.PermissionDeniedError() | litellm.exceptions.APIError(status_code=HTTPStatus.FORBIDDEN):
                 return RunErrorCode.MODEL_PERMISSION_DENIED
             case openai.NotFoundError():
                 return RunErrorCode.MODEL_NOT_FOUND
@@ -333,12 +342,12 @@ class SafeLiteLLM(LiteLLM):
 
     @staticmethod
     def _is_overflow(exc: Exception) -> bool:
-        """Report whether a rejection means the prompt exceeded the context window.
+        """Report whether a 400 means the prompt exceeded the context window.
 
         Through the proxy an overflow can arrive as a plain 400, so known provider wordings count too.
 
         Args:
-            exc: The exception a request raised.
+            exc: A 400 the request raised, or the SSE error frame coded 400 that ended its stream.
 
         Returns:
             True for a ``ContextWindowExceededError`` or a 400 worded as an overflow.
@@ -346,7 +355,7 @@ class SafeLiteLLM(LiteLLM):
         if isinstance(exc, ContextWindowExceededError):
             return True
         text = str(exc).lower()
-        return isinstance(exc, BadRequestError) and any(
+        return any(
             marker in text
             for marker in (
                 "prompt is too long",
@@ -740,11 +749,12 @@ class SafeLiteLLM(LiteLLM):
         Raises:
             APIConnectionError: When the failure is not resent (a timeout), or recurs.
             APIStatusError: Likewise, for a rejection or a server error.
+            APIError: Likewise, for a status litellm has no class for (402, 403, 520).
         """
         self._raise_if_cancelled()
         try:
             return await super().ainvoke(messages, assistant_message, **kwargs)
-        except (APIConnectionError, APIStatusError) as exc:
+        except (APIConnectionError, APIStatusError, litellm.exceptions.APIError) as exc:
             if not await self._resend(exc):
                 raise
         self._raise_if_cancelled()
@@ -759,8 +769,9 @@ class SafeLiteLLM(LiteLLM):
         :meth:`_resend` allows it. Once the proxy has sent a keepalive ping, a failure arrives as an SSE
         error frame under a 200 and litellm reports it as such a drop; the frame's ``code`` then decides
         like an HTTP status: a timeout (408, 504) or a rejection (4xx but 429) is not resent, except a
-        rejection blaming the images, resent without them; a 429 or 5xx is resent after ``delay_between_retries``.
-        A call that fails, or ends after a minute, logs
+        rejection blaming the images, resent without them; a 400 worded as an overflow is raised as a
+        ``ContextWindowExceededError``, which the caller folds; a 429 or 5xx is resent after
+        ``delay_between_retries``. A call that fails, or ends after a minute, logs
         what it received (:class:`StreamProgress`): the proxy cuts a call silent for 120 s, and the log
         tells whether it was silent from the start or writing text, reasoning or tool-call arguments.
 
@@ -776,6 +787,8 @@ class SafeLiteLLM(LiteLLM):
             APIConnectionError: When the failure is not resent (a timeout), output was already
                 streamed, or the failure recurs.
             APIStatusError: Likewise, for a rejection or a server error.
+            APIError: Likewise, for a status litellm has no class for (402, 403, 520).
+            ContextWindowExceededError: When the stream ends on an overflow error frame before output.
             MidStreamFallbackError: When the stream drops after output, drops again, or ends on a
                 timeout or rejection error frame.
         """
@@ -804,6 +817,15 @@ class SafeLiteLLM(LiteLLM):
                     and status != HTTPStatus.TOO_MANY_REQUESTS
                     and not self._should_retry_without_images(exc)
                 ):
+                    if isinstance(frame, APIError) and status == HTTPStatus.BAD_REQUEST and self._is_overflow(frame):
+                        # TODO(validate): STREAM-OVERFLOW-FRAME an overflow frame after a keepalive is folded and resent
+                        logger.warning(
+                            "[VALIDATE STREAM-OVERFLOW-FRAME] Overflow frame after a keepalive, raised as an overflow "
+                            "(model=%s): %s",
+                            self.id,
+                            frame,
+                        )
+                        raise ContextWindowExceededError(str(frame), exc.model, exc.llm_provider) from exc
                     # TODO(validate): STREAM-ERROR-FRAME a timeout or rejection frame after a keepalive fails once
                     logger.warning(
                         "[VALIDATE STREAM-ERROR-FRAME] Error frame %d after a keepalive, not resent (model=%s): %s",
@@ -828,7 +850,7 @@ class SafeLiteLLM(LiteLLM):
                     )
                     await asyncio.sleep(self.delay_between_retries)
                 resend = True
-            except (APIConnectionError, APIStatusError) as exc:
+            except (APIConnectionError, APIStatusError, litellm.exceptions.APIError) as exc:
                 if progress.chunks or not await self._resend(exc):
                     raise
                 resend = True
@@ -861,12 +883,13 @@ class SafeLiteLLM(LiteLLM):
                 progress.summary(),
             )
 
-    async def _resend(self, exc: APIConnectionError | APIStatusError) -> bool:
+    async def _resend(self, exc: APIConnectionError | APIStatusError | litellm.exceptions.APIError) -> bool:
         """Decide whether a failed request is resent once, pausing first when the failure is transient.
 
         A timeout (the proxy's 504 at 120 s) is never resent: the same request takes as long again.
-        A rejection blaming the images is resent without them. A transient failure (connection
-        error, 429, 5xx) is resent unchanged after ``delay_between_retries``.
+        A rejection blaming the images is resent without them. A spent budget or a denied permission
+        is not resent, whatever its status. A transient failure (connection error, 429, 5xx, including
+        a 5xx litellm has no class for) is resent unchanged after ``delay_between_retries``.
 
         Args:
             exc: The failure of the request.
@@ -882,12 +905,24 @@ class SafeLiteLLM(LiteLLM):
             return False
         if self._should_retry_without_images(exc):
             return True
+        code = self.error_code(exc)
+        if code in {RunErrorCode.MODEL_BUDGET_EXCEEDED, RunErrorCode.MODEL_PERMISSION_DENIED}:
+            # TODO(validate): PROXY-REFUSAL-CODE a proxy 402/403 or spent budget (even a 429) is sent once, as its code
+            logger.warning("[VALIDATE PROXY-REFUSAL-CODE] %s, not resent (model=%s): %s", code.value, self.id, exc)
+            return False
         if (
-            isinstance(exc, APIStatusError)
+            not isinstance(exc, APIConnectionError)
             and exc.status_code != HTTPStatus.TOO_MANY_REQUESTS
             and exc.status_code < HTTPStatus.INTERNAL_SERVER_ERROR
         ):
             return False
+        if isinstance(exc, litellm.exceptions.APIError):
+            # TODO(validate): UNCLASSED-5XX-RESEND a 5xx litellm has no class for (520) is resent once like a 500
+            logger.warning(
+                "[VALIDATE UNCLASSED-5XX-RESEND] Status %d without a litellm class, resent like a 5xx (model=%s)",
+                exc.status_code,
+                self.id,
+            )
         logger.warning(
             "Transient model failure, resending once in %ss (model=%s): %s", self.delay_between_retries, self.id, exc
         )
@@ -976,8 +1011,9 @@ class SafeLiteLLM(LiteLLM):
 
         ``oneOf`` becomes ``anyOf`` (Kimi on Bedrock rejects ``oneOf``) and the OpenAPI ``discriminator``
         is dropped. For a discriminated union both accept the same arguments; agno still validates the
-        call against the tool's own model. Property and definition names, and data values such as
-        ``default`` or ``enum``, are kept as written.
+        call against the tool's own model. A ``oneOf`` beside an ``anyOf`` joins the node's ``allOf``
+        as an ``anyOf`` of its own, so both unions still constrain the value. Property and definition
+        names, and data values such as ``default`` or ``enum``, are kept as written.
 
         Args:
             node: Schema node.
@@ -998,10 +1034,16 @@ class SafeLiteLLM(LiteLLM):
                 out[key] = {name: SafeLiteLLM._portable_schema(sub, tool) for name, sub in value.items()}
             elif key in {"default", "const", "enum", "examples"}:
                 out[key] = value
-            else:
-                out["anyOf" if key == "oneOf" and "anyOf" not in node else key] = SafeLiteLLM._portable_schema(
-                    value, tool
+            elif key == "oneOf" and "anyOf" in node:
+                # TODO(validate): TOOL-SCHEMA-ONEOF-ALLOF a oneOf beside an anyOf reaches Kimi as an allOf member
+                logger.debug(
+                    "[VALIDATE TOOL-SCHEMA-ONEOF-ALLOF] Tool %s: oneOf beside an anyOf sent in allOf: %r", tool, value
                 )
+                out.setdefault("allOf", []).append({"anyOf": SafeLiteLLM._portable_schema(value, tool)})
+            elif key == "allOf" and isinstance(value, list):
+                out.setdefault("allOf", []).extend(SafeLiteLLM._portable_schema(value, tool))
+            else:
+                out["anyOf" if key == "oneOf" else key] = SafeLiteLLM._portable_schema(value, tool)
         return out
 
     def get_request_params(

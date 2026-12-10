@@ -204,7 +204,6 @@ scripts
 !.claude/rules/
 !.claude/hooks/
 !.claude/settings.json
-graphify-out
 .todo
 .playwright-mcp
 .claude/

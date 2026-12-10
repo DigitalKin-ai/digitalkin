@@ -47,10 +47,12 @@ class DefaultCommunication(CommunicationStrategy):
             llm_format: Return LLM-friendly format
 
         Returns:
-            Empty schemas dictionary
+            Empty input, output, setup, secret and cost schemas, the keys GrpcCommunication answers.
         """
+        # TODO(validate): LOCAL-SCHEMAS-COST local mode answers an empty "cost" schema like gRPC mode
         logger.debug(
-            "DefaultCommunication.get_module_schemas called for %s (%s:%d, llm_format=%s) — returns empty",
+            "[VALIDATE LOCAL-SCHEMAS-COST] DefaultCommunication.get_module_schemas called for %s "
+            "(%s:%d, llm_format=%s) — returns empty input/output/setup/secret/cost",
             module_id,
             module_address,
             module_port,
@@ -61,6 +63,7 @@ class DefaultCommunication(CommunicationStrategy):
             "output": {},
             "setup": {},
             "secret": {},
+            "cost": {},
         }
 
     async def call_module(  # Default stub: no-op for local mode  # ruff: ignore[no-self-use]

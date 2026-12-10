@@ -29,11 +29,14 @@ from digitalkin.models.settings.gateway import get_gateway_settings
 from digitalkin.models.settings.redis import get_redis_settings
 from digitalkin.models.settings.server.servicer import get_module_servicer_settings
 from digitalkin.modules._base_module import BaseModule
+from digitalkin.modules.tool_error import ToolError
 from digitalkin.services.registry import GrpcRegistry, RegistryStrategy
 from digitalkin.services.setup.default_setup import DefaultSetup
+from digitalkin.services.setup.exceptions import SetupNotFoundError
 from digitalkin.services.setup.grpc_setup import GrpcSetup
 from digitalkin.services.setup.setup_strategy import SetupStrategy, SetupVersionData
 from digitalkin.services.user_profile import DefaultUserProfile, GrpcUserProfile, UserProfileStrategy
+from digitalkin.services.user_profile.exceptions import ResourceNotFoundError, UserProfileServiceError
 from digitalkin.utils.arg_parser import ArgParser
 from digitalkin.utils.development_mode_action import DevelopmentModeMappingAction
 from digitalkin.utils.env_manager import EnvManager
@@ -98,7 +101,7 @@ class ModuleServicer(module_service_pb2_grpc.ModuleServiceServicer, ArgParser):
         else:
             self.user_profile = DefaultUserProfile("", "", "")
         self._setup_cache: dict[str, tuple[float, SetupVersionData]] = {}
-        self._setup_inflight: dict[str, asyncio.Future[SetupVersionData]] = {}
+        self._setup_inflight: dict[str, asyncio.Task[SetupVersionData]] = {}
 
         self._registry_cache = None
         self._tool_cache_by_setup: dict[str, tuple[Any, float]] = {}
@@ -137,10 +140,15 @@ class ModuleServicer(module_service_pb2_grpc.ModuleServiceServicer, ArgParser):
         self._setup_inflight.clear()
 
     def invalidate_tool_cache(self) -> None:
-        """Clear tool cache. Next request re-resolves tool definitions."""
-        if self._tool_cache_by_setup:
-            logger.info("tool cache invalidated, dropped setups: %s", list(self._tool_cache_by_setup))
+        """Clear tool cache and drop in-flight builds. Next request re-resolves tool definitions."""
+        if self._tool_cache_by_setup or self._tool_cache_inflight:
+            logger.info(
+                "tool cache invalidated, dropped setups: %s, in-flight builds: %s",
+                list(self._tool_cache_by_setup),
+                list(self._tool_cache_inflight),
+            )
         self._tool_cache_by_setup.clear()
+        self._tool_cache_inflight.clear()
 
     def get_tool_cache(self, setup_id: str) -> Any | None:
         """TTL'd lookup; ``None`` on miss or expiry.
@@ -187,12 +195,19 @@ class ModuleServicer(module_service_pb2_grpc.ModuleServiceServicer, ArgParser):
     ) -> Any:
         """Singleflight TTL'd lookup; ``builder()`` runs at most once per miss.
 
+        A build started before an invalidation answers its callers but is not cached. A build whose caller is
+        cancelled fails the callers waiting on it with ``RuntimeError`` instead of leaving them waiting.
+
         Args:
             setup_id: Setup identifier.
             builder: Zero-arg coroutine factory; called only on miss.
 
         Returns:
             Cached or freshly-built tool cache value.
+
+        Raises:
+            RuntimeError: The build this call joined was cancelled with the caller that ran it.
+            CancelledError: This caller was cancelled.
         """
         cached = self.get_tool_cache(setup_id)
         if cached is not None:
@@ -201,11 +216,12 @@ class ModuleServicer(module_service_pb2_grpc.ModuleServiceServicer, ArgParser):
         inflight = self._tool_cache_inflight.get(setup_id)
         if inflight is not None:
             logger.debug("tool cache build in flight for setup '%s', awaiting", setup_id)
-            return await inflight
+            # Shielded: this caller's cancel must not cancel the build's future under the other callers.
+            return await asyncio.shield(inflight)
         loop = asyncio.get_event_loop()
         fut: asyncio.Future[Any] = loop.create_future()
         self._tool_cache_inflight[setup_id] = fut
-        try:
+        try:  # ruff: ignore[too-many-statements-in-try-clause]
             value = await builder()
             # Persist regardless of entry count, matching `_setup_cache`'s
             # content-agnostic policy. An empty result (all tool refs
@@ -214,16 +230,29 @@ class ModuleServicer(module_service_pb2_grpc.ModuleServiceServicer, ArgParser):
             # ``invalidate_tool_cache`` hook (called from setup-update at
             # ``module_servicer.py:367``) clears the entry.
             if value is not None:
-                self.set_tool_cache(setup_id, value)
-                logger.info("tool cache built for setup '%s'", setup_id)
+                if self._tool_cache_inflight.get(setup_id) is fut:
+                    self.set_tool_cache(setup_id, value)
+                    logger.info("tool cache built for setup '%s'", setup_id)
+                else:
+                    # TODO(validate): TOOL-CACHE-STALE-BUILD a build started before an invalidation is never cached
+                    logger.info(
+                        "[VALIDATE TOOL-CACHE-STALE-BUILD] setup '%s' invalidated during its build; result not cached",
+                        setup_id,
+                    )
             fut.set_result(value)
         except Exception as exc:
             fut.set_exception(exc)
             raise
+        except asyncio.CancelledError:
+            fut.set_exception(RuntimeError(f"tool cache build for setup '{setup_id}' was cancelled"))
+            # TODO(validate): TOOL-CACHE-CANCEL-RELEASES a cancelled build fails its waiters instead of hanging them
+            logger.info("[VALIDATE TOOL-CACHE-CANCEL-RELEASES] setup '%s' build cancelled; waiters released", setup_id)
+            raise
         else:
             return value
         finally:
-            self._tool_cache_inflight.pop(setup_id, None)
+            if self._tool_cache_inflight.get(setup_id) is fut:
+                del self._tool_cache_inflight[setup_id]
 
     def _get_registry(self) -> RegistryStrategy | None:
         """Return the cached registry instance, or ``None`` if not configured.
@@ -286,9 +315,13 @@ class ModuleServicer(module_service_pb2_grpc.ModuleServiceServicer, ArgParser):
             setup_id: The setup identifier being resolved.
 
         Raises:
+            SetupNotFoundError: The access check does not know the setup (it answers before the setup service).
             PermissionDeniedError: If access to the setup is denied.
         """
-        allowed = await self.user_profile.check_resource_access("setup_id", setup_id)
+        try:
+            allowed = await self.user_profile.check_resource_access("setup_id", setup_id)
+        except ResourceNotFoundError as error:
+            raise SetupNotFoundError(str(error)) from error
         ids = RequestContext.current()
         if not allowed:
             logger.info("setup access DENIED: setup_id=%s", setup_id, extra=ids)
@@ -298,6 +331,9 @@ class ModuleServicer(module_service_pb2_grpc.ModuleServiceServicer, ArgParser):
     async def resolve_setup(self, setup_id: str, mission_id: str) -> SetupVersionData:
         """Return setup version data from cache or remote service.
 
+        Callers of one setup share a single fetch. A caller cancelled while it waits leaves the fetch to the
+        others; a fetch started before an invalidation answers its callers but is not cached.
+
         Args:
             setup_id: The setup identifier.
             mission_id: The mission identifier (used only on cache miss).
@@ -306,8 +342,9 @@ class ModuleServicer(module_service_pb2_grpc.ModuleServiceServicer, ArgParser):
             SetupVersionData with at least id, setup_id, and content populated.
 
         Raises:
-            LookupError: No setup data found for setup_id.
+            SetupNotFoundError: The setup is missing or archived (a ``LookupError``).
             PermissionDeniedError: If the caller may not access this setup.
+            CancelledError: This caller was cancelled; the fetch goes on for the callers sharing it.
         """
         await self._check_setup_access(setup_id)
         # Fast path: cache hit within TTL
@@ -318,53 +355,62 @@ class ModuleServicer(module_service_pb2_grpc.ModuleServiceServicer, ArgParser):
             del self._setup_cache[setup_id]
             logger.debug("debug:_resolve_setup cache expired setup_id=%s", setup_id)
 
-        if setup_id in self._setup_inflight:
-            logger.debug("debug:resolve_setup coalesced setup_id=%s", setup_id)
-            return await self._setup_inflight[setup_id]
-
-        loop = asyncio.get_running_loop()
-        fut: asyncio.Future[SetupVersionData] = loop.create_future()
-        self._setup_inflight[setup_id] = fut
-        try:
-            result = await self._fetch_setup(setup_id, mission_id)
-        except BaseException as exc:
-            if not fut.done():
-                fut.set_exception(exc)
-            raise
+        if (fetch := self._setup_inflight.get(setup_id)) is None:
+            fetch = asyncio.create_task(self._fetch_setup(setup_id, mission_id))
+            self._setup_inflight[setup_id] = fetch
         else:
-            fut.set_result(result)
-            return result
-        finally:
-            self._setup_inflight.pop(setup_id, None)
+            logger.debug("debug:resolve_setup coalesced setup_id=%s", setup_id)
+        try:
+            # Shielded: one caller's cancel must not reach the fetch the other callers wait on.
+            return await asyncio.shield(fetch)
+        except asyncio.CancelledError:
+            if not fetch.done():
+                # TODO(validate): SETUP-FETCH-SHIELDED a cancelled caller never cancels the callers sharing its fetch
+                logger.info(
+                    "[VALIDATE SETUP-FETCH-SHIELDED] caller cancelled; fetch of %s left to the callers sharing it",
+                    setup_id,
+                )
+            raise
 
     async def _fetch_setup(self, setup_id: str, mission_id: str) -> SetupVersionData:
-        """Fetch setup from remote service and cache it.
+        """Fetch setup from remote service and cache it, unless the setup was invalidated meanwhile.
+
+        Runs as the task registered in ``_setup_inflight``.
 
         Returns:
             Resolved SetupVersionData.
-
-        Raises:
-            LookupError: No setup data found for setup_id.
         """
         logger.debug("debug:resolve_setup cache miss setup_id=%s mission_id=%s", setup_id, mission_id)
-        setup_data = await self.setup.get_setup({"setup_id": setup_id, "mission_id": mission_id})
-        if setup_data is None:
-            raise LookupError(setup_id)
-        result = setup_data.current_setup_version
-        self._cache_setup(setup_id, result)
-        return result
+        try:
+            result = (
+                await self.setup.get_setup({"setup_id": setup_id, "mission_id": mission_id})
+            ).current_setup_version
+            if self._setup_inflight.get(setup_id) is asyncio.current_task():
+                self._cache_setup(setup_id, result)
+            else:
+                # TODO(validate): SETUP-FETCH-STALE a fetch started before an invalidation is never cached
+                logger.info(
+                    "[VALIDATE SETUP-FETCH-STALE] %s invalidated during its fetch; version %s not cached",
+                    setup_id,
+                    result.id,
+                )
+            return result
+        finally:
+            if self._setup_inflight.get(setup_id) is asyncio.current_task():
+                del self._setup_inflight[setup_id]
 
-    async def ConfigSetupModule(
+    async def ConfigSetupModule(  # ruff: ignore[complex-structure, too-many-statements, too-many-branches]
         self,
         request: module_dto_pb2.ConfigSetupModuleRequest,
         context: grpc.aio.ServicerContext,
     ) -> module_dto_pb2.ConfigSetupModuleResponse:
         """Configure the module setup.
 
-        Aborts with PERMISSION_DENIED (setup access refused), INVALID_ARGUMENT (setup content
-        not matching the setup model), the status the failed job names (DEADLINE_EXCEEDED when
-        the module does not answer in time, NOT_FOUND when its session is gone) or INTERNAL
-        (module failed to start, or failed with a free-form code).
+        Aborts with PERMISSION_DENIED (setup access refused), NOT_FOUND (the setup unknown to the
+        access check), INVALID_ARGUMENT (setup content not matching the setup model), the status the
+        failed job names (DEADLINE_EXCEEDED when the module does not answer in time, NOT_FOUND
+        when its session is gone) or INTERNAL (access check failed, module failed to start, or
+        failed with a free-form code).
 
         Args:
             request: The configuration request.
@@ -380,7 +426,22 @@ class ModuleServicer(module_service_pb2_grpc.ModuleServiceServicer, ArgParser):
             extra={"mission_id": request.mission_id},
         )
         setup_version = request.setup_version
-        if not await self.user_profile.check_resource_access("setup_id", setup_version.setup_id):
+        try:
+            allowed = await self.user_profile.check_resource_access("setup_id", setup_version.setup_id)
+        except ResourceNotFoundError:
+            await context.abort(grpc.StatusCode.NOT_FOUND, f"setup {setup_version.setup_id} not found")
+        except UserProfileServiceError as error:
+            # Escaping the servicer, the failure would read as UNKNOWN with a stack trace. The peer's text names
+            # internal addresses: it stays in the log, the caller reads which check failed.
+            # TODO(validate): CONFIG-ACCESS-CHECK-FAILED a failed access check aborts INTERNAL, never UNKNOWN
+            logger.error(
+                "[VALIDATE CONFIG-ACCESS-CHECK-FAILED] access check of setup %s failed: %s",
+                setup_version.setup_id,
+                ToolError.redact(str(error)),
+                extra={"mission_id": request.mission_id},
+            )
+            await context.abort(grpc.StatusCode.INTERNAL, f"access check of setup {setup_version.setup_id} failed")
+        if not allowed:
             logger.info("setup config access DENIED: setup_id=%s", setup_version.setup_id)
             await context.abort(grpc.StatusCode.PERMISSION_DENIED, f"access denied to setup {setup_version.setup_id}")
         # Invalidate cached setup so concurrent/subsequent starts refetch the reconfigured version
@@ -425,32 +486,60 @@ class ModuleServicer(module_service_pb2_grpc.ModuleServiceServicer, ArgParser):
                 setup_version.id,
                 extra={"mission_id": request.mission_id},
             )
-            await context.abort(grpc.StatusCode.INTERNAL, f"module failed to start config setup: {error}")
+            message = ToolError.redact(f"module failed to start config setup: {error}")
+            # TODO(validate): CONFIG-START-FAILED-REDACT a config setup start failure reaches the caller redacted
+            logger.info(
+                "[VALIDATE CONFIG-START-FAILED-REDACT] config setup start failure reported to the caller: %s",
+                message,
+                extra={"mission_id": request.mission_id},
+            )
+            await context.abort(grpc.StatusCode.INTERNAL, message)
 
         updated_setup_data = await self.job_manager.generate_config_setup_module_response(job_id)
         logger.info("Setup response received", extra={"job_id": job_id})
 
+        # The job manager answers ``SetupModelT | ModuleCodeModel``: only the latter is a failure, so a setup
+        # model with a ``code`` field is configured. A bare dict answer keeps the older reading.
+        failure: dict[str, Any] | None = None
         if isinstance(updated_setup_data, ModuleCodeModel):
-            updated_setup_data = updated_setup_data.model_dump()
-        if isinstance(updated_setup_data, dict) and "code" in updated_setup_data:
+            updated_setup_data = failure = updated_setup_data.model_dump()
+        elif isinstance(updated_setup_data, dict):
+            failure = updated_setup_data if "code" in updated_setup_data else None
+        else:
+            updated_setup_data = updated_setup_data.model_dump(mode="json")
+            # TODO(validate): CONFIG-ANSWER-TYPED a setup model with a code field is configured, not aborted
+            logger.info(
+                "[VALIDATE CONFIG-ANSWER-TYPED] configured setup answered as its model", extra={"job_id": job_id}
+            )
+        if failure is not None:
             # The job manager and modules name the failure with a gRPC status (``DEADLINE_EXCEEDED``,
             # ``StatusCode.NOT_FOUND``) or a free code; only the latter is INTERNAL.
             status = grpc.StatusCode.__members__.get(
-                str(updated_setup_data["code"]).removeprefix("StatusCode."), grpc.StatusCode.INTERNAL
+                str(failure["code"]).removeprefix("StatusCode."), grpc.StatusCode.INTERNAL
             )
             if status is grpc.StatusCode.OK:
                 status = grpc.StatusCode.INTERNAL
             logger.error(
                 "config setup failed: code=%s status=%s message=%s",
-                updated_setup_data["code"],
+                failure["code"],
                 status.name,
-                updated_setup_data.get("message"),
+                failure.get("message"),
                 extra={"job_id": job_id},
             )
-            await context.abort(status, updated_setup_data.get("message") or "Config setup failed")
+            await context.abort(status, failure.get("message") or "Config setup failed")
 
         logger.debug("Updated setup data", extra={"job_id": job_id})
 
+        # A fetch or build still in flight read the setup before this configuration: it must not be cached over it.
+        if (self._setup_inflight.pop(setup_version.setup_id, None) is not None) | (
+            self._tool_cache_inflight.pop(setup_version.setup_id, None) is not None
+        ):
+            # TODO(validate): CONFIG-DROPS-INFLIGHT a fetch in flight during a configuration never caches over it
+            logger.info(
+                "[VALIDATE CONFIG-DROPS-INFLIGHT] in-flight setup fetch / tool build of %s dropped by configuration",
+                setup_version.setup_id,
+                extra={"job_id": job_id},
+            )
         self._cache_setup(
             setup_version.setup_id,
             SetupVersionData.model_construct(
@@ -726,7 +815,9 @@ class ModuleServicer(module_service_pb2_grpc.ModuleServiceServicer, ArgParser):
     ) -> module_dto_pb2.GetModuleCostResponse:
         """Get information about the module's cost configuration.
 
-        Aborts with UNIMPLEMENTED when the module has no cost format, INTERNAL on any other failure.
+        A module that declares no cost answers OK with an empty ``cost_schema``: no costs is a valid state, not a
+        missing method. Aborts with UNIMPLEMENTED when an overridden ``get_cost_format`` raises
+        ``NotImplementedError``, INTERNAL on any other failure.
 
         Args:
             request: The get module cost request.

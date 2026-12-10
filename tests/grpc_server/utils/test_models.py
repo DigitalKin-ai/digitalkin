@@ -1,305 +1,251 @@
-"""Tests for the gRPC utility models."""
+"""Server channel settings: what the ``SERVER_*`` environment resolves to before a port is opened.
 
+Port range, the address a module announces, where the TLS files come from, and the gRPC channel
+arguments. The effect of these settings on a listening server is covered in ``test_base_server.py``.
+"""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
+import pydantic
 import pytest
 
 from digitalkin.grpc_servers.exceptions import ConfigurationError, SecurityError
 from digitalkin.models.settings.certificate import get_certificate_settings
-from digitalkin.models.settings.server.server import ServerSettings
-from digitalkin.models.settings.utils.channel import ControlFlow, Credentials, SecurityMode
+from digitalkin.models.settings.server.grpc import GrpcServerSettings
+from digitalkin.models.settings.server.server import ServerSettings, get_server_settings
+from digitalkin.models.settings.utils.channel import BaseChannelSettings, ControlFlow, Credentials, SecurityMode
 from digitalkin.utils.env_manager import EnvManager
 
+if TYPE_CHECKING:
+    from pathlib import Path
 
-@pytest.mark.grpc
-class TestEnums:
-    """Tests for server mode and security mode enumerations."""
-
-    def test_server_mode_enum(self) -> None:
-        """Test the ServerMode enum."""
-        # Check SYNC value
-        assert ControlFlow.SYNC == "sync"
-
-        # Check ASYNC value
-        assert ControlFlow.ASYNC == "async"
-
-        # Check all enum members
-        expected_members = [ControlFlow.SYNC, ControlFlow.ASYNC]
-        actual_members = list(ControlFlow)
-
-        assert actual_members == expected_members
-
-    def test_security_mode_enum(self) -> None:
-        """Test the SecurityMode enum."""
-        # Check SECURE value
-        assert SecurityMode.SECURE == "secure"
-        # Check INSECURE value
-        assert SecurityMode.INSECURE == "insecure"
-
-        # Check all enum members
-        expected_members = [SecurityMode.SECURE, SecurityMode.INSECURE]
-        actual_members = list(SecurityMode)
-
-        assert actual_members == expected_members
+pytestmark = [pytest.mark.comp_grpc_server, pytest.mark.validation]
 
 
-@pytest.mark.grpc
-@pytest.mark.validation
-class TestServerCredentials:
-    """Tests for server credentials validation and error handling."""
+@pytest.mark.edge_case
+class TestChannelValues:
+    @pytest.mark.parametrize("port", ["1", "50055", "65535"])
+    def test_ports_inside_the_tcp_range_are_accepted(self, monkeypatch: pytest.MonkeyPatch, port: str) -> None:
+        monkeypatch.setenv("SERVER_CHANNEL_HOST", "module.internal")
+        monkeypatch.setenv("SERVER_CHANNEL_PORT", port)
 
-    def test_server_credentials_validation(self, tmp_path) -> None:
-        """Test validation of ServerCredentials."""
-        # Create test certificate files
-        server_key = tmp_path / "server.key"
-        server_cert = tmp_path / "server.crt"
-        ca_cert = tmp_path / "ca.crt"
+        assert ServerSettings().channel.address == f"module.internal:{port}"
 
-        server_key.write_text("TEST KEY")
-        server_cert.write_text("TEST CERT")
-        ca_cert.write_text("TEST CA CERT")
+    @pytest.mark.parametrize("port", ["0", "65536", "100000"])
+    def test_ports_outside_the_tcp_range_are_refused_naming_the_value(
+        self, monkeypatch: pytest.MonkeyPatch, port: str
+    ) -> None:
+        monkeypatch.setenv("SERVER_CHANNEL_PORT", port)
 
-        # Test valid credentials
-        creds = Credentials(
-            key_path=server_key,
-            cert_path=server_cert,
-            root_cert_path=ca_cert,
-        )
+        with pytest.raises(ConfigurationError, match=f"^Port must be between 1 and 65535, got {port}$"):
+            ServerSettings()
 
-        # Check key path
-        assert creds.key_path == server_key
+    @pytest.mark.parametrize("port", ["-1", "50055.5", "http"])
+    def test_values_that_are_not_a_port_number_are_refused(self, monkeypatch: pytest.MonkeyPatch, port: str) -> None:
+        monkeypatch.setenv("SERVER_CHANNEL_PORT", port)
 
-        # Check cert path
-        assert creds.cert_path == server_cert
+        with pytest.raises(pydantic.ValidationError, match="port"):
+            ServerSettings()
 
-        # Check root cert path
-        assert creds.root_cert_path == ca_cert
+    @pytest.mark.parametrize(
+        ("raw", "mode"),
+        [
+            ("sync", ControlFlow.SYNC),
+            ("SYNC", ControlFlow.SYNC),
+            ("async", ControlFlow.ASYNC),
+            ("Async", ControlFlow.ASYNC),
+        ],
+    )
+    def test_communication_mode_is_read_case_insensitively(
+        self, monkeypatch: pytest.MonkeyPatch, raw: str, mode: ControlFlow
+    ) -> None:
+        monkeypatch.setenv("SERVER_CHANNEL_COMMUNICATION_MODE", raw)
 
-        # Test optional root cert
-        creds_no_ca = Credentials(
-            key_path=server_key,
-            cert_path=server_cert,
-        )
+        assert ServerSettings().channel.communication_mode is mode
 
-        # Check root cert is None
-        assert creds_no_ca.root_cert_path is None
+    @pytest.mark.parametrize(
+        ("advertise", "announced"),
+        [
+            ({}, ("0.0.0.0", 50057)),  # ruff: ignore[hardcoded-bind-all-interfaces]
+            ({"SERVER_CHANNEL_ADVERTISE_HOST": "module.internal"}, ("module.internal", 50057)),
+            ({"SERVER_CHANNEL_ADVERTISE_PORT": "15084"}, ("0.0.0.0", 15084)),  # ruff: ignore[hardcoded-bind-all-interfaces]
+            (
+                {"SERVER_CHANNEL_ADVERTISE_HOST": "4.tcp.eu.ngrok.io", "SERVER_CHANNEL_ADVERTISE_PORT": "15084"},
+                ("4.tcp.eu.ngrok.io", 15084),
+            ),
+            ({"SERVER_CHANNEL_ADVERTISE_HOST": ""}, ("0.0.0.0", 50057)),  # ruff: ignore[hardcoded-bind-all-interfaces]
+        ],
+        ids=["listening", "host_only", "port_only", "tunnel", "empty_host"],
+    )
+    def test_announced_address_falls_back_to_the_listening_one_part_by_part(
+        self, monkeypatch: pytest.MonkeyPatch, advertise: dict[str, str], announced: tuple[str, int]
+    ) -> None:
+        monkeypatch.setenv("SERVER_CHANNEL_HOST", "0.0.0.0")  # ruff: ignore[hardcoded-bind-all-interfaces]
+        monkeypatch.setenv("SERVER_CHANNEL_PORT", "50057")
+        for name, value in advertise.items():
+            monkeypatch.setenv(name, value)
 
-    def test_server_credentials_validation_errors(self, tmp_path) -> None:
-        """Test validation errors in ServerCredentials."""
-        # Create only one of the files
-        server_key = tmp_path / "server.key"
-        server_key.write_text("TEST KEY")
+        channel = ServerSettings().channel
 
-        # Missing certificate file should raise error
-        with pytest.raises(SecurityError):
-            Credentials(
-                key_path=server_key,
-                cert_path=tmp_path / "nonexistent.crt",
-            )
+        assert channel.advertise_address == announced
+        assert channel.address == "0.0.0.0:50057"
 
 
-@pytest.mark.grpc
-@pytest.mark.validation
-class TestServerConfig:
-    """Tests for server configuration validation and properties."""
+class _Volume:
+    """A certificate directory holding the named files."""
 
-    def test_server_config_defaults(self) -> None:
-        """Test default values for ServerConfig."""
-        config = ServerSettings()
+    @staticmethod
+    def fill(directory: Path, *names: str) -> Path:
+        directory.mkdir(exist_ok=True)
+        for name in names:
+            (directory / name).write_text(name)
+        return directory
 
-        # Check host
-        assert config.channel.host == "[::]"
-        # Check port
-        assert config.channel.port == 50055
-        # Check max_workers
-        assert config.max_workers == 10
-        # Check mode
-        assert config.channel.communication_mode == ControlFlow.ASYNC
-        # Check security
-        assert config.channel.security == SecurityMode.INSECURE
-        # Check credentials
-        assert config.channel.credentials is None
-
-        # Check server_options (message limits + keepalive support)
-        expected_server_options = [
-            ('grpc.max_receive_message_length', 104857600),
-            ('grpc.max_send_message_length', 104857600),
-            ('grpc.keepalive_time_ms', 120000),
-            ('grpc.keepalive_timeout_ms', 20000),
-            ('grpc.keepalive_permit_without_calls', True),
-            ('grpc.http2.max_pings_without_data', 0),
-            ('grpc.http2.min_ping_interval_without_data_ms', 10000)
-        ]
-        assert config.grpc.options == expected_server_options
-        # Check enable_reflection
-        assert config.reflection is True
-
-    def test_server_grpc_options_are_int_typed(self) -> None:
-        """Server gRPC channel args must all be int — grpcio silently drops floats."""
-        from digitalkin.models.settings.server.grpc import GrpcServerSettings
-
-        for key, value in GrpcServerSettings().options:
-            assert isinstance(value, int), f"channel arg {key!r} is {type(value).__name__}, must be int"
-
-    def test_server_config_custom(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Test custom values for ServerConfig."""
-        expected_message_lenght = 10 * 1024 * 1024
-
-        monkeypatch.setenv("SERVER_CHANNEL_HOST", "localhost")
-        monkeypatch.setenv("SERVER_CHANNEL_PORT", "8000")
-        monkeypatch.setenv("SERVER_CHANNEL_COMMUNICATION_MODE", "async")
-        monkeypatch.setenv("SERVER_CHANNEL_SECURITY", "insecure")
-        monkeypatch.setenv("SERVER_GRPC_OPTIONS_MAX_SEND_MESSAGE_LENGTH", str(expected_message_lenght))
-        monkeypatch.setenv("SERVER_MAX_WORKERS", "4")
-        monkeypatch.setenv("SERVER_REFLECTION", "false")
-
-        config = ServerSettings()
-
-        # Check host
-        assert config.channel.host == "localhost"
-        # Check port
-        assert config.channel.port == 8000
-        # Check max_workers
-        assert config.max_workers == 4
-        # Check mode
-        assert config.channel.communication_mode == ControlFlow.ASYNC
-        # Check security
-        assert config.channel.security == SecurityMode.INSECURE
-        # Check server_options
-        assert config.grpc.max_send_message_length == expected_message_lenght
-        # Check enable_reflection
-        assert config.reflection is False
-
-    def test_server_config_secure_without_credentials(self, monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
-        """Secure mode without explicit paths is accepted, then fails on an empty volume.
-
-        The credentials are resolved from CERTIFICATE_CERT_VOLUME, so the
-        fail-closed check lives in EnvManager.server_credentials rather than in
-        the settings model.
-        """
+    @staticmethod
+    def use(monkeypatch: pytest.MonkeyPatch, **env: str) -> None:
         monkeypatch.setenv("SERVER_CHANNEL_SECURITY", "secure")
-        monkeypatch.delenv("SERVER_CHANNEL_CREDENTIALS", raising=False)
-        monkeypatch.setenv("CERTIFICATE_CERT_VOLUME", str(tmp_path))
+        for name, value in env.items():
+            monkeypatch.setenv(name, value)
+        get_server_settings.cache_clear()
         get_certificate_settings.cache_clear()
 
-        assert ServerSettings().channel.security == SecurityMode.SECURE
 
-        with pytest.raises(SecurityError, match="Server key or certificate not found"):
+@pytest.mark.security
+class TestServerCredentials:
+    """Explicit ``SERVER_CHANNEL_CREDENTIALS__*`` paths, else the ``CERTIFICATE_CERT_VOLUME`` directory."""
+
+    @pytest.mark.parametrize("field", ["key_path", "cert_path", "root_cert_path"])
+    def test_a_path_that_does_not_exist_is_refused_naming_the_file(self, tmp_path: Path, field: str) -> None:
+        present = _Volume.fill(tmp_path, "server.key", "server.crt", "ca.crt")
+        paths = {"key_path": present / "server.key", "cert_path": present / "server.crt", "root_cert_path": None}
+        paths[field] = tmp_path / "absent.pem"
+
+        with pytest.raises(SecurityError, match=f"^File not found: {tmp_path / 'absent.pem'}$"):
+            Credentials(**paths)
+
+    def test_generic_channel_in_secure_mode_requires_credentials(self) -> None:
+        with pytest.raises(ConfigurationError, match=r"^Credentials must be provided when using secure mode$"):
+            BaseChannelSettings(security=SecurityMode.SECURE)
+
+    @pytest.mark.parametrize(
+        ("files", "mtls", "root"),
+        [
+            (("server.key", "server.crt", "ca.crt"), "false", None),
+            (("server.key", "server.crt", "ca.crt"), "true", "ca.crt"),
+            (("server.key", "server.crt"), "false", None),
+        ],
+        ids=["ca_ignored_without_mtls", "ca_used_under_mtls", "tls_only"],
+    )
+    def test_volume_supplies_key_and_certificate_and_the_ca_only_under_mtls(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, files: tuple[str, ...], mtls: str, root: str | None
+    ) -> None:
+        volume = _Volume.fill(tmp_path / "volume", *files)
+        _Volume.use(monkeypatch, CERTIFICATE_CERT_VOLUME=str(volume), SERVER_CHANNEL_MTLS=mtls)
+
+        credentials = EnvManager.server_credentials()
+
+        assert (credentials.key_path, credentials.cert_path) == (volume / "server.key", volume / "server.crt")
+        assert credentials.root_cert_path == (None if root is None else volume / root)
+
+    def test_mtls_without_the_volume_ca_fails_closed(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+        """No ``ca.crt`` under ``SERVER_CHANNEL_MTLS`` must not start TLS without client authentication."""
+        volume = _Volume.fill(tmp_path / "volume", "server.key", "server.crt")
+        _Volume.use(monkeypatch, CERTIFICATE_CERT_VOLUME=str(volume), SERVER_CHANNEL_MTLS="true")
+
+        with pytest.raises(SecurityError, match=f"^Missing ca.crt in {volume}: "):
             EnvManager.server_credentials()
 
-    def test_server_config_secure_with_credentials(self, dummy_certs, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Test that secure mode with proper credentials is valid."""
-        monkeypatch.setenv("SERVER_CHANNEL_SECURITY", "secure")
+    @pytest.mark.parametrize(
+        "files", [(), ("server.key",), ("server.crt",), ("ca.crt",)], ids=["empty", "key_only", "cert_only", "ca_only"]
+    )
+    def test_volume_missing_the_key_or_the_certificate_fails_closed(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, files: tuple[str, ...]
+    ) -> None:
+        volume = _Volume.fill(tmp_path / "volume", *files)
+        _Volume.use(monkeypatch, CERTIFICATE_CERT_VOLUME=str(volume))
 
-        config = ServerSettings()
+        assert ServerSettings().channel.security is SecurityMode.SECURE
+        with pytest.raises(SecurityError, match=f"^Server key or certificate not found in {volume}$"):
+            EnvManager.server_credentials()
 
-        assert config.channel.security == SecurityMode.SECURE
-        assert config.channel.credentials.key_path == dummy_certs[0]
-        assert config.channel.credentials.cert_path == dummy_certs[1]
-        assert config.channel.credentials.root_cert_path == dummy_certs[2]
-
-    def test_server_config_insecure_with_credentials(self, dummy_certs, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Test that insecure mode can have credentials (though not required)."""
-        monkeypatch.setenv("SERVER_CHANNEL_SECURITY", "insecure")
-
-        config = ServerSettings()
-
-        assert config.channel.security == SecurityMode.INSECURE
-        assert config.channel.credentials.key_path == dummy_certs[0]
-        assert config.channel.credentials.cert_path == dummy_certs[1]
-        assert config.channel.credentials.root_cert_path == dummy_certs[2]
-
-    def test_server_config_insecure_without_credentials(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Test that insecure mode without credentials is valid."""
-        # This should not raise an exception
-        monkeypatch.setenv("SERVER_CHANNEL_SECURITY", "insecure")
-        monkeypatch.delenv("SERVER_CHANNEL_CREDENTIALS", raising=False)
-
-        config = ServerSettings()
-
-        assert config.channel.security == SecurityMode.INSECURE
-        assert config.channel.credentials is None
-
-    def test_server_config_port_validation(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Test port assignment behavior in ServerSettings.
-
-        The current model declares ``port`` as ``int`` without explicit range checks,
-        so out-of-range values are accepted.
-        """
-        # Common ports
-        try:
-            monkeypatch.setenv("SERVER_CHANNEL_PORT", "1")
-            ServerSettings()
-            monkeypatch.setenv("SERVER_CHANNEL_PORT", "65535")
-            ServerSettings()
-        except Exception as e:
-            pytest.fail(f"Valid port validation failed: {e}")
-
-        # Out-of-range values are currently accepted (no explicit bounds on `port`).
-        with pytest.raises(ConfigurationError, match="Port must be between 1 and 65535, got 0"):
-            monkeypatch.setenv("SERVER_CHANNEL_PORT", "0")
-            config_low = ServerSettings()
-
-        with pytest.raises(ConfigurationError, match="Port must be between 1 and 65535, got 65536"):
-            monkeypatch.setenv("SERVER_CHANNEL_PORT", "65536")
-            config_low = ServerSettings()
-
-    def test_server_config_address(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Test the address property of ServerSettings."""
-        monkeypatch.setenv("SERVER_CHANNEL_HOST", "localhost")
-        monkeypatch.setenv("SERVER_CHANNEL_PORT", "8000")
-        config = ServerSettings()
-        expected_address = "localhost:8000"
-
-        assert config.channel.address == expected_address
-
-
-@pytest.mark.grpc
-class TestServerConfigSubclasses:
-    """Tests for server configuration subclasses (ModuleServerConfig and RegistryServerConfig)."""
-
-    def test_module_server_config(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Test ModuleServerConfig specific properties."""
-        monkeypatch.setenv("SERVER_CHANNEL_ADVERTISE_HOST", "digitalkin-test-archetype-server")
-        config = ServerSettings()
-        expected_advertise_host = "digitalkin-test-archetype-server"
-
-        assert config.channel.advertise_host == expected_advertise_host
-
-    def test_registry_server_config(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Test RegistryServerConfig specific properties."""
-        monkeypatch.setenv("SERVER_CHANNEL_DATABASE_URL", "sqlite:///registry.db")
-        config = ServerSettings()
-        expected_database_url = "sqlite:///registry.db"
-
-        assert config.channel.database_url == expected_database_url
-
-
-class TestServerChannelAdvertiseAddress:
-    """The address a module announces: advertised host/port, else the listening ones."""
-
-    def test_falls_back_to_listening_host_and_port(self) -> None:
-        from digitalkin.models.settings.server.channel import ServerChannelSettings
-
-        channel = ServerChannelSettings(host="0.0.0.0", port=50057)  # noqa: S104
-
-        assert channel.advertise_address == ("0.0.0.0", 50057)  # noqa: S104
-
-    def test_tunnel_host_and_port_are_announced(self) -> None:
-        """Behind a TCP tunnel the public port differs from the one the server binds."""
-        from digitalkin.models.settings.server.channel import ServerChannelSettings
-
-        channel = ServerChannelSettings(
-            host="0.0.0.0",  # noqa: S104
-            port=50057,
-            advertise_host="4.tcp.eu.ngrok.io",
-            advertise_port=15084,
+    def test_explicit_paths_win_over_the_volume(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+        volume = _Volume.fill(tmp_path / "volume", "server.key", "server.crt")
+        explicit = _Volume.fill(tmp_path / "explicit", "tls.key", "tls.crt")
+        _Volume.use(
+            monkeypatch,
+            CERTIFICATE_CERT_VOLUME=str(volume),
+            SERVER_CHANNEL_CREDENTIALS__KEY_PATH=str(explicit / "tls.key"),
+            SERVER_CHANNEL_CREDENTIALS__CERT_PATH=str(explicit / "tls.crt"),
         )
 
-        assert channel.advertise_address == ("4.tcp.eu.ngrok.io", 15084)
+        credentials = EnvManager.server_credentials()
 
-    def test_advertise_port_read_from_env(self, monkeypatch) -> None:  # noqa: ANN001
-        from digitalkin.models.settings.server.channel import ServerChannelSettings
+        assert (credentials.key_path, credentials.cert_path, credentials.root_cert_path) == (
+            explicit / "tls.key",
+            explicit / "tls.crt",
+            None,
+        )
 
-        monkeypatch.setenv("SERVER_CHANNEL_ADVERTISE_PORT", "15084")
-        monkeypatch.setenv("SERVER_CHANNEL_PORT", "50057")
+    def test_half_an_explicit_pair_is_not_mixed_with_the_volume(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """An explicit key without its certificate: the pair comes whole from the volume."""
+        volume = _Volume.fill(tmp_path / "volume", "server.key", "server.crt")
+        explicit = _Volume.fill(tmp_path / "explicit", "tls.key")
+        _Volume.use(
+            monkeypatch,
+            CERTIFICATE_CERT_VOLUME=str(volume),
+            SERVER_CHANNEL_CREDENTIALS__KEY_PATH=str(explicit / "tls.key"),
+        )
 
-        assert ServerChannelSettings().advertise_address[1] == 15084
+        credentials = EnvManager.server_credentials()
+
+        assert (credentials.key_path, credentials.cert_path) == (volume / "server.key", volume / "server.crt")
+
+
+@pytest.mark.regression
+class TestGrpcChannelArguments:
+    """grpcio drops a channel argument whose value is not an ``int``: env strings must be converted."""
+
+    def test_arguments_read_from_the_environment_are_integers_in_grpc_order(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("SERVER_GRPC_OPTIONS_MAX_RECEIVE_MESSAGE_LENGTH", "1048576")
+        monkeypatch.setenv("SERVER_GRPC_OPTIONS_MAX_SEND_MESSAGE_LENGTH", "2097152")
+        monkeypatch.setenv("SERVER_GRPC_OPTIONS_KEEPALIVE_TIME", "30000")
+        monkeypatch.setenv("SERVER_GRPC_OPTIONS_KEEPALIVE_TIMEOUT", "5000")
+        monkeypatch.setenv("SERVER_GRPC_OPTIONS_KEEPALIVE_PERMIT_WITHOUT_CALLS", "false")
+        monkeypatch.setenv("SERVER_GRPC_OPTIONS_MAX_PINGS_WITHOUT_DATA", "2")
+        monkeypatch.setenv("SERVER_GRPC_OPTIONS_MIN_PING_INTERVAL", "7000")
+
+        options = ServerSettings().grpc.options
+
+        assert options == [
+            ("grpc.max_receive_message_length", 1048576),
+            ("grpc.max_send_message_length", 2097152),
+            ("grpc.keepalive_time_ms", 30000),
+            ("grpc.keepalive_timeout_ms", 5000),
+            ("grpc.keepalive_permit_without_calls", False),
+            ("grpc.http2.max_pings_without_data", 2),
+            ("grpc.http2.min_ping_interval_without_data_ms", 7000),
+        ]
+        assert [type(value) for _, value in options] == [int, int, int, int, bool, int, int]
+
+    def test_default_arguments_allow_100_mib_messages_and_unlimited_pings(self) -> None:
+        options = dict(GrpcServerSettings().options)
+
+        assert options["grpc.max_receive_message_length"] == options["grpc.max_send_message_length"] == 100 * 1024**2
+        assert options["grpc.http2.max_pings_without_data"] == 0
+        assert options["grpc.keepalive_permit_without_calls"] is True
+        assert options["grpc.keepalive_timeout_ms"] < options["grpc.keepalive_time_ms"]
+
+    @pytest.mark.parametrize("value", ["-1", "1.5", "big"])
+    def test_a_size_that_is_not_a_non_negative_integer_is_refused(
+        self, monkeypatch: pytest.MonkeyPatch, value: str
+    ) -> None:
+        monkeypatch.setenv("SERVER_GRPC_OPTIONS_MAX_RECEIVE_MESSAGE_LENGTH", value)
+
+        with pytest.raises(pydantic.ValidationError):
+            GrpcServerSettings()

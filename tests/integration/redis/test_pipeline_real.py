@@ -1,133 +1,130 @@
-"""L1 — Pipeline performance and atomicity on real Redis.
+"""``ModuleRunner``'s output writer (``_on_output``) against real Redis.
 
-Verifies:
-- Pipeline batching is measurably faster than individual commands
-- MULTI/EXEC inside pipeline provides atomicity
-- Pipeline error handling (partial failures)
-- Pipeline + EXPIRE atomic pattern
-
-Requires: real Redis via docker-compose --profile redis up -d
+Contract (``docs/gateway_protocol.md``): outputs are persisted to ``task:{id}:stream`` with a
+``seq`` that is monotonic from 1; the stream is bounded by ``redis_stream_maxlen`` (approximate
+trimming), and a reader whose cursor predates the oldest retained entry is served from the
+oldest available and sees a seq jump.
 """
 
 from __future__ import annotations
 
-import time
+import asyncio
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
-from digitalkin.core.task_manager.redis.redis_client import RedisClient
+from tests.integration.redis._sdk_stack import Consumer, Knobs, RtChunk, RtGate, RtOutputModel, SdkStack, Wire
 
-pytestmark = [pytest.mark.integration, pytest.mark.timeout(30)]
+if TYPE_CHECKING:
+    from digitalkin.core.task_manager.redis.redis_client import RedisClient
 
-
-class TestPipelinePerformance:
-    """Pipeline should be significantly faster than individual commands."""
-
-    async def test_pipeline_vs_individual_speed(self, redis_client: RedisClient) -> None:
-        """100-cmd pipeline must be >5x faster than 100 individual SET/GET."""
-        n = 100
-
-        # Individual commands
-        t0 = time.monotonic()
-        for i in range(n):
-            await redis_client.set(f"ind:{i}", f"v{i}")
-        for i in range(n):
-            await redis_client.get(f"ind:{i}")
-        individual_ms = (time.monotonic() - t0) * 1000
-
-        # Pipeline
-        t0 = time.monotonic()
-        pipe = redis_client.pipeline()
-        for i in range(n):
-            pipe.set(f"pipe:{i}", f"v{i}")
-        for i in range(n):
-            pipe.get(f"pipe:{i}")
-        results = await pipe.execute()
-        pipeline_ms = (time.monotonic() - t0) * 1000
-
-        # Verify correctness
-        assert len(results) == 2 * n
-        for i in range(n):
-            assert results[n + i] == f"v{i}".encode()
-
-        # Pipeline should be >3x faster (conservative threshold for CI)
-        ratio = individual_ms / pipeline_ms
-        assert ratio > 3, f"Pipeline only {ratio:.1f}x faster ({pipeline_ms:.1f}ms vs {individual_ms:.1f}ms individual)"
+pytestmark = [pytest.mark.integration, pytest.mark.comp_core, pytest.mark.timeout(30)]
 
 
-class TestPipelineAtomicity:
-    """MULTI/EXEC inside pipeline provides transaction semantics."""
+@pytest.mark.wire
+class TestStoredFrame:
+    async def test_each_output_is_one_entry_holding_the_dumped_model_and_its_seq(
+        self, redis_client: RedisClient
+    ) -> None:
+        query = {"root": {"protocol": "rt_emit", "count": 3, "pad": 70_000}}
+        async with SdkStack.running(redis_client) as stack, Consumer.serving(query) as consumer:
+            await stack.run_to_end("frame", consumer)
+            raw = await redis_client._client.xrange("task:frame:stream")
+            entries = await Wire.entries(redis_client, "frame")
 
-    async def test_multi_exec_in_pipeline(self, redis_client: RedisClient) -> None:
-        """Transaction inside pipeline executes atomically."""
-        pipe = redis_client._client.pipeline(transaction=True)
-        pipe.set("tx:a", "1")
-        pipe.set("tx:b", "2")
-        pipe.incr("tx:a")
-        results = await pipe.execute()
+        assert [sorted(fields) for _, fields in raw] == [[b"pb", b"seq"]] * 4 + [[b"eos"]]
+        assert [(seq, protocol) for seq, protocol, _ in entries] == [
+            ("0", "stream.start"),
+            ("1", "rt_chunk"),
+            ("2", "rt_chunk"),
+            ("3", "rt_chunk"),
+            (None, "<eos>"),
+        ]
+        for index, (_, _, data) in enumerate(entries[1:4]):
+            root = dict(data["root"])
+            assert root.pop("created_at")
+            assert root == {"protocol": "rt_chunk", "index": index, "pad": "x" * 70_000}
+            assert data["annotations"] == {}
+        # The pushed frames are the stored ones, byte for byte, relabelled seq + 1.
+        assert [(seq, data) for seq, _, data in consumer.frames[:4]] == [
+            (int(seq) + 1, data) for seq, _, data in entries[:4]
+        ]
 
-        assert results[0] is True  # SET OK
-        assert results[1] is True  # SET OK
-        assert results[2] == 2  # INCR result
 
-        val_a = await redis_client.get("tx:a")
-        val_b = await redis_client.get("tx:b")
-        assert val_a == b"2"
-        assert val_b == b"2"
+@pytest.mark.concurrency
+class TestSeqOrderUnderConcurrentOutputs:
+    async def test_sequential_outputs_are_stored_in_seq_order_without_gap(self, redis_client: RedisClient) -> None:
+        query = {"root": {"protocol": "rt_emit", "count": 120}}
+        async with SdkStack.running(redis_client) as stack, Consumer.serving(query) as consumer:
+            await stack.run_to_end("seq", consumer)
+            entries = await Wire.entries(redis_client, "seq")
+
+        assert [seq for seq, _, _ in entries[:-1]] == [str(n) for n in range(121)]
+        assert consumer.indexes() == list(range(120))
+        assert consumer.seqs() == list(range(1, 123))
+
+    async def test_two_concurrent_outputs_are_stored_in_seq_order(
+        self, redis_client: RedisClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A handler fans out two sends; the first one's round trip is the slower (network jitter)."""
+        query = {"root": {"protocol": "rt_emit", "count": 1, "hold": True}}
+        async with SdkStack.running(redis_client) as stack, Consumer.serving(query) as consumer:
+            assert (await stack.start_stream("race", consumer.address)).accepted is True
+            await asyncio.wait_for(RtGate.held.wait(), 5)
+            send = stack.job_manager.tasks_sessions["race"].module.context.callbacks.send_message
+            original = redis_client.pipeline
+            jitter = [0.15]
+
+            def _pipeline() -> Any:
+                pipe = original()
+                if jitter:
+                    delay = jitter.pop()
+                    execute = pipe.execute
+
+                    async def _slow_execute(*args: Any, **kwargs: Any) -> Any:
+                        await asyncio.sleep(delay)
+                        return await execute(*args, **kwargs)
+
+                    pipe.execute = _slow_execute  # type: ignore[method-assign]
+                return pipe
+
+            monkeypatch.setattr(redis_client, "pipeline", _pipeline)
+            await asyncio.gather(
+                send(RtOutputModel(root=RtChunk(index=10))),
+                send(RtOutputModel(root=RtChunk(index=11))),
+            )
+            monkeypatch.undo()
+            RtGate.release.set()
+            await asyncio.wait_for(consumer.done.wait(), 5)
+            await stack.wait_idle("race")
+            entries = await Wire.entries(redis_client, "race")
+
+        stored = [int(seq) for seq, _, _ in entries if seq is not None]
+        assert sorted(stored) == [0, 1, 2, 3]
+        assert stored == [0, 1, 2, 3]
 
 
-class TestPipelineProductionPatterns:
-    """Patterns used by SDK components."""
+@pytest.mark.edge_case
+class TestStreamIsBounded:
+    async def test_stream_is_trimmed_near_maxlen_and_a_stale_cursor_sees_the_seq_jump(
+        self, redis_client: RedisClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("DIGITALKIN_GATEWAY_STREAM_REDIS_STREAM_MAXLEN", "20")
+        Knobs.distinct_ttls(monkeypatch)
+        query = {"root": {"protocol": "rt_emit", "count": 400}}
+        async with SdkStack.running(redis_client) as stack, Consumer.serving(query) as consumer:
+            await stack.run_to_end("bound", consumer)
+            entries = await Wire.entries(redis_client, "bound")
+            ttl = await redis_client._client.ttl("task:bound:stream")
+            resumed = [m.seq async for m in stack.gateway._consume_from_redis("bound", from_seq=3)]
 
-    async def test_hset_expire_atomic(self, redis_client: RedisClient) -> None:
-        """HSET + EXPIRE in one pipeline round-trip."""
-        pipe = redis_client.pipeline()
-        pipe.hset("task:state:t1", mapping={"status": "running", "started": "now"})
-        pipe.expire("task:state:t1", 86400)
-        results = await pipe.execute()
-
-        assert len(results) == 2
-        data = await redis_client.hgetall("task:state:t1")
-        assert data[b"status"] == b"running"
-
-        ttl = await redis_client._client.ttl("task:state:t1")
-        assert ttl > 86000
-
-    async def test_stream_batch_xadd(self, redis_client: RedisClient) -> None:
-        """ProtoStreamWriter._flush(): batch XADD via pipeline."""
-        pipe = redis_client.pipeline()
-        for i in range(20):
-            pipe.xadd("task:stream:batch", {"pb": f"data_{i}".encode(), "seq": str(i + 1)})
-        results = await pipe.execute()
-
-        assert len(results) == 20
-        # All entry IDs should be non-None
-        for entry_id in results:
-            assert entry_id is not None
-
-        length = await redis_client.xlen("task:stream:batch")
-        assert length == 20
-
-    async def test_unregister_pipeline(self, redis_client: RedisClient) -> None:
-        """StreamRegistry.unregister(): DECR + ZREM + DELETE in one pipeline."""
-        # Setup: simulate registered session
-        await redis_client.set("gateway:session_count", "5")
-        await redis_client.zadd("gateway:heartbeats", {"task_1": 1000.0})
-        await redis_client.hset("gateway:session:task_1", {"status": "active"})
-
-        # Pipeline unregister
-        pipe = redis_client.pipeline()
-        pipe.decr("gateway:session_count")
-        pipe.zrem("gateway:heartbeats", "task_1")
-        pipe.delete("gateway:session:task_1")
-        results = await pipe.execute()
-
-        assert results[0] == 4  # count decremented
-        assert results[1] == 1  # 1 member removed from zset
-        assert results[2] == 1  # 1 key deleted
-
-        # Verify cleanup
-        count = await redis_client.get("gateway:session_count")
-        assert count == b"4"
-        members = await redis_client.zrangebyscore("gateway:heartbeats", "-inf", "+inf")
-        assert b"task_1" not in members
+        stored = [int(seq) for seq, _, _ in entries[:-1]]
+        # Approximate trimming drops whole macro-nodes: bounded, never the full 402 entries, newest kept.
+        assert 20 <= len(stored) <= 150
+        assert stored == list(range(stored[0], 401))
+        assert entries[-1][1] == "<eos>"
+        assert Knobs.armed(ttl, Knobs.FINAL)
+        # The consumer stopped at wire seq 3; what it missed is gone: delivery restarts at the oldest
+        # retained entry, labelled off its stored seq, so the jump is visible, and ends one past the last.
+        assert stored[0] > 3
+        assert resumed == [*[seq + 1 for seq in stored], 402]

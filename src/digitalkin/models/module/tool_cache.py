@@ -1,5 +1,6 @@
 """Tool cache for resolved tool references."""
 
+import hashlib
 import re
 from typing import TYPE_CHECKING, Any
 
@@ -72,11 +73,17 @@ class ToolModuleInfo(ModuleInfo):
             name: Human-readable name (e.g., "Google Search").
 
         Returns:
-            Slugified name (e.g., "google_search").
+            Slugified name (e.g., "google_search"); ``tool_<hash of the name>`` when the name has no ASCII
+            letter or digit.
         """
-        slug = name.lower()
-        slug = re.sub(r"[^a-z0-9]+", "_", slug)
-        return slug.strip("_")
+        slug = re.sub(r"[^a-z0-9]+", "_", name.lower()).strip("_")
+        if slug:
+            return slug
+        # TODO(validate): SLUG-NON-ASCII-NAME a tool named without an ASCII letter or digit gets
+        # 'tool_<hash>__<trigger>' functions, distinct per name, instead of '__<trigger>'
+        slug = f"tool_{hashlib.sha256(name.encode()).hexdigest()[:8]}"
+        logger.debug("[VALIDATE SLUG-NON-ASCII-NAME] Tool name %r has no ASCII letter or digit: slug '%s'", name, slug)
+        return slug
 
     @classmethod
     async def from_module_info(
@@ -111,6 +118,13 @@ class ToolModuleInfo(ModuleInfo):
         if llm_format:
             input_schema = input_schema.get("json_schema", input_schema)
 
+        # TODO(validate): TOOL-INFO-TAGS a resolved tool carries the registry tags of its module (was always [])
+        logger.debug(
+            "[VALIDATE TOOL-INFO-TAGS] Tool '%s' keeps its module tags %s",
+            tool_name,
+            module_info.tags,
+            extra={"setup_id": setup_id},
+        )
         return cls(
             module_id=module_info.module_id,
             module_type=module_info.module_type,
@@ -120,6 +134,7 @@ class ToolModuleInfo(ModuleInfo):
             module_name=module_info.module_name,
             documentation=module_info.documentation,
             status=module_info.status,
+            tags=module_info.tags,
             tools=cls.extract_tools_from_schema(input_schema),
             setup_id=setup_id,
             tool_name=tool_name,
@@ -156,6 +171,9 @@ class ToolModuleInfo(ModuleInfo):
     def extract_tools_from_schema(schema: dict[str, Any]) -> list[ToolDefinition]:
         """Extract tool definitions from a discriminated union input schema.
 
+        SDK utility protocols (``healthcheck_*``, ``stream.*``) are skipped by protocol value, whatever their
+        ``$defs`` key.
+
         Args:
             schema: JSON schema with $defs containing protocol-based types.
 
@@ -166,14 +184,20 @@ class ToolModuleInfo(ModuleInfo):
 
         tools: list[ToolDefinition] = []
         defs = schema.get("$defs", {})
-        utility_protocols = {cls.__name__ for cls in UtilityProtocol.__subclasses__()}
+        utility_protocols = UtilityProtocol.protocols()
 
         for def_name, def_schema in defs.items():
-            if def_name in utility_protocols:
-                continue
-
             protocol_prop = def_schema.get("properties", {}).get("protocol", {})
             if "const" not in protocol_prop:
+                continue
+            if protocol_prop["const"] in utility_protocols:
+                # TODO(validate): UTILITY-PROTOCOL-BY-VALUE a peer's healthcheck_*/stream.* definition is never an
+                # LLM tool, whatever its $defs key
+                logger.debug(
+                    "[VALIDATE UTILITY-PROTOCOL-BY-VALUE] Utility protocol skipped, not a tool: $defs '%s' %s",
+                    def_name,
+                    def_schema,
+                )
                 continue
 
             inlined = LlmReadySchema.inline_refs({**def_schema, "$defs": defs})
@@ -227,8 +251,8 @@ class ToolCache(BaseModel):
     def mission_view(self, dynamic: dict[str, ToolModuleInfo] | None = None) -> "ToolCache":
         """Build a per-mission view that shares this cache's ``declared`` entries.
 
-        The mapping is shallow-copied so a mission can never mutate the shared
-        declared layer, while the ``ToolModuleInfo`` values are reused as-is
+        Both mappings are shallow-copied so a mission can never mutate the shared
+        declared layer nor the caller's seed, while the ``ToolModuleInfo`` values are reused as-is
         (they are treated as immutable, and re-validating them per turn is not free).
 
         Args:
@@ -237,7 +261,10 @@ class ToolCache(BaseModel):
         Returns:
             A new ``ToolCache`` whose ``dynamic`` layer is private to this mission.
         """
-        return ToolCache.model_construct(declared=dict(self.declared), dynamic=dynamic or {})
+        if dynamic:
+            # TODO(validate): MISSION-VIEW-SEED-COPY two missions seeded from one dict never share later loads
+            logger.debug("[VALIDATE MISSION-VIEW-SEED-COPY] Mission tool layer seeded with a copy of %s", list(dynamic))
+        return ToolCache.model_construct(declared=dict(self.declared), dynamic=dict(dynamic or {}))
 
     def add(self, tool_module_info: ToolModuleInfo) -> None:
         """Add a setup-declared tool to the ``declared`` layer.

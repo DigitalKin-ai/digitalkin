@@ -16,6 +16,7 @@ Each manager is then a thin subclass declaring its ``module_type`` and a single
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 import weakref
 from abc import ABC, abstractmethod
@@ -30,8 +31,10 @@ from digitalkin.community.agno.toolkits.base import DkToolkit
 from digitalkin.grpc_servers.exceptions import PermissionDeniedError, ServerError
 from digitalkin.logger import logger
 from digitalkin.models.services.registry import RegistryModuleType
+from digitalkin.modules.tool_error import ToolError
 from digitalkin.services.registry.exceptions import RegistryModuleNotFoundError, RegistryServiceError
 from digitalkin.services.setup.exceptions import SetupServiceError
+from digitalkin.utils.json_structure import JsonStructure
 from digitalkin.utils.proto_utils import ProtoUtils
 from digitalkin.utils.setup_content_validator import SetupContentValidator
 
@@ -126,42 +129,58 @@ class RegistryActionCtx(BaseActionCtx):
             logger.info("[VALIDATE SERVICE-WRITE-LOCK] Write on %s waits for another", setup_id)
         return lock
 
-    async def written_version(self, saved: SetupData, *, current: bool) -> SetupVersionData:
-        """Return the version a revision cut: the one ``saved`` serves, or, staged, the newest one.
+    async def written_version(self, saved: SetupData, content: dict[str, Any], *, current: bool) -> SetupVersionData:
+        """Return the version a revision cut: the one ``saved`` serves, or, staged, the newest one holding ``content``.
 
-        Call it under the setup's lock, so no other write of this process lands in between.
+        The lock holds within one process only: another gateway may stage a version of the same setup in between, so
+        a staged version is found by its content, never as the newest one.
 
         Args:
             saved: The setup ``update_setup`` returned.
+            content: The content the revision wrote.
             current: Whether the revision was activated (``set_as_current``).
 
         Returns:
             The version the revision cut.
 
         Raises:
-            SetupServiceError: A staged revision that the version history does not show; the write
-                itself is saved.
+            SetupServiceError: A staged revision that the recent version history does not show; the write itself is
+                saved.
         """
         if current:
             return saved.current_setup_version
-        versions = (await self.setup.list_setup_versions({"setup_id": saved.id, "limit": 1})).setup_versions
-        if not versions or versions[0].id == saved.current_setup_version.id:
+        serving = saved.current_setup_version.id
+        versions = (await self.setup.list_setup_versions({"setup_id": saved.id})).setup_versions
+        # The wire holds every number as a double, so an int above 2**53 reads back rounded: the content is matched
+        # as sent (a backend answering the stored objects) or with its numbers as doubles (the wire).
+        doubles = json.loads(json.dumps(content), parse_int=float)
+        written = next((v for v in versions if v.id != serving and v.content in (content, doubles)), None)
+        if written is None:
             logger.error(
-                "Staged revision of %s not found in its history (newest: %s, serving: %s)",
+                "Staged revision of %s not found among its %d newest versions (serving: %s): %s",
                 saved.id,
-                versions[0].id if versions else None,
-                saved.current_setup_version.id,
+                len(versions),
+                serving,
+                [v.id for v in versions],
             )
             msg = f"the staged version of {saved.id} was saved but could not be identified: find it with list_versions"
             raise SetupServiceError(msg)
-        # TODO(validate): STAGED-RECEIPT a staged write answers the version it cut, which set_version activates
+        if written.content != content:
+            # TODO(validate): STAGED-RECEIPT-DOUBLE a staged write of an int above 2**53 answers the version it cut
+            logger.info(
+                "[VALIDATE STAGED-RECEIPT-DOUBLE] Staged %s of %s found with its numbers read as doubles",
+                written.id,
+                saved.id,
+            )
+        # TODO(validate): STAGED-RECEIPT a staged write answers the version it cut, even with another gateway staging
         logger.info(
-            "[VALIDATE STAGED-RECEIPT] Staged %s of %s (serving %s)",
-            versions[0].id,
+            "[VALIDATE STAGED-RECEIPT] Staged %s of %s (serving %s, %d newer versions skipped)",
+            written.id,
             saved.id,
-            saved.current_setup_version.id,
+            serving,
+            versions.index(written),
         )
-        return versions[0]
+        return written
 
     async def validate_content(self, module_id: str, content: dict[str, Any]) -> None:
         """Validate ``content`` against the module's config schema before a write (best-effort).
@@ -195,7 +214,10 @@ class RegistryActionCtx(BaseActionCtx):
         its kind — a raw ``get``/``update``/``delete`` would let ``kins_manager`` read a
         tool or ``tools_manager`` delete a service. The read is the one the action needs (``key``
         narrows it to one part, carrying the setup's ``module_id`` all the same) and refuses a
-        deleted id; the module's type comes from :attr:`kinds` or the registry.
+        deleted id; the module's type comes from :attr:`kinds` or the registry. A keyed read the
+        setup service refuses is followed by the whole read, kind-checked: a foreign setup gets
+        the same refusal whatever keys it holds, and the key is resolved here, a dotted list index
+        (``items.0.title``) read the grammar's way (``items[0].title``).
 
         Args:
             setup_id: The setup id the action targets.
@@ -210,8 +232,30 @@ class RegistryActionCtx(BaseActionCtx):
             ValueError: The setup's backing module is not of this manager's type.
             RegistryModuleNotFoundError: The backing module cannot be resolved and ``orphan_ok``
                 is not set.
+            SetupServiceError: The setup does not exist, or ``key`` names nothing in its configuration.
         """
-        setup = await self.setup.get_setup({"setup_id": setup_id, "structure_key": key or ""})
+        try:
+            setup = await self.setup.get_setup({"setup_id": setup_id, "structure_key": key or ""})
+        except SetupServiceError as error:
+            if not key:
+                raise
+            # TODO(validate): KEYED-READ-KIND-FIRST a keyed load of a foreign setup answers the kind refusal, any key
+            logger.info(
+                "[VALIDATE KEYED-READ-KIND-FIRST] keyed read of %s refused (%s): kind checked on the whole setup",
+                setup_id,
+                error,
+            )
+            setup = await self.ensure_kind(setup_id, orphan_ok=orphan_ok)
+            version = setup.current_setup_version
+            path = JsonStructure.canonical(version.content, key)
+            found = JsonStructure.resolve(version.content, [path])
+            if not found:
+                raise
+            # TODO(validate): KEYED-READ-LOCAL a keyed read the setup service refuses is resolved on the whole setup
+            logger.info("[VALIDATE KEYED-READ-LOCAL] keyed read of %s: %s resolved locally as %s", setup_id, key, path)
+            return setup.model_copy(
+                update={"current_setup_version": version.model_copy(update={"content": {key: found[path]}})}
+            )
         now = time.monotonic()
         cached = self.kinds.get(setup.module_id)
         if cached is not None and now - cached[1] < 600:  # ruff: ignore[magic-value-comparison] - one use: a removed module ages out
@@ -421,8 +465,13 @@ class RegistryObjectToolKit(DkToolkit):
         """
         try:
             return True, await coro
-        except PermissionDeniedError:
-            return False, self._fail(f"permission denied: {op}", tool=op)
+        except PermissionDeniedError as error:
+            # The interceptor writes "[<rpc>] <the service's reason>": the reason is what the model can act on.
+            # The server's text reaches the model: masked as any failure text, though Horizon's are fixed today.
+            reason = ToolError.redact(str(error).partition("] ")[2] or str(error))
+            # TODO(validate): GUARD-DENIAL-REASON a refused change of visibility tells the model why
+            logger.info("[VALIDATE GUARD-DENIAL-REASON] %s: %s denied: %s", type(self).__name__, op, reason)
+            return False, self._fail(f"permission denied: {op}: {reason}", tool=op)
         except (SetupServiceError, RegistryServiceError, ServerError, ValueError) as error:
             logger.warning("%s: %s failed: %s", type(self).__name__, op, error)
             return False, self._fail(str(error), tool=op)

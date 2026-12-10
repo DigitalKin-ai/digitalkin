@@ -14,8 +14,9 @@ class SecretStrategy(BaseStrategy, ABC):
         """Resolve the secret object attached to this setup.
 
         Returns:
-            The secret values (matching the module's secret_schema), or None if not found.
+            The secret values: a flat dict of strings holding the keys of the module's secret_schema
+            the user bound (``{}`` when it declares none), or None if the setup or mission is not found.
 
         Raises:
-            SecretServiceError: If the service call fails.
+            SecretServiceError: If the service call fails, or a required secret key has no binding.
         """

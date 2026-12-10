@@ -136,21 +136,28 @@ Both flags are keyword-only and required. `force=True` re-resolves dynamic field
 Config setup runs `run_config_setup(context, config_setup_data)` once, before the setup is saved.
 Use it for one-off work such as indexing files; the module then initializes with the returned setup.
 
-Secrets are not injected. Read them on demand with `await context.secret.get_secret()` (a `dict` or `None`).
+Secrets are not injected. Read them on demand with `await context.secret.get_secret()`.
+It returns a flat `dict[str, str]` holding one string per bound key (`{}` when the setup declares no key),
+or `None` when the service finds no such setup or mission.
+A required key the user has not bound raises `SecretServiceError` naming the missing keys.
 In remote mode this calls `UserProfileService.GetSetupSecret` for the current setup and mission.
+Locally, `DefaultSecret.add_secret` accepts only that shape: a number, a nested object or a non-string key
+raises `ValueError`, since the service never answers one (store `"5432"`, not `5432`).
+
+`await context.user_profile.get_user_profile()` returns `None` when the mission has no user profile.
 
 ## ModuleContext
 
 | Attribute | Content |
 | --- | --- |
 | `communication` | Module-to-module calls (`call_module`, `get_module_schemas`). |
-| `cost` | Cost reporting and limits. |
+| `cost` | Cost reporting (`add`). Prices come from `services_config_params["cost"]["config"]`: on Horizon `get_cost_config` and `set_cost_config` raise (the backend answers `UNIMPLEMENTED`). `set_limits` and `check_limit` only compute: the SDK never calls `check_limit`, so a module that wants a limit enforced calls it before spending. |
 | `filesystem` | File storage. |
 | `identity` | Identity strategy. |
 | `registry` | Module and setup discovery (`discover_by_id`). |
-| `secret` | `get_secret()` for the current setup. |
-| `storage` | Typed record storage; collections declared in `services_config_params["storage"]["config"]`. |
-| `user_profile` | User profile access. |
+| `secret` | `get_secret()` for the current setup: a flat `dict[str, str]` or `None`. |
+| `storage` | Typed record storage; collections declared in `services_config_params["storage"]["config"]`. See [Storage scopes and listing](#storage-scopes-and-listing). |
+| `user_profile` | User profile access; `get_user_profile()` is `None` for a mission without profile. |
 | `setup` | Setup service, shared from the servicer; may be `None`. |
 | `task_manager` | Signal transport for the task; may be `None`. |
 | `session` | `job_id`, `mission_id`, `setup_id`, `setup_version_id`, `timezone`; `current_ids()` for log `extra`. |
@@ -180,6 +187,10 @@ In remote mode this calls `UserProfileService.GetSetupSecret` for the current se
 Remote strategies get `client_config` from `CLIENT_CHANNEL_*` unless `services_config_params` provides one.
 `secret` reuses the `user_profile` params when it has none.
 `storage` always registers the SDK-owned `mission` collection (`MissionRecord`); a module's own `mission` entry wins.
+`DefaultRegistry` starts empty, as the registry does before a module is provisioned: seed it with
+`add_module(ModuleInfo(...))` and `add_setup(SetupInfo(...))`. Its `register` only updates a module it holds (`None`
+otherwise), keeps that row's type, name and tags, and raises `RegistryServiceError` for what the registry refuses: an
+UNSPECIFIED type, a missing schema of the seven, an empty address or version, a port outside 1-65535.
 
 ```python
 from digitalkin.services.services_models import ServicesStrategy
@@ -192,6 +203,42 @@ class MyModule(ToolModule[...]):
         "storage": {"config": {"notes": NoteRecord}},   # collection name -> model
         "cost": {"config": {}},
     }
+```
+
+### Storage scopes and listing
+
+Every `context.storage` call takes a `context`: `Context.MISSIONS` (default) or `Context.SETUP` to read and write,
+`Context.USERS` to list across the user's missions (read-only).
+`Context.ORGANIZATIONS` and `Context.UNSPECIFIED` raise `ValueError` before any call: the service has no such scope.
+
+`store()` creates the record or replaces the one already under that key, as the service does. On the storage
+service every write counts against its row quota (10 records per collection and 50 per mission and user by default),
+a replace included: keep one record per mission rather than one per task. A `Context.SETUP` record is written to the
+task's mission setup and is visible to every user of that setup: see the `StorageStrategy` docstring.
+
+`list()` returns one page: `limit` defaults to 20 and is capped at 100 with a warning.
+Records the client cannot read (a schema the module no longer accepts) are left out of the page and logged.
+So a short page does not mean the collection is exhausted: read a whole collection with `list_page`,
+which returns the records and the offset of the next page, `None` after the last one:
+
+```python
+offset: int | None = 0
+while offset is not None:
+    records, offset = await context.storage.list_page("notes", limit=100, offset=offset)
+```
+
+`creation_date` and `update_date` are UTC-aware in both modes.
+A whole number in record data comes back as `int` below 2**53 in magnitude, as `float` otherwise.
+Locally, a record this instance cannot load stays in the file across saves, and a file that holds no list
+of records is moved aside to `<file>.<timestamp>.bak` before the storage starts empty.
+
+Files page the same way: `context.filesystem.get_files` (and the handlers' `FilesystemMixin.get_files`) answers one
+page of at most 100 files, the mixin logging a warning when the service counts more. Read every match, one page in
+memory at a time, with `iter_files`:
+
+```python
+async for record in context.filesystem.iter_files(FileFilter(content_type_prefix="image/")):
+    ...
 ```
 
 ## Dynamic and conditional schemas

@@ -9,6 +9,7 @@ See ``docs/module_authoring.md`` and ``tests/utils/test_dynamic_schema.py``.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import time
 import types
 from collections.abc import Awaitable, Callable
@@ -151,8 +152,11 @@ class DynamicSchemaResolver:
 
         try:
             result = fetcher()
-            if asyncio.iscoroutine(result):
-                logger.debug("Fetcher '%s' returned coroutine, awaiting...", key)
+            if inspect.isawaitable(result):
+                if not asyncio.iscoroutine(result):
+                    # TODO(validate): FETCHER-AWAITABLE-AWAITED a fetcher returning a Future/Task (run_in_executor)
+                    # resolves to the awaited value, never the awaitable object itself
+                    logger.info("[VALIDATE FETCHER-AWAITABLE-AWAITED] Fetcher '%s' returned %r, awaiting", key, result)
                 result = await result
         except Exception as e:
             elapsed_ms = (time.perf_counter() - start_time) * 1000

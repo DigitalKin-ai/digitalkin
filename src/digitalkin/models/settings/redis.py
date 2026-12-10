@@ -71,6 +71,12 @@ class RedisSettings(BaseSettings):
     pool: RedisPoolSettings = Field(default_factory=RedisPoolSettings)
     signal: RedisSignalSettings = Field(default_factory=RedisSignalSettings)
     idem_ttl: int = Field(default=3600, description="Idempotency claim TTL in seconds")
+    outbox_ttl: int = Field(
+        default=604800,
+        gt=0,
+        description="Seconds the outbox keeps an unconfirmed write (outbox:{service}) or a refused one "
+        "(outbox:dead:{service}), from its last write",
+    )
 
 
 @lru_cache(maxsize=1)

@@ -29,7 +29,7 @@ flowchart TB
 ```
 
 - Layer A retries inside the channel; the caller never sees the retried errors.
-- Layer B wraps each unary call in `exec_grpc_query()`: it checks the per-target circuit breaker, retries transient codes with exponential backoff, and records failures (`UNKNOWN` and `RESOURCE_EXHAUSTED` also count toward opening the circuit).
+- Layer B wraps each unary call in `exec_grpc_query()`: it checks the per-target circuit breaker, retries transient codes with exponential backoff, and records failures (`UNKNOWN` also counts toward opening the circuit; `RESOURCE_EXHAUSTED` is an answer: the storage service uses it for its quota).
 
 | Error | Retried by Layer B? |
 |-------|---------------------|

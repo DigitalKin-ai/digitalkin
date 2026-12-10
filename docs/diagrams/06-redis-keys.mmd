@@ -1,7 +1,6 @@
 flowchart TD
     subgraph "Redis Key Space — all with TTL"
         ST["task:{id}:stream\nSTREAM — seeded with TTL redis_stream_initial_ttl (600s),\nredis_stream_ttl (360s) after EOS"] --- X["stream.start (seq 0), seq=1..n, eos=true"]
-        CUR["task:{id}:cursor\nSTRING — redis_cursor_ttl (360s)"] --- P["last read entry ID"]
         IDM["idem:{id}\nSTRING — idem_ttl (1h); redis_stream_ttl after EOS;\nreleased when the dial fails before the runner spawns"] --- CL["Lua atomic claim owner (RECLAIMED does not refresh)"]
         CAN["cancel:{id}\nSTRING — redis_stream_initial_ttl (600s)"] --- TB["cancel tombstone set by SendSignal"]
         CH["signal_ch:{id}\nPUB/SUB channel — no storage"] --- SG["cancel / stop / invalidate_* JSON"]

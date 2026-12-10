@@ -2,7 +2,6 @@
 
 import asyncio
 import logging
-from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -12,6 +11,7 @@ from agno.agent import Agent, RunEvent
 from agno.exceptions import OutputCheckError, RunCancelledException
 from agno.models.message import Message
 from litellm import exceptions as llm
+from litellm.types.utils import Delta, ModelResponseStream, StreamingChoices
 
 from digitalkin.community.agno.safe_litellm import ModelCallError, SafeLiteLLM
 from digitalkin.models.events import RunErrorCode
@@ -19,6 +19,9 @@ from digitalkin.models.events import RunErrorCode
 
 def _response(status: int) -> httpx.Response:
     return httpx.Response(status, request=httpx.Request("POST", "http://proxy"))
+
+
+pytestmark = [pytest.mark.comp_community]
 
 
 def _kw() -> dict[str, Any]:
@@ -76,28 +79,61 @@ def _kw() -> dict[str, Any]:
         (llm.InternalServerError(message="500", **_kw()), RunErrorCode.MODEL_UNAVAILABLE),
         (llm.APIConnectionError(message="refused", **_kw()), RunErrorCode.MODEL_UNAVAILABLE),
         (llm.APIError(status_code=500, message="boom", **_kw()), RunErrorCode.MODEL_UNAVAILABLE),
+        # "overloaded" only decides among the failures no narrower case claimed
+        (llm.ServiceUnavailableError(message="upstream OVERLOADED, retry", **_kw()), RunErrorCode.MODEL_OVERLOADED),
+        (llm.APIConnectionError(message="Overloaded", **_kw()), RunErrorCode.MODEL_OVERLOADED),
+        (llm.RateLimitError(message="429 - Overloaded", **_kw()), RunErrorCode.MODEL_RATE_LIMITED),
+        (llm.Timeout(message="timed out: upstream overloaded", **_kw()), RunErrorCode.MODEL_TIMEOUT),
+        (llm.BadRequestError(message="the tool list is overloaded", **_kw()), RunErrorCode.MODEL_REQUEST_INVALID),
+        (llm.MidStreamFallbackError(message="overloaded mid-stream", **_kw()), RunErrorCode.MODEL_STREAM_INTERRUPTED),
+        (llm.AuthenticationError(message="prompt is too long", **_kw()), RunErrorCode.MODEL_AUTHENTICATION_FAILED),
         (ValueError("x"), None),
+        (ValueError("overloaded"), None),
+        (TimeoutError("timed out"), None),
+        (asyncio.TimeoutError(), None),
     ],
 )
+@pytest.mark.contract
 def test_error_code_table(exc: Exception, expected: RunErrorCode | None) -> None:
     assert SafeLiteLLM.error_code(exc) is expected
 
 
-def test_subclass_precedence() -> None:
-    # Each of these subclasses a broader litellm class that maps to another code.
-    assert (
-        SafeLiteLLM.error_code(llm.MidStreamFallbackError(message="d", **_kw()))
-        is RunErrorCode.MODEL_STREAM_INTERRUPTED
-    )
-    assert (
-        SafeLiteLLM.error_code(llm.ContentPolicyViolationError(message="p", **_kw()))
-        is RunErrorCode.MODEL_CONTENT_FILTERED
-    )
-    assert (
-        SafeLiteLLM.error_code(llm.ContextWindowExceededError(message="c", **_kw()))
-        is RunErrorCode.MODEL_CONTEXT_LENGTH_EXCEEDED
-    )
-    assert SafeLiteLLM.error_code(llm.PaymentRequiredError(message="p", **_kw())) is RunErrorCode.MODEL_BUDGET_EXCEEDED
+@pytest.mark.parametrize(
+    ("exc", "broader", "expected"),
+    [
+        (
+            llm.MidStreamFallbackError(message="d", **_kw()),
+            llm.ServiceUnavailableError(message="x", **_kw()),
+            "MODEL_STREAM_INTERRUPTED",
+        ),
+        (
+            llm.ContentPolicyViolationError(message="p", **_kw()),
+            llm.BadRequestError(message="x", **_kw()),
+            "MODEL_CONTENT_FILTERED",
+        ),
+        (
+            llm.ContextWindowExceededError(message="c", **_kw()),
+            llm.BadRequestError(message="x", **_kw()),
+            "MODEL_CONTEXT_LENGTH_EXCEEDED",
+        ),
+        (
+            llm.PaymentRequiredError(message="p", **_kw()),
+            llm.BadRequestError(message="x", **_kw()),
+            "MODEL_BUDGET_EXCEEDED",
+        ),
+        (
+            llm.Timeout(message="t", **_kw()),
+            openai.APIConnectionError(request=httpx.Request("POST", "http://proxy")),
+            "MODEL_TIMEOUT",
+        ),
+    ],
+)
+@pytest.mark.unit
+def test_subclass_precedence(exc: Exception, broader: Exception, expected: str) -> None:
+    """Each of these is also an instance of a broader class that has another code of its own."""
+    assert isinstance(exc, type(broader))
+    assert SafeLiteLLM.error_code(broader) not in {None, RunErrorCode[expected]}
+    assert SafeLiteLLM.error_code(exc) is RunErrorCode[expected]
 
 
 class _RaisingClient:
@@ -124,13 +160,6 @@ async def _stream_run_error(error: BaseException) -> Any:
     return errors[0]
 
 
-class _Delta(SimpleNamespace):
-    """A litellm delta stand-in: litellm's objects expose a dict-like ``get``."""
-
-    def get(self, key: str, default: object = None) -> object:
-        return self.__dict__.get(key, default)
-
-
 class _StreamingClient:
     """Stands in for the litellm module: streams one text chunk per item of ``texts``."""
 
@@ -140,10 +169,7 @@ class _StreamingClient:
     async def acompletion(self, **_: Any) -> Any:
         async def stream() -> Any:  # ruff: ignore[unused-async] - an async generator
             for text in self.texts:
-                yield SimpleNamespace(
-                    choices=[SimpleNamespace(delta=_Delta(content=text, tool_calls=None), finish_reason=None)],
-                    usage=None,
-                )
+                yield ModelResponseStream(choices=[StreamingChoices(index=0, delta=Delta(content=text))])
 
         return stream()
 
@@ -152,23 +178,35 @@ def _model(error: BaseException) -> SafeLiteLLM:
     return SafeLiteLLM(id="claude-sonnet-5", client=_RaisingClient(error))
 
 
+@pytest.mark.regression
 class TestReachesAgno:
-    async def test_stream_failure_reaches_agno_as_code(self) -> None:
-        error = await _stream_run_error(llm.RateLimitError(message="quota hit", **_kw()))
+    @pytest.mark.parametrize(
+        ("cause", "code"),
+        [
+            (llm.RateLimitError(message="quota hit", **_kw()), "MODEL_RATE_LIMITED"),
+            (llm.ContextWindowExceededError(message="quota hit", **_kw()), "MODEL_CONTEXT_LENGTH_EXCEEDED"),
+            (llm.AuthenticationError(message="quota hit", **_kw()), "MODEL_AUTHENTICATION_FAILED"),
+            (llm.Timeout(message="quota hit", **_kw()), "MODEL_TIMEOUT"),
+        ],
+    )
+    async def test_stream_failure_reaches_agno_as_code(self, cause: Exception, code: str) -> None:
+        error = await _stream_run_error(cause)
 
-        assert error.error_type == "MODEL_RATE_LIMITED"
+        assert error.error_type == code
         assert "quota hit" in error.content
-        assert "claude-sonnet-5" in error.content
+        assert error.content.startswith("claude-sonnet-5: ")
 
     async def test_non_stream_failure_raises_classified_error(self) -> None:
-        cause = llm.RateLimitError(message="quota hit", **_kw())
+        cause = llm.AuthenticationError(message="key revoked", **_kw())
+        model = _model(cause)
 
-        with pytest.raises(ModelCallError) as raised:
-            await _model(cause).ainvoke([Message(role="user", content="hi")], Message(role="assistant"))
+        with pytest.raises(ModelCallError, match=r"^claude-sonnet-5: .*key revoked") as raised:
+            await model.ainvoke([Message(role="user", content="hi")], Message(role="assistant"))
 
-        assert raised.value.code is RunErrorCode.MODEL_RATE_LIMITED
-        assert raised.value.type == "MODEL_RATE_LIMITED"
+        assert raised.value.code is RunErrorCode.MODEL_AUTHENTICATION_FAILED
+        assert raised.value.type == "MODEL_AUTHENTICATION_FAILED"
         assert raised.value.__cause__ is cause
+        assert model.client.calls == 1, "a rejected key is not tried again"
 
     @pytest.mark.parametrize(
         "error",
@@ -202,3 +240,5 @@ class TestReachesAgno:
 
         assert first.content == "Hel"
         assert "[VALIDATE RUN-ERROR-CODE-MODEL]" not in caplog.text
+        with pytest.raises(StopAsyncIteration):
+            await anext(stream)

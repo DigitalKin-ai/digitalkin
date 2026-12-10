@@ -1,178 +1,440 @@
 """ModuleRunner honours the ``cancel:{task_id}`` tombstone around task registration.
 
-A cancel published before the task registers with ``SharedRedisListener`` is lost
-on pub/sub; the gateway also leaves a tombstone the runner checks before
-``preload_instance``, after it, and right after ``run_instance``.
+Contract (``docs/gateway_protocol.md``, "Cancelling"): a cancel published before the task registers with
+``SharedRedisListener`` is lost on pub/sub, so the gateway also leaves a tombstone the runner checks before
+``preload_instance``, after it, and right after ``run_instance``. Whatever the moment, the stream "ends with
+``stream.cancelled`` then ``stream.end``, so a cancel is distinguishable from a normal finish", and "every
+stream ends with exactly one ``stream.end``".
+
+The tombstone is written by a second writer (the gateway's role) straight into fakeredis at the exact check
+under test; module, task session, executor, job manager and servicer are the production objects.
 """
 
 from __future__ import annotations
 
 import asyncio
-import contextlib
-from types import SimpleNamespace
-from typing import Any
-from unittest.mock import AsyncMock, MagicMock, patch
+import json
+import sys
+from typing import TYPE_CHECKING, Any, NoReturn
 
-from google.protobuf import struct_pb2
+import pytest
+from redis.exceptions import ConnectionError as RedisConnectionError
 
-from digitalkin.core.task_manager.module_runner import ModuleRunner
-from digitalkin.models.settings.gateway import get_gateway_settings
-from tests.core.test_module_runner_m4 import _RecordingRedis
+from digitalkin.models.core.task_monitor import CancellationReason
+from digitalkin.models.grpc_servers.stream_error_codes import StreamErrorCode
+from digitalkin.models.module.module import ModuleStatus
+from digitalkin.models.module.utility import StreamErrorOutput
+from tests.core.runner_harness import RunnerStack
 
+if TYPE_CHECKING:
+    from collections.abc import AsyncIterator, Awaitable, Callable
 
-def _servicer() -> MagicMock:
-    setup_version = MagicMock(content={}, setup_id="setups:s1", id="setup_versions:v1")
-    servicer = MagicMock()
-    servicer.resolve_setup = AsyncMock(return_value=setup_version)
-    servicer.module_class.create_setup_model = AsyncMock(return_value=MagicMock())
-    servicer.get_tool_cache = MagicMock(return_value=MagicMock())
-    servicer.module_class.create_input_model = MagicMock(return_value=MagicMock())
-    servicer.job_manager.tasks = {}
-    servicer.job_manager.tasks_sessions = {}
-    return servicer
+pytestmark = [pytest.mark.comp_core, pytest.mark.timeout(30)]
 
-
-async def _run(runner: ModuleRunner, task_id: str) -> list[tuple[str, str]]:
-    fatals: list[tuple[str, str]] = []
-
-    async def _on_fatal(code: str, message: str) -> None:  # noqa: RUF029
-        fatals.append((code, message))
-
-    with patch("digitalkin.core.task_manager.module_runner.TaskProfiler"):
-        await runner.run(
-            struct_pb2.Struct(),
-            task_id=task_id,
-            setup_id="setups:s1",
-            mission_id="missions:m1",
-            on_fatal=_on_fatal,
-        )
-    return fatals
+_CANCELLED_BY_SIGNAL = {
+    "annotations": {"role": "system"},
+    "root": {"protocol": "stream.cancelled", "reason": "signal_service_cancel"},
+}
 
 
-def _protocols(redis: _RecordingRedis) -> list[str]:
-    out: list[str] = []
-    for _, fields, _ in redis.xadds:
-        if fields.get("eos") == b"true":
-            out.append("<eos>")
-            continue
-        s = struct_pb2.Struct()
-        s.ParseFromString(fields["pb"])
-        out.append(s.fields["root"].struct_value.fields["protocol"].string_value)
-    return out
+@pytest.fixture
+async def stack(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[RunnerStack]:
+    env = {"DIGITALKIN_GATEWAY_STREAM_REDIS_STREAM_TTL": "127"}
+    async with RunnerStack.open(monkeypatch, env=env) as opened:
+        yield opened
 
 
-async def test_tombstone_before_preload_writes_cancelled_then_eos() -> None:
-    get_gateway_settings.cache_clear()
-    redis = _RecordingRedis(cancel_from_check=1)
-    servicer = _servicer()
-    servicer.job_manager.preload_instance = AsyncMock()
-    servicer.job_manager.run_instance = AsyncMock()
+def _tombstone(stack: RunnerStack, task_id: str) -> Callable[[], Awaitable[None]]:
+    async def write() -> None:
+        await stack.redis.raw.set(f"cancel:{task_id}", "missions:m1", ex=600)
 
-    fatals = await _run(ModuleRunner(redis_client=redis, servicer=servicer), "t-pre")  # type: ignore[arg-type]
-
-    assert fatals == []
-    assert redis.exists_calls == [("cancel:t-pre",)]
-    servicer.job_manager.preload_instance.assert_not_awaited()
-    servicer.job_manager.run_instance.assert_not_awaited()
-    assert _protocols(redis) == ["stream.cancelled", "<eos>"]
-    s = struct_pb2.Struct()
-    s.ParseFromString(redis.xadds[0][1]["pb"])
-    assert s.fields["root"].struct_value.fields["reason"].string_value == "signal_service_cancel"
+    return write
 
 
-async def test_tombstone_after_preload_stops_then_cleans_instance() -> None:
-    get_gateway_settings.cache_clear()
-    redis = _RecordingRedis(cancel_from_check=2)
-    servicer = _servicer()
-    order: list[str] = []
-    module = MagicMock()
-    module.stop = AsyncMock(side_effect=lambda *_: order.append("stop"))
-    module.context.cleanup = AsyncMock(side_effect=lambda: order.append("context"))
-
-    async def _preload(setup_data: Any, **kwargs: Any) -> tuple[Any, str, Any]:  # noqa: RUF029
-        return module, kwargs["job_id"], kwargs["callback"]
-
-    servicer.job_manager.preload_instance = _preload
-    servicer.job_manager.run_instance = AsyncMock()
-
-    await _run(ModuleRunner(redis_client=redis, servicer=servicer), "t-mid")  # type: ignore[arg-type]
-
-    servicer.job_manager.run_instance.assert_not_awaited()
-    module.stop.assert_awaited_once_with("signal_service_cancel")
-    assert order == ["stop", "context"]
+def _without_created_at(frame: dict[str, Any]) -> dict[str, Any]:
+    return {**frame, "root": {k: v for k, v in frame["root"].items() if k != "created_at"}}
 
 
-async def test_tombstone_after_run_instance_cancels_registered_task() -> None:
-    get_gateway_settings.cache_clear()
-    redis = _RecordingRedis(cancel_from_check=3)
-    servicer = _servicer()
-    session = SimpleNamespace(pending_signal_action="")
-    task = asyncio.create_task(asyncio.sleep(10))
+@pytest.mark.lifecycle
+class TestTombstoneBeforePreload:
+    """Cancel sent before the task exists: nothing is built, the stream is closed as cancelled."""
 
-    async def _preload(setup_data: Any, **kwargs: Any) -> tuple[Any, str, Any]:  # noqa: RUF029
-        return MagicMock(), kwargs["job_id"], kwargs["callback"]
+    async def test_no_instance_is_built_and_stream_ends_cancelled_then_eos(self, stack: RunnerStack) -> None:
+        setup = await stack.create_setup("s", {})
+        await stack.seed_claim("t-pre")
+        await _tombstone(stack, "t-pre")()
 
-    async def _run_instance(*, job_id: str, **_: Any) -> None:  # noqa: RUF029
-        servicer.job_manager.tasks[job_id] = task
-        servicer.job_manager.tasks_sessions[job_id] = session
+        await stack.run("t-pre", setup.id)
 
-    servicer.job_manager.preload_instance = _preload
-    servicer.job_manager.run_instance = _run_instance
+        entries = await stack.redis.entries("t-pre")
+        assert len(entries) == 2
+        assert entries[0]["seq"] == 1
+        assert _without_created_at(entries[0]["frame"]) == _CANCELLED_BY_SIGNAL
+        assert entries[1] == {"eos": True, "fields": ["eos"]}
+        assert stack.modules == []
+        assert stack.events == []
+        assert stack.fatals == []
+        assert stack.redis.exists_calls == [("cancel:t-pre",)]
+        assert stack.job_manager.tasks == {}
+        assert stack.job_manager.tasks_sessions == {}
+        assert stack.slots() == (500, 5500, 0)
+        # Closed like any ended stream: both keys fall to the post-EOS TTL.
+        assert await stack.redis.raw.ttl("task:t-pre:stream") == 127
+        assert await stack.redis.raw.ttl("idem:t-pre") == 127
 
-    try:
-        await _run(ModuleRunner(redis_client=redis, servicer=servicer), "t-post")  # type: ignore[arg-type]
-        with contextlib.suppress(asyncio.CancelledError):
-            await task
-        assert task.cancelled()
-        assert session.pending_signal_action == "cancel"
-    finally:
-        task.cancel()
+    async def test_tombstone_of_another_task_cancels_nothing(self, stack: RunnerStack) -> None:
+        """``cancel:t-1`` must not be matched by ``cancel:t-10`` or ``cancel:t`` (prefix / superstring ids)."""
+        setup = await stack.create_setup("s", {})
+        await _tombstone(stack, "t-10")()
+        await _tombstone(stack, "t")()
 
+        async def script(_input: Any, _setup: Any, context: Any) -> None:
+            await stack.emit(context, "ran")
 
-async def test_tombstone_after_run_instance_skips_task_already_cancelling() -> None:
-    """A task the listener already cancelled is not cancelled twice."""
-    get_gateway_settings.cache_clear()
-    redis = _RecordingRedis(cancel_from_check=3)
-    servicer = _servicer()
-    session = SimpleNamespace(pending_signal_action="cancel")
-    task = asyncio.create_task(asyncio.sleep(10))
+        stack.script = script
+        await stack.run("t-1", setup.id)
+        await stack.wait_task("t-1")
 
-    async def _preload(setup_data: Any, **kwargs: Any) -> tuple[Any, str, Any]:  # noqa: RUF029
-        return MagicMock(), kwargs["job_id"], kwargs["callback"]
-
-    async def _run_instance(*, job_id: str, **_: Any) -> None:  # noqa: RUF029
-        servicer.job_manager.tasks[job_id] = task
-        servicer.job_manager.tasks_sessions[job_id] = session
-
-    servicer.job_manager.preload_instance = _preload
-    servicer.job_manager.run_instance = _run_instance
-
-    try:
-        await _run(ModuleRunner(redis_client=redis, servicer=servicer), "t-dup")  # type: ignore[arg-type]
-        await asyncio.sleep(0)
-        assert not task.done()
-    finally:
-        task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await task
+        assert await stack.redis.protocols("t-1") == ["script_out", "<eos>"]
+        assert stack.redis.exists_calls == [("cancel:t-1",)] * 3
+        assert stack.events == ["initialize", "handle", "cleanup", "context_cleanup"]
+        assert stack.fatals == []
 
 
-async def test_no_tombstone_runs_normally() -> None:
-    get_gateway_settings.cache_clear()
-    redis = _RecordingRedis()
-    servicer = _servicer()
-    module = MagicMock()
-    module.stop = AsyncMock()
+@pytest.mark.lifecycle
+class TestTombstoneAfterPreload:
+    """Cancel landing while ``initialize()`` runs: the prepared instance is stopped, never started."""
 
-    async def _preload(setup_data: Any, **kwargs: Any) -> tuple[Any, str, Any]:  # noqa: RUF029
-        return module, kwargs["job_id"], kwargs["callback"]
+    async def test_prepared_instance_is_stopped_as_cancelled_and_released(self, stack: RunnerStack) -> None:
+        setup = await stack.create_setup("s", {})
+        await stack.seed_claim("t-mid")
 
-    servicer.job_manager.preload_instance = _preload
-    servicer.job_manager.run_instance = AsyncMock()
+        async def on_initialize(_module: Any, context: Any, _setup: Any) -> None:
+            await stack.emit(context, "built a toolkit")
+            await _tombstone(stack, "t-mid")()
 
-    await _run(ModuleRunner(redis_client=redis, servicer=servicer), "t-ok")  # type: ignore[arg-type]
+        stack.on_initialize = on_initialize  # type: ignore[method-assign]
+        await stack.run("t-mid", setup.id)
 
-    assert len(redis.exists_calls) == 3
-    servicer.job_manager.run_instance.assert_awaited_once()
-    module.stop.assert_not_awaited()
-    assert redis.xadds == []
+        entries = await stack.redis.entries("t-mid")
+        assert [e.get("seq") for e in entries] == [1, 2, None]
+        assert entries[0]["frame"]["root"]["value"] == "built a toolkit"
+        assert _without_created_at(entries[1]["frame"]) == _CANCELLED_BY_SIGNAL
+        assert entries[2] == {"eos": True, "fields": ["eos"]}
+        # stop() (module cleanup) runs before the context is released; the trigger never ran.
+        assert stack.events == ["initialize", "cleanup", "context_cleanup"]
+        assert [m.status for m in stack.modules] == [ModuleStatus.STOPPED]
+        assert stack.fatals == []
+        assert len(stack.redis.exists_calls) == 2
+        assert stack.job_manager.tasks == {}
+        assert stack.job_manager.tasks_sessions == {}
+        assert stack.slots() == (500, 5500, 0)
+        assert await stack.redis.raw.ttl("idem:t-mid") == 127
+
+
+@pytest.mark.concurrency
+class TestTombstoneAfterRegistration:
+    """Cancel landing between ``run_instance`` and the listener seeing the task."""
+
+    @pytest.mark.skipif(
+        sys.version_info < (3, 11),
+        reason="Python 3.10 schedules the task's first step before the third tombstone check: the run completes first",
+    )
+    async def test_task_cancelled_before_its_first_step_still_ends_cancelled(self, stack: RunnerStack) -> None:
+        setup = await stack.create_setup("s", {})
+        sessions: list[Any] = []
+
+        async def gateway_writes_tombstone() -> None:
+            sessions.append(stack.job_manager.tasks_sessions["t-post"])
+            await _tombstone(stack, "t-post")()
+
+        stack.redis.before_exists[3] = gateway_writes_tombstone
+        await stack.run("t-post", setup.id)
+        await stack.wait_task("t-post")
+
+        entries = await stack.redis.entries("t-post")
+        assert [e.get("seq") for e in entries] == [1, None]
+        assert _without_created_at(entries[0]["frame"]) == _CANCELLED_BY_SIGNAL
+        assert "handle" not in stack.events
+        assert stack.events[-2:] == ["cleanup", "context_cleanup"]
+        assert sessions[0].cancellation_reason == CancellationReason.SIGNAL_SERVICE_CANCEL
+        assert sessions[0].status == "cancelled"
+        assert stack.fatals == []
+        assert stack.slots() == (500, 5500, 0)
+
+    async def test_running_task_is_cancelled_mid_run_after_its_outputs(self, stack: RunnerStack) -> None:
+        setup = await stack.create_setup("s", {})
+        emitted = asyncio.Event()
+        outcome: list[str] = []
+
+        async def script(_input: Any, _setup: Any, context: Any) -> None:
+            await stack.emit(context, "one")
+            await stack.emit(context, "two")
+            emitted.set()
+            try:
+                await asyncio.sleep(30)
+            except asyncio.CancelledError:
+                outcome.append("cancelled")
+                raise
+            outcome.append("finished")
+
+        async def gateway_writes_tombstone() -> None:
+            await emitted.wait()
+            await _tombstone(stack, "t-run")()
+
+        stack.script = script
+        stack.redis.before_exists[3] = gateway_writes_tombstone
+        await stack.run("t-run", setup.id)
+        await stack.wait_task("t-run")
+
+        entries = await stack.redis.entries("t-run")
+        assert [e.get("seq") for e in entries] == [1, 2, 3, None]
+        assert [e["frame"]["root"].get("value") for e in entries[:2]] == ["one", "two"]
+        assert _without_created_at(entries[2]["frame"]) == _CANCELLED_BY_SIGNAL
+        assert outcome == ["cancelled"]
+        assert [m.status for m in stack.modules] == [ModuleStatus.STOPPED]
+        assert stack.slots() == (500, 5500, 0)
+
+    async def test_task_the_listener_is_already_stopping_is_not_cancelled_again(self, stack: RunnerStack) -> None:
+        """A ``stop`` already delivered over pub/sub keeps its reason, and its ``stop()`` is not interrupted.
+
+        A second ``task.cancel()`` here would land inside the module's ``stop()`` and drop
+        ``stream.cancelled`` / ``stream.end``; overwriting the pending action would report the wrong cause.
+        """
+        setup = await stack.create_setup("s", {})
+        started = asyncio.Event()
+        in_cleanup = asyncio.Event()
+        release_cleanup = asyncio.Event()
+
+        async def script(_input: Any, _setup: Any, context: Any) -> None:
+            await stack.emit(context, "one")
+            started.set()
+            await asyncio.sleep(30)
+
+        async def on_cleanup(_module: Any) -> None:
+            in_cleanup.set()
+            await release_cleanup.wait()
+
+        async def listener_stops_then_gateway_writes_tombstone() -> None:
+            await started.wait()
+            await stack.redis.publish("signal_ch:t-dup", json.dumps({"action": "stop", "task_id": "t-dup"}))
+            await in_cleanup.wait()
+            await _tombstone(stack, "t-dup")()
+
+        stack.script = script
+        stack.on_cleanup = on_cleanup  # type: ignore[method-assign]
+        stack.redis.before_exists[3] = listener_stops_then_gateway_writes_tombstone
+        await stack.run("t-dup", setup.id)
+        # Let a wrongly issued second cancel reach the task before cleanup is released.
+        for _ in range(5):
+            await asyncio.sleep(0)
+        release_cleanup.set()
+        await stack.wait_task("t-dup")
+
+        entries = await stack.redis.entries("t-dup")
+        assert await stack.redis.protocols("t-dup") == ["script_out", "stream.cancelled", "<eos>"]
+        assert entries[1]["frame"]["root"]["reason"] == "signal_service_stop"
+        assert [e.get("seq") for e in entries] == [1, 2, None]
+        assert [m.status for m in stack.modules] == [ModuleStatus.STOPPED]
+        assert stack.slots() == (500, 5500, 0)
+
+    async def test_task_that_already_finished_is_left_alone(self, stack: RunnerStack) -> None:
+        setup = await stack.create_setup("s", {})
+
+        async def script(_input: Any, _setup: Any, context: Any) -> None:
+            await stack.emit(context, "done")
+
+        async def gateway_writes_tombstone_late() -> None:
+            await stack.wait_task("t-done")
+            await _tombstone(stack, "t-done")()
+
+        stack.script = script
+        stack.redis.before_exists[3] = gateway_writes_tombstone_late
+        await stack.run("t-done", setup.id)
+
+        assert await stack.redis.protocols("t-done") == ["script_out", "<eos>"]
+        assert stack.fatals == []
+        assert stack.slots() == (500, 5500, 0)
+
+    async def test_tombstone_found_while_the_module_is_stopping_still_ends_the_stream(self, stack: RunnerStack) -> None:
+        setup = await stack.create_setup("s", {})
+        in_cleanup = asyncio.Event()
+        release_cleanup = asyncio.Event()
+
+        async def script(_input: Any, _setup: Any, context: Any) -> None:
+            await stack.emit(context, "result")
+
+        async def on_cleanup(_module: Any) -> None:
+            in_cleanup.set()
+            await release_cleanup.wait()
+
+        async def gateway_writes_tombstone() -> None:
+            await in_cleanup.wait()
+            await _tombstone(stack, "t-stopping")()
+
+        stack.script = script
+        stack.on_cleanup = on_cleanup  # type: ignore[method-assign]
+        stack.redis.before_exists[3] = gateway_writes_tombstone
+        await stack.run("t-stopping", setup.id)
+        release_cleanup.set()
+        await stack.wait_task("t-stopping")
+
+        protocols = await stack.redis.protocols("t-stopping")
+        assert protocols.count("<eos>") == 1
+        assert protocols[0] == "script_out"
+        assert protocols[-1] == "<eos>"
+
+
+@pytest.mark.lifecycle
+class TestLocalCancel:
+    """``ModuleRunner.cancel``: the gateway stops a task nobody reads any more, without a signal."""
+
+    async def test_running_task_is_cancelled_once_with_the_given_reason(self, stack: RunnerStack) -> None:
+        setup = await stack.create_setup("s", {})
+        emitted = asyncio.Event()
+        outcome: list[str] = []
+
+        async def script(_input: Any, _setup: Any, context: Any) -> None:
+            await stack.emit(context, "one")
+            emitted.set()
+            try:
+                await asyncio.sleep(30)
+            except asyncio.CancelledError:
+                outcome.append("cancelled")
+                raise
+
+        stack.script = script
+        await stack.run("t-local", setup.id)
+        await emitted.wait()
+        session = stack.job_manager.tasks_sessions["t-local"]
+
+        first = stack.runner.cancel("t-local", CancellationReason.GRPC_SERVICE_ERROR)
+        # A signal or a second give-up arriving meanwhile is the same cancel: the reason is kept.
+        second = stack.runner.cancel("t-local", CancellationReason.SIGNAL_SERVICE_CANCEL)
+        await stack.wait_task("t-local")
+
+        assert (first, second) == (True, False)
+        assert outcome == ["cancelled"]
+        assert session.cancellation_reason == CancellationReason.GRPC_SERVICE_ERROR
+        # The stream says why it ended: a consumer reading it later sees the gateway's cancel, not a user's.
+        entries = await stack.redis.entries("t-local")
+        assert await stack.redis.protocols("t-local") == ["script_out", "stream.cancelled", "<eos>"]
+        assert entries[1]["frame"]["root"]["reason"] == "grpc_service_error"
+        assert stack.slots() == (500, 5500, 0)
+
+    async def test_a_stream_the_gateway_ended_gets_nothing_after_its_end(
+        self, stack: RunnerStack, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """The dial-back idle guard wrote ``stream.error`` + EOS: the cancelled task's own end must not follow it."""
+        setup = await stack.create_setup("s", {})
+        emitted = asyncio.Event()
+
+        async def script(_input: Any, _setup: Any, context: Any) -> None:
+            await stack.emit(context, "one")
+            emitted.set()
+            await asyncio.sleep(30)
+
+        stack.script = script
+        await stack.run("t-ended", setup.id)
+        await emitted.wait()
+        idle = StreamErrorOutput(code=StreamErrorCode.DIAL_BACK_IDLE_TIMEOUT, message="idle", fatal=True)
+        await stack.redis.xadd("task:t-ended:stream", {"pb": idle.to_struct().SerializeToString(), "seq": "2"})
+        await stack.redis.xadd("task:t-ended:stream", {"eos": b"true"})
+
+        with caplog.at_level("INFO"):
+            assert stack.runner.cancel("t-ended", CancellationReason.GRPC_SERVICE_ERROR, stream_ended=True) is True
+            await stack.wait_task("t-ended")
+
+        assert await stack.redis.protocols("t-ended") == ["script_out", "stream.error", "<eos>"]
+        assert any(r.getMessage().startswith("[VALIDATE OUTPUT-AFTER-EOS-DROPPED]") for r in caplog.records)
+        assert stack.runner._ended_streams == set()
+        assert stack.slots() == (500, 5500, 0)
+
+    async def test_unknown_or_finished_task_is_left_alone(self, stack: RunnerStack) -> None:
+        setup = await stack.create_setup("s", {})
+        await stack.run("t-done", setup.id)
+        await stack.wait_task("t-done")
+
+        assert stack.runner.cancel("t-done", CancellationReason.GRPC_SERVICE_ERROR) is False
+        assert stack.runner.cancel("t-never", CancellationReason.GRPC_SERVICE_ERROR) is False
+
+
+@pytest.mark.chaos
+class TestTombstoneCheckFailure:
+    """Redis failing on the tombstone check itself."""
+
+    async def test_redis_down_before_preload_reports_redis_unavailable_and_builds_nothing(
+        self, stack: RunnerStack
+    ) -> None:
+        setup = await stack.create_setup("s", {})
+        stack.redis.failures["exists"] = RedisConnectionError("Connection refused")
+
+        await stack.run("t-down", setup.id)
+
+        assert stack.fatals == [(StreamErrorCode.REDIS_UNAVAILABLE, "redis unavailable: ConnectionError")]
+        assert stack.modules == []
+        assert stack.slots() == (500, 5500, 0)
+
+    async def test_redis_failing_after_preload_releases_the_instance_with_a_single_eos(
+        self, stack: RunnerStack
+    ) -> None:
+        setup = await stack.create_setup("s", {})
+
+        async def redis_breaks() -> None:  # ruff: ignore[unused-async]
+            stack.redis.failures["exists"] = RedisConnectionError("reset by peer")
+
+        stack.redis.before_exists[2] = redis_breaks
+        await stack.run("t-flap", setup.id)
+
+        assert stack.fatals == [(StreamErrorCode.REDIS_UNAVAILABLE, "redis unavailable: ConnectionError")]
+        # The instance's own stream.end is suppressed: the fatal writer already closed the stream.
+        assert await stack.redis.protocols("t-flap") == ["stream.error", "<eos>"]
+        assert stack.events == ["initialize", "cleanup", "context_cleanup"]
+        assert [m.status for m in stack.modules] == [ModuleStatus.STOPPED]
+        assert stack.job_manager.tasks_sessions == {}
+        assert stack.slots() == (500, 5500, 0)
+
+    async def test_dropped_fatal_after_the_task_started_is_logged_redacted(
+        self, stack: RunnerStack, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """The running task ends the stream: the dropped stream.error is logged, without the credential it held."""
+        setup = await stack.create_setup("s", {})
+
+        async def upstream_fails() -> NoReturn:  # ruff: ignore[unused-async]
+            msg = "upstream refused api_key=sk-live-4242424242"
+            raise ValueError(msg)
+
+        stack.redis.before_exists[3] = upstream_fails
+        with caplog.at_level("WARNING"):
+            await stack.run("t-late-fatal", setup.id)
+            await stack.wait_task("t-late-fatal")
+
+        dropped = [r.getMessage() for r in caplog.records if "[VALIDATE RUNNER-ONE-TERMINATOR]" in r.getMessage()]
+        assert len(dropped) == 1
+        assert "api_key=<redacted>" in dropped[0]
+        assert "sk-live-4242424242" not in dropped[0]
+        assert stack.fatals == []
+
+    async def test_redis_failing_after_the_task_started_does_not_leave_two_terminators(
+        self, stack: RunnerStack
+    ) -> None:
+        setup = await stack.create_setup("s", {})
+        proceed = asyncio.Event()
+
+        async def script(_input: Any, _setup: Any, context: Any) -> None:
+            await stack.emit(context, "one")
+            await proceed.wait()
+            await stack.emit(context, "two")
+
+        async def redis_breaks() -> None:  # ruff: ignore[unused-async]
+            stack.redis.failures["exists"] = RedisConnectionError("reset by peer")
+
+        stack.script = script
+        stack.redis.before_exists[3] = redis_breaks
+        await stack.run("t-late-fail", setup.id)
+        proceed.set()
+        await stack.wait_task("t-late-fail")
+
+        protocols = await stack.redis.protocols("t-late-fail")
+        assert protocols.count("<eos>") == 1
+        assert protocols[-1] == "<eos>"

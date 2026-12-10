@@ -1,16 +1,18 @@
-"""Registry hardening: enum encode/decode symmetry + registry-scoped settings."""
+"""Registry hardening: the SDK enums against the protocol's, and the search deadline on the wire."""
+
+from __future__ import annotations
 
 from enum import Enum
-from unittest.mock import AsyncMock
+from typing import TYPE_CHECKING, Any
 
+import protovalidate
 import pytest
 from agentic_mesh_protocol.common.v1 import common_enums_pb2
 from agentic_mesh_protocol.module.v1 import module_enums_pb2
-from agentic_mesh_protocol.registry.v1 import registry_dto_pb2, registry_messages_pb2
+from agentic_mesh_protocol.pagination.v1 import pagination_pb2
+from agentic_mesh_protocol.registry.v1 import registry_dto_pb2
 from agentic_mesh_protocol.setup.v1 import setup_enums_pb2
-from google.protobuf import json_format
 
-from digitalkin.models.grpc_servers.models import ClientConfig
 from digitalkin.models.services.registry import (
     RegistryModuleStatus,
     RegistryModuleType,
@@ -19,158 +21,155 @@ from digitalkin.models.services.registry import (
     RegistryVisibility,
 )
 from digitalkin.models.settings.registry import get_registry_settings
-from digitalkin.models.settings.utils.channel import SecurityMode
+from digitalkin.services.registry.exceptions import RegistryServiceError
 from digitalkin.services.registry.grpc_registry import GrpcRegistry
 
-_ENUM_CASES = [
-    (module_enums_pb2.ModuleType, "MODULE_TYPE", RegistryModuleType),
-    (module_enums_pb2.ModuleStatus, "MODULE_STATUS", RegistryModuleStatus),
-    (setup_enums_pb2.SetupStatus, "SETUP_STATUS", RegistrySetupStatus),
-    (common_enums_pb2.Visibility, "VISIBILITY", RegistryVisibility),
-]
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from tests.services.registry.registry_wire import RegistryWire
+
+pytestmark = [pytest.mark.comp_services]
 
 
-@pytest.mark.parametrize(("proto_enum", "prefix", "py_enum"), _ENUM_CASES)
-def test_every_member_encodes_to_valid_proto_name(proto_enum: object, prefix: str, py_enum: type[Enum]) -> None:
-    """Every Python registry enum member but UNSPECIFIED maps to a proto member the server accepts.
+@pytest.mark.contract
+class TestEnumsMirrorTheProtocol:
+    """The SDK looks a wire enum up by name, both ways: a name on one side only is a silent failure."""
 
-    Regression for silent Python/proto enum-name drift, which would otherwise produce an
-    unrecognized filter string and fail the invocable-only guard open.
-    """
-    for member in py_enum:
-        if member.name == "UNSPECIFIED":
-            continue
-        name = GrpcRegistry._encode_enum(proto_enum, member)
-        assert proto_enum.Name(proto_enum.Value(name)) == member.name
+    @pytest.mark.parametrize(
+        ("proto_enum", "prefix", "sdk_enum"),
+        [
+            (module_enums_pb2.ModuleType, "MODULE_TYPE_", RegistryModuleType),
+            (module_enums_pb2.ModuleStatus, "MODULE_STATUS_", RegistryModuleStatus),
+            (setup_enums_pb2.SetupStatus, "SETUP_STATUS_", RegistrySetupStatus),
+            (common_enums_pb2.Visibility, "VISIBILITY_", RegistryVisibility),
+        ],
+    )
+    def test_the_sdk_members_are_exactly_the_proto_members(
+        self, proto_enum: Any, prefix: str, sdk_enum: type[Enum]
+    ) -> None:
+        """Same names in the same order, the zero value being the only prefixed one.
+
+        A proto member the SDK lacks fails every read that carries it (``KeyError`` on decode); an
+        SDK member the proto lacks is refused on encode. The value is the lower-case name: search
+        and the setup listing turn a caller's string into a member through it.
+        """
+        proto_names = [value.name for value in proto_enum.DESCRIPTOR.values]
+
+        assert proto_names[0] == f"{prefix}UNSPECIFIED"
+        assert [member.name for member in sdk_enum] == ["UNSPECIFIED", *proto_names[1:]]
+        assert [member.value for member in sdk_enum] == [member.name.lower() for member in sdk_enum]
+        for member in list(sdk_enum)[1:]:
+            assert GrpcRegistry._encode_enum(proto_enum, member) == member.name
+            assert proto_enum.Name(proto_enum.Value(member.name)) == member.name
+
+    @pytest.mark.parametrize(
+        "sort_by", [member for member in RegistrySortBy if member is not RegistrySortBy.UNSPECIFIED]
+    )
+    def test_every_sort_key_is_an_order_the_registry_rule_accepts(self, sort_by: RegistrySortBy) -> None:
+        """Checked against the request's own rule, which refuses any other order."""
+        for request in (registry_dto_pb2.SearchModulesRequest, registry_dto_pb2.SearchSetupsRequest):
+            protovalidate.validate(request(pagination=pagination_pb2.PaginationRequest(order=sort_by.value, limit=20)))
+            with pytest.raises(protovalidate.ValidationError):
+                protovalidate.validate(
+                    request(pagination=pagination_pb2.PaginationRequest(order=sort_by.value.upper(), limit=20))
+                )
+
+    def test_the_sort_keys_are_the_three_orders_and_unspecified(self) -> None:
+        assert {member.name: member.value for member in RegistrySortBy} == {
+            "UNSPECIFIED": "unspecified",
+            "NAME": "name",
+            "CREATED_AT": "created_at",
+            "UPDATED_AT": "updated_at",
+        }
 
 
-@pytest.mark.parametrize(("proto_enum", "prefix", "py_enum"), _ENUM_CASES)
-def test_every_proto_member_decodes(proto_enum: object, prefix: str, py_enum: type[Enum]) -> None:
-    """Every proto member decodes by name, so a registry answer never fails the model (e.g. VALIDATING)."""
-    for name in proto_enum.DESCRIPTOR.values_by_name:
-        assert py_enum[name.removeprefix(f"{prefix}_")].name == name.removeprefix(f"{prefix}_")
+@pytest.mark.validation
+class TestEncodingFailsClosed:
+    """A value with no proto counterpart raises: sending nothing in its place would widen a filter."""
+
+    @pytest.mark.parametrize(
+        ("proto_enum", "member"),
+        [
+            (module_enums_pb2.ModuleType, RegistryModuleType.UNSPECIFIED),
+            (module_enums_pb2.ModuleStatus, RegistryModuleStatus.UNSPECIFIED),
+            (setup_enums_pb2.SetupStatus, RegistrySetupStatus.UNSPECIFIED),
+            (common_enums_pb2.Visibility, RegistryVisibility.UNSPECIFIED),
+            # A member of another enum: READY is a module status too, VALIDATING is not.
+            (module_enums_pb2.ModuleStatus, RegistrySetupStatus.VALIDATING),
+            (common_enums_pb2.Visibility, RegistryModuleType.SERVICE),
+        ],
+    )
+    def test_a_member_the_proto_enum_lacks_is_refused(self, proto_enum: Any, member: Enum) -> None:
+        with pytest.raises(ValueError, match=member.name):
+            GrpcRegistry._encode_enum(proto_enum, member)
+
+    def test_a_drifted_sdk_member_is_refused(self) -> None:
+        class Drifted(Enum):
+            READY = "ready"
+            NONEXISTENT = "nonexistent"
+
+        assert GrpcRegistry._encode_enum(setup_enums_pb2.SetupStatus, Drifted.READY) == "READY"
+        with pytest.raises(ValueError, match="NONEXISTENT"):
+            GrpcRegistry._encode_enum(setup_enums_pb2.SetupStatus, Drifted.NONEXISTENT)
 
 
-@pytest.mark.parametrize(("proto_enum", "prefix", "py_enum"), _ENUM_CASES)
-def test_unspecified_fails_closed(proto_enum: object, prefix: str, py_enum: type[Enum]) -> None:
-    """UNSPECIFIED has no bare proto member and the registry refuses the zero value: it raises."""
-    with pytest.raises(ValueError, match="UNSPECIFIED"):
-        GrpcRegistry._encode_enum(proto_enum, py_enum.UNSPECIFIED)
+@pytest.mark.regression
+@pytest.mark.grpc
+@pytest.mark.timeout(20)
+class TestSearchDeadline:
+    """Agent-facing searches run under their own deadline, read here as it arrived at the registry."""
 
-
-def test_unknown_member_fails_closed() -> None:
-    """A member with no proto counterpart raises instead of sending a bogus filter."""
-
-    class _Drifted(Enum):
-        NONEXISTENT = "nonexistent"
-
-    with pytest.raises(ValueError, match="NONEXISTENT"):
-        GrpcRegistry._encode_enum(setup_enums_pb2.SetupStatus, _Drifted.NONEXISTENT)
-
-
-def test_sort_keys_match_the_registry_order_rule() -> None:
-    """Every sort key is one the SearchModules/SearchSetups CEL rule accepts as ``pagination.order``."""
-    assert {member.value for member in RegistrySortBy if member is not RegistrySortBy.UNSPECIFIED} <= {
-        "name",
-        "created_at",
-        "updated_at",
-    }
-
-
-def test_registry_settings_default() -> None:
-    """The agent-facing search deadline defaults below the global gRPC 30s."""
-    get_registry_settings.cache_clear()
-    try:
-        assert get_registry_settings().search_timeout_s == pytest.approx(10.0)
-    finally:
+    @pytest.mark.parametrize(
+        "search",
+        [
+            pytest.param(lambda client: client.search(name="x"), id="search"),
+            pytest.param(lambda client: client.search_tools(), id="tools-view"),
+            pytest.param(lambda client: client.search_setups(query="x"), id="search-setups"),
+        ],
+    )
+    @pytest.mark.parametrize(("configured", "deadline"), [(None, 10.0), ("3.5", 3.5), ("45", 45.0)])
+    async def test_a_search_carries_the_registry_deadline(
+        self,
+        registry_wire: RegistryWire,
+        monkeypatch: pytest.MonkeyPatch,
+        search: Callable[..., Any],
+        configured: str | None,
+        deadline: float,
+    ) -> None:
+        """10 s by default, below the 30 s of every other call; tunable either way by the environment."""
+        if configured is not None:
+            monkeypatch.setenv("DIGITALKIN_REGISTRY_SEARCH_TIMEOUT_S", configured)
         get_registry_settings.cache_clear()
 
+        await search(registry_wire.client)
 
-def test_registry_settings_env_override(monkeypatch: pytest.MonkeyPatch) -> None:
-    """search_timeout_s is tunable via DIGITALKIN_REGISTRY_SEARCH_TIMEOUT_S."""
-    monkeypatch.setenv("DIGITALKIN_REGISTRY_SEARCH_TIMEOUT_S", "3.5")
-    get_registry_settings.cache_clear()
-    try:
-        assert get_registry_settings().search_timeout_s == pytest.approx(3.5)
-    finally:
+        (remaining,) = registry_wire.peer.deadlines
+        assert remaining is not None
+        assert remaining == pytest.approx(deadline, abs=0.5)
+
+    async def test_the_other_calls_keep_the_client_deadline(
+        self, registry_wire: RegistryWire, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The search setting does not leak into a lookup: a tight search deadline leaves it at 30 s."""
+        monkeypatch.setenv("DIGITALKIN_REGISTRY_SEARCH_TIMEOUT_S", "3.5")
         get_registry_settings.cache_clear()
+        registry_wire.backend.seed_module("modules:m")
+        registry_wire.backend.seed_setup("setups:s", "modules:m")
 
+        await registry_wire.client.discover_by_id("modules:m")
+        await registry_wire.client.heartbeat("modules:m")
+        await registry_wire.client.get_setup("setups:s")
 
-async def test_search_setups_forwards_tuned_deadline() -> None:
-    """search_setups forwards the registry-scoped deadline to exec_grpc_query."""
-    get_registry_settings.cache_clear()
-    client = GrpcRegistry(
-        "missions:m", "setups:s", "v1", ClientConfig(host="127.0.0.1", port=1, security=SecurityMode.INSECURE)
-    )
-    client.exec_grpc_query = AsyncMock(return_value=registry_dto_pb2.SearchSetupsResponse())
-    assert await client.search_setups(query="x") == []
-    assert client.exec_grpc_query.await_args.kwargs["timeout"] == pytest.approx(10.0)
-    get_registry_settings.cache_clear()
+        assert [rpc for rpc, _ in registry_wire.peer.calls] == ["GetModule", "Heartbeat", "GetSetup"]
+        assert [round(remaining or 0.0) for remaining in registry_wire.peer.deadlines] == [30, 30, 30]
 
+    async def test_a_search_slower_than_its_deadline_is_a_service_error(
+        self, registry_wire: RegistryWire, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("DIGITALKIN_REGISTRY_SEARCH_TIMEOUT_S", "0.2")
+        get_registry_settings.cache_clear()
+        registry_wire.peer.answer("SearchSetups", 1.5)
 
-async def test_register_forwards_documentation_and_type_to_request() -> None:
-    """register() attaches documentation and the declared type to the RegisterModuleRequest."""
-    client = GrpcRegistry(
-        "missions:m", "setups:s", "v1", ClientConfig(host="127.0.0.1", port=1, security=SecurityMode.INSECURE)
-    )
-    client.exec_grpc_query = AsyncMock(
-        return_value=registry_dto_pb2.RegisterModuleResponse(
-            result=registry_messages_pb2.RegistryResult(
-                identifier="modules:x",
-                module_descriptor=registry_messages_pb2.ModuleDescriptor(id="modules:x", type=module_enums_pb2.SERVICE),
-            )
-        )
-    )
-
-    info = await client.register("modules:x", "h", 1, "1.0.0", RegistryModuleType.SERVICE, documentation="indexed docs")
-
-    request = client.exec_grpc_query.await_args.args[1]
-    assert request.documentation == "indexed docs"
-    assert request.type == module_enums_pb2.SERVICE
-    assert info is not None
-    assert info.module_type == RegistryModuleType.SERVICE
-
-
-async def test_register_forwards_schemas_to_request() -> None:
-    """register() merges every schema into its RegisterModuleRequest field, an empty one included."""
-    client = GrpcRegistry(
-        "missions:m", "setups:s", "v1", ClientConfig(host="127.0.0.1", port=1, security=SecurityMode.INSECURE)
-    )
-    client.exec_grpc_query = AsyncMock(
-        return_value=registry_dto_pb2.RegisterModuleResponse(
-            result=registry_messages_pb2.RegistryResult(
-                identifier="modules:x",
-                module_descriptor=registry_messages_pb2.ModuleDescriptor(id="modules:x", type=module_enums_pb2.SERVICE),
-            )
-        )
-    )
-
-    await client.register(
-        "modules:x",
-        "h",
-        1,
-        "1.0.0",
-        RegistryModuleType.SERVICE,
-        schemas={"input_schema": {"type": "object", "title": "In"}, "secret_schema": {}},
-    )
-
-    request = client.exec_grpc_query.await_args.args[1]
-    assert request.input_schema["title"] == "In"
-    assert request.HasField("secret_schema")
-    assert not request.HasField("output_schema")
-    assert request.module_id == "modules:x"
-
-
-async def test_register_refuses_unknown_schema_field_before_the_registry_is_contacted() -> None:
-    """An unknown schema key is a permanent error raised as-is, never sent nor wrapped."""
-    client = GrpcRegistry(
-        "missions:m", "setups:s", "v1", ClientConfig(host="127.0.0.1", port=1, security=SecurityMode.INSECURE)
-    )
-    client.exec_grpc_query = AsyncMock()
-
-    with pytest.raises(json_format.ParseError, match="user_info_schema"):
-        await client.register(
-            "modules:x", "h", 1, "1.0.0", RegistryModuleType.SERVICE, schemas={"user_info_schema": {}}
-        )
-
-    client.exec_grpc_query.assert_not_awaited()
+        with pytest.raises(RegistryServiceError, match=r"Failed to search setups: .*\[DEADLINE_EXCEEDED\]"):
+            await registry_wire.client.search_setups(query="slow")

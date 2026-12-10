@@ -68,7 +68,7 @@ sequenceDiagram
 
     C->>G: StartStream(task_id)
     G->>R: Lua claim idem:{id}
-    G->>R: pipeline: DEL stream+cursor · XADD stream.start · EXPIRE 600
+    G->>R: pipeline: DEL stream · XADD stream.start · EXPIRE 600
     G-->>C: accepted
     G->>C: dial-back Stream (stream.init)
     C-->>G: query

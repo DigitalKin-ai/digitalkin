@@ -82,12 +82,22 @@ class ModuleToolkits:
             selections: The agent's tool selections.
 
         Returns:
-            :meth:`for_selections` then :meth:`for_loaded`, excluding the selected setups.
+            :meth:`for_selections` then :meth:`for_loaded`, excluding the setups a selection attached.
         """
-        return [
-            *ModuleToolkits.for_selections(context, selections),
-            *ModuleToolkits.for_loaded(context, exclude={selection.setup_id for selection in selections}),
-        ]
+        selected = ModuleToolkits.for_selections(context, selections)
+        attached = {toolkit.tool_module_info.setup_id for toolkit in selected}
+        for selection in selections:
+            if selection.setup_id not in attached and selection.setup_id in context.tool_cache.dynamic:
+                # TODO(validate): LOADED-TOOL-OUTLIVES-EMPTY-SELECTION a tool loaded on an earlier turn stays
+                # attached whole when the agent's own selection of that setup attaches nothing
+                logger.info(
+                    "[VALIDATE LOADED-TOOL-OUTLIVES-EMPTY-SELECTION] selection of setup '%s' attached nothing "
+                    "(triggers %s); its runtime load is attached whole",
+                    selection.setup_id,
+                    selection.triggers,
+                    extra=context.session.current_ids(),
+                )
+        return [*selected, *ModuleToolkits.for_loaded(context, exclude=attached)]
 
     @staticmethod
     def _toolkit(context: ModuleContext, info: ToolModuleInfo, allowed: set[str] | None) -> ModuleToolkit | None:

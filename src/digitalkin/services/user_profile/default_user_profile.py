@@ -28,15 +28,24 @@ class DefaultUserProfile(UserProfileStrategy):
     async def get_user_profile(self) -> dict[str, Any] | None:
         """Get user profile from in-memory storage.
 
+        Local mode has no cost backend totalling the mission, so ``mission_cost`` is 0.0
+        unless the stored profile carries one.
+
         Returns:
-            User profile data, or None if not found.
+            A copy of the stored profile plus ``mission_cost``, or None if not found.
         """
         if self.mission_id not in self.db:
             logger.warning("No user profile found for mission_id: %s", self.mission_id)
             return None
 
-        logger.debug("Retrieved user profile for mission_id: %s", self.mission_id)
-        return self.db[self.mission_id]
+        profile = {"mission_cost": 0.0, **self.db[self.mission_id]}
+        # TODO(validate): LOCAL-PROFILE-MISSION-COST local mode answers mission_cost next to the profile like gRPC mode
+        logger.debug(
+            "[VALIDATE LOCAL-PROFILE-MISSION-COST] Retrieved user profile for mission_id: %s (mission_cost=%s)",
+            self.mission_id,
+            profile["mission_cost"],
+        )
+        return profile
 
     async def check_resource_access(  # ruff: ignore[no-self-use]
         self,

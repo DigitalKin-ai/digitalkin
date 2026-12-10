@@ -23,7 +23,7 @@ class DefaultSecret(SecretStrategy):
             setup_version_id: The ID of the setup version
         """
         super().__init__(mission_id=mission_id, setup_id=setup_id, setup_version_id=setup_version_id)
-        self.db: dict[str, dict[str, Any]] = {}
+        self.db: dict[str, dict[str, str]] = {}
 
     async def get_secret(self) -> dict[str, Any] | None:
         """Get the secret for this setup from in-memory storage.
@@ -36,10 +36,31 @@ class DefaultSecret(SecretStrategy):
             return None
         return self.db[self.setup_id]
 
-    def add_secret(self, secret_data: dict[str, Any]) -> None:
+    def add_secret(self, secret_data: dict[str, str]) -> None:
         """Add a secret to the in-memory database (helper for testing).
 
+        The secret service answers a flat object of strings, each value decrypted on its own, so
+        only that shape is accepted: a module meets the production shape from its first local run.
+
         Args:
-            secret_data: Dictionary containing secret values.
+            secret_data: Secret values by key, every key and value a string.
+
+        Raises:
+            ValueError: If secret_data is not a dict of strings (a number, a bool, None, a list or a nested object).
         """
+        # Types only, never the values: they are secrets.
+        refused = (
+            {
+                key: type(value).__name__
+                for key, value in secret_data.items()
+                if not isinstance(key, str) or not isinstance(value, str)
+            }
+            if isinstance(secret_data, dict)
+            else type(secret_data).__name__
+        )
+        if refused:
+            # TODO(validate): LOCAL-SECRET-STRINGS add_secret refuses what the service never answers: non-string values
+            logger.warning("[VALIDATE LOCAL-SECRET-STRINGS] secret of %s refused: %s", self.setup_id, refused)
+            msg = f"A secret is a flat dict of strings, as the secret service answers it; refused: {refused}"
+            raise ValueError(msg)
         self.db[self.setup_id] = secret_data

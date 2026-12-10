@@ -1,278 +1,469 @@
-"""M4 regression: the producer writes ``seq`` + ``maxlen`` on every output xadd.
+"""What ``ModuleRunner._on_output`` leaves in Redis for one task (M4: ``seq`` + ``maxlen`` on every entry).
 
-``ModuleRunner._on_output`` must carry a monotonic ``seq`` on each data entry
-(so ``ProtoStreamReader`` can detect gaps) and bound the stream via ``maxlen``,
-then write a single ``eos`` sentinel on ``stream.end``.
+Contract (``docs/gateway_protocol.md``): outputs are persisted to ``task:{id}:stream`` with a monotonic
+``seq`` from 1, a sliding TTL of ``redis_stream_initial_ttl`` re-armed on every output, cut to
+``redis_stream_ttl`` after ``stream.end``; every stream ends with exactly one ``stream.end``.
+
+The whole stack is real (``ModuleServicer``, ``SingleJobManager``, a ``BaseModule`` subclass and its
+trigger); only the Redis server is fakeredis, and the assertions read what actually sits in it.
 """
 
 from __future__ import annotations
 
-from typing import Any
-from unittest.mock import AsyncMock, MagicMock, patch
-
-from google.protobuf import struct_pb2
-
-from digitalkin.core.task_manager.module_runner import ModuleRunner
-from digitalkin.models.settings.gateway import get_gateway_settings
-from digitalkin.models.settings.redis import get_redis_settings
-
-
-class _RecordingRedis:
-    """Minimal async Redis double that records xadd/expire calls."""
-
-    def __init__(self, cancel_from_check: int | None = None) -> None:
-        self.xadds: list[tuple[str, dict[str, Any], int | None]] = []
-        self.expires: list[tuple[str, int]] = []
-        self.cancel_from_check = cancel_from_check
-        self.exists_calls: list[tuple[str, ...]] = []
-        self.executes = 0
-
-    async def exists(self, *names: str) -> int:
-        """Report the ``cancel:`` tombstone present from the ``cancel_from_check``-th check on."""
-        self.exists_calls.append(names)
-        hit = self.cancel_from_check is not None and len(self.exists_calls) >= self.cancel_from_check
-        return int(hit)
-
-    async def xadd(self, name: str, fields: dict[str, Any], *, maxlen: int | None = None) -> bytes:
-        self.xadds.append((name, fields, maxlen))
-        return b"0-1"
-
-    async def expire(self, name: str, seconds: int) -> bool:
-        self.expires.append((name, seconds))
-        return True
-
-    def pipeline(self) -> _RecordingPipeline:
-        return _RecordingPipeline(self)
-
-
-class _RecordingPipeline:
-    """Queues xadd/expire like a redis pipeline; ``execute`` is the single round trip."""
-
-    def __init__(self, redis: _RecordingRedis) -> None:
-        self._redis = redis
-        self._ops: list[tuple[str, tuple[Any, ...]]] = []
-
-    def xadd(self, name: str, fields: dict[str, Any], *, maxlen: int | None = None, approximate: bool = True) -> None:
-        assert approximate
-        self._ops.append(("xadd", (name, fields, maxlen)))
-
-    def expire(self, name: str, seconds: int) -> None:
-        self._ops.append(("expire", (name, seconds)))
-
-    async def execute(self) -> list[Any]:
-        self._redis.executes += 1
-        for op, args in self._ops:
-            (self._redis.xadds if op == "xadd" else self._redis.expires).append(args)  # type: ignore[arg-type]
-        return [True] * len(self._ops)
-
-
-class _Out:
-    """Stand-in for a module output model exposing ``model_dump``."""
-
-    def __init__(self, payload: dict[str, Any]) -> None:
-        self._payload = payload
-
-    def model_dump(self, mode: str = "json") -> dict[str, Any]:  # noqa: ARG002
-        return self._payload
-
-
-async def test_on_output_writes_seq_and_maxlen() -> None:
-    get_gateway_settings.cache_clear()
-    redis = _RecordingRedis()
-
-    setup_version = MagicMock(content={}, setup_id="setups:s1", id="setup_versions:v1")
-    servicer = MagicMock()
-    servicer.resolve_setup = AsyncMock(return_value=setup_version)
-    servicer.module_class.create_setup_model = AsyncMock(return_value=MagicMock())
-    servicer.get_tool_cache = MagicMock(return_value=MagicMock())  # non-None → skip cache build
-    servicer.module_class.create_input_model = MagicMock(return_value=MagicMock())
-
-    async def _preload(setup_data: Any, **kwargs: Any) -> tuple[Any, str, Any]:  # noqa: ARG001
-        # Hand back the _on_output callback unchanged so run_instance drives it.
-        return MagicMock(), kwargs["job_id"], kwargs["callback"]
-
-    async def _run_instance(*, callback: Any, **_: Any) -> None:
-        await callback(_Out({"root": {"protocol": "data", "value": 1}}))
-        await callback(_Out({"root": {"protocol": "data", "value": 2}}))
-        await callback(_Out({"root": {"protocol": "stream.end"}}))
-
-    servicer.job_manager.preload_instance = _preload
-    servicer.job_manager.run_instance = _run_instance
-
-    runner = ModuleRunner(redis_client=redis, servicer=servicer)  # type: ignore[arg-type]
-
-    async def _on_fatal(code: str, message: str) -> None:  # noqa: ARG001
-        return
-
-    with patch("digitalkin.core.task_manager.module_runner.TaskProfiler"):
-        await runner.run(
-            struct_pb2.Struct(),
-            task_id="t-m4",
-            setup_id="setups:s1",
-            mission_id="missions:m1",
-            on_fatal=_on_fatal,
-        )
-
-    maxlen = get_gateway_settings().stream.redis_stream_maxlen
-    data_xadds = [x for x in redis.xadds if "pb" in x[1]]
-    # Two data outputs, each seq'd 1..N and bounded by maxlen.
-    assert [fields["seq"] for _, fields, _ in data_xadds] == ["1", "2"]
-    assert all(ml == maxlen for _, _, ml in data_xadds)
-    assert all(isinstance(fields["pb"], bytes) for _, fields, _ in data_xadds)
-    # stream.end writes exactly one eos sentinel (no seq, unbounded).
-    eos = [x for x in redis.xadds if x[1].get("eos") == b"true"]
-    assert len(eos) == 1
-    assert eos[0][2] is None
-
-
-async def test_every_output_refreshes_stream_and_idem_ttl_in_one_round_trip() -> None:
-    """Each data output re-arms stream + idem TTLs in its XADD pipeline; EOS shortens both."""
-    get_gateway_settings.cache_clear()
-    get_redis_settings.cache_clear()
-    redis = _RecordingRedis()
-    stream = get_gateway_settings().stream
-
-    async def _run_instance(*, callback: Any, **_: Any) -> None:
-        await callback(_Out({"root": {"protocol": "data", "value": 1}}))
-        await callback(_Out({"root": {"protocol": "data", "value": 2}}))
-        await callback(_Out({"root": {"protocol": "data", "value": 3}}))
-        await callback(_Out({"root": {"protocol": "stream.end"}}))
-        await callback(_Out({"root": {"protocol": "data", "value": 4}}))
-
-    await _run_with(redis, _run_instance, "t-ttl")
-
-    refresh = [("task:t-ttl:stream", stream.redis_stream_initial_ttl), ("idem:t-ttl", get_redis_settings().idem_ttl)]
-    eos_ttl = [("task:t-ttl:stream", stream.redis_stream_ttl), ("idem:t-ttl", stream.redis_stream_ttl)]
-    assert redis.expires == refresh * 3 + eos_ttl
-    assert redis.executes == 4
-
-
-async def test_long_task_logs_ttl_refresh_marker_once(monkeypatch: Any) -> None:
-    monkeypatch.setenv("DIGITALKIN_GATEWAY_STREAM_REDIS_STREAM_INITIAL_TTL", "0")
-    get_gateway_settings.cache_clear()
-
-    async def _run_instance(*, callback: Any, **_: Any) -> None:
-        await callback(_Out({"root": {"protocol": "data", "value": 1}}))
-        await callback(_Out({"root": {"protocol": "stream.end"}}))
-
-    with patch("digitalkin.core.task_manager.module_runner.logger") as log:
-        await _run_with(_RecordingRedis(), _run_instance, "t-long")
-    get_gateway_settings.cache_clear()
-
-    marks = [c.args[0] for c in log.info.call_args_list if "EOS written after" in c.args[0]]
-    assert len(marks) == 1
-
-
-async def _run_with(redis: _RecordingRedis, run_instance: Any, task_id: str) -> None:
-    setup_version = MagicMock(content={}, setup_id="setups:s1", id="setup_versions:v1")
-    servicer = MagicMock()
-    servicer.resolve_setup = AsyncMock(return_value=setup_version)
-    servicer.module_class.create_setup_model = AsyncMock(return_value=MagicMock())
-    servicer.get_tool_cache = MagicMock(return_value=MagicMock())
-    servicer.module_class.create_input_model = MagicMock(return_value=MagicMock())
-
-    async def _preload(setup_data: Any, **kwargs: Any) -> tuple[Any, str, Any]:  # noqa: ARG001
-        return MagicMock(), kwargs["job_id"], kwargs["callback"]
-
-    servicer.job_manager.preload_instance = _preload
-    servicer.job_manager.run_instance = run_instance
-    runner = ModuleRunner(redis_client=redis, servicer=servicer)  # type: ignore[arg-type]
-
-    async def _on_fatal(code: str, message: str) -> None:
-        raise AssertionError((code, message))
-
-    with patch("digitalkin.core.task_manager.module_runner.TaskProfiler"):
-        await runner.run(
-            struct_pb2.Struct(), task_id=task_id, setup_id="setups:s1", mission_id="missions:m1", on_fatal=_on_fatal
-        )
-
-
-async def test_servicer_setup_is_borrowed_into_module_context() -> None:
-    """Constraint: the runner hands the servicer's setup service to preload_instance.
-
-    The wiring must happen inside preload_instance (before prepare()/initialize()
-    builds the toolkits), so the runner passes the strategy + invalidation hook
-    as arguments instead of assigning context.setup after the fact.
-    """
-    get_gateway_settings.cache_clear()
-    redis = _RecordingRedis()
-
-    setup_version = MagicMock(content={}, setup_id="setups:s1", id="setup_versions:v1")
-    servicer = MagicMock()
-    servicer.resolve_setup = AsyncMock(return_value=setup_version)
-    servicer.module_class.create_setup_model = AsyncMock(return_value=MagicMock())
-    servicer.get_tool_cache = MagicMock(return_value=MagicMock())
-    servicer.module_class.create_input_model = MagicMock(return_value=MagicMock())
-
-    module = MagicMock()
-    preload_kwargs: dict[str, Any] = {}
-
-    async def _preload(setup_data: Any, **kwargs: Any) -> tuple[Any, str, Any]:  # noqa: ARG001
-        preload_kwargs.update(kwargs)
-        return module, kwargs["job_id"], kwargs["callback"]
-
-    async def _run_instance(**_: Any) -> None:
-        return
-
-    servicer.job_manager.preload_instance = _preload
-    servicer.job_manager.run_instance = _run_instance
-
-    runner = ModuleRunner(redis_client=redis, servicer=servicer)  # type: ignore[arg-type]
-
-    async def _on_fatal(code: str, message: str) -> None:  # noqa: ARG001
-        return
-
-    with patch("digitalkin.core.task_manager.module_runner.TaskProfiler"):
-        await runner.run(
-            struct_pb2.Struct(),
-            task_id="t-setup",
-            setup_id="setups:s1",
-            mission_id="missions:m1",
-            on_fatal=_on_fatal,
-        )
-
-    assert preload_kwargs["setup"] is servicer.setup
-    assert preload_kwargs["invalidate_setup"] is servicer.invalidate_setup_cache
-
-
-async def test_preload_wires_setup_before_prepare() -> None:
-    """SetupTools depends on context.setup being visible inside initialize().
-
-    ``prepare()`` (which runs ``initialize()``) must observe the borrowed setup
-    strategy and the invalidation callback — wiring them after preload would
-    silently drop SetupTools from every agent built in initialize().
-    """
-    from types import SimpleNamespace
-
-    from digitalkin.core.job_manager.single_job_manager import SingleJobManager
-
-    mgr = SingleJobManager.__new__(SingleJobManager)
-    mgr.module_class = MagicMock()
-    mgr._redis_task_manager = MagicMock()
-
-    module = MagicMock()
-    module.context = SimpleNamespace(callbacks=SimpleNamespace(), setup=None, task_manager=None)
-    seen: dict[str, Any] = {}
-
-    async def _prepare(setup_data: Any, callback: Any) -> None:  # noqa: ARG001
-        seen["setup"] = module.context.setup
-        seen["invalidate"] = vars(module.context.callbacks).get("invalidate_setup")
-
-    module.prepare = _prepare
-    setup_strategy = object()
-    invalidate = MagicMock()
-
-    with patch("digitalkin.core.job_manager.single_job_manager.ModuleFactory") as factory:
-        factory.create_module_instance.return_value = module
-        await mgr.preload_instance(
-            MagicMock(),
-            mission_id="missions:m1",
-            setup_id="setups:s1",
-            setup_version_id="setup_versions:v1",
-            callback=AsyncMock(),
-            setup=setup_strategy,
-            invalidate_setup=invalidate,
-        )
-
-    assert seen["setup"] is setup_strategy
-    assert seen["invalidate"] is invalidate
+import asyncio
+import re
+from typing import TYPE_CHECKING, Any
+
+import pytest
+from hypothesis import HealthCheck, given, settings
+from hypothesis import strategies as st
+
+from digitalkin.models.module.base_types import DataModel
+from digitalkin.models.module.module import ModuleCodeModel, ModuleStatus
+from digitalkin.models.module.tool_cache import ToolCache
+from digitalkin.models.module.utility import EndOfStreamOutput
+from tests.core.runner_harness import RunnerStack
+
+if TYPE_CHECKING:
+    from collections.abc import AsyncIterator
+
+pytestmark = [pytest.mark.comp_core, pytest.mark.timeout(30)]
+
+# Distinct on purpose: a runner that arms the idem key with the stream TTL (or the reverse) is caught.
+_TTL_ENV = {
+    "DIGITALKIN_GATEWAY_STREAM_REDIS_STREAM_INITIAL_TTL": "611",
+    "DIGITALKIN_GATEWAY_STREAM_REDIS_STREAM_TTL": "127",
+    "DIGITALKIN_GATEWAY_STREAM_REDIS_STREAM_MAXLEN": "37",
+    "DIGITALKIN_REDIS_IDEM_TTL": "977",
+}
+
+
+@pytest.fixture
+async def stack(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[RunnerStack]:
+    async with RunnerStack.open(monkeypatch, env=_TTL_ENV) as opened:
+        yield opened
+
+
+def _strip_created_at(frame: dict[str, Any]) -> dict[str, Any]:
+    root = {k: v for k, v in frame["root"].items() if k != "created_at"}
+    return {**frame, "root": root}
+
+
+@pytest.mark.contract
+class TestStreamEntries:
+    """The entries a reader finds, in order, with their fields."""
+
+    async def test_data_failure_and_data_frames_share_one_contiguous_seq(self, stack: RunnerStack) -> None:
+        setup = await stack.create_setup("s", {})
+
+        async def script(_input: Any, _setup: Any, context: Any) -> None:
+            await stack.emit(context, "first")
+            await context.callbacks.send_message(ModuleCodeModel(code="TOOL_WARNING", message="half way"))
+            await stack.emit(context, "third")
+
+        stack.script = script
+        await stack.run("t-seq", setup.id)
+        await stack.wait_task("t-seq")
+
+        entries = await stack.redis.entries("t-seq")
+        assert [e.get("seq") for e in entries] == [1, 2, 3, None]
+        assert _strip_created_at(entries[0]["frame"]) == {
+            "root": {"protocol": "script_out", "value": "first"},
+            "annotations": {},
+        }
+        # A failure frame has no ``root``: it still takes the next seq, not a seq of its own series.
+        assert entries[1]["frame"]["code"] == "TOOL_WARNING"
+        assert entries[1]["frame"]["message"] == "half way"
+        assert "root" not in entries[1]["frame"]
+        assert _strip_created_at(entries[2]["frame"])["root"] == {"protocol": "script_out", "value": "third"}
+        # The terminator is the bare marker: no payload a reader could take for a frame, no seq to resume from.
+        assert entries[3] == {"eos": True, "fields": ["eos"]}
+        assert stack.fatals == []
+
+    async def test_payload_survives_the_struct_round_trip_value_for_value(self, stack: RunnerStack) -> None:
+        setup = await stack.create_setup("s", {})
+        payload = {
+            "text": 'héllo ☃ "quoted"',
+            "ratio": 0.1,
+            "negative": -2.5,
+            "flag": False,
+            "nothing": None,
+            "nested": {"list": [1.5, "two", None, {"deep": [True]}], "empty": {}},
+            "empty_list": [],
+        }
+
+        async def script(_input: Any, _setup: Any, context: Any) -> None:
+            await stack.emit(context, payload)
+
+        stack.script = script
+        await stack.run("t-payload", setup.id)
+        await stack.wait_task("t-payload")
+
+        frame = (await stack.redis.entries("t-payload"))[0]["frame"]
+        assert frame["root"]["value"] == payload
+        assert frame["root"]["value"]["nothing"] is None
+        assert frame["root"]["value"]["flag"] is False
+        assert set(frame) == {"root", "annotations"}
+
+    async def test_each_output_is_one_bounded_round_trip_and_eos_is_never_trimmed(self, stack: RunnerStack) -> None:
+        setup = await stack.create_setup("s", {})
+        await stack.seed_claim("t-trips")
+
+        async def script(_input: Any, _setup: Any, context: Any) -> None:
+            await stack.emit(context, 1)
+            await stack.emit(context, 2)
+
+        stack.script = script
+        await stack.run("t-trips", setup.id)
+        await stack.wait_task("t-trips")
+
+        kinds = [kind for kind, _ in stack.redis.round_trips]
+        assert kinds == ["pipeline", "pipeline", "xadd", "expire", "expire"]
+        for seq, (_, queued) in enumerate(stack.redis.round_trips[:2], start=1):
+            xadd, expire_stream, expire_idem = queued
+            assert xadd[:2] == ("xadd", "task:t-trips:stream")
+            assert set(xadd[2]) == {"pb", "seq"}
+            assert xadd[2]["seq"] == str(seq)
+            assert isinstance(xadd[2]["pb"], bytes)
+            assert xadd[3:] == (37, True), "data entries are bounded by redis_stream_maxlen, approximately"
+            assert expire_stream == ("expire", "task:t-trips:stream", 611)
+            assert expire_idem == ("expire", "idem:t-trips", 977)
+        assert stack.redis.round_trips[2] == ("xadd", ("task:t-trips:stream", {"eos": b"true"}, None))
+        assert stack.redis.round_trips[3:] == [
+            ("expire", ("task:t-trips:stream", 127)),
+            ("expire", ("idem:t-trips", 127)),
+        ]
+
+    async def test_two_tasks_keep_separate_streams_and_seq_counters(self, stack: RunnerStack) -> None:
+        setup = await stack.create_setup("s", {})
+        release = asyncio.Event()
+
+        async def script(input_data: Any, _setup: Any, context: Any) -> None:
+            await stack.emit(context, f"{input_data.text}-1")
+            await release.wait()
+            await stack.emit(context, f"{input_data.text}-2")
+
+        stack.script = script
+        await stack.run("t-a", setup.id, {"root": {"protocol": "script", "text": "a"}})
+        await stack.run("t-b", setup.id, {"root": {"protocol": "script", "text": "b"}})
+        release.set()
+        await stack.wait_task("t-a")
+        await stack.wait_task("t-b")
+
+        for task_id, tag in (("t-a", "a"), ("t-b", "b")):
+            entries = await stack.redis.entries(task_id)
+            assert [e.get("seq") for e in entries] == [1, 2, None]
+            assert [e["frame"]["root"]["value"] for e in entries[:2]] == [f"{tag}-1", f"{tag}-2"]
+
+
+@pytest.mark.lifecycle
+class TestSlidingTtl:
+    """TTLs as Redis holds them, while the task runs and once it ended."""
+
+    async def test_running_task_holds_initial_ttls_then_eos_cuts_both(self, stack: RunnerStack) -> None:
+        setup = await stack.create_setup("s", {})
+        await stack.seed_claim("t-ttl", ttl=86_400)
+        during: dict[str, int] = {}
+
+        async def script(_input: Any, _setup: Any, context: Any) -> None:
+            await stack.emit(context, 1)
+            during["stream"] = await stack.redis.raw.ttl("task:t-ttl:stream")
+            during["idem"] = await stack.redis.raw.ttl("idem:t-ttl")
+
+        stack.script = script
+        await stack.run("t-ttl", setup.id)
+        await stack.wait_task("t-ttl")
+
+        assert during == {"stream": 611, "idem": 977}
+        assert await stack.redis.raw.ttl("task:t-ttl:stream") == 127
+        assert await stack.redis.raw.ttl("idem:t-ttl") == 127
+
+    async def test_runner_never_creates_a_claim_it_was_not_given(self, stack: RunnerStack) -> None:
+        setup = await stack.create_setup("s", {})
+
+        async def script(_input: Any, _setup: Any, context: Any) -> None:
+            await stack.emit(context, 1)
+
+        stack.script = script
+        await stack.run("t-noclaim", setup.id)
+        await stack.wait_task("t-noclaim")
+
+        assert await stack.redis.raw.exists("idem:t-noclaim") == 0
+        assert await stack.redis.raw.keys("*") == [b"task:t-noclaim:stream"]
+
+    async def test_output_after_stream_end_does_not_stretch_the_ttls_back(self, stack: RunnerStack) -> None:
+        setup = await stack.create_setup("s", {})
+        await stack.seed_claim("t-late")
+
+        async def script(_input: Any, _setup: Any, context: Any) -> None:
+            await stack.emit(context, "before")
+            await context.callbacks.send_message(DataModel[EndOfStreamOutput](root=EndOfStreamOutput()))
+            await stack.emit(context, "late")
+
+        stack.script = script
+        await stack.run("t-late", setup.id)
+        await stack.wait_task("t-late")
+
+        assert await stack.redis.raw.ttl("task:t-late:stream") == 127
+        assert await stack.redis.raw.ttl("idem:t-late") == 127
+        eos_at = stack.redis.round_trips.index(("xadd", ("task:t-late:stream", {"eos": b"true"}, None)))
+        after_eos = [op for kind, ops in stack.redis.round_trips[eos_at + 1 :] if kind == "pipeline" for op in ops]
+        assert [op for op in after_eos if op[0] == "expire"] == [], "a late output must not re-arm a TTL"
+
+    async def test_output_after_stream_end_is_not_appended_after_the_terminator(
+        self, stack: RunnerStack, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """``docs/gateway_protocol.md``: ``stream.end`` is the "**Last** entry on every stream"."""
+        setup = await stack.create_setup("s", {})
+
+        async def script(_input: Any, _setup: Any, context: Any) -> None:
+            await stack.emit(context, "before")
+            await context.callbacks.send_message(DataModel[EndOfStreamOutput](root=EndOfStreamOutput()))
+            await stack.emit(context, "late reply to the user")
+
+        stack.script = script
+        with caplog.at_level("WARNING"):
+            await stack.run("t-after-end", setup.id)
+            await stack.wait_task("t-after-end")
+
+        assert await stack.redis.protocols("t-after-end") == ["script_out", "<eos>"]
+        # The dropped output is logged by type and size: it is module content.
+        dropped = [r.getMessage() for r in caplog.records if "[VALIDATE OUTPUT-AFTER-EOS-DROPPED]" in r.getMessage()]
+        assert len(dropped) == 1
+        assert re.fullmatch(r".* output after stream\.end dropped: ScriptOutput bytes=\d+", dropped[0]), dropped
+        assert "late reply" not in caplog.text
+
+    @pytest.mark.parametrize(("initial_ttl", "expected_marks"), [("0", 1), ("611", 0)])
+    async def test_eos_past_the_initial_ttl_is_logged_once(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+        initial_ttl: str,
+        expected_marks: int,
+    ) -> None:
+        env = {**_TTL_ENV, "DIGITALKIN_GATEWAY_STREAM_REDIS_STREAM_INITIAL_TTL": initial_ttl}
+        async with RunnerStack.open(monkeypatch, env=env) as stack:
+            setup = await stack.create_setup("s", {})
+
+            async def script(_input: Any, _setup: Any, context: Any) -> None:
+                await stack.emit(context, 1)
+                await asyncio.sleep(0.01)
+
+            stack.script = script
+            with caplog.at_level("INFO"):
+                await stack.run("t-long", setup.id)
+                await stack.wait_task("t-long")
+
+        marks = [r.getMessage() for r in caplog.records if "EOS written after" in r.getMessage()]
+        assert len(marks) == expected_marks
+        if marks:
+            assert marks[0].endswith("(> initial TTL 0s); stream + idem kept")
+
+
+@pytest.mark.idempotency
+class TestSingleEndOfStream:
+    """Invariant: every stream ends with exactly one ``stream.end``."""
+
+    async def test_module_that_ends_its_own_stream_gets_no_second_eos_from_stop(self, stack: RunnerStack) -> None:
+        setup = await stack.create_setup("s", {})
+
+        async def script(_input: Any, _setup: Any, context: Any) -> None:
+            await stack.emit(context, 1)
+            await context.callbacks.send_message(DataModel[EndOfStreamOutput](root=EndOfStreamOutput()))
+            await context.callbacks.send_message(DataModel[EndOfStreamOutput](root=EndOfStreamOutput()))
+
+        stack.script = script
+        await stack.run("t-dup", setup.id)
+        await stack.wait_task("t-dup")
+
+        assert await stack.redis.protocols("t-dup") == ["script_out", "<eos>"]
+        eos_trips = [t for t in stack.redis.round_trips if t[0] == "xadd"]
+        assert eos_trips == [("xadd", ("task:t-dup:stream", {"eos": b"true"}, None))]
+        # The TTL cut is paid once too: three stream.end outputs, one pair of EXPIRE.
+        assert [t for t in stack.redis.round_trips if t[0] == "expire"] == [
+            ("expire", ("task:t-dup:stream", 127)),
+            ("expire", ("idem:t-dup", 127)),
+        ]
+
+
+@pytest.mark.property
+class TestSeqProperty:
+    """For any interleaving of outputs and ``stream.end`` a module can produce."""
+
+    @settings(max_examples=30, deadline=None, suppress_health_check=[HealthCheck.function_scoped_fixture])
+    @given(ops=st.lists(st.sampled_from(["data", "code", "end"]), max_size=12))
+    def test_seq_is_gapless_from_one_and_eos_is_written_once(self, ops: list[str]) -> None:
+        async def scenario() -> tuple[list[dict[str, Any]], list[tuple[Any, ...]]]:
+            with pytest.MonkeyPatch.context() as patch:
+                async with RunnerStack.open(patch, env=_TTL_ENV) as stack:
+                    setup = await stack.create_setup("s", {})
+
+                    async def script(_input: Any, _setup: Any, context: Any) -> None:
+                        for index, op in enumerate(ops):
+                            if op == "data":
+                                await stack.emit(context, index)
+                            elif op == "code":
+                                await context.callbacks.send_message(ModuleCodeModel(code="X", message=str(index)))
+                            else:
+                                await context.callbacks.send_message(
+                                    DataModel[EndOfStreamOutput](root=EndOfStreamOutput())
+                                )
+
+                    stack.script = script
+                    await stack.run("t-prop", setup.id)
+                    await stack.wait_task("t-prop")
+                    return await stack.redis.entries("t-prop"), list(stack.redis.round_trips)
+
+        entries, round_trips = asyncio.run(scenario())
+
+        # What a reader gets: everything up to the single terminator. Outputs produced after the first
+        # stream.end are left out of the claim (``test_output_after_stream_end_is_not_appended_after_the_terminator``).
+        before_first_end = ops[: ops.index("end")] if "end" in ops else ops
+        assert sum(1 for e in entries if e.get("eos")) == 1
+        eos_at = entries.index({"eos": True, "fields": ["eos"]})
+        read = entries[:eos_at]
+        assert [e["seq"] for e in read] == list(range(1, len(before_first_end) + 1))
+        assert ["root" in e["frame"] for e in read] == [op == "data" for op in before_first_end]
+        assert [e["frame"]["root"]["value"] if "root" in e["frame"] else e["frame"]["message"] for e in read] == [
+            index if op == "data" else str(index) for index, op in enumerate(before_first_end)
+        ]
+        # One bounded round trip per frame before the terminator, no more.
+        assert sum(1 for kind, _ in round_trips if kind == "pipeline") >= len(before_first_end)
+
+
+@pytest.mark.lifecycle
+class TestPreloadWiring:
+    """What the module instance is handed before ``initialize()`` builds its toolkits."""
+
+    async def test_initialize_sees_the_borrowed_setup_service_ids_and_callback(self, stack: RunnerStack) -> None:
+        await stack.create_setup("decoy", {"label": "decoy", "retries": 9})
+        target = await stack.create_setup("target", {"label": "target", "retries": 4})
+        seen: dict[str, Any] = {}
+
+        async def on_initialize(module: Any, context: Any, setup_data: Any) -> None:
+            seen["setup_service"] = context.setup
+            seen["invalidate"] = vars(context.callbacks).get("invalidate_setup")
+            seen["task_manager"] = context.task_manager
+            seen["ids"] = context.session.current_ids()
+            seen["x-task-id"] = context.request_metadata.get("x-task-id")
+            seen["setup_data"] = setup_data.model_dump(exclude={"resolved_tools"})
+            seen["status"] = module.status
+            await stack.emit(context, "from initialize")
+
+        stack.on_initialize = on_initialize  # type: ignore[method-assign]
+        await stack.run("t-wire", target.id, mission_id="missions:wire")
+        await stack.wait_task("t-wire")
+
+        assert seen["setup_service"] is stack.servicer.setup
+        assert seen["invalidate"] == stack.servicer.invalidate_setup_cache
+        assert seen["task_manager"] is stack.job_manager._redis_task_manager
+        assert seen["ids"] == {
+            "job_id": "t-wire",
+            "mission_id": "missions:wire",
+            "setup_id": target.id,
+            "setup_version_id": target.current_setup_version.id,
+        }
+        assert seen["x-task-id"] == "t-wire"
+        assert seen["setup_data"] == {"label": "target", "retries": 4, "credentials": None}
+        assert seen["status"] == ModuleStatus.CREATED
+        # The output callback is installed before initialize(): what it emits there is the stream's first entry.
+        entries = await stack.redis.entries("t-wire")
+        assert [e.get("seq") for e in entries] == [1, None]
+        assert entries[0]["frame"]["root"]["value"] == "from initialize"
+
+    async def test_task_session_is_registered_under_the_runs_mission(self, stack: RunnerStack) -> None:
+        setup = await stack.create_setup("s", {})
+        seen: list[tuple[str, str]] = []
+
+        async def script(_input: Any, _setup: Any, context: Any) -> None:  # ruff: ignore[unused-async]
+            session = stack.job_manager.tasks_sessions[context.session.job_id]
+            seen.append((session.task_id, session.mission_id))
+
+        stack.script = script
+        await stack.run("t-ma", setup.id, mission_id="missions:a")
+        await stack.run("t-mb", setup.id, mission_id="missions:b")
+        await stack.wait_task("t-ma")
+        await stack.wait_task("t-mb")
+
+        assert seen == [("t-ma", "missions:a"), ("t-mb", "missions:b")]
+
+    async def test_task_end_releases_the_instance_but_not_the_shared_setup_service(self, stack: RunnerStack) -> None:
+        setup = await stack.create_setup("s", {"label": "kept"})
+        closed: list[str] = []
+
+        async def close() -> None:  # ruff: ignore[unused-async]
+            closed.append("setup")
+
+        stack.servicer.setup.close = close  # type: ignore[attr-defined]
+        await stack.run("t-borrow", setup.id)
+        await stack.wait_task("t-borrow")
+
+        assert stack.events == ["initialize", "handle", "cleanup", "context_cleanup"]
+        assert closed == []
+        assert stack.modules[0].status == ModuleStatus.STOPPED
+        assert stack.slots() == (500, 5500, 0)
+        # Still usable by the next task of the same process.
+        again = await stack.servicer.resolve_setup(setup.id, "missions:m1")
+        assert again.content == {"label": "kept"}
+
+
+class _RemoteService:
+    """Stand-in for the registry / communication gRPC clients: a setup without tool fields never calls them."""
+
+    def __getattr__(self, name: str) -> Any:
+        msg = f"remote service called: {name}"
+        raise AssertionError(msg)
+
+
+@pytest.mark.unit
+class TestToolCacheHandOff:
+    """The servicer's per-setup tool cache reaches the instance of a run of that setup, built at most once."""
+
+    async def test_cached_tool_cache_goes_to_the_instance_of_its_own_setup_only(self, stack: RunnerStack) -> None:
+        a = await stack.create_setup("a", {})
+        b = await stack.create_setup("b", {})
+        cache_a, cache_b = ToolCache(), ToolCache()
+        stack.servicer.set_tool_cache(a.id, cache_a)
+        stack.servicer.set_tool_cache(b.id, cache_b)
+
+        await stack.run("t-tb", b.id)
+        await stack.run("t-ta", a.id)
+        await stack.wait_task("t-tb")
+        await stack.wait_task("t-ta")
+
+        handed = [module._prebuilt_tool_cache for module in stack.modules]
+        assert handed[0] is cache_b
+        assert handed[1] is cache_a
+
+    async def test_miss_without_a_registry_hands_no_cache_and_caches_nothing(self, stack: RunnerStack) -> None:
+        setup = await stack.create_setup("s", {})
+
+        await stack.run("t-nocache", setup.id)
+        await stack.wait_task("t-nocache")
+
+        assert stack.modules[0]._prebuilt_tool_cache is None
+        assert stack.servicer.get_tool_cache(setup.id) is None
+        assert await stack.redis.protocols("t-nocache") == ["<eos>"]
+
+    async def test_miss_with_a_registry_builds_once_per_setup_and_the_next_run_reuses_it(
+        self, stack: RunnerStack
+    ) -> None:
+        a = await stack.create_setup("a", {})
+        b = await stack.create_setup("b", {})
+        stack.servicer._registry_cache = _RemoteService()  # type: ignore[assignment]
+        stack.servicer._communication_cache = _RemoteService()
+
+        for task_id, setup_id in (("t-a1", a.id), ("t-a2", a.id), ("t-b1", b.id)):
+            await stack.run(task_id, setup_id)
+            await stack.wait_task(task_id)
+
+        built_a = stack.servicer.get_tool_cache(a.id)
+        built_b = stack.servicer.get_tool_cache(b.id)
+        assert isinstance(built_a, ToolCache)
+        assert isinstance(built_b, ToolCache)
+        assert built_a is not built_b
+        handed = [module._prebuilt_tool_cache for module in stack.modules]
+        assert handed[0] is built_a
+        assert handed[1] is built_a, "the second run of a setup reuses the cache the first one built"
+        assert handed[2] is built_b
+        assert stack.fatals == []
