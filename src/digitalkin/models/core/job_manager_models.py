@@ -1,9 +1,9 @@
 """Job manager models."""
 
-from enum import Enum
+from enum import Enum, StrEnum
 
 
-class BackpressureStrategy(str, Enum):
+class BackpressureStrategy(StrEnum):
     """Backpressure strategy for module output queue writes."""
 
     BLOCK = "block"

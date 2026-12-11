@@ -163,16 +163,21 @@ class RegistryActionCtx(BaseActionCtx):
         )
         return versions[0]
 
-    async def validate_content(self, module_id: str, content: dict[str, Any]) -> None:
+    async def validate_content(self, module_id: str, content: dict[str, Any], stored: dict[str, Any]) -> None:
         """Validate ``content`` against the module's config schema before a write (best-effort).
 
         No-op when no context is wired, for a service, or when the schema can't be fetched (the
         module's own ``ConfigSetupModule`` stays the authoritative backstop). When the schema IS available and
         the content doesn't match, raises so the dispatcher returns a correctable fail envelope.
 
+        A top-level key the schema leaves out but the stored version holds with the same value passes:
+        the schema hides a module's internal fields (``ui:widget: hidden``) its config setup writes, such
+        as ``processed_knowledge_files``, so they can be kept as they are, not changed.
+
         Args:
             module_id: The backing module whose config schema to validate against.
             content: The setup ``content`` about to be written.
+            stored: The content of the setup's current version.
 
         Raises:
             ValueError: The content is missing a required field or has a wrong-typed one.
@@ -186,7 +191,12 @@ class RegistryActionCtx(BaseActionCtx):
         except Exception as error:
             logger.warning("content validation skipped (schema fetch failed for %s): %s", module_id, error)
             return
-        SetupContentValidator.validate(content, schema)
+        declared = schema.get("properties") or {}
+        kept = {key for key, value in content.items() if key not in declared and key in stored and stored[key] == value}
+        if kept:
+            # TODO(validate): SETUP-HIDDEN-FIELD-KEPT an rdf-kg/storage setup updated with its own content is accepted
+            logger.info("[VALIDATE SETUP-HIDDEN-FIELD-KEPT] %s keeps hidden keys %s as stored", module_id, sorted(kept))
+        SetupContentValidator.validate({key: value for key, value in content.items() if key not in kept}, schema)
 
     async def ensure_kind(self, setup_id: str, *, orphan_ok: bool = False, key: str | None = None) -> SetupData:
         """Read a setup by id and assert its backing module is this manager's type.

@@ -2,6 +2,8 @@
 
 from typing import Any
 
+from digitalkin.logger import logger
+
 
 class SchemaSplitter:
     """Splits a combined JSON schema into jsonschema and uischema for react-jsonschema-form."""
@@ -21,7 +23,7 @@ class SchemaSplitter:
             for def_name, def_value in schema_defs.items():
                 if isinstance(def_value, dict):
                     defs_ui[def_name] = {}
-                    cls._extract_ui_properties(def_value, defs_ui[def_name], schema_defs)
+                    cls._extract_ui_properties(def_value, defs_ui[def_name], schema_defs, frozenset({def_name}))
 
         json_schema: dict[str, Any] = {}
         ui_schema: dict[str, Any] = {}
@@ -34,6 +36,7 @@ class SchemaSplitter:
         source: dict[str, Any],
         ui_target: dict[str, Any],
         defs: dict[str, Any] | None = None,
+        seen: frozenset[str] = frozenset(),
     ) -> None:
         """Extract ui:* properties from source into ui_target recursively.
 
@@ -41,6 +44,7 @@ class SchemaSplitter:
             source: Source dict to extract from.
             ui_target: Target dict for ui properties.
             defs: The $defs dictionary to resolve $ref references.
+            seen: Definitions being resolved, so a recursive model stops instead of looping.
         """
         for key, value in source.items():
             if key.startswith("ui:"):
@@ -49,12 +53,12 @@ class SchemaSplitter:
                 for prop_name, prop_value in value.items():
                     if isinstance(prop_value, dict):
                         prop_ui: dict[str, Any] = {}
-                        cls._extract_ui_properties(prop_value, prop_ui, defs)
+                        cls._extract_ui_properties(prop_value, prop_ui, defs, seen)
                         if prop_ui:
                             ui_target[prop_name] = prop_ui
             elif key == "items" and isinstance(value, dict):
                 items_ui: dict[str, Any] = {}
-                cls._extract_ui_properties(value, items_ui, defs)
+                cls._extract_ui_properties(value, items_ui, defs, seen)
                 if items_ui:
                     ui_target["items"] = items_ui
             elif key in {"allOf", "oneOf", "anyOf"} and isinstance(value, list):
@@ -64,19 +68,22 @@ class SchemaSplitter:
                     for item in value:
                         if isinstance(item, dict):
                             item_ui: dict[str, Any] = {}
-                            cls._extract_ui_properties(item, item_ui, defs)
+                            cls._extract_ui_properties(item, item_ui, defs, seen)
                             ui_target[key].append(item_ui)
                 else:  # allOf - merge into parent
                     for item in value:
                         if isinstance(item, dict):
-                            cls._extract_ui_properties(item, ui_target, defs)
+                            cls._extract_ui_properties(item, ui_target, defs, seen)
             elif key in {"if", "then", "else"} and isinstance(value, dict):
-                cls._extract_ui_properties(value, ui_target, defs)
+                cls._extract_ui_properties(value, ui_target, defs, seen)
             elif key == "$ref" and isinstance(value, str) and defs is not None and value.startswith("#/$defs/"):
                 # Resolve $ref and extract UI properties from the referenced definition
                 def_name = value[8:]
-                if def_name in defs:
-                    cls._extract_ui_properties(defs[def_name], ui_target, defs)
+                if def_name in seen:
+                    # TODO(validate): SPLIT-RECURSIVE-REF a module with a recursive setup model serves its schema
+                    logger.info("[VALIDATE SPLIT-RECURSIVE-REF] recursive definition %s not walked again", def_name)
+                elif def_name in defs:
+                    cls._extract_ui_properties(defs[def_name], ui_target, defs, seen | {def_name})
 
     @classmethod
     def _process_object(  # Complex: JSON schema node splitting into json/ui # ruff: ignore[complex-structure, too-many-branches, too-many-statements]

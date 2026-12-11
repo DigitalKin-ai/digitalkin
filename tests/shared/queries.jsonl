@@ -1,0 +1,87 @@
+{"id": "select-star", "sparql": "SELECT * WHERE { ?s ?p ?o }", "expect": {"verdict": "accepted", "form": "SELECT"}}
+{"id": "select-lowercase", "sparql": "select ?s where { ?s ?p ?o } limit 5", "expect": {"verdict": "accepted", "form": "SELECT"}}
+{"id": "ask", "sparql": "ASK { ?s ?p ?o }", "expect": {"verdict": "accepted", "form": "ASK"}}
+{"id": "construct", "sparql": "CONSTRUCT { ?s ?p ?o } WHERE { ?s ?p ?o }", "expect": {"verdict": "accepted", "form": "CONSTRUCT"}}
+{"id": "describe", "sparql": "DESCRIBE <http://example.org/a>", "expect": {"verdict": "accepted", "form": "DESCRIBE"}}
+{"id": "graph-pattern", "sparql": "SELECT ?g ?s WHERE { GRAPH ?g { ?s ?p ?o } }", "expect": {"verdict": "accepted", "form": "SELECT"}}
+{"id": "optional-filter-bind", "sparql": "SELECT ?s ?n WHERE { ?s ?p ?o OPTIONAL { ?s <http://example.org/n> ?n } FILTER(?o != 1) BIND(STR(?s) AS ?t) }", "expect": {"verdict": "accepted", "form": "SELECT"}}
+{"id": "subquery", "sparql": "SELECT ?s WHERE { { SELECT ?s WHERE { ?s ?p ?o } LIMIT 1 } }", "expect": {"verdict": "accepted", "form": "SELECT"}}
+{"id": "aggregate", "sparql": "SELECT (COUNT(*) AS ?n) WHERE { ?s ?p ?o } GROUP BY ?p", "expect": {"verdict": "accepted", "form": "SELECT"}}
+{"id": "property-path", "sparql": "SELECT ?x WHERE { <http://example.org/a> <http://example.org/p>+ ?x }", "expect": {"verdict": "accepted", "form": "SELECT"}}
+{"id": "values-minus", "sparql": "SELECT ?s WHERE { VALUES ?s { <http://example.org/a> } MINUS { ?s <http://example.org/q> ?o } }", "expect": {"verdict": "accepted", "form": "SELECT"}}
+{"id": "filter-less-than", "sparql": "SELECT ?s WHERE { ?s ?p ?o FILTER(?o < 5 && ?o > 1) }", "expect": {"verdict": "accepted", "form": "SELECT"}}
+{"id": "keyword-in-string", "sparql": "SELECT ?s WHERE { ?s ?p \"SERVICE FROM LOAD INSERT DELETE\" }", "expect": {"verdict": "accepted", "form": "SELECT"}, "note": "keywords inside a string literal are data"}
+{"id": "keyword-in-long-string", "sparql": "SELECT ?s WHERE { ?s ?p \"\"\"DROP\nCLEAR\"\"\" }", "expect": {"verdict": "accepted", "form": "SELECT"}}
+{"id": "keyword-in-iri", "sparql": "SELECT ?s WHERE { ?s <http://example.org/from/service/load> ?o }", "expect": {"verdict": "accepted", "form": "SELECT"}, "note": "keywords inside an IRI are data"}
+{"id": "keyword-in-comment", "sparql": "SELECT ?s WHERE { ?s ?p ?o } # FROM <http://x/> SERVICE LOAD", "expect": {"verdict": "accepted", "form": "SELECT"}, "note": "keywords inside a comment are data"}
+{"id": "keyword-as-variable", "sparql": "SELECT ?from ?service ?load ?add WHERE { ?from ?service ?load . ?load ?p ?add }", "expect": {"verdict": "accepted", "form": "SELECT"}, "note": "variables named like keywords"}
+{"id": "keyword-as-local-name", "sparql": "PREFIX ex: <http://example.org/> SELECT ?s WHERE { ?s ex:from ex:service }", "expect": {"verdict": "accepted", "form": "SELECT"}, "note": "prefixed names named like keywords"}
+{"id": "from-in-filter-string", "sparql": "SELECT ?s WHERE { ?s ?p ?o FILTER(CONTAINS(?o, \"from\")) }", "expect": {"verdict": "accepted", "form": "SELECT"}}
+{"id": "from", "sparql": "SELECT * FROM <http://example.org/g> WHERE { ?s ?p ?o }", "expect": {"verdict": "refused", "reason": "QUERY_REJECTED"}, "note": "the dataset is closed: FROM is refused"}
+{"id": "from-named", "sparql": "SELECT * FROM NAMED <http://example.org/g> WHERE { GRAPH ?g { ?s ?p ?o } }", "expect": {"verdict": "refused", "reason": "QUERY_REJECTED"}}
+{"id": "from-lowercase", "sparql": "select * from <http://example.org/g> where { ?s ?p ?o }", "expect": {"verdict": "refused", "reason": "QUERY_REJECTED"}}
+{"id": "from-after-comment", "sparql": "SELECT * # comment\nFROM <http://example.org/g> WHERE { ?s ?p ?o }", "expect": {"verdict": "refused", "reason": "QUERY_REJECTED"}}
+{"id": "service", "sparql": "SELECT * WHERE { SERVICE <http://example.org/sparql> { ?s ?p ?o } }", "expect": {"verdict": "refused", "reason": "QUERY_REJECTED"}}
+{"id": "service-silent", "sparql": "SELECT * WHERE { SERVICE SILENT <http://example.org/sparql> { ?s ?p ?o } }", "expect": {"verdict": "refused", "reason": "QUERY_REJECTED"}}
+{"id": "service-variable", "sparql": "SELECT * WHERE { ?e a ?t SERVICE ?e { ?s ?p ?o } }", "expect": {"verdict": "refused", "reason": "QUERY_REJECTED"}}
+{"id": "service-in-subquery", "sparql": "SELECT ?s WHERE { { SELECT ?s WHERE { SERVICE <http://example.org/s> { ?s ?p ?o } } } }", "expect": {"verdict": "refused", "reason": "QUERY_REJECTED"}}
+{"id": "service-in-ask", "sparql": "ASK { SERVICE <http://example.org/s> { ?s ?p ?o } }", "expect": {"verdict": "refused", "reason": "QUERY_REJECTED"}}
+{"id": "load", "sparql": "LOAD <http://example.org/data.ttl>", "expect": {"verdict": "refused", "reason": "QUERY_REJECTED"}}
+{"id": "load-into", "sparql": "LOAD <http://example.org/data.ttl> INTO GRAPH <http://example.org/g>", "expect": {"verdict": "refused", "reason": "QUERY_REJECTED"}}
+{"id": "insert-data", "sparql": "INSERT DATA { <http://example.org/a> <http://example.org/p> 1 }", "expect": {"verdict": "refused", "reason": "QUERY_REJECTED"}}
+{"id": "insert-where", "sparql": "INSERT { ?s <http://example.org/q> 1 } WHERE { ?s ?p ?o }", "expect": {"verdict": "refused", "reason": "QUERY_REJECTED"}}
+{"id": "delete-data", "sparql": "DELETE DATA { <http://example.org/a> <http://example.org/p> 1 }", "expect": {"verdict": "refused", "reason": "QUERY_REJECTED"}}
+{"id": "delete-where", "sparql": "DELETE WHERE { ?s ?p ?o }", "expect": {"verdict": "refused", "reason": "QUERY_REJECTED"}}
+{"id": "delete-insert", "sparql": "DELETE { ?s ?p ?o } INSERT { ?s ?p 1 } WHERE { ?s ?p ?o }", "expect": {"verdict": "refused", "reason": "QUERY_REJECTED"}}
+{"id": "with", "sparql": "WITH <http://example.org/g> DELETE { ?s ?p ?o } WHERE { ?s ?p ?o }", "expect": {"verdict": "refused", "reason": "QUERY_REJECTED"}}
+{"id": "clear", "sparql": "CLEAR ALL", "expect": {"verdict": "refused", "reason": "QUERY_REJECTED"}}
+{"id": "clear-graph", "sparql": "CLEAR GRAPH <http://example.org/g>", "expect": {"verdict": "refused", "reason": "QUERY_REJECTED"}}
+{"id": "drop", "sparql": "DROP GRAPH <http://example.org/g>", "expect": {"verdict": "refused", "reason": "QUERY_REJECTED"}}
+{"id": "create", "sparql": "CREATE GRAPH <http://example.org/g>", "expect": {"verdict": "refused", "reason": "QUERY_REJECTED"}}
+{"id": "copy", "sparql": "COPY <http://example.org/a> TO <http://example.org/b>", "expect": {"verdict": "refused", "reason": "QUERY_REJECTED"}}
+{"id": "move", "sparql": "MOVE <http://example.org/a> TO <http://example.org/b>", "expect": {"verdict": "refused", "reason": "QUERY_REJECTED"}}
+{"id": "add", "sparql": "ADD <http://example.org/a> TO <http://example.org/b>", "expect": {"verdict": "refused", "reason": "QUERY_REJECTED"}}
+{"id": "update-lowercase", "sparql": "insert data { <http://example.org/a> <http://example.org/p> 1 }", "expect": {"verdict": "refused", "reason": "QUERY_REJECTED"}}
+{"id": "syntax-typo", "sparql": "SELEC * WHERE { ?s ?p ?o }", "expect": {"verdict": "refused", "reason": "QUERY_SYNTAX"}}
+{"id": "syntax-unclosed-brace", "sparql": "SELECT * WHERE { ?s ?p ?o", "expect": {"verdict": "refused", "reason": "QUERY_SYNTAX"}}
+{"id": "syntax-no-where-body", "sparql": "SELECT * WHERE", "expect": {"verdict": "refused", "reason": "QUERY_SYNTAX"}}
+{"id": "syntax-unknown-prefix", "sparql": "SELECT * WHERE { ?s ex:p ?o }", "expect": {"verdict": "refused", "reason": "UNKNOWN_PREFIX"}, "note": "an undeclared prefix is UNKNOWN_PREFIX, not a parse error"}
+{"id": "syntax-bad-projection", "sparql": "SELECT ?s (COUNT(?o) AS ?n) WHERE { ?s ?p ?o }", "expect": {"verdict": "refused", "reason": "QUERY_SYNTAX"}, "note": "?s must be grouped"}
+{"id": "syntax-garbage", "sparql": "not a query at all", "expect": {"verdict": "refused", "reason": "QUERY_SYNTAX"}}
+{"id": "describe-variable", "sparql": "DESCRIBE ?s WHERE { ?s ?p ?o }", "expect": {"verdict": "accepted", "form": "DESCRIBE"}}
+{"id": "construct-where-short", "sparql": "CONSTRUCT WHERE { ?s ?p ?o }", "expect": {"verdict": "accepted", "form": "CONSTRUCT"}}
+{"id": "prefix-named-like-keyword", "sparql": "PREFIX service: <http://example.org/> SELECT * WHERE { ?s service:p ?o }", "expect": {"verdict": "accepted", "form": "SELECT"}}
+{"id": "local-name-with-dash", "sparql": "PREFIX f: <http://example.org/> SELECT * WHERE { ?s f:from-x ?o }", "expect": {"verdict": "accepted", "form": "SELECT"}}
+{"id": "keyword-in-escaped-single-quoted-string", "sparql": "SELECT * WHERE { ?s ?p 'it\\'s FROM <x>' }", "expect": {"verdict": "accepted", "form": "SELECT"}}
+{"id": "variable-named-with", "sparql": "SELECT ?with WHERE { ?s ?p ?with }", "expect": {"verdict": "accepted", "form": "SELECT"}}
+{"id": "alias-named-add", "sparql": "SELECT (STR(?s) AS ?add) WHERE { ?s ?p ?o }", "expect": {"verdict": "accepted", "form": "SELECT"}}
+{"id": "ask-from", "sparql": "ASK FROM <http://example.org/g> { ?s ?p ?o }", "expect": {"verdict": "refused", "reason": "QUERY_REJECTED"}}
+{"id": "service-after-compact-comparison", "sparql": "SELECT * WHERE { ?s ?p ?o FILTER(?o < 1 && ?o > 0) SERVICE <http://example.org/s> { ?s ?p ?o } }", "expect": {"verdict": "refused", "reason": "QUERY_REJECTED"}, "note": "a comparison must not hide the keyword after it"}
+{"id": "guard-a-two-groups", "sparql": "SELECT * WHERE { ?a <http://example.org/p> ?b . ?c <http://example.org/q> ?d }", "expect": {"verdict": "refused", "reason": "QUERY_REJECTED"}, "note": "cost guard (a): two triple patterns that share no variable"}
+{"id": "guard-a-connected", "sparql": "SELECT * WHERE { ?a <http://example.org/p> ?b . ?b <http://example.org/q> ?d }", "expect": {"verdict": "accepted", "form": "SELECT"}, "note": "patterns connected through ?b"}
+{"id": "guard-a-optional-apart", "sparql": "SELECT * WHERE { ?a <http://example.org/p> ?b OPTIONAL { ?c <http://example.org/q> ?d } }", "expect": {"verdict": "refused", "reason": "QUERY_REJECTED"}, "note": "cost guard (a): an OPTIONAL must touch what surrounds it"}
+{"id": "guard-a-union-branch-apart", "sparql": "SELECT * WHERE { ?a <http://example.org/p> ?b { ?c <http://example.org/q> ?d } UNION { ?e <http://example.org/q> ?f } }", "expect": {"verdict": "refused", "reason": "QUERY_REJECTED"}, "note": "cost guard (a): a UNION block must touch what surrounds it"}
+{"id": "guard-a-graph-var-inside-apart", "sparql": "SELECT * WHERE { GRAPH ?g { ?a <http://example.org/p> ?b . ?c <http://example.org/q> ?d } }", "expect": {"verdict": "refused", "reason": "QUERY_REJECTED"}, "note": "cost guard (a): the inside of GRAPH ?g is one group"}
+{"id": "guard-a-graph-var-connected", "sparql": "SELECT * WHERE { GRAPH ?g { ?a <http://example.org/p> ?b } ?a <http://example.org/q> ?c }", "expect": {"verdict": "accepted", "form": "SELECT"}, "note": "GRAPH ?g block touching the outside through ?a"}
+{"id": "guard-a-subquery-apart", "sparql": "SELECT * WHERE { ?a <http://example.org/p> ?b { SELECT ?c WHERE { ?c <http://example.org/q> ?d } } }", "expect": {"verdict": "refused", "reason": "QUERY_REJECTED"}, "note": "cost guard (a): a subquery counts by its projected variables (?c)"}
+{"id": "guard-a-subquery-connected", "sparql": "SELECT * WHERE { ?a <http://example.org/p> ?b { SELECT ?a WHERE { ?a <http://example.org/q> ?d } } }", "expect": {"verdict": "accepted", "form": "SELECT"}, "note": "subquery projecting ?a"}
+{"id": "guard-a-bind-connects-nothing", "sparql": "SELECT * WHERE { ?a <http://example.org/p> ?b BIND(?b AS ?z) ?z <http://example.org/q> ?d }", "expect": {"verdict": "refused", "reason": "QUERY_REJECTED"}, "note": "cost guard (a): BIND connects nothing"}
+{"id": "guard-a-values-filter-minus-connect-nothing", "sparql": "SELECT * WHERE { ?a <http://example.org/p> ?b VALUES ?x { 1 } FILTER(?b = ?x) MINUS { ?a <http://example.org/q> ?d } }", "expect": {"verdict": "accepted", "form": "SELECT"}, "note": "VALUES, FILTER and MINUS add no group; the MINUS block touches ?a"}
+{"id": "guard-a-minus-apart", "sparql": "SELECT * WHERE { ?a <http://example.org/p> ?b MINUS { ?c <http://example.org/q> ?d } }", "expect": {"verdict": "refused", "reason": "QUERY_REJECTED"}, "note": "cost guard (a): a MINUS block must touch what surrounds it, though it connects nothing"}
+{"id": "guard-a-inside-exists", "sparql": "SELECT * WHERE { ?a <http://example.org/p> ?b FILTER EXISTS { ?c <http://example.org/p> ?d . ?e <http://example.org/q> ?f } }", "expect": {"verdict": "refused", "reason": "QUERY_REJECTED"}, "note": "cost guard (a): the guard walks FILTER EXISTS"}
+{"id": "guard-a-exists-apart", "sparql": "SELECT * WHERE { ?a <http://example.org/p> ?b FILTER EXISTS { ?x <http://example.org/q> ?y } }", "expect": {"verdict": "refused", "reason": "QUERY_REJECTED"}, "note": "cost guard (a): an EXISTS block must touch what surrounds it"}
+{"id": "guard-a-exists-joined", "sparql": "SELECT * WHERE { ?a <http://example.org/p> ?b FILTER EXISTS { ?a <http://example.org/q> ?y } }", "expect": {"verdict": "accepted", "form": "SELECT"}, "note": "an EXISTS block touching ?a"}
+{"id": "guard-a-subquery-unbound-projection", "sparql": "SELECT (COUNT(*) AS ?n) WHERE { { SELECT ?k WHERE { ?a <http://example.org/p> ?b } } { SELECT ?k WHERE { ?c <http://example.org/p> ?d } } }", "expect": {"verdict": "refused", "reason": "QUERY_REJECTED"}, "note": "cost guard (a): a subquery counts by the variables it projects AND reads (?k is read by neither)"}
+{"id": "guard-a-aggregate-subquery", "sparql": "SELECT * WHERE { ?s <http://example.org/p> ?o { SELECT (COUNT(*) AS ?n) WHERE { ?a <http://example.org/q> ?b } } }", "expect": {"verdict": "accepted", "form": "SELECT"}, "note": "an aggregate subquery without GROUP BY is one row: it joins nothing and multiplies nothing"}
+{"id": "guard-a-nested-group-bridge", "sparql": "SELECT * WHERE { { ?a <http://example.org/p> ?x . ?b <http://example.org/q> ?y } ?x <http://example.org/r> ?b }", "expect": {"verdict": "accepted", "form": "SELECT"}, "note": "a nested plain group is part of its block: the pattern after it bridges the two"}
+{"id": "guard-a-blank-node-apart", "sparql": "SELECT * WHERE { ?a <http://example.org/p> [ <http://example.org/q> ?c ] }", "expect": {"verdict": "refused", "reason": "QUERY_REJECTED"}, "note": "cost guard (a): blank nodes connect nothing, only variables do"}
+{"id": "guard-a-graph-iri-flat", "sparql": "SELECT * WHERE { ?a <http://example.org/p> ?x GRAPH <http://example.org/g> { ?b <http://example.org/q> ?y } }", "expect": {"verdict": "refused", "reason": "QUERY_REJECTED"}, "note": "cost guard (a): GRAPH <iri> is part of its block, not a group of its own"}
+{"id": "guard-a-path-sequence", "sparql": "SELECT * WHERE { ?a <http://example.org/p>/<http://example.org/q> ?c }", "expect": {"verdict": "accepted", "form": "SELECT"}, "note": "a sequence path is one pattern"}
+{"id": "guard-b-four-open-patterns", "sparql": "SELECT * WHERE { ?a ?b ?c . ?c ?d ?e . ?e ?f ?g . ?g ?h ?i }", "expect": {"verdict": "refused", "reason": "QUERY_REJECTED"}, "note": "cost guard (b): more than 3 ?s ?p ?o"}
+{"id": "guard-b-three-open-patterns", "sparql": "SELECT * WHERE { ?a ?b ?c . ?c ?d ?e . ?e ?f ?g }", "expect": {"verdict": "accepted", "form": "SELECT"}, "note": "cost guard (b): 3 is the limit"}
+{"id": "guard-b-closures-count", "sparql": "SELECT * WHERE { ?a ?b ?c . ?c <http://example.org/p>+ ?d . ?d <http://example.org/p>* ?e . ?e <http://example.org/q>+ ?f }", "expect": {"verdict": "refused", "reason": "QUERY_REJECTED"}, "note": "cost guard (b): a closure between two variables counts as one"}
+{"id": "guard-b-closure-from-constant", "sparql": "SELECT * WHERE { ?a ?b ?c . ?c ?d ?e . ?e ?f ?g . <http://example.org/s> <http://example.org/p>+ ?a }", "expect": {"verdict": "accepted", "form": "SELECT"}, "note": "a closure with a constant end does not count"}
+{"id": "guard-c-negated-closure", "sparql": "SELECT * WHERE { ?a !<http://example.org/p>* ?b }", "expect": {"verdict": "refused", "reason": "QUERY_REJECTED"}, "note": "cost guard (c): closure over a negated property set"}
+{"id": "guard-c-negated-nested", "sparql": "SELECT * WHERE { ?a (<http://example.org/q>/(<http://example.org/p>|!<http://example.org/p>))+ <http://example.org/x> }", "expect": {"verdict": "refused", "reason": "QUERY_REJECTED"}, "note": "cost guard (c): even nested"}
+{"id": "guard-c-negated-without-closure", "sparql": "SELECT * WHERE { ?a !<http://example.org/p> ?b }", "expect": {"verdict": "accepted", "form": "SELECT"}, "note": "a negated property set without closure"}
+{"id": "guard-c-inside-order-by", "sparql": "SELECT * WHERE { ?a <http://example.org/p> ?b } ORDER BY (EXISTS { ?x !<http://example.org/p>+ ?y })", "expect": {"verdict": "refused", "reason": "QUERY_REJECTED"}, "note": "cost guard (c): the guard walks ORDER BY"}

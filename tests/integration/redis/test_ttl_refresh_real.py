@@ -3,6 +3,7 @@
 Pairs ``tests/core/test_module_runner_m4.py::test_every_output_refreshes_stream_and_idem_ttl_in_one_round_trip``.
 Every output XADD re-arms ``task:{id}:stream`` (redis_stream_initial_ttl) and ``idem:{id}`` (idem_ttl)
 in the same pipeline; EOS shortens both to redis_stream_ttl and later outputs no longer extend them.
+Concurrent senders still land in seq order (one write in flight per task).
 """
 
 from __future__ import annotations
@@ -120,3 +121,18 @@ class TestSlidingTtlReal:
             assert resp.success is True
 
         await _run(redis_client, "tr4", _body)
+
+
+class TestWriteOrderReal:
+    async def test_concurrent_senders_keep_seq_order(self, redis_client: RedisClient) -> None:
+        """Pairs ``test_module_runner_m4.py::test_concurrent_senders_land_in_seq_order`` on the real pool."""
+
+        async def _body(emit: Any) -> None:
+            await asyncio.gather(*(emit(_Out({"root": {"protocol": "data", "value": i}})) for i in range(1, 9)))
+            await emit(_Out({"root": {"protocol": "stream.end"}}))
+
+        await _run(redis_client, "tr5", _body)
+
+        entries = await redis_client._client.xrange("task:tr5:stream")
+        assert [int(fields[b"seq"]) for _, fields in entries[:-1]] == list(range(1, 9))
+        assert entries[-1][1] == {b"eos": b"true"}

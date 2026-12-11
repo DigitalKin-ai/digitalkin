@@ -140,6 +140,28 @@ class TestInlineRefs:
         assert result["title"] == "Test"
         assert result["required"] == ["a"]
 
+    def test_keeps_the_keys_beside_a_ref(self) -> None:
+        """A field's description and default beside its $ref are kept over the definition's."""
+        schema = {
+            "$defs": {"Inner": {"type": "object", "description": "the model", "properties": {"x": {"type": "string"}}}},
+            "properties": {"nested": {"$ref": "#/$defs/Inner", "description": "what the field is for", "default": {}}},
+        }
+        nested = LlmReadySchema.inline_refs(schema)["properties"]["nested"]
+        assert nested["description"] == "what the field is for"
+        assert nested["default"] == {}
+        assert nested["properties"]["x"]["type"] == "string"
+
+    def test_a_recursive_model_stops_at_its_second_visit(self) -> None:
+        """A definition met again inside itself becomes a plain object instead of recursing forever."""
+
+        class Node(BaseModel):
+            name: str
+            children: list["Node"] = Field(default_factory=list, description="sub nodes")
+
+        result = LlmReadySchema.inline_refs(Node.model_json_schema())
+        assert result["properties"]["name"]["type"] == "string"
+        assert result["properties"]["children"]["items"] == {"type": "object"}
+
 
 class TestLlmReadySchema:
     """Tests for llm_ready_schema end-to-end."""

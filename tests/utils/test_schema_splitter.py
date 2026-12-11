@@ -1,6 +1,5 @@
 """Tests for SchemaSplitter utility."""
 
-
 from digitalkin.utils.schema_splitter import SchemaSplitter
 
 
@@ -87,11 +86,7 @@ class TestSchemaSplitter:
             "allOf": [
                 {
                     "if": {"properties": {"mode": {"const": "advanced"}}},
-                    "then": {
-                        "properties": {
-                            "advanced_option": {"type": "string", "ui:widget": "textarea"}
-                        }
-                    },
+                    "then": {"properties": {"advanced_option": {"type": "string", "ui:widget": "textarea"}}},
                     "else": {
                         "properties": {
                             "simple_option": {"type": "string", "ui:widget": "text", "ui:placeholder": "Enter value"}
@@ -116,9 +111,7 @@ class TestSchemaSplitter:
         """Test splitting schema with nested allOf containing conditionals."""
         schema = {
             "type": "object",
-            "properties": {
-                "feature_enabled": {"type": "boolean", "ui:widget": "switch"}
-            },
+            "properties": {"feature_enabled": {"type": "boolean", "ui:widget": "switch"}},
             "allOf": [
                 {
                     "if": {"properties": {"feature_enabled": {"const": True}}},
@@ -127,8 +120,12 @@ class TestSchemaSplitter:
                             "feature_config": {
                                 "type": "object",
                                 "properties": {
-                                    "setting": {"type": "string", "ui:widget": "select", "ui:options": {"enumNames": ["A", "B"]}}
-                                }
+                                    "setting": {
+                                        "type": "string",
+                                        "ui:widget": "select",
+                                        "ui:options": {"enumNames": ["A", "B"]},
+                                    }
+                                },
                             }
                         }
                     },
@@ -669,3 +666,22 @@ class TestSchemaSplitter:
         assert "list_field" in ui_schema
         assert "items" in ui_schema["list_field"]
         assert ui_schema["list_field"]["items"]["ui:widget"] == "text"
+
+    def test_split_a_recursive_definition_stops_instead_of_looping(self) -> None:
+        """A $defs entry that refers to itself is walked once for its ui:* keys."""
+        schema = {
+            "$defs": {
+                "Node": {
+                    "type": "object",
+                    "properties": {
+                        "name": {"type": "string", "ui:widget": "textarea"},
+                        "children": {"type": "array", "items": {"$ref": "#/$defs/Node"}},
+                    },
+                }
+            },
+            "type": "object",
+            "properties": {"root": {"$ref": "#/$defs/Node"}},
+        }
+        json_schema, ui_schema = SchemaSplitter.split(schema)
+        assert ui_schema["root"]["name"] == {"ui:widget": "textarea"}
+        assert "ui:widget" not in json_schema["$defs"]["Node"]["properties"]["name"]

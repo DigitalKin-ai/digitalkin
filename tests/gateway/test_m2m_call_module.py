@@ -13,6 +13,7 @@ Spins up three real gRPC servers:
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import AsyncIterator
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
@@ -60,8 +61,9 @@ class _FakeBackendGateway(gateway_service_pb2_grpc.GatewayServiceServicer):
 class _FakeCalleeGatewayServicer(gateway_service_pb2_grpc.GatewayServiceServicer):
     """Target module: accepts StartStream, then dials back to the caller's gateway."""
 
-    def __init__(self, outputs: list[dict[str, Any]]) -> None:
+    def __init__(self, outputs: list[dict[str, Any]], *, send_end: bool = True) -> None:
         self._outputs = outputs
+        self._send_end = send_end
         self.received_start: gateway_dto_pb2.StartStreamRequest | None = None
         self.received_metadata: dict[str, str] = {}
         self._dial_tasks: list[asyncio.Task] = []
@@ -108,6 +110,8 @@ class _FakeCalleeGatewayServicer(gateway_service_pb2_grpc.GatewayServiceServicer
                     out = struct_pb2.Struct()
                     out.update(payload)
                     yield gateway_messages_pb2.StreamRequest(task_id=task_id, from_seq=i, data=out)
+                if not self._send_end:
+                    return
                 end = struct_pb2.Struct()
                 end.update({"root": {"protocol": "stream.end"}})
                 yield gateway_messages_pb2.StreamRequest(task_id=task_id, from_seq=len(self._outputs) + 1, data=end)
@@ -240,6 +244,57 @@ class TestM2MCallModule:
 
         assert not gw._m2m.entries
         assert gw._m2m._semaphore._value == get_gateway_settings().m2m.call_max_concurrent
+
+    @pytest.mark.parametrize(("send_end", "failures"), [(True, 0), (False, 1)])
+    async def test_a_dial_back_closed_before_stream_end_counts_one_failure(
+        self,
+        start_gateway: Any,
+        backend_server: tuple[_FakeBackendGateway, str, int],
+        caller_gateway: tuple[GatewayServicer, str, int],
+        caplog: pytest.LogCaptureFixture,
+        send_end: bool,
+        failures: int,
+    ) -> None:
+        caplog.set_level(logging.INFO, logger="digitalkin")
+        _backend, backend_host, backend_port = backend_server
+        gw, _caller_host, _caller_port = caller_gateway
+        callee_port = await start_gateway(
+            _FakeCalleeGatewayServicer([{"root": {"protocol": "transform", "value": "v"}}], send_end=send_end)
+        )
+        comm = GrpcCommunication(
+            mission_id="missions:test",
+            setup_id="setups:test",
+            setup_version_id="setup_versions:test",
+            client_config=_client("127.0.0.1", callee_port),
+            m2m_calls=gw._m2m,
+            gateway_backend_config=_client(backend_host, backend_port),
+        )
+        token = RequestContext.bind(task_id="task:parent")
+        try:
+            _ = [
+                out
+                async for out in comm.call_module(
+                    module_address="127.0.0.1",
+                    module_port=callee_port,
+                    input_data={"root": {"protocol": "transform"}},
+                    setup_id="setups:test",
+                    mission_id="missions:test",
+                )
+            ]
+        finally:
+            RequestContext.reset(token)
+            await comm.close()
+        assert gw._m2m.breaker_for(f"127.0.0.1:{callee_port}")._failure_count == failures
+        assert [m for m in caplog.messages if m.startswith("[VALIDATE M2M-STREAM-CUT]")] == (
+            []
+            if send_end
+            else [
+                (
+                    f"[VALIDATE M2M-STREAM-CUT] dial-back of 127.0.0.1:{callee_port} closed before stream.end after 1 "
+                    "chunk(s), counted as a failure"
+                )
+            ]
+        )
 
     async def test_heartbeat_frames_never_reach_the_caller(
         self,

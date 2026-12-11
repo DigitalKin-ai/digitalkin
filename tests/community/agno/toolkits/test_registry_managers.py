@@ -85,7 +85,7 @@ def _stores() -> tuple[DefaultSetup, DefaultRegistry]:
     ``create`` only exists on ``services_manager``.
     """
     setup, registry = DefaultSetup(), DefaultRegistry("", "", "")
-    now = dt.datetime.now(dt.timezone.utc)
+    now = dt.datetime.now(dt.UTC)
     registry._modules["local"] = ModuleInfo(
         module_id="local", module_type=RegistryModuleType.SERVICE, module_name="local"
     )
@@ -629,6 +629,98 @@ class TestContentValidation:
             )
         )
         assert env["metadata"]["success"] is True
+
+
+class TestTaggedUnionContent:
+    """A ``oneOf`` tagged by a ``discriminator`` is validated against the branch its tag names."""
+
+    _SCHEMA: ClassVar[dict[str, Any]] = {
+        "type": "object",
+        "properties": {
+            "workflow": {
+                "oneOf": [{"$ref": "#/$defs/NoWorkflow"}, {"$ref": "#/$defs/WorkflowSetup"}],
+                "discriminator": {
+                    "propertyName": "workflow_type",
+                    "mapping": {"disabled": "#/$defs/NoWorkflow", "enabled": "#/$defs/WorkflowSetup"},
+                },
+            }
+        },
+        "$defs": {
+            "NoWorkflow": {"type": "object", "properties": {"workflow_type": {"const": "disabled", "type": "string"}}},
+            "WorkflowSetup": {
+                "type": "object",
+                "properties": {
+                    "workflow_type": {"const": "enabled", "type": "string"},
+                    "steps": {
+                        "type": "array",
+                        "items": {"type": "object", "required": ["name"], "properties": {"name": {"type": "string"}}},
+                    },
+                },
+            },
+        },
+    }
+
+    async def test_update_enabling_a_workflow_writes_it_as_sent(self) -> None:
+        setup, registry = _stores()
+        content = {"workflow": {"workflow_type": "enabled", "steps": [{"name": "collect"}]}}
+        mgr = KinsManager(setup, registry, context=self._ctx())  # type: ignore[arg-type]
+        env = _env(await mgr.kins_manager(UpdateAction(setup_id="setups:isaac", name="x", content=content)))
+        assert env["metadata"]["success"] is True
+        assert (await setup.get_setup({"setup_id": "setups:isaac"})).current_setup_version.content == content
+
+    async def test_update_with_a_key_of_the_other_branch_is_refused(self) -> None:
+        mgr = KinsManager(*_stores(), context=self._ctx())  # type: ignore[arg-type]
+        env = _env(
+            await mgr.kins_manager(
+                UpdateAction(
+                    setup_id="setups:isaac", name="x", content={"workflow": {"workflow_type": "disabled", "steps": []}}
+                )
+            )
+        )
+        assert env["metadata"]["success"] is False
+        assert "workflow.disabled.steps: Extra inputs are not permitted" in env["error"]
+
+    def _ctx(self) -> SimpleNamespace:
+        return SimpleNamespace(
+            get_module_config_schema=AsyncMock(return_value=self._SCHEMA), callbacks=SimpleNamespace()
+        )
+
+
+class TestHiddenFieldKept:
+    """A field the schema hides but the stored version holds can be kept as is, not changed or added.
+
+    ``get_clean_model`` leaves a ``ui:widget: hidden`` field out of the config schema, while the module's
+    config setup writes it in the content (``processed_knowledge_files`` on rdf-kg and storage).
+    """
+
+    _SCHEMA: ClassVar[dict[str, Any]] = {"type": "object", "properties": {"site_quota": {"type": "integer"}}}
+    _PROCESSED: ClassVar[dict[str, Any]] = {"file_ids": ["files:1"], "graph_id": "kg", "details": {}}
+
+    async def _update(self, content: dict[str, Any]) -> dict[str, Any]:
+        setup, registry = _stores()
+        setup.setups["setups:duda"].current_setup_version.content = {
+            "site_quota": 3,
+            "processed_knowledge_files": self._PROCESSED,
+        }
+        ctx = SimpleNamespace(
+            get_module_config_schema=AsyncMock(return_value=self._SCHEMA), callbacks=SimpleNamespace()
+        )
+        manager = ToolsManager(setup, registry, context=ctx)  # type: ignore[arg-type]
+        return _env(await manager.tools_manager(UpdateAction(setup_id="setups:duda", name="x", content=content)))
+
+    async def test_an_update_keeping_the_stored_hidden_field_passes(self) -> None:
+        env = await self._update({"site_quota": 4, "processed_knowledge_files": self._PROCESSED})
+        assert env["metadata"]["success"] is True
+
+    async def test_an_update_changing_the_hidden_field_is_refused(self) -> None:
+        env = await self._update({"site_quota": 4, "processed_knowledge_files": {"file_ids": []}})
+        assert env["metadata"]["success"] is False
+        assert "processed_knowledge_files: Extra inputs are not permitted" in env["error"]
+
+    async def test_an_update_adding_an_undeclared_field_is_refused(self) -> None:
+        env = await self._update({"site_quota": 4, "processed_knowledge_files": self._PROCESSED, "other": 1})
+        assert env["metadata"]["success"] is False
+        assert "other: Extra inputs are not permitted" in env["error"]
 
 
 class TestActionNameHardening:
@@ -4030,6 +4122,9 @@ class TestValidateMarkers:
         self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
     ) -> None:
         monkeypatch.setenv("DIGITALKIN_SERVICES_MANAGER_LOAD_PAGE_CHARS", "300")
+        # semantic-text-splitter < 0.33.6 hands a short text back whole, whatever its JSON size
+        whole = SimpleNamespace(from_callback=lambda *_a, **_kw: SimpleNamespace(chunks=lambda text: [text]))
+        monkeypatch.setattr("digitalkin.community.agno.toolkits.registry.services.action.TextSplitter", whole)
         setup, registry = _stores()
         created = await setup.create_setup({"name": "N", "content": {"notes": '"' * 200}, "structure": {}})
         manager = ServicesManager(setup, registry)

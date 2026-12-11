@@ -25,11 +25,11 @@ class DefaultRegistry(RegistryStrategy):
         self._modules: dict[str, ModuleInfo] = {}
         self._setups: dict[str, SetupInfo] = {}
 
-    async def wait_for_ready(self, timeout: float = 1.0) -> bool:  # ruff: ignore[unused-method-argument, no-self-use]
+    async def wait_for_ready(self, deadline: float = 1.0) -> bool:  # ruff: ignore[unused-method-argument, no-self-use]
         """Local registry is always ready (in-memory store).
 
         Args:
-            timeout: Ignored for local registry.
+            deadline: Ignored for the local registry.
 
         Returns:
             Always True — no network dependency.

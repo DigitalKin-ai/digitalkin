@@ -153,53 +153,59 @@ class ModuleRunner:
             idem_ttl = get_redis_settings().idem_ttl
             eos_written = False
             last_write_ns = time.monotonic_ns()
+            write_lock = asyncio.Lock()
 
             async def _on_output(output_data: Any) -> None:
                 nonlocal first_logged, seq, eos_written, last_write_ns
-                last_write_ns = time.monotonic_ns()
-                data = output_data.model_dump(mode="json")
-                if isinstance(StreamFrame.classify(data), EndOfStreamOutput):
-                    if eos_written:
-                        logger.info("duplicate stream.end skipped", extra=log_extra)
+                if write_lock.locked():
+                    # TODO(validate): STREAM-WRITE-ORDER a concurrent sender waits, so no "Gap in proto stream"
+                    logger.info("[VALIDATE STREAM-WRITE-ORDER] output waits for the write in flight", extra=log_extra)
+                # One pooled connection per pipeline: concurrent senders (mission title) would land out of seq order.
+                async with write_lock:
+                    last_write_ns = time.monotonic_ns()
+                    data = output_data.model_dump(mode="json")
+                    if isinstance(StreamFrame.classify(data), EndOfStreamOutput):
+                        if eos_written:
+                            logger.info("duplicate stream.end skipped", extra=log_extra)
+                            return
+                        await self._redis_client.xadd(stream_key, {"eos": b"true"})
+                        eos_written = True
+                        await self._redis_client.expire(stream_key, stream_settings.redis_stream_ttl)
+                        await self._redis_client.expire(idem_key, stream_settings.redis_stream_ttl)
+                        t_eos_write_end = time.perf_counter_ns()
+                        run_s = (t_eos_write_end - runner_start_ns) / 1e9
+                        if run_s > stream_settings.redis_stream_initial_ttl:
+                            logger.info(
+                                "EOS written after %.0fs (> initial TTL %ds); stream + idem kept",
+                                run_s,
+                                stream_settings.redis_stream_initial_ttl,
+                                extra=log_extra,
+                            )
                         return
-                    await self._redis_client.xadd(stream_key, {"eos": b"true"})
-                    eos_written = True
-                    await self._redis_client.expire(stream_key, stream_settings.redis_stream_ttl)
-                    await self._redis_client.expire(idem_key, stream_settings.redis_stream_ttl)
-                    t_eos_write_end = time.perf_counter_ns()
-                    run_s = (t_eos_write_end - runner_start_ns) / 1e9
-                    if run_s > stream_settings.redis_stream_initial_ttl:
-                        logger.info(
-                            "EOS written after %.0fs (> initial TTL %ds); stream + idem kept",
-                            run_s,
-                            stream_settings.redis_stream_initial_ttl,
+
+                    seq += 1
+                    s = struct_pb2.Struct()
+                    s.update(data)
+                    # Sliding TTLs: every output re-arms stream + idem in the same round trip until EOS.
+                    pipe = self._redis_client.pipeline()
+                    pipe.xadd(
+                        stream_key,
+                        {"pb": s.SerializeToString(), "seq": str(seq)},
+                        maxlen=stream_maxlen,
+                        approximate=True,
+                    )
+                    if not eos_written:
+                        pipe.expire(stream_key, stream_settings.redis_stream_initial_ttl)
+                        pipe.expire(idem_key, idem_ttl)
+                    await pipe.execute()
+                    if not first_logged:
+                        logger.debug(
+                            "[perf] producer_first_byte_to_redis: %.1fms task_id=%s",
+                            (time.perf_counter_ns() - runner_start_ns) / 1e6,
+                            task_id,
                             extra=log_extra,
                         )
-                    return
-
-                seq += 1
-                s = struct_pb2.Struct()
-                s.update(data)
-                # Sliding TTLs: every output re-arms stream + idem in the same round trip until EOS.
-                pipe = self._redis_client.pipeline()
-                pipe.xadd(
-                    stream_key,
-                    {"pb": s.SerializeToString(), "seq": str(seq)},
-                    maxlen=stream_maxlen,
-                    approximate=True,
-                )
-                if not eos_written:
-                    pipe.expire(stream_key, stream_settings.redis_stream_initial_ttl)
-                    pipe.expire(idem_key, idem_ttl)
-                await pipe.execute()
-                if not first_logged:
-                    logger.debug(
-                        "[perf] producer_first_byte_to_redis: %.1fms task_id=%s",
-                        (time.perf_counter_ns() - runner_start_ns) / 1e6,
-                        task_id,
-                        extra=log_extra,
-                    )
-                    first_logged = True
+                        first_logged = True
 
             top_level_keys = list(query.fields.keys())
             query_byte_size = query.ByteSize()
