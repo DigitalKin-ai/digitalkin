@@ -56,18 +56,17 @@ When `force=True` is used, the resolved `enum` values are merged into `json_sche
 - `DynamicField(**fetchers)` - Full class name (use `Dynamic` for cleaner code)
 - `ResolveResult` - Structured result from `resolve_safe()` with `values`, `errors`, `success`, and `partial` properties
 
-### Functions
+### Static methods of `DynamicSchemaResolver`
 
-- `get_dynamic_metadata(field_info)` - Extract `Dynamic` metadata from a FieldInfo
-- `has_dynamic(field_info)` - Check if field has `Dynamic` metadata
-- `get_fetchers(field_info)` - Extract fetcher callables from field
-- `resolve(fetchers, *, timeout=None)` - Resolve fetchers to values in parallel (async, raises on error)
-- `resolve_safe(fetchers, *, timeout=None)` - Resolve fetchers with structured error handling (async, returns `ResolveResult`)
+- `DynamicSchemaResolver.get_dynamic_metadata(field_info)` - Extract `Dynamic` metadata from a FieldInfo
+- `DynamicSchemaResolver.has_dynamic(field_info)` - Check if field has `Dynamic` metadata
+- `DynamicSchemaResolver.get_fetchers(field_info)` - Extract fetcher callables from field
+- `DynamicSchemaResolver.resolve(fetchers, *, timeout=None)` - Resolve fetchers to values in parallel (async, raises on error)
+- `DynamicSchemaResolver.resolve_safe(fetchers, *, timeout=None)` - Resolve fetchers with structured error handling (async, returns `ResolveResult`)
 
 ### Types
 
 - `Fetcher` - Type alias for fetcher callables: `Callable[[], T | Awaitable[T]]`
-- `DEFAULT_TIMEOUT` - Default timeout for resolution (None = no timeout)
 
 ## Usage
 
@@ -110,7 +109,7 @@ class Setup(SetupModel):
 Multiple fetchers are resolved concurrently using `asyncio.gather()`:
 
 ```python
-from digitalkin.utils import resolve
+from digitalkin.utils import DynamicSchemaResolver
 
 fetchers = {
     "models": fetch_models,      # async, takes 100ms
@@ -119,25 +118,25 @@ fetchers = {
 }
 
 # All fetchers run in parallel - completes in ~100ms, not 150ms
-resolved = await resolve(fetchers)
+resolved = await DynamicSchemaResolver.resolve(fetchers)
 # resolved = {"models": [...], "languages": [...], "defaults": {...}}
 ```
 
 ## Timeout Support
 
-Both `resolve()` and `resolve_safe()` support timeouts:
+Both `DynamicSchemaResolver.resolve()` and `DynamicSchemaResolver.resolve_safe()` support timeouts:
 
 ```python
-from digitalkin.utils import resolve, resolve_safe
+from digitalkin.utils import DynamicSchemaResolver
 
 # Using resolve() - raises asyncio.TimeoutError on timeout
 try:
-    result = await resolve(fetchers, timeout=5.0)  # 5 second timeout
+    result = await DynamicSchemaResolver.resolve(fetchers, timeout=5.0)  # 5 second timeout
 except asyncio.TimeoutError:
     print("Resolution timed out")
 
 # Using resolve_safe() - captures timeout as error
-result = await resolve_safe(fetchers, timeout=5.0)
+result = await DynamicSchemaResolver.resolve_safe(fetchers, timeout=5.0)
 if not result.success:
     for key, error in result.errors.items():
         if isinstance(error, asyncio.TimeoutError):
@@ -151,10 +150,10 @@ if not result.success:
 Errors propagate immediately:
 
 ```python
-from digitalkin.utils import resolve
+from digitalkin.utils import DynamicSchemaResolver
 
 try:
-    resolved = await resolve(fetchers)
+    resolved = await DynamicSchemaResolver.resolve(fetchers)
 except ValueError as e:
     print(f"A fetcher failed: {e}")
 ```
@@ -164,9 +163,9 @@ except ValueError as e:
 Errors are captured in a structured result:
 
 ```python
-from digitalkin.utils import resolve_safe, ResolveResult
+from digitalkin.utils import DynamicSchemaResolver, ResolveResult
 
-result: ResolveResult = await resolve_safe(fetchers)
+result: ResolveResult = await DynamicSchemaResolver.resolve_safe(fetchers)
 
 if result.success:
     # All fetchers succeeded
@@ -216,14 +215,18 @@ model = await AgentSetup.get_clean_model(
 )
 ```
 
-Supported container types:
+Supported annotations, at any depth:
 - Direct `BaseModel` subclass
 - `Optional[BaseModel]` / `BaseModel | None`
 - `list[BaseModel]`
 - `dict[str, BaseModel]`
 - `set[BaseModel]`
 - `tuple[BaseModel, ...]`
-- `Union[..., BaseModel, ...]`
+- `Union[..., BaseModel, ...]`, also inside a container (`list[A | B]`)
+- Optional containers (`list[BaseModel] | None`) and nested containers (`dict[str, list[BaseModel]]`)
+- Self-referencing models: refreshed once, the reference back to the model itself is left as declared
+
+A model met several times in one `get_clean_model(force=True)` call is refreshed once.
 
 ## Example Module
 

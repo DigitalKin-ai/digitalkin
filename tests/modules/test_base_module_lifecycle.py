@@ -1,962 +1,1408 @@
-"""Tests for BaseModule lifecycle, model creation, and discovery.
+"""BaseModule lifecycle on a real module: construction, model creation, dispatch, start, cancel, stop, config setup.
 
-Covers __init__, status, get_module_id, create_*_model, discover, register,
-run, _run_lifecycle, start, stop, _resolve_tools, start_config_setup.
+Every test drives a real ``BaseModule`` subclass with real trigger handlers and LOCAL ``Default*`` services
+(``tests/modules/_test_base_module.py``). Only the output sink, standing for the gateway's Redis writer, is a fake.
 """
 
 import asyncio
-from types import SimpleNamespace
-from typing import Any, ClassVar, Literal
-from unittest.mock import AsyncMock, Mock, patch
+import gc
+import logging
+import weakref
+from pathlib import Path
+from typing import Any
+from unittest.mock import patch
 
 import pytest
-from pydantic import BaseModel, Field
+from pydantic import ValidationError
+from tests.modules._test_base_module import (
+    LcAlphaInput,
+    LcBetaInput,
+    LcHarness,
+    LcSetup,
+    LcSink,
+    LcToolSetup,
+)
 
+from digitalkin.core.task_manager.task_session import TaskSession
 from digitalkin.grpc_servers.exceptions import PermissionDeniedError
 from digitalkin.models.core.task_monitor import CancellationReason
-from digitalkin.models.events import RunErrorCode
 from digitalkin.models.module.module import ModuleCodeModel, ModuleStatus
-from digitalkin.models.module.module_types import DataModel, DataTrigger, SetupModel
-from digitalkin.models.module.tool_cache import ToolCache
-from digitalkin.models.module.utility import HealthcheckPingInput
+from digitalkin.models.module.module_context import ModuleContext
+from digitalkin.models.module.tool_cache import ToolModuleInfo
+from digitalkin.models.module.utility import HealthcheckPingInput, HealthcheckPingOutput
+from digitalkin.models.services.cost import AmountLimit, QuantityLimit
 from digitalkin.modules import ToolError
 from digitalkin.modules._base_module import BaseModule
-from digitalkin.utils.package_discover import ModuleDiscoverer
+from digitalkin.modules.archetype_module import ArchetypeModule
+from digitalkin.modules.tool_module import ToolModule
+from digitalkin.modules.trigger_handler import TriggerHandler
+from digitalkin.services.cost import DefaultCost
+from digitalkin.services.cost.cost_strategy import CostConfig
+from digitalkin.services.registry import DefaultRegistry
+from digitalkin.services.storage import DefaultStorage
 
-# ---------------------------------------------------------------------------
-# Test Models
-# ---------------------------------------------------------------------------
-
-
-class _LcInputTrigger(DataTrigger):
-    protocol: Literal["lc_test"] = "lc_test"
-    message: str = ""
-
-
-class _LcInputModel(DataModel[_LcInputTrigger]):
-    pass
+pytestmark = [pytest.mark.comp_modules, pytest.mark.timeout(20)]
 
 
-class _LcOutputTrigger(DataTrigger):
-    protocol: Literal["lc_test"] = "lc_test"
-    result: str = ""
+@pytest.fixture(autouse=True)
+def _isolated_cwd(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """``DefaultStorage`` reads and writes ``<mission>_local_storage.json`` in the working directory."""
+    monkeypatch.chdir(tmp_path)
 
 
-class _LcOutputModel(DataModel[_LcOutputTrigger]):
-    pass
+class LcFrames:
+    """Reads frames kept by a sink."""
+
+    @staticmethod
+    def wire(frame: Any) -> dict[str, Any]:
+        """JSON form of a frame without its timestamp.
+
+        Returns:
+            The dumped frame.
+        """
+        return frame.model_dump(mode="json", exclude={"root": {"created_at"}})
 
 
-class _LcSetupModel(SetupModel):
-    name: str = Field(default="test")
-    timeout: int = Field(default=30, json_schema_extra={"config": True})
-    internal: str = Field(default="", json_schema_extra={"ui:widget": "hidden"})
+@pytest.mark.unit
+class TestModuleIdentity:
+    """``get_module_id``: the environment wins, then the metadata, then ``unknown``."""
 
-
-class _LcSecretModel(BaseModel):
-    api_key: str = Field(default="secret")
-
-
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
-
-_SERVICE_NAMES = {
-    "communication",
-    "cost",
-    "filesystem",
-    "identity",
-    "registry",
-    "secret",
-    "storage",
-    "user_profile",
-}
-
-
-def _make_module_cls() -> type[BaseModule]:
-    """Create a fresh concrete module class."""
-
-    class _LifecycleModule(BaseModule[_LcInputModel, _LcOutputModel, _LcSetupModel, _LcSecretModel]):
-        name = "lifecycle_test"
-        description = "Test module"
-        setup_format = _LcSetupModel
-        input_format = _LcInputModel
-        output_format = _LcOutputModel
-        secret_format = _LcSecretModel
-        metadata: ClassVar[dict[str, Any]] = {"module_id": "lifecycle_test_id"}
-        triggers_discoverer = ModuleDiscoverer(["test_pkg"])
-        services_config_strategies: ClassVar[dict] = {}
-        services_config_params: ClassVar[dict] = {}
-        _builds_tool_cache: ClassVar[bool] = True
-
-        async def initialize(self, context, setup_data) -> None:
-            pass
-
-        async def cleanup(self) -> None:
-            pass
-
-    return _LifecycleModule
-
-
-def _instantiate(cls: type[BaseModule]) -> BaseModule:
-    """Instantiate a module class with mocked services."""
-    mock_config = Mock()
-    mock_config.valid_strategy_names.return_value = _SERVICE_NAMES
-    mock_config.init_strategy.side_effect = lambda *_a, **_kw: Mock()
-    mock_config._stateless_strategies = frozenset()
-    cls.services_config = mock_config
-    return cls(
-        job_id="job-1",
-        mission_id="mission-1",
-        setup_id="setup-1",
-        setup_version_id="sv-1",
+    @pytest.mark.parametrize(
+        ("env_id", "metadata", "expected"),
+        [
+            ("modules:from-env", {"module_id": "modules:from-metadata"}, "modules:from-env"),
+            (None, {"module_id": "modules:from-metadata"}, "modules:from-metadata"),
+            ("", {"module_id": "modules:from-metadata"}, "modules:from-metadata"),
+            ("modules:from-env", {}, "modules:from-env"),
+            (None, {"description": "no id here"}, "unknown"),
+        ],
     )
+    def test_precedence(
+        self, monkeypatch: pytest.MonkeyPatch, env_id: str | None, metadata: dict[str, str], expected: str
+    ) -> None:
+        module_cls = LcHarness.module_cls()
+        module_cls.metadata = metadata
+        if env_id is None:
+            monkeypatch.delenv("DIGITALKIN_MODULE_ID", raising=False)
+        else:
+            monkeypatch.setenv("DIGITALKIN_MODULE_ID", env_id)
+
+        assert module_cls.get_module_id() == expected
 
 
-# ---------------------------------------------------------------------------
-# Tests
-# ---------------------------------------------------------------------------
+@pytest.mark.unit
+class TestConstruction:
+    """What ``__init__`` and ``__init_subclass__`` hand to an instance."""
+
+    def test_context_carries_the_four_ids_and_real_local_services(self) -> None:
+        module = LcHarness.instance(LcHarness.module_cls(), request_metadata={"x-task-id": "tasks:lc-1"})
+
+        assert module.context.session.current_ids() == LcHarness.ids
+        assert type(module.context.storage) is DefaultStorage
+        assert type(module.context.cost) is DefaultCost
+        assert type(module.context.registry) is DefaultRegistry
+        assert (module.context.storage.mission_id, module.context.storage.setup_version_id) == (
+            "missions:lc-1",
+            "setup_versions:lc-1",
+        )
+        assert module.context.request_metadata.get("x-task-id") == "tasks:lc-1"
+        assert module.status == ModuleStatus.CREATED
+        assert module.task_session is None
+
+    def test_stateless_services_are_shared_and_per_request_ones_are_not(self) -> None:
+        """Registry and communication hold no request id: one instance per class; the rest is built per module."""
+        module_cls = LcHarness.module_cls()
+        first = LcHarness.instance(module_cls)
+        second = LcHarness.instance(module_cls, mission_id="missions:lc-2")
+
+        assert first.context.registry is second.context.registry
+        assert first.context.communication is second.context.communication
+        assert first.context.storage is not second.context.storage
+        assert first.context.cost is not second.context.cost
+        assert (first.context.storage.mission_id, second.context.storage.mission_id) == (
+            "missions:lc-1",
+            "missions:lc-2",
+        )
+
+    @pytest.mark.parametrize("base", [BaseModule, ToolModule, ArchetypeModule])
+    def test_a_subclass_owns_its_service_overrides(self, base: type[BaseModule]) -> None:
+        """A child inherits the parent's overrides as a copy: adding one to a child reaches no relative.
+
+        A module that declares no strategy override gets its own empty dict, on each public base.
+        """
+        parent = LcHarness.module_cls(base)
+        assert vars(parent)["services_config_strategies"] == {}
+        assert vars(parent)["services_config_strategies"] is not vars(base).get("services_config_strategies")
+        parent.services_config_strategies["storage"] = None
+
+        class Child(parent):  # type: ignore[valid-type, misc]
+            pass
+
+        class Sibling(parent):  # type: ignore[valid-type, misc]
+            pass
+
+        Child.services_config_params["filesystem"] = {"marker": 1}
+        Child.services_config_strategies["cost"] = None
+
+        assert Child.services_config_params == {"cost": {"config": {}}, "filesystem": {"marker": 1}}
+        assert parent.services_config_params == {"cost": {"config": {}}}
+        assert Sibling.services_config_params == {"cost": {"config": {}}}
+        assert Child.services_config_strategies == {"storage": None, "cost": None}
+        assert parent.services_config_strategies == {"storage": None}
+        assert Sibling.services_config_strategies == {"storage": None}
+
+    def test_clear_shared_gives_new_instances_a_fresh_cache_and_leaves_running_ones_theirs(self) -> None:
+        module_cls = LcHarness.module_cls()
+        module_cls.clear_shared()
+        running = LcHarness.instance(module_cls)
+        peer = LcHarness.instance(module_cls)
+        running.context.shared["warm"] = "client"
+
+        assert peer.context.shared is running.context.shared
+
+        module_cls.clear_shared()
+        later = LcHarness.instance(module_cls)
+
+        assert running.context.shared == {"warm": "client"}
+        assert later.context.shared == {}
+        later.context.shared["cold"] = 1
+        assert "cold" not in running.context.shared
+
+    async def test_handlers_belong_to_the_instance(self) -> None:
+        """Two modules of one class get their own handler objects, and stopping one flushes only its own."""
+        module_cls = LcHarness.module_cls()
+        first, second = LcHarness.instance(module_cls), LcHarness.instance(module_cls)
+        assert first.trigger_handlers == {}
+
+        await asyncio.gather(first.prepare(LcSetup(), LcSink()), second.prepare(LcSetup(), LcSink()))
+
+        assert set(first.trigger_handlers) == {
+            "lc_beta",
+            "lc_alpha",
+            "healthcheck_ping",
+            "healthcheck_services",
+            "healthcheck_status",
+        }
+        for protocol, handler_cls in module_cls.handler_classes.items():
+            (own,), (other,) = first.trigger_handlers[protocol], second.trigger_handlers[protocol]
+            assert type(own) is handler_cls
+            assert type(other) is handler_cls
+            assert own is not other
+        module_cls.journal.clear()
+        await first.stop()
+        assert module_cls.journal == ["cleanup", "flush:lc_beta", "flush:lc_alpha"]
+        assert second.status == ModuleStatus.CREATED
 
 
-class TestGetModuleId:
-    """Tests for BaseModule.get_module_id."""
+@pytest.mark.validation
+class TestCreateModels:
+    """``create_*_model`` validate caller data against the module's declared formats."""
 
-    def test_from_env_var(self) -> None:
-        """Returns DIGITALKIN_MODULE_ID env var when set."""
-        cls = _make_module_cls()
-        with patch.dict("os.environ", {"DIGITALKIN_MODULE_ID": "env-id"}):
-            assert cls.get_module_id() == "env-id"
+    @pytest.mark.parametrize(
+        ("payload", "trigger", "field", "value"),
+        [
+            ({"protocol": "lc_beta", "count": 2**53 + 1}, LcBetaInput, "count", 2**53 + 1),
+            ({"protocol": "lc_alpha", "message": "hi"}, LcAlphaInput, "message", "hi"),
+        ],
+    )
+    def test_input_model_picks_the_trigger_named_by_the_protocol(
+        self, payload: dict[str, Any], trigger: type, field: str, value: Any
+    ) -> None:
+        model = LcHarness.module_cls().create_input_model({"root": payload, "annotations": {"role": "user"}})
 
-    def test_from_metadata(self) -> None:
-        """Falls back to metadata module_id."""
-        cls = _make_module_cls()
-        with patch.dict("os.environ", {}, clear=True):
-            assert cls.get_module_id() == "lifecycle_test_id"
+        assert type(model.root) is trigger
+        assert model.root.model_dump()[field] == value
+        assert model.annotations == {"role": "user"}
 
-    def test_unknown_fallback(self) -> None:
-        """Returns 'unknown' when neither env var nor metadata exist."""
-        cls = _make_module_cls()
-        cls.metadata = {}
-        with patch.dict("os.environ", {}, clear=True):
-            assert cls.get_module_id() == "unknown"
+    def test_utility_protocols_are_accepted_only_once_discovered(self) -> None:
+        """``discover()`` extends the input format with the SDK protocols; before it they are not the module's."""
+        undiscovered = LcHarness.module_cls(discover=False)
+        with pytest.raises(ValidationError, match="healthcheck_ping"):
+            undiscovered.create_input_model({"root": {"protocol": "healthcheck_ping"}})
+
+        model = LcHarness.module_cls().create_input_model({"root": {"protocol": "healthcheck_ping"}})
+        assert type(model.root) is HealthcheckPingInput
+
+    @pytest.mark.parametrize(
+        "payload",
+        [
+            {"protocol": "lc_gamma"},
+            {"protocol": "stream.end"},
+            {"protocol": "lc_beta", "count": "many"},
+            {"message": "no protocol"},
+        ],
+    )
+    def test_input_model_refuses_what_no_trigger_declares(self, payload: dict[str, Any]) -> None:
+        with pytest.raises(ValidationError):
+            LcHarness.module_cls().create_input_model({"root": payload})
+
+    def test_cost_limits_are_parsed_into_their_limit_types(self) -> None:
+        model = LcHarness.module_cls().create_input_model({
+            "root": {"protocol": "lc_alpha"},
+            "cost_limits": [
+                {"limit_type": "amount", "name": "llm", "type": "token_input", "max_value": 0.25},
+                {"limit_type": "quantity", "name": "calls", "type": "api_call", "max_value": 3},
+            ],
+        })
+
+        assert [type(limit) for limit in model.cost_limits] == [AmountLimit, QuantityLimit]
+        assert [(limit.name, limit.max_value) for limit in model.cost_limits] == [("llm", 0.25), ("calls", 3)]
+
+    async def test_runtime_setup_model_hides_config_fields_and_the_config_one_shows_them(self) -> None:
+        """Both stay ``LcSetup`` instances; a config-only field is left out of the runtime dump, not rejected."""
+        module_cls = LcHarness.module_cls()
+        payload = {"name": "n", "timeout": 99, "internal": "state"}
+
+        runtime = await module_cls.create_setup_model(payload)
+        config = await module_cls.create_setup_model(payload, config_fields=True)
+
+        assert isinstance(runtime, LcSetup)
+        assert isinstance(config, LcSetup)
+        assert runtime.model_dump() == {"name": "n", "internal": "state"}
+        assert config.model_dump() == {"name": "n", "timeout": 99, "internal": "state"}
+
+    @pytest.mark.parametrize(
+        ("factory", "payload"),
+        [
+            ("create_config_setup_model", {"timeout": "soon"}),
+            ("create_secret_model", {"api_key": ["not", "a", "string"]}),
+            ("create_output_model", {"root": {"protocol": "lc_alpha", "total": 1, "result": 3}}),
+            ("create_output_model", {"root": {"protocol": "healthcheck_ping"}}),
+        ],
+    )
+    def test_other_factories_refuse_data_outside_their_format(self, factory: str, payload: dict[str, Any]) -> None:
+        module_cls = LcHarness.module_cls()
+        factories = {
+            "create_config_setup_model": module_cls.create_config_setup_model,
+            "create_secret_model": module_cls.create_secret_model,
+            "create_output_model": module_cls.create_output_model,
+        }
+
+        with pytest.raises(ValidationError):
+            factories[factory](payload)
+
+    def test_other_factories_build_the_declared_models(self) -> None:
+        module_cls = LcHarness.module_cls()
+
+        assert module_cls.create_config_setup_model({"timeout": 60}).model_dump() == {
+            "name": "plain",
+            "timeout": 60,
+            "internal": "",
+        }
+        assert module_cls.create_secret_model({"api_key": "k"}).model_dump() == {"api_key": "k"}
+        assert module_cls.create_output_model({"root": {"protocol": "lc_beta", "total": 4}}).root.total == 4
 
 
-class TestInit:
-    """Tests for BaseModule.__init__ and _init_strategies."""
+@pytest.mark.contract
+class TestRunDispatch:
+    """``run`` validates the input and hands it to the one handler of its protocol."""
 
-    def test_creates_context_with_services(self) -> None:
-        """__init__ creates a ModuleContext with all services."""
-        cls = _make_module_cls()
-        module = _instantiate(cls)
+    @pytest.mark.parametrize(
+        ("payload", "label", "answer"),
+        [
+            ({"protocol": "lc_alpha", "message": "hi"}, "lc_alpha", {"protocol": "lc_alpha", "result": "HI"}),
+            ({"protocol": "lc_beta", "count": 21}, "lc_beta", {"protocol": "lc_beta", "total": 42}),
+        ],
+    )
+    async def test_the_handler_of_the_protocol_runs_once_then_flushes(
+        self, payload: dict[str, Any], label: str, answer: dict[str, Any]
+    ) -> None:
+        module_cls = LcHarness.module_cls()
+        module = LcHarness.instance(module_cls)
+        sink = LcSink(module_cls.journal)
+        setup = LcSetup(name="given")
+        await module.prepare(setup, sink)
+        module_cls.journal.clear()
 
-        assert module.context is not None
-        assert module.context.session.job_id == "job-1"
-        assert module.context.session.mission_id == "mission-1"
-        assert module.context.session.setup_id == "setup-1"
-        assert module.context.session.setup_version_id == "sv-1"
+        await module.run(module_cls.create_input_model({"root": payload}), setup)
 
-    def test_initial_status_is_created(self) -> None:
-        """Module starts in CREATED status."""
-        cls = _make_module_cls()
-        module = _instantiate(cls)
+        assert module_cls.journal == [f"handle:{label}", f"send:{label}", f"flush:{label}"]
+        assert [LcFrames.wire(frame)["root"] for frame in sink.sent] == [answer]
+        ((seen_input, seen_setup, seen_context),) = module_cls.handler_classes[label].seen
+        assert seen_input.model_dump(exclude={"created_at"}) == payload
+        assert seen_setup is setup
+        assert seen_context is module.context
+        other = "lc_beta" if label == "lc_alpha" else "lc_alpha"
+        assert module_cls.handler_classes[other].seen == []
+
+    async def test_a_plain_dict_input_is_validated_like_a_model(self) -> None:
+        module_cls = LcHarness.module_cls()
+        module = LcHarness.instance(module_cls)
+        sink = LcSink()
+        await module.prepare(LcSetup(), sink)
+
+        await module.run({"root": {"protocol": "lc_beta", "count": 4}}, LcSetup())  # type: ignore[arg-type]
+
+        assert [LcFrames.wire(frame)["root"] for frame in sink.sent] == [{"protocol": "lc_beta", "total": 8}]
+
+    async def test_a_utility_protocol_reaches_its_built_in_handler(self) -> None:
+        module_cls = LcHarness.module_cls()
+        module = LcHarness.instance(module_cls)
+        sink = LcSink()
+        await module.prepare(LcSetup(), sink)
+        module_cls.journal.clear()
+
+        await module.run(module_cls.create_input_model({"root": {"protocol": "healthcheck_ping"}}), LcSetup())
+
+        assert [type(LcSink.payload(frame)) for frame in sink.sent] == [HealthcheckPingOutput]
+        assert module_cls.journal == []
+
+    async def test_an_input_outside_the_format_is_refused_before_any_handler(self) -> None:
+        module_cls = LcHarness.module_cls()
+        module = LcHarness.instance(module_cls)
+        await module.prepare(LcSetup(), LcSink())
+        module_cls.journal.clear()
+
+        with pytest.raises(ValidationError):
+            await module.run({"root": {"protocol": "lc_gamma"}}, LcSetup())  # type: ignore[arg-type]
+
+        assert module_cls.journal == []
+
+    async def test_a_protocol_without_handler_is_a_value_error(self) -> None:
+        """A module that was never prepared holds no handler: the error names the protocol asked for."""
+        module_cls = LcHarness.module_cls()
+        module = LcHarness.instance(module_cls)
+
+        with pytest.raises(ValueError, match=r"^No handler for protocol 'lc_beta'$"):
+            await module.run(module_cls.create_input_model({"root": {"protocol": "lc_beta"}}), LcSetup())
+
+    @staticmethod
+    def misdeclared(calls: list[Any]) -> type[TriggerHandler]:
+        """A handler registered under ``lc_alpha`` whose ``input_format`` is another trigger's.
+
+        Returns:
+            The handler class; it appends what it is handed to ``calls``.
+        """
+
+        class Misdeclared(TriggerHandler):
+            protocol = "lc_alpha"
+            input_format = LcBetaInput
+
+            async def handle(self, input_data: Any, setup_data: Any, context: ModuleContext) -> None:
+                calls.append(input_data)
+
+        return Misdeclared
+
+    async def test_a_handler_is_never_handed_an_input_its_format_does_not_declare(self) -> None:
+        """The protocol matches but the handler declared another trigger: the run fails, the handler stays idle."""
+        calls: list[Any] = []
+        module_cls = LcHarness.module_cls()
+        module_cls.triggers_discoverer._trigger_handlers_cls["lc_alpha"] = []
+        module_cls.register(self.misdeclared(calls))
+        module = LcHarness.instance(module_cls)
+        sink = LcSink()
+
+        await module.start(
+            module_cls.create_input_model({"root": {"protocol": "lc_alpha", "message": "hi"}}), LcSetup(), sink
+        )
+
+        assert calls == []
+        assert sink.labels() == ["MODULE_FAILED", "stream.end"]
+        assert sink.sent[0].message.startswith("ValueError: No handler for input format ")
+        assert "LcAlphaInput" in sink.sent[0].message
+        assert module.status == ModuleStatus.FAILED
+
+    async def test_among_two_handlers_of_a_protocol_the_one_declaring_the_input_runs(self) -> None:
+        """Dispatch is by the input's type among the protocol's handlers, not by registration position."""
+        calls: list[Any] = []
+        module_cls = LcHarness.module_cls()
+        module_cls.register(self.misdeclared(calls))
+        module = LcHarness.instance(module_cls)
+        sink = LcSink()
+
+        await module.start(
+            module_cls.create_input_model({"root": {"protocol": "lc_alpha", "message": "hi"}}), LcSetup(), sink
+        )
+
+        assert calls == []
+        assert sink.labels() == ["lc_alpha", "stream.end"]
+        assert sink.sent[0].root.result == "HI"
+        assert len(module.trigger_handlers["lc_alpha"]) == 2
+
+    async def test_an_input_carrying_cost_limits_runs_its_handler_under_them(self) -> None:
+        """``cost_limits`` is an advertised input field: the invocation runs, and under the limits it carries.
+
+        A quantity limit of 3 calls and an amount limit of 1.0 at 0.5 a call: the cost service the handler
+        reads must already refuse a fourth call and a third paid one. Running alone is not enough, since an
+        implementation that drops the limits runs too.
+        """
+        seen: list[tuple[bool, bool, bool, bool]] = []
+
+        async def checks(handler: Any, input_data: Any, setup_data: Any, context: Any) -> None:
+            cost = context.cost
+            seen.append((
+                await cost.check_limit("calls", 3),
+                await cost.check_limit("calls", 4),
+                await cost.check_limit("paid", 2),
+                await cost.check_limit("paid", 3),
+            ))
+            await LcHarness.beta(handler, input_data, setup_data, context)
+
+        costs = {
+            "calls": CostConfig(cost_name="calls", cost_type="API_CALL", unit="call", rate=0.0),
+            "paid": CostConfig(cost_name="paid", cost_type="API_CALL", unit="call", rate=0.5),
+        }
+        module_cls = LcHarness.module_cls(handlers={"lc_beta": checks}, params={"cost": {"config": costs}})
+        module = LcHarness.instance(module_cls)
+        sink = LcSink()
+        model = module_cls.create_input_model({
+            "root": {"protocol": "lc_beta", "count": 1},
+            "cost_limits": [
+                {"limit_type": "quantity", "name": "calls", "type": "api_call", "max_value": 3},
+                {"limit_type": "amount", "name": "paid", "type": "api_call", "max_value": 1.0},
+            ],
+        })
+
+        await module.start(model, LcSetup(), sink)
+
+        assert seen == [(True, False, True, False)]
+        assert sink.labels() == ["lc_beta", "stream.end"]
+        assert module.status == ModuleStatus.STOPPED
+
+
+@pytest.mark.lifecycle
+class TestStartOutcomes:
+    """``start`` from input to the last frame: what the consumer reads and what the task reads."""
+
+    async def test_success_orders_initialize_handle_flush_cleanup_then_one_stream_end(self) -> None:
+        module_cls = LcHarness.module_cls()
+        module = LcHarness.instance(module_cls)
+        sink = LcSink(module_cls.journal)
+
+        await module.start(
+            module_cls.create_input_model({"root": {"protocol": "lc_alpha", "message": "hi"}}), LcSetup(), sink
+        )
+
+        assert module_cls.journal == [
+            "initialize",
+            "handle:lc_alpha",
+            "send:lc_alpha",
+            "flush:lc_alpha",
+            "cleanup",
+            "flush:lc_beta",
+            "flush:lc_alpha",
+            "send:stream.end",
+        ]
+        assert LcFrames.wire(sink.sent[-1]) == {"root": {"protocol": "stream.end"}, "annotations": {"role": "system"}}
+        assert module.status == ModuleStatus.STOPPED
+
+    @pytest.mark.parametrize(
+        ("error", "frame"),
+        [
+            (
+                RuntimeError("Client error '401' for url 'https://api.x/search?q=a&api_key=SECRET'"),
+                ModuleCodeModel(
+                    code="MODULE_FAILED",
+                    short_description="Module execution failed",
+                    message="RuntimeError: Client error '401' for url 'https://api.x/search?<redacted>'",
+                ),
+            ),
+            (
+                KeyError(),
+                ModuleCodeModel(code="MODULE_FAILED", short_description="Module execution failed", message="KeyError"),
+            ),
+            (
+                ToolError("quota hit at https://api.x/v1?api_key=SECRET, retry in 30 s", retryable=True),
+                ModuleCodeModel(
+                    code="MODULE_FAILED",
+                    short_description="Module execution failed",
+                    message="quota hit at https://api.x/v1?<redacted> retry in 30 s",
+                    retryable=True,
+                ),
+            ),
+            (
+                ToolError("unknown document id 'doc-9'", retryable=False),
+                ModuleCodeModel(
+                    code="MODULE_FAILED",
+                    short_description="Module execution failed",
+                    message="unknown document id 'doc-9'",
+                    retryable=False,
+                ),
+            ),
+            (
+                ToolError("upstream said nothing"),
+                ModuleCodeModel(
+                    code="MODULE_FAILED", short_description="Module execution failed", message="upstream said nothing"
+                ),
+            ),
+            (
+                PermissionDeniedError("mission missions:lc-1 may not read setups:other"),
+                ModuleCodeModel(
+                    code="PERMISSION_DENIED",
+                    short_description="Permission denied",
+                    message="mission missions:lc-1 may not read setups:other",
+                ),
+            ),
+        ],
+    )
+    async def test_a_failing_handler_ends_on_its_failure_frame_then_stream_end(
+        self, error: Exception, frame: ModuleCodeModel
+    ) -> None:
+        """The output sent before the failure is kept, the failure frame is exact, the module ends FAILED."""
+
+        async def fails_after_one_output(handler: Any, input_data: Any, setup_data: Any, context: Any) -> None:
+            await LcHarness.alpha(handler, input_data, setup_data, context)
+            raise error
+
+        module_cls = LcHarness.module_cls(handlers={"lc_alpha": fails_after_one_output})
+        module = LcHarness.instance(module_cls)
+        sink = LcSink(module_cls.journal)
+
+        await module.start(module_cls.create_input_model({"root": {"protocol": "lc_alpha"}}), LcSetup(), sink)
+
+        assert sink.labels() == ["lc_alpha", frame.code, "stream.end"]
+        assert sink.sent[1] == frame
+        assert module_cls.journal.count("cleanup") == 1
+        assert module_cls.journal.index("cleanup") > module_cls.journal.index(f"send:{frame.code}")
+        assert module.status == ModuleStatus.FAILED
+
+    @pytest.mark.security
+    async def test_a_tool_error_is_logged_once_redacted_and_without_traceback(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        def fails(handler: Any, input_data: Any, setup_data: Any, context: Any) -> None:
+            msg = "quota hit, token=SECRET"
+            raise ToolError(msg, retryable=True)
+
+        module_cls = LcHarness.module_cls(handlers={"lc_beta": fails})
+        module = LcHarness.instance(module_cls)
+
+        with caplog.at_level("DEBUG", logger="digitalkin"):
+            await module.start(module_cls.create_input_model({"root": {"protocol": "lc_beta"}}), LcSetup(), LcSink())
+
+        assert "SECRET" not in caplog.text
+        failures = [record for record in caplog.records if record.getMessage().startswith("Module lifecycle_module")]
+        assert [record.getMessage() for record in failures if record.levelname == "WARNING"] == [
+            "Module lifecycle_module failed: quota hit, token=<redacted>"
+        ]
+        assert all(record.exc_info is None for record in caplog.records)
+
+    @pytest.mark.security
+    async def test_an_unexpected_error_is_logged_with_its_frames_and_the_redacted_text_only(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """The operator gets the traceback's frames; its text is the redacted one the client gets."""
+
+        def fails(handler: Any, input_data: Any, setup_data: Any, context: Any) -> None:
+            msg = "Client error '401' for url 'https://api.x/search?api_key=SECRET'"
+            raise RuntimeError(msg)
+
+        module_cls = LcHarness.module_cls(handlers={"lc_beta": fails})
+        module = LcHarness.instance(module_cls)
+
+        with caplog.at_level("WARNING", logger="digitalkin"):
+            await module.start(module_cls.create_input_model({"root": {"protocol": "lc_beta"}}), LcSetup(), LcSink())
+
+        (record,) = [record for record in caplog.records if record.exc_info is not None]
+        assert record.levelname == "ERROR"
+        assert record.getMessage() == (
+            "[VALIDATE MODULE-ERROR-LOG-REDACT] [VALIDATE MODULE-ERROR-LOG-CHAIN] Error inside module lifecycle_module"
+        )
+        assert str(record.exc_info[1]) == "RuntimeError: Client error '401' for url 'https://api.x/search?<redacted>'"
+        assert ", in fails\n" in caplog.text
+        assert "SECRET" not in caplog.text
+
+    @pytest.mark.security
+    @pytest.mark.parametrize("chained", ["cause", "context"])
+    async def test_the_logged_traceback_keeps_the_cause_chain_redacted(
+        self, caplog: pytest.LogCaptureFixture, chained: str
+    ) -> None:
+        """``raise … from cause`` and a raise inside ``except`` both keep the root's type, text and frames."""
+
+        def connect() -> None:
+            msg = "db refused, password=SECRET"
+            raise ConnectionError(msg)
+
+        def fails(handler: Any, input_data: Any, setup_data: Any, context: Any) -> None:
+            msg = "could not load the mission state"
+            try:
+                connect()
+            except ConnectionError as cause:
+                if chained == "cause":
+                    raise RuntimeError(msg) from cause
+                raise RuntimeError(msg)
+
+        module_cls = LcHarness.module_cls(handlers={"lc_beta": fails})
+        module = LcHarness.instance(module_cls)
+
+        with caplog.at_level("WARNING", logger="digitalkin"):
+            await module.start(module_cls.create_input_model({"root": {"protocol": "lc_beta"}}), LcSetup(), LcSink())
+
+        (record,) = [record for record in caplog.records if record.exc_info is not None]
+        logged = record.exc_info[1]
+        root = logged.__cause__ if chained == "cause" else logged.__context__
+        assert str(logged) == "RuntimeError: could not load the mission state"
+        assert str(root) == "ConnectionError: db refused, password=<redacted>"
+        assert logged.__suppress_context__ is (chained == "cause")
+        assert ", in connect\n" in caplog.text
+        assert ("direct cause" if chained == "cause" else "During handling") in caplog.text
+        assert "SECRET" not in caplog.text
+
+    @pytest.mark.parametrize("path", ["run", "initialize"])
+    async def test_the_logged_copy_keeps_no_frame_alive_once_start_returns(self, path: str) -> None:
+        """The redacted copy carries the failure's frames: no cycle may keep them (and the task's objects) alive.
+
+        Measured with the collector off: only reference counting frees them, as between two runs of the collector.
+        Logging is off, as in the soak test: pytest's capture keeps every record, and with it the frames.
+        """
+
+        class Held:
+            """An object only the failing frame refers to, like the task's session."""
+
+        held: list[weakref.ref[Held]] = []
+
+        def fails(*_: Any) -> None:
+            marker = Held()
+            held.append(weakref.ref(marker))
+            msg = "boom"
+            raise RuntimeError(msg)
+
+        module_cls = (
+            LcHarness.module_cls(handlers={"lc_beta": fails})
+            if path == "run"
+            else LcHarness.module_cls(initialize=fails)
+        )
+        module = LcHarness.instance(module_cls)
+        logging.disable(logging.CRITICAL)
+        gc.disable()
+        try:
+            await module.start(module_cls.create_input_model({"root": {"protocol": "lc_beta"}}), LcSetup(), LcSink())
+            assert held[0]() is None
+        finally:
+            gc.enable()
+            logging.disable(logging.NOTSET)
+
+    async def test_a_failure_frame_the_sink_refuses_still_ends_the_stream(self) -> None:
+        """The write of ``MODULE_FAILED`` failing must not raise out of ``start`` nor skip ``stream.end``."""
+
+        def fails(handler: Any, input_data: Any, setup_data: Any, context: Any) -> None:
+            msg = "boom"
+            raise RuntimeError(msg)
+
+        module_cls = LcHarness.module_cls(handlers={"lc_beta": fails})
+        module = LcHarness.instance(module_cls)
+        sink = LcSink(refuse=ModuleCodeModel)
+
+        await module.start(module_cls.create_input_model({"root": {"protocol": "lc_beta"}}), LcSetup(), sink)
+
+        assert sink.labels() == ["stream.end"]
+        assert module.status == ModuleStatus.FAILED
+
+
+@pytest.mark.lifecycle
+class TestInitFailure:
+    """``initialize`` (or any ``prepare`` step) failing: one failure frame, the done callback, then the end."""
+
+    @pytest.mark.parametrize(
+        ("error", "frame"),
+        [
+            (
+                RuntimeError("connect failed: postgres://app:SECRET@db/x?sslkey=K, client_secret=SECRET"),
+                ModuleCodeModel(
+                    code="MODULE_INIT_FAILED",
+                    short_description="Error initializing module",
+                    message="RuntimeError: connect failed: postgres://<redacted>@db/x?<redacted> "
+                    "client_secret=<redacted>",
+                ),
+            ),
+            (
+                ToolError("index offline at https://api.x/v1?api_key=SECRET, retry in 30 s", retryable=True),
+                ModuleCodeModel(
+                    code="MODULE_INIT_FAILED",
+                    short_description="Error initializing module",
+                    message="index offline at https://api.x/v1?<redacted> retry in 30 s",
+                    retryable=True,
+                ),
+            ),
+            (
+                PermissionDeniedError("setup setups:lc-1 is not yours"),
+                ModuleCodeModel(
+                    code="PERMISSION_DENIED",
+                    short_description="Permission denied",
+                    message="setup setups:lc-1 is not yours",
+                ),
+            ),
+        ],
+    )
+    async def test_frame_then_done_callback_then_cleanup_then_stream_end(
+        self, error: Exception, frame: ModuleCodeModel, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        def refuses(module: Any, setup_data: Any) -> None:
+            raise error
+
+        module_cls = LcHarness.module_cls(initialize=refuses)
+        module = LcHarness.instance(module_cls)
+        sink = LcSink(module_cls.journal)
+        done_args: list[Any] = []
+
+        async def done(result: Any) -> None:
+            module_cls.journal.append("done")
+            done_args.append(result)
+            await asyncio.sleep(0)
+
+        with caplog.at_level("DEBUG", logger="digitalkin"):
+            await module.start(
+                module_cls.create_input_model({"root": {"protocol": "lc_alpha"}}), LcSetup(), sink, done_callback=done
+            )
+
+        assert module_cls.journal == ["initialize", f"send:{frame.code}", "done", "cleanup", "send:stream.end"]
+        assert sink.sent[0] == frame
+        assert done_args == [None]
+        assert module.status == ModuleStatus.FAILED
+        assert module.trigger_handlers == {}
+        logged = [
+            record.getMessage() for record in caplog.records if "Error initializing module" in record.getMessage()
+        ]
+        # The log line carries the same redacted text as the frame, never the raw exception.
+        assert "SECRET" not in caplog.text
+        if isinstance(error, ToolError):
+            # Written for the agent: logged as a warning, redacted, without a traceback.
+            assert logged == [f"Error initializing module: {frame.message}"]
+            assert all(record.exc_info is None for record in caplog.records)
+        elif not isinstance(error, PermissionDeniedError):
+            # Unexpected: the operator gets the traceback's frames, as for a handler that raises, with the redacted
+            # text.
+            tags = "[VALIDATE MODULE-ERROR-LOG-REDACT] [VALIDATE MODULE-ERROR-LOG-CHAIN]"
+            assert logged == [f"{tags} Error initializing module: {frame.message}"]
+            (record,) = [record for record in caplog.records if "Error initializing" in record.getMessage()]
+            assert record.levelname == "ERROR"
+            assert record.exc_info is not None
+            assert str(record.exc_info[1]) == frame.message
+            assert record.exc_info[2] is error.__traceback__
+
+    async def test_no_done_callback_is_needed(self) -> None:
+        def refuses(module: Any, setup_data: Any) -> None:
+            msg = "no index"
+            raise LookupError(msg)
+
+        module_cls = LcHarness.module_cls(initialize=refuses)
+        module = LcHarness.instance(module_cls)
+        sink = LcSink()
+
+        await module.start(module_cls.create_input_model({"root": {"protocol": "lc_alpha"}}), LcSetup(), sink)
+
+        assert sink.labels() == ["MODULE_INIT_FAILED", "stream.end"]
+        assert sink.sent[0].message == "LookupError: no index"
+
+    async def test_a_permission_frame_the_sink_refuses_still_calls_back_and_ends_the_stream(self) -> None:
+        """The failure frame cannot be written (Redis down): the done callback and ``stream.end`` still come."""
+
+        def refuses(module: Any, setup_data: Any) -> None:
+            msg = "setup setups:lc-1 is not yours"
+            raise PermissionDeniedError(msg)
+
+        module_cls = LcHarness.module_cls(initialize=refuses)
+        module = LcHarness.instance(module_cls)
+        sink = LcSink(module_cls.journal, refuse="PERMISSION_DENIED")
+
+        async def done(result: Any) -> None:
+            module_cls.journal.append("done")
+            await asyncio.sleep(0)
+
+        await module.start(
+            module_cls.create_input_model({"root": {"protocol": "lc_alpha"}}), LcSetup(), sink, done_callback=done
+        )
+
+        assert sink.refused == ["PERMISSION_DENIED"]
+        assert module_cls.journal == ["initialize", "done", "cleanup", "send:stream.end"]
+        assert module.status == ModuleStatus.FAILED
+
+    async def test_an_init_failure_frame_the_sink_refuses_still_ends_the_stream_of_its_task(self) -> None:
+        """``start`` gives up on the write; the task's own cleanup stops the module, so the stream still ends."""
+
+        def refuses(module: Any, setup_data: Any) -> None:
+            msg = "no index"
+            raise LookupError(msg)
+
+        module_cls = LcHarness.module_cls(initialize=refuses)
+        module = LcHarness.instance(module_cls)
+        sink = LcSink(module_cls.journal, refuse="MODULE_INIT_FAILED")
+
+        session, task = await LcHarness.launch(module, sink, {"protocol": "lc_alpha"})
+        await asyncio.wait([task])
+
+        assert sink.refused == ["MODULE_INIT_FAILED"]
+        assert module_cls.journal == ["initialize", "cleanup", "send:stream.end"]
+        assert (session.status, module.status) == ("failed", ModuleStatus.FAILED)
+
+
+@pytest.mark.lifecycle
+@pytest.mark.concurrency
+class TestCancellation:
+    """A cancel delivered by the real ``TaskExecutor`` / ``TaskSession`` at each point of the run."""
+
+    @staticmethod
+    async def parked_module(
+        base: type[BaseModule] = BaseModule, **hooks: Any
+    ) -> tuple[Any, LcSink, Any, asyncio.Task[None]]:
+        """Start a module whose handler sends one output then waits forever.
+
+        Args:
+            base: The module base class.
+            **hooks: ``LcHarness.module_cls`` hooks (``cleanup``, ``flush``).
+
+        Returns:
+            The module, its sink, its session and its task, with the handler parked.
+        """
+        parked = asyncio.Event()
+
+        async def waits(handler: Any, input_data: Any, setup_data: Any, context: Any) -> None:
+            await LcHarness.alpha(handler, input_data, setup_data, context)
+            parked.set()
+            await asyncio.Event().wait()
+
+        module_cls = LcHarness.module_cls(base, handlers={"lc_alpha": waits}, **hooks)
+        module = LcHarness.instance(module_cls)
+        sink = LcSink(module_cls.journal)
+        session, task = await LcHarness.launch(module, sink, {"protocol": "lc_alpha", "message": "go"})
+        await parked.wait()
+        return module, sink, session, task
+
+    @pytest.mark.parametrize(
+        ("action", "manager_reason", "reason"),
+        [
+            ("cancel", None, "signal_service_cancel"),
+            ("stop", None, "signal_service_stop"),
+            ("", CancellationReason.SHUTDOWN, "shutdown"),
+            ("", CancellationReason.TIMEOUT, "timeout"),
+            ("cancel", CancellationReason.TIMEOUT, "timeout"),
+            ("stop", CancellationReason.SHUTDOWN, "signal_service_stop"),
+        ],
+    )
+    async def test_cancel_during_the_handler_ends_on_stream_cancelled_with_its_cause_then_stream_end(
+        self, action: str, manager_reason: CancellationReason | None, reason: str
+    ) -> None:
+        module, sink, session, task = await self.parked_module()
+        session.pending_signal_action = action
+        if manager_reason is not None:
+            session.cancellation_reason = manager_reason
+
+        task.cancel()
+        await asyncio.wait([task])
+
+        assert sink.labels() == ["lc_alpha", "stream.cancelled", "stream.end"]
+        assert LcFrames.wire(sink.sent[1]) == {
+            "root": {"protocol": "stream.cancelled", "reason": reason},
+            "annotations": {"role": "system"},
+        }
+        assert type(module).journal.count("cleanup") == 1
+        assert type(module).journal.index("cleanup") < type(module).journal.index("send:stream.cancelled")
+        assert module.status == ModuleStatus.STOPPED
+        assert (session.status, session.cancellation_reason.value) == ("cancelled", reason)
+
+    async def test_a_cancel_without_any_recorded_cause_reports_unknown(self) -> None:
+        """Nothing told the session why: the module says ``unknown`` rather than inventing a user cancel."""
+        _module, sink, _session, task = await self.parked_module()
+
+        task.cancel()
+        await asyncio.wait([task])
+
+        assert sink.labels() == ["lc_alpha", "stream.cancelled", "stream.end"]
+        assert sink.sent[1].root.reason == "unknown"
+
+    async def test_cancel_before_the_first_step_of_a_prepared_module_still_closes_the_stream(self) -> None:
+        """The task is cancelled before ``start`` runs: no handler, yet the consumer reads why and the end."""
+        module_cls = LcHarness.module_cls()
+        module = LcHarness.instance(module_cls)
+        sink = LcSink(module_cls.journal)
+        await module.prepare(LcSetup(), sink)
+        session, task = await LcHarness.launch(module, sink, {"protocol": "lc_alpha"})
+
+        session.pending_signal_action = "cancel"
+        task.cancel()
+        await asyncio.wait([task])
+        # The executor finalizes a never-started task from a done-callback: wait for its session cleanup.
+        for _ in range(500):
+            if session.module is None:
+                break
+            await asyncio.sleep(0.002)
+
+        assert module_cls.journal == [
+            "initialize",
+            "cleanup",
+            "flush:lc_beta",
+            "flush:lc_alpha",
+            "send:stream.cancelled",
+            "send:stream.end",
+        ]
+        assert sink.sent[0].root.reason == "signal_service_cancel"
+        assert module.status == ModuleStatus.STOPPED
+
+    async def test_cancel_during_initialize_ends_the_stream_without_an_init_failure(self) -> None:
+        """A cancel is not an initialization error: the consumer reads why the task stopped, then the end."""
+        initializing = asyncio.Event()
+
+        async def slow_initialize(module: Any, setup_data: Any) -> None:
+            initializing.set()
+            await asyncio.Event().wait()
+
+        module_cls = LcHarness.module_cls(initialize=slow_initialize)
+        module = LcHarness.instance(module_cls)
+        sink = LcSink(module_cls.journal)
+        session, task = await LcHarness.launch(module, sink, {"protocol": "lc_alpha", "message": "go"})
+        await initializing.wait()
+
+        session.pending_signal_action = "stop"
+        task.cancel()
+        await asyncio.wait([task])
+
+        assert module_cls.journal == ["initialize", "cleanup", "send:stream.cancelled", "send:stream.end"]
+        assert LcFrames.wire(sink.sent[0])["root"] == {"protocol": "stream.cancelled", "reason": "signal_service_stop"}
+        assert module.trigger_handlers == {}
+        assert module.status == ModuleStatus.STOPPED
+        assert (session.status, session.cancellation_reason.value) == ("cancelled", "signal_service_stop")
+
+    async def test_cleanup_of_a_cancelled_run_sees_the_module_stopping(self) -> None:
+        """``cleanup()`` reads ``status`` to tell a stop from a run: it is STOPPING there, no longer CANCELLED."""
+        seen: list[ModuleStatus] = []
+        module, _sink, session, task = await self.parked_module(cleanup=lambda module: seen.append(module.status))
         assert module.status == ModuleStatus.CREATED
 
-    def test_init_strategies_called_for_all_services(self) -> None:
-        """_init_strategies calls init_strategy for each valid service."""
-        cls = _make_module_cls()
-        mock_config = Mock()
-        mock_config.valid_strategy_names.return_value = _SERVICE_NAMES
-        mock_config.init_strategy.side_effect = lambda *_a, **_kw: Mock()
-        mock_config._stateless_strategies = frozenset()
-        cls.services_config = mock_config
+        session.pending_signal_action = "cancel"
+        task.cancel()
+        await asyncio.wait([task])
 
-        cls(job_id="j", mission_id="m", setup_id="s", setup_version_id="sv")
+        assert seen == [ModuleStatus.STOPPING]
+        assert module.status == ModuleStatus.STOPPED
 
-        assert mock_config.init_strategy.call_count == len(_SERVICE_NAMES)
+    async def test_a_second_cancel_adds_nothing(self) -> None:
+        module, sink, session, task = await self.parked_module()
+        session.pending_signal_action = "cancel"
+        task.cancel()
+        await asyncio.wait([task])
 
+        await module.stop("shutdown")
 
-class TestCreateModels:
-    """Tests for create_*_model methods."""
+        assert sink.labels() == ["lc_alpha", "stream.cancelled", "stream.end"]
+        assert sink.sent[1].root.reason == "signal_service_cancel"
+        assert type(module).journal.count("cleanup") == 1
 
-    def test_create_config_setup_model(self) -> None:
-        """Creates setup model from dict."""
-        cls = _make_module_cls()
-        model = cls.create_config_setup_model({"name": "custom", "timeout": 60})
-        assert model.name == "custom"
-        assert model.timeout == 60
+    async def test_cancel_landing_while_stop_runs_still_ends_the_stream(self) -> None:
+        """The handler finished; the cancel arrives while ``cleanup()`` awaits: the stream must still end."""
+        cleaning = asyncio.Event()
 
-    def test_create_input_model(self) -> None:
-        """Creates input model from dict."""
-        cls = _make_module_cls()
-        model = cls.create_input_model({"root": {"protocol": "lc_test", "message": "hi"}})
-        assert model.root.message == "hi"
+        async def slow_cleanup(module: Any) -> None:
+            cleaning.set()
+            await asyncio.Event().wait()
 
-    def test_create_input_model_accepts_utility_protocol(self) -> None:
-        """create_input_model accepts utility protocols after discover()."""
-        cls = _make_module_cls()
-        cls.discover()
-        model = cls.create_input_model({"root": {"protocol": "healthcheck_ping"}})
-        assert isinstance(model.root, HealthcheckPingInput)
+        module_cls = LcHarness.module_cls(cleanup=slow_cleanup)
+        module = LcHarness.instance(module_cls)
+        sink = LcSink(module_cls.journal)
+        session, task = await LcHarness.launch(module, sink, {"protocol": "lc_alpha", "message": "go"})
+        await cleaning.wait()
 
-    async def test_create_setup_model(self) -> None:
-        """Creates filtered setup model via get_clean_model."""
-        cls = _make_module_cls()
-        model = await cls.create_setup_model({"name": "rt", "internal": "state"})
-        assert model.name == "rt"
+        session.pending_signal_action = "cancel"
+        task.cancel()
+        await asyncio.wait([task])
 
-    async def test_create_setup_model_config_fields(self) -> None:
-        """Creates config-filtered setup model."""
-        cls = _make_module_cls()
-        model = await cls.create_setup_model({"timeout": 99}, config_fields=True)
-        assert model.timeout == 99
+        assert sink.labels() == ["lc_alpha", "stream.cancelled", "stream.end"]
+        assert sink.sent[1].root.reason == "signal_service_cancel"
 
-    def test_create_secret_model(self) -> None:
-        """Creates secret model from dict."""
-        cls = _make_module_cls()
-        model = cls.create_secret_model({"api_key": "key123"})
-        assert model.api_key == "key123"
 
-    def test_create_output_model(self) -> None:
-        """Creates output model from dict."""
-        cls = _make_module_cls()
-        model = cls.create_output_model({"root": {"protocol": "lc_test", "result": "ok"}})
-        assert model.root.result == "ok"
-
-
-class TestDiscoverAndRegister:
-    """Tests for discover and register."""
-
-    def test_discover_calls_discoverer(self) -> None:
-        """discover() delegates to triggers_discoverer.discover_modules."""
-        cls = _make_module_cls()
-        cls.triggers_discoverer = Mock()
-        cls.triggers_discoverer.discover_modules = Mock()
-
-        with patch("digitalkin.models.module.utility.UtilityRegistry") as mock_registry:
-            mock_registry.get_builtin_triggers.return_value = ()
-            cls.discover()
-
-        cls.triggers_discoverer.discover_modules.assert_called_once()
-
-    def test_register_delegates_to_discoverer(self) -> None:
-        """register() delegates to triggers_discoverer.register_trigger."""
-        cls = _make_module_cls()
-        cls.triggers_discoverer = Mock()
-        mock_handler = Mock()
-        cls.triggers_discoverer.register_trigger.return_value = mock_handler
-
-        result = cls.register(mock_handler)
-
-        cls.triggers_discoverer.register_trigger.assert_called_once_with(mock_handler)
-        assert result is mock_handler
-
-
-class TestRun:
-    """Tests for BaseModule.run."""
-
-    async def test_dispatches_to_trigger_handler(self) -> None:
-        """run() validates input and dispatches to trigger handler."""
-        cls = _make_module_cls()
-        module = _instantiate(cls)
-
-        mock_handler = AsyncMock()
-        module.triggers_discoverer = Mock()
-        module.triggers_discoverer.get_trigger.return_value = mock_handler
-
-        input_data = _LcInputModel(root=_LcInputTrigger(message="hello"))
-        setup_data = _LcSetupModel()
-
-        await module.run(input_data, setup_data)
-
-        mock_handler.handle.assert_awaited_once()
-        # Verify correct args: root trigger, setup, context
-        call_args = mock_handler.handle.call_args
-        assert call_args[0][1] is setup_data
-        assert call_args[0][2] is module.context
-
-    async def test_run_accepts_extended_input_model(self) -> None:
-        """run() accepts input created by create_input_model (extended model instance)."""
-        cls = _make_module_cls()
-        cls.discover()
-        module = _instantiate(cls)
-
-        mock_handler = AsyncMock()
-        module.triggers_discoverer = Mock()
-        module.triggers_discoverer.get_trigger.return_value = mock_handler
-
-        # Simulate the real flow: servicer calls create_input_model, passes result to run()
-        input_data = cls.create_input_model({"root": {"protocol": "lc_test", "message": "hi"}})
-        setup_data = _LcSetupModel()
-
-        await module.run(input_data, setup_data)
-
-        mock_handler.handle.assert_awaited_once()
-
-    async def test_run_accepts_utility_protocol_from_create_input_model(self) -> None:
-        """run() dispatches utility protocols created via create_input_model."""
-        cls = _make_module_cls()
-        cls.discover()
-        module = _instantiate(cls)
-
-        mock_handler = AsyncMock()
-        module.triggers_discoverer = Mock()
-        module.triggers_discoverer.get_trigger.return_value = mock_handler
-
-        input_data = cls.create_input_model({"root": {"protocol": "healthcheck_ping"}})
-        setup_data = _LcSetupModel()
-
-        await module.run(input_data, setup_data)
-
-        mock_handler.handle.assert_awaited_once()
-        call_args = mock_handler.handle.call_args
-        assert isinstance(call_args[0][0], HealthcheckPingInput)
-
-    async def test_raises_on_unknown_protocol(self) -> None:
-        """run() raises ValueError for unregistered protocol."""
-        cls = _make_module_cls()
-        module = _instantiate(cls)
-
-        module.triggers_discoverer = Mock()
-        module.triggers_discoverer.get_trigger.side_effect = ValueError("No handler")
-
-        input_data = _LcInputModel(root=_LcInputTrigger())
-        setup_data = _LcSetupModel()
-
-        with pytest.raises(ValueError, match="No handler"):
-            await module.run(input_data, setup_data)
-
-
-class TestRunLifecycle:
-    """Tests for BaseModule._run_lifecycle."""
-
-    async def test_success_sets_stopping(self) -> None:
-        """Successful run sets status to STOPPING."""
-        cls = _make_module_cls()
-        module = _instantiate(cls)
-
-        with patch.object(module, "run", new_callable=AsyncMock):
-            await module._run_lifecycle(_LcInputModel(root=_LcInputTrigger()), _LcSetupModel())
-
-        assert module.status == ModuleStatus.STOPPING
-
-    async def test_exception_sets_failed(self) -> None:
-        """Exception in run sets status to FAILED."""
-        cls = _make_module_cls()
-        module = _instantiate(cls)
-
-        with patch.object(module, "run", new_callable=AsyncMock, side_effect=RuntimeError("boom")):
-            await module._run_lifecycle(_LcInputModel(root=_LcInputTrigger()), _LcSetupModel())
-
-        assert module.status == ModuleStatus.FAILED
-
-    async def test_cancel_sets_cancelled(self) -> None:
-        """CancelledError in run sets status to CANCELLED and re-raises (proper asyncio)."""
-        cls = _make_module_cls()
-        module = _instantiate(cls)
-
-        with (
-            patch.object(module, "run", new_callable=AsyncMock, side_effect=asyncio.CancelledError),
-            pytest.raises(asyncio.CancelledError),
-        ):
-            await module._run_lifecycle(_LcInputModel(root=_LcInputTrigger()), _LcSetupModel())
-
-        assert module.status == ModuleStatus.CANCELLED
-
-    @pytest.mark.unit
-    @pytest.mark.regression
-    async def test_permission_denied_notifies_and_stops(self) -> None:
-        """An uncaught PermissionDeniedError from run() sends a PermissionDenied code and stops (FAILED)."""
-        cls = _make_module_cls()
-        module = _instantiate(cls)
-        module.context.callbacks.send_message = AsyncMock()
-
-        with patch.object(module, "run", new_callable=AsyncMock, side_effect=PermissionDeniedError("denied")):
-            await module._run_lifecycle(_LcInputModel(root=_LcInputTrigger()), _LcSetupModel())
-
-        assert module.status == ModuleStatus.FAILED
-        module.context.callbacks.send_message.assert_awaited_once()
-        sent = module.context.callbacks.send_message.call_args[0][0]
-        assert isinstance(sent, ModuleCodeModel)
-        assert sent.code == RunErrorCode.PERMISSION_DENIED
-        assert sent.message == "denied"
-
-    @pytest.mark.unit
-    async def test_tool_error_sends_its_message_and_retry_hint(self, caplog: pytest.LogCaptureFixture) -> None:
-        """A ToolError is answered MODULE_FAILED with its redacted message and retryable, logged without traceback."""
-        module = _instantiate(_make_module_cls())
-        module.context.callbacks.send_message = AsyncMock()
-        error = ToolError("quota hit at https://api.x/v1?api_key=SECRET, retry in 30 s", retryable=True)
-
-        with patch.object(module, "run", new_callable=AsyncMock, side_effect=error):
-            await module._run_lifecycle(_LcInputModel(root=_LcInputTrigger()), _LcSetupModel())
-
-        assert module.status == ModuleStatus.FAILED
-        sent = module.context.callbacks.send_message.call_args[0][0]
-        assert isinstance(sent, ModuleCodeModel)
-        assert sent.code == RunErrorCode.MODULE_FAILED
-        assert sent.message == "quota hit at https://api.x/v1?<redacted> retry in 30 s"
-        assert sent.retryable is True
-        assert "SECRET" not in caplog.text
-        assert all(record.exc_info is None for record in caplog.records)
-
-    @pytest.mark.unit
-    async def test_unexpected_error_sends_its_type_and_redacted_text(self) -> None:
-        """Any other exception is answered with ``<Type>: <text>`` redacted and no retry hint."""
-        module = _instantiate(_make_module_cls())
-        module.context.callbacks.send_message = AsyncMock()
-        error = RuntimeError("Client error '401' for url 'https://api.x/search?q=a&api_key=SECRET'")
-
-        with patch.object(module, "run", new_callable=AsyncMock, side_effect=error):
-            await module._run_lifecycle(_LcInputModel(root=_LcInputTrigger()), _LcSetupModel())
-
-        sent = module.context.callbacks.send_message.call_args[0][0]
-        assert sent.message == "RuntimeError: Client error '401' for url 'https://api.x/search?<redacted>'"
-        assert sent.retryable is None
-
-    @pytest.mark.unit
-    @pytest.mark.edge_case
-    async def test_permission_denied_caught_by_handler_continues(self) -> None:
-        """If run() catches PermissionDeniedError itself, the module completes cleanly (STOPPING), not FAILED."""
-        cls = _make_module_cls()
-        module = _instantiate(cls)
-        module.context.callbacks.send_message = AsyncMock()
-
-        async def _run_catches(input_data: object, setup_data: object) -> None:  # noqa: RUF029
-            denied = PermissionDeniedError("denied")
-            try:
-                raise denied
-            except PermissionDeniedError:
-                pass  # author tolerates an optional-service denial and keeps going
-
-        with patch.object(module, "run", new=_run_catches):
-            await module._run_lifecycle(_LcInputModel(root=_LcInputTrigger()), _LcSetupModel())
-
-        assert module.status == ModuleStatus.STOPPING
-        module.context.callbacks.send_message.assert_not_awaited()
-
-
-class TestStart:
-    """Tests for BaseModule.start."""
-
-    async def test_success_path(self) -> None:
-        """start() runs full lifecycle: callback, init, handlers, run, stop."""
-        cls = _make_module_cls()
-        module = _instantiate(cls)
-
-        callback = AsyncMock()
-        setup_data = _LcSetupModel()
-        input_data = _LcInputModel(root=_LcInputTrigger())
-
-        with (
-            patch.object(module, "initialize", new_callable=AsyncMock) as mock_init,
-            patch.object(module, "_run_lifecycle", new_callable=AsyncMock),
-            patch.object(module, "stop", new_callable=AsyncMock) as mock_stop,
-        ):
-            module.triggers_discoverer = Mock()
-            module.triggers_discoverer.init_handlers = Mock(return_value={})
-
-            await module.start(input_data, setup_data, callback)
-
-        # Module start info is now sent by the gateway, not by start()
-        mock_init.assert_awaited_once()
-        mock_stop.assert_awaited_once()
-
-    async def test_init_error_sends_error_code(self) -> None:
-        """start() sends ModuleCodeModel on initialize error."""
-        cls = _make_module_cls()
-        module = _instantiate(cls)
-
-        callback = AsyncMock()
-        setup_data = _LcSetupModel()
-        input_data = _LcInputModel(root=_LcInputTrigger())
-
-        with (
-            patch.object(module, "initialize", new_callable=AsyncMock, side_effect=RuntimeError("init fail")),
-            patch.object(module, "stop", new_callable=AsyncMock),
-        ):
-            await module.start(input_data, setup_data, callback)
-
-        assert module.status == ModuleStatus.FAILED
-        # Error callback sends ModuleCodeModel
-        error_call = callback.call_args_list[0]
-        assert isinstance(error_call[0][0], ModuleCodeModel)
-        assert error_call[0][0].code == RunErrorCode.MODULE_INIT_FAILED
-
-    @pytest.mark.unit
-    async def test_init_error_message_is_redacted(self, caplog: pytest.LogCaptureFixture) -> None:
-        """MODULE_INIT_FAILED carries ``<Type>: <text>`` redacted, with no retry hint."""
-        caplog.set_level("INFO")
-        module = _instantiate(_make_module_cls())
-        callback = AsyncMock()
-        error = RuntimeError("connect failed: postgres://app:SECRET@db/x?sslkey=K, client_secret=SECRET")
-
-        with (
-            patch.object(module, "initialize", new_callable=AsyncMock, side_effect=error),
-            patch.object(module, "stop", new_callable=AsyncMock),
-        ):
-            await module.start(_LcInputModel(root=_LcInputTrigger()), _LcSetupModel(), callback)
-
-        sent = callback.call_args_list[0][0][0]
-        assert sent.code == RunErrorCode.MODULE_INIT_FAILED
-        assert (
-            sent.message
-            == "RuntimeError: connect failed: postgres://<redacted>@db/x?<redacted> client_secret=<redacted>"
-        )
-        assert sent.retryable is None
-        assert "[VALIDATE MODULE-INIT-FAILED-REDACT]" in caplog.text
-
-    @pytest.mark.unit
-    async def test_init_tool_error_keeps_message_and_retry_hint(self, caplog: pytest.LogCaptureFixture) -> None:
-        """A ToolError raised in initialize keeps its redacted message and retryable, logged without traceback."""
-        module = _instantiate(_make_module_cls())
-        callback = AsyncMock()
-        done_callback = AsyncMock()
-        error = ToolError("index offline at https://api.x/v1?api_key=SECRET, retry in 30 s", retryable=True)
-
-        with (
-            patch.object(module, "initialize", new_callable=AsyncMock, side_effect=error),
-            patch.object(module, "stop", new_callable=AsyncMock) as mock_stop,
-        ):
-            await module.start(_LcInputModel(root=_LcInputTrigger()), _LcSetupModel(), callback, done_callback)
-
-        assert module.status == ModuleStatus.FAILED
-        sent = callback.call_args_list[0][0][0]
-        assert isinstance(sent, ModuleCodeModel)
-        assert sent.code == RunErrorCode.MODULE_INIT_FAILED
-        assert sent.message == "index offline at https://api.x/v1?<redacted> retry in 30 s"
-        assert sent.retryable is True
-        assert "SECRET" not in caplog.text
-        assert all(record.exc_info is None for record in caplog.records)
-        done_callback.assert_awaited_once_with(None)
-        mock_stop.assert_awaited_once()
-
-    @pytest.mark.unit
-    async def test_init_permission_denied_sends_code(self) -> None:
-        """start() sends a PermissionDenied code (not generic Error) when init hits PERMISSION_DENIED."""
-        cls = _make_module_cls()
-        module = _instantiate(cls)
-
-        callback = AsyncMock()
-        done_callback = AsyncMock()
-        setup_data = _LcSetupModel()
-        input_data = _LcInputModel(root=_LcInputTrigger())
-
-        with (
-            patch.object(module, "initialize", new_callable=AsyncMock, side_effect=PermissionDeniedError("nope")),
-            patch.object(module, "stop", new_callable=AsyncMock),
-        ):
-            await module.start(input_data, setup_data, callback, done_callback=done_callback)
-
-        assert module.status == ModuleStatus.FAILED
-        sent = callback.call_args_list[0][0][0]
-        assert isinstance(sent, ModuleCodeModel)
-        assert sent.code == RunErrorCode.PERMISSION_DENIED
-        done_callback.assert_awaited_once_with(None)
-
-    async def test_init_error_with_done_callback(self) -> None:
-        """start() calls done_callback when init fails."""
-        cls = _make_module_cls()
-        module = _instantiate(cls)
-
-        callback = AsyncMock()
-        done_callback = AsyncMock()
-        setup_data = _LcSetupModel()
-        input_data = _LcInputModel(root=_LcInputTrigger())
-
-        with (
-            patch.object(module, "initialize", new_callable=AsyncMock, side_effect=RuntimeError("fail")),
-            patch.object(module, "stop", new_callable=AsyncMock),
-        ):
-            await module.start(input_data, setup_data, callback, done_callback=done_callback)
-
-        done_callback.assert_awaited_once_with(None)
-
-    async def test_lifecycle_error_sets_failed(self) -> None:
-        """start() sets FAILED on lifecycle exception."""
-        cls = _make_module_cls()
-        module = _instantiate(cls)
-
-        callback = AsyncMock()
-        setup_data = _LcSetupModel()
-        input_data = _LcInputModel(root=_LcInputTrigger())
-
-        with (
-            patch.object(module, "initialize", new_callable=AsyncMock),
-            patch.object(module, "_run_lifecycle", new_callable=AsyncMock, side_effect=RuntimeError("lifecycle")),
-            patch.object(module, "stop", new_callable=AsyncMock),
-        ):
-            module.triggers_discoverer = Mock()
-            module.triggers_discoverer.init_handlers = Mock(return_value={})
-
-            await module.start(input_data, setup_data, callback)
-
-        assert module.status == ModuleStatus.FAILED
-
-
+@pytest.mark.idempotency
 class TestStop:
-    """Tests for BaseModule.stop."""
+    """``stop`` called directly: runs once, picks the cancel cause, never loses the terminator."""
 
-    async def test_success_sets_stopped(self) -> None:
-        """stop() cleans up and sends EndOfStream."""
-        cls = _make_module_cls()
-        module = _instantiate(cls)
-        module.context.callbacks.send_message = AsyncMock()
+    @staticmethod
+    async def prepared(**hooks: Any) -> tuple[Any, LcSink]:
+        """Build a prepared module with an empty journal.
 
-        with patch.object(module, "cleanup", new_callable=AsyncMock):
-            await module.stop()
+        Returns:
+            The module and its sink.
+        """
+        module_cls = LcHarness.module_cls(**hooks)
+        module = LcHarness.instance(module_cls)
+        sink = LcSink(module_cls.journal)
+        await module.prepare(LcSetup(), sink)
+        module_cls.journal.clear()
+        return module, sink
 
-        assert module.status == ModuleStatus.STOPPED
-        module.context.callbacks.send_message.assert_awaited_once()
-        # Verify EndOfStream was sent
-        sent = module.context.callbacks.send_message.call_args[0][0]
-        assert sent.root.protocol == "stream.end"
+    async def test_second_stop_runs_nothing_whatever_its_reason(self) -> None:
+        module, _sink = await self.prepared()
 
-    async def test_cancelled_status_emits_stream_cancelled_before_end(self) -> None:
-        """A cancelled module tells the front: ``stream.cancelled`` with its session's cause, then ``stream.end``."""
-        cls = _make_module_cls()
-        module = _instantiate(cls)
-        module.context.callbacks.send_message = AsyncMock()
-        module._status = ModuleStatus.CANCELLED
-        module.task_session = SimpleNamespace(cancel_cause=lambda: CancellationReason.SIGNAL_SERVICE_CANCEL)
+        await module.stop()
+        first = list(type(module).journal)
+        await module.stop("shutdown")
+        await module.stop()
 
-        with patch.object(module, "cleanup", new_callable=AsyncMock):
-            await module.stop()
-
-        sent = [c.args[0] for c in module.context.callbacks.send_message.await_args_list]
-        assert [m.root.protocol for m in sent] == ["stream.cancelled", "stream.end"]
-        assert sent[0].root.reason == "signal_service_cancel"
-        root = sent[0].model_dump(mode="json")["root"]
-        assert (root["protocol"], root["reason"]) == ("stream.cancelled", "signal_service_cancel")
+        assert first == ["cleanup", "flush:lc_beta", "flush:lc_alpha", "send:stream.end"]
+        assert type(module).journal == first
         assert module.status == ModuleStatus.STOPPED
 
-    async def test_cancel_reason_argument_emits_stream_cancelled(self) -> None:
-        """A module cancelled before it ran (status not CANCELLED) still reports the given reason."""
-        cls = _make_module_cls()
-        module = _instantiate(cls)
-        module.context.callbacks.send_message = AsyncMock()
+    async def test_parked_costs_are_flushed_before_stream_end(self) -> None:
+        """Once ``stream.end`` lets the backend close the run, it refuses every cost of the task."""
+        module, _sink = await self.prepared()
+        journal = type(module).journal
+        flush = module.context.cost.flush
 
-        with patch.object(module, "cleanup", new_callable=AsyncMock):
-            await module.stop("signal_service_cancel")
+        async def journaled_flush() -> None:
+            journal.append("cost:flush")
+            await flush()
 
-        sent = [c.args[0] for c in module.context.callbacks.send_message.await_args_list]
-        assert [m.root.protocol for m in sent] == ["stream.cancelled", "stream.end"]
-        assert sent[0].root.reason == "signal_service_cancel"
+        module.context.cost.flush = journaled_flush  # type: ignore[method-assign]
 
-    async def test_second_stop_emits_nothing(self) -> None:
-        cls = _make_module_cls()
-        module = _instantiate(cls)
-        module.context.callbacks.send_message = AsyncMock()
+        await module.stop()
+
+        assert journal == ["cleanup", "flush:lc_beta", "flush:lc_alpha", "cost:flush", "send:stream.end"]
+
+    async def test_a_cost_flush_that_raises_still_ends_the_stream(self) -> None:
+        module, sink = await self.prepared()
+
+        async def failing_flush() -> None:  # ruff: ignore[unused-async] - replaces the async flush
+            msg = "cost service gone"
+            raise RuntimeError(msg)
+
+        module.context.cost.flush = failing_flush  # type: ignore[method-assign]
+
+        await module.stop()
+
+        assert sink.labels() == ["stream.end"]
+        assert module.status == ModuleStatus.STOPPED
+
+    async def test_concurrent_stops_run_cleanup_once_and_end_once(self) -> None:
+        """Two callers race (the task's ``finally`` and the session cleanup): one cleanup, one ``stream.end``."""
+
+        async def yielding_cleanup(module: Any) -> None:
+            await asyncio.sleep(0)
+
+        module, sink = await self.prepared(cleanup=yielding_cleanup)
+
+        await asyncio.gather(module.stop(), module.stop("shutdown"))
+
+        assert type(module).journal.count("cleanup") == 1
+        assert sink.labels() == ["stream.end"]
+
+    @pytest.mark.parametrize(
+        ("status", "pending", "argument", "labels", "reason"),
+        [
+            (ModuleStatus.CREATED, "", None, ["stream.end"], None),
+            (ModuleStatus.STOPPING, "cancel", None, ["stream.end"], None),
+            (
+                ModuleStatus.CREATED,
+                "",
+                "signal_service_cancel",
+                ["stream.cancelled", "stream.end"],
+                "signal_service_cancel",
+            ),
+            (ModuleStatus.CANCELLED, "stop", None, ["stream.cancelled", "stream.end"], "signal_service_stop"),
+            (ModuleStatus.CANCELLED, "stop", "shutdown", ["stream.cancelled", "stream.end"], "shutdown"),
+            (ModuleStatus.CANCELLED, "", None, ["stream.cancelled", "stream.end"], "unknown"),
+        ],
+    )
+    async def test_cancel_cause_comes_from_the_argument_then_the_session_and_only_for_a_cancelled_module(
+        self, status: ModuleStatus, pending: str, argument: str | None, labels: list[str], reason: str | None
+    ) -> None:
+        module, sink = await self.prepared()
+        session = TaskSession("tasks:lc-1", "missions:lc-1", module)
+        session.pending_signal_action = pending
+        module._status = status
+
+        await module.stop(argument)
+
+        assert sink.labels() == labels
+        if reason is not None:
+            assert sink.sent[0].root.reason == reason
+        assert module.status == ModuleStatus.STOPPED
+
+    async def test_a_cancelled_module_without_session_reports_unknown(self) -> None:
+        module, sink = await self.prepared()
         module._status = ModuleStatus.CANCELLED
 
-        with patch.object(module, "cleanup", new_callable=AsyncMock):
-            await module.stop()
+        await module.stop()
+
+        assert [LcFrames.wire(frame)["root"] for frame in sink.sent] == [
+            {"protocol": "stream.cancelled", "reason": "unknown"},
+            {"protocol": "stream.end"},
+        ]
+
+    async def test_a_module_that_was_never_prepared_cleans_up_and_emits_nothing(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Config-setup path: no output callback was installed, so there is no stream to end, and no error."""
+        module_cls = LcHarness.module_cls()
+        module = LcHarness.instance(module_cls)
+
+        with caplog.at_level("INFO", logger="digitalkin"):
             await module.stop("shutdown")
 
-        assert module.context.callbacks.send_message.await_count == 2
+        assert module_cls.journal == ["cleanup"]
+        assert module.status == ModuleStatus.STOPPED
+        assert [record.getMessage() for record in caplog.records if record.levelname in {"WARNING", "ERROR"}] == []
+        assert "STOP-ERROR-KEEPS-OUTCOME" not in caplog.text
 
-    async def test_slow_cleanup_is_warned_about(self, caplog: pytest.LogCaptureFixture) -> None:
-        """A cleanup hook that blocks the loop must name itself in the logs.
+    async def test_a_failed_module_stays_failed_and_still_ends_its_stream(self) -> None:
+        module, sink = await self.prepared()
+        module._status = ModuleStatus.FAILED
 
-        The damage lands on unrelated in-flight work (bogus ``REDIS_UNAVAILABLE`` on gateway
-        streams), so without this warning the module that actually stalled is invisible.
-        """
-        cls = _make_module_cls()
-        module = _instantiate(cls)
-        module.context.callbacks.send_message = AsyncMock()
+        await module.stop()
 
-        async def _slow_cleanup() -> None:
-            await asyncio.sleep(1.05)
-
-        with patch.object(module, "cleanup", new=_slow_cleanup), caplog.at_level("WARNING", logger="digitalkin"):
-            await module.stop()
-
-        warnings = [r for r in caplog.records if "cleanup() took" in r.getMessage()]
-        assert len(warnings) == 1
-        assert cls.__name__ in warnings[0].getMessage()
-        assert "asyncio.to_thread" in warnings[0].getMessage()
-
-    async def test_fast_cleanup_is_not_warned_about(self, caplog: pytest.LogCaptureFixture) -> None:
-        """The normal path stays quiet."""
-        cls = _make_module_cls()
-        module = _instantiate(cls)
-        module.context.callbacks.send_message = AsyncMock()
-
-        with (
-            patch.object(module, "cleanup", new_callable=AsyncMock),
-            caplog.at_level("WARNING", logger="digitalkin"),
-        ):
-            await module.stop()
-
-        assert not [r for r in caplog.records if "cleanup() took" in r.getMessage()]
-
-    async def test_cleanup_error_sets_failed(self) -> None:
-        """stop() sets FAILED when cleanup raises."""
-        cls = _make_module_cls()
-        module = _instantiate(cls)
-        module.context.callbacks.send_message = AsyncMock()
-
-        with patch.object(module, "cleanup", new_callable=AsyncMock, side_effect=RuntimeError("cleanup fail")):
-            await module.stop()
-
+        assert sink.labels() == ["stream.end"]
         assert module.status == ModuleStatus.FAILED
 
-    async def test_flushes_instance_trigger_handlers(self) -> None:
-        """stop() calls flush on handlers from self.trigger_handlers."""
-        cls = _make_module_cls()
-        module = _instantiate(cls)
-        module.context.callbacks.send_message = AsyncMock()
+    async def test_a_flush_that_raises_does_not_cost_the_terminator(self) -> None:
+        def broken_flush(handler: Any) -> None:
+            msg = "storage down"
+            raise ConnectionError(msg)
 
-        h1 = AsyncMock()
-        h2 = AsyncMock()
-        module.trigger_handlers = {"proto_a": (h1,), "proto_b": (h2,)}
+        module, sink = await self.prepared(flush=broken_flush)
 
-        with patch.object(module, "cleanup", new_callable=AsyncMock):
-            await module.stop()
+        await module.stop()
 
-        h1.flush_file_history.assert_awaited_once_with(module.context)
-        h2.flush_file_history.assert_awaited_once_with(module.context)
-
-    async def test_does_not_call_clear_mission_cache(self) -> None:
-        """stop() must not call clear_ch_mission_cache or clear_fh_mission_cache (regression)."""
-        cls = _make_module_cls()
-        module = _instantiate(cls)
-        module.context.callbacks.send_message = AsyncMock()
-
-        handler = AsyncMock()
-        module.trigger_handlers = {"proto": (handler,)}
-
-        with patch.object(module, "cleanup", new_callable=AsyncMock):
-            await module.stop()
-
-        handler.clear_ch_mission_cache.assert_not_called()
-        handler.clear_fh_mission_cache.assert_not_called()
-
-    async def test_empty_trigger_handlers_no_error(self) -> None:
-        """stop() succeeds when trigger_handlers is empty (no handlers initialized)."""
-        cls = _make_module_cls()
-        module = _instantiate(cls)
-        module.context.callbacks.send_message = AsyncMock()
-        assert module.trigger_handlers == {}
-
-        with patch.object(module, "cleanup", new_callable=AsyncMock):
-            await module.stop()
-
+        # Whether the other handler still flushes is not part of the contract; the terminator is.
+        journal = type(module).journal
+        assert journal[:2] == ["cleanup", "flush:lc_beta"]
+        assert set(journal[2:-1]) <= {"flush:lc_alpha"}
+        assert journal[-1] == "send:stream.end"
+        assert sink.labels() == ["stream.end"]
         assert module.status == ModuleStatus.STOPPED
 
+    @pytest.mark.parametrize(
+        ("before", "after"),
+        [(ModuleStatus.STOPPING, ModuleStatus.STOPPED), (ModuleStatus.FAILED, ModuleStatus.FAILED)],
+    )
+    async def test_a_cleanup_that_raises_keeps_the_run_outcome(
+        self, before: ModuleStatus, after: ModuleStatus, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """The status is what the task reads: a delivered run stays a success, a failed one stays failed."""
 
-class TestResolveTools:
-    """Tests for BaseModule._resolve_tools."""
+        def broken_cleanup(module: Any) -> None:
+            msg = "pool already closed"
+            raise RuntimeError(msg)
 
-    async def test_with_registry_and_communication(self) -> None:
-        """_resolve_tools calls build_tool_cache with services."""
-        cls = _make_module_cls()
-        module = _instantiate(cls)
-        module.context.registry = Mock()
-        module.context.communication = Mock()
+        module, _sink = await self.prepared(cleanup=broken_cleanup)
+        module._status = before
 
-        setup_data = _LcSetupModel()
+        with caplog.at_level("INFO", logger="digitalkin"):
+            await module.stop()
 
-        with patch.object(
-            type(setup_data), "build_tool_cache", new_callable=AsyncMock, return_value=ToolCache()
-        ) as mock_build:
-            await module._resolve_tools(setup_data)
+        assert module.status == after
+        # The hook's error reaches the operator with its traceback, whichever path logs it.
+        logged = [record for record in caplog.records if record.exc_info is not None]
+        assert [(record.levelname, str(record.exc_info[1])) for record in logged] == [("ERROR", "pool already closed")]
 
-        mock_build.assert_awaited_once_with(
-            module.context.registry,
-            module.context.communication,
-        )
-        assert isinstance(module.context.tool_cache, ToolCache)
+    @pytest.mark.parametrize("cancel_reason", [None, "signal_service_cancel"])
+    async def test_a_cleanup_that_raises_still_ends_the_stream(self, cancel_reason: str | None) -> None:
+        """``stream.end`` is the last entry of every stream, no exceptions: a module's own hook cannot remove it."""
 
-    async def test_without_registry(self) -> None:
-        """_resolve_tools passes None registry to build_tool_cache."""
-        cls = _make_module_cls()
-        module = _instantiate(cls)
-        module.context.registry = None
-        module.context.communication = Mock()
+        def broken_cleanup(module: Any) -> None:
+            msg = "pool already closed"
+            raise RuntimeError(msg)
 
-        setup_data = _LcSetupModel()
+        module, sink = await self.prepared(cleanup=broken_cleanup)
 
-        with patch.object(
-            type(setup_data), "build_tool_cache", new_callable=AsyncMock, return_value=ToolCache()
-        ) as mock_build:
-            await module._resolve_tools(setup_data)
+        await module.stop(cancel_reason)
 
-        mock_build.assert_awaited_once_with(None, module.context.communication)
+        assert sink.labels()[-1:] == ["stream.end"]
+        assert ("stream.cancelled" in sink.labels()) is (cancel_reason is not None)
 
-    async def test_without_communication(self) -> None:
-        """_resolve_tools passes None communication to build_tool_cache."""
-        cls = _make_module_cls()
-        module = _instantiate(cls)
-        module.context.registry = Mock()
-        module.context.communication = None
-
-        setup_data = _LcSetupModel()
-
-        with patch.object(
-            type(setup_data), "build_tool_cache", new_callable=AsyncMock, return_value=ToolCache()
-        ) as mock_build:
-            await module._resolve_tools(setup_data)
-
-        mock_build.assert_awaited_once_with(module.context.registry, None)
-
-
-class TestStartConfigSetup:
-    """Tests for BaseModule.start_config_setup."""
-
-    async def test_success_path(self) -> None:
-        """start_config_setup resolves tools, runs config, sends result."""
-        cls = _make_module_cls()
-        module = _instantiate(cls)
-
-        callback = AsyncMock()
-        setup_data = _LcSetupModel(name="initial")
+    @pytest.mark.parametrize(("elapsed_ns", "warned"), [(1_000_000_000, False), (1_000_000_001, True)])
+    async def test_a_cleanup_longer_than_one_second_names_the_module(
+        self, elapsed_ns: int, warned: bool, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A blocking cleanup stalls the loop and the damage lands elsewhere: the culprit is named, past 1000 ms."""
+        module, sink = await self.prepared()
 
         with (
-            patch.object(module, "_resolve_tools", new_callable=AsyncMock),
-            patch.object(module, "run_config_setup", new_callable=AsyncMock, return_value=setup_data),
-            patch.object(cls, "create_setup_model", new_callable=AsyncMock, return_value=setup_data),
+            patch("digitalkin.modules._base_module.time") as clock,
+            caplog.at_level("WARNING", logger="digitalkin"),
         ):
-            await module.start_config_setup(setup_data, callback)
+            clock.perf_counter_ns.side_effect = [5_000, 5_000 + elapsed_ns]
+            await module.stop()
 
+        messages = [record.getMessage() for record in caplog.records if "cleanup() took" in record.getMessage()]
+        assert len(messages) == int(warned)
+        if warned:
+            assert messages[0].startswith("LcModule.cleanup() took 1000ms;")
+            assert "asyncio.to_thread" in messages[0]
+        assert sink.labels() == ["stream.end"]
+
+
+@pytest.mark.lifecycle
+class TestConfigSetup:
+    """``start_config_setup``: resolve tools, run the module's hook, answer the runtime setup or one failure."""
+
+    @staticmethod
+    def with_hook(base: type[BaseModule], hook: Any, **harness: Any) -> type[BaseModule]:
+        """Subclass a harness module with a ``run_config_setup`` override.
+
+        Args:
+            base: The module base class.
+            hook: Called as ``hook(module, context, config_setup_data)``.
+            **harness: ``LcHarness.module_cls`` options (``setup``, ``strategies``).
+
+        Returns:
+            The module class.
+        """
+
+        class Configured(LcHarness.module_cls(base, **harness)):  # type: ignore[misc]
+            async def run_config_setup(self, context: Any, config_setup_data: Any) -> Any:
+                return await LcHarness.call(hook, self, context, config_setup_data)
+
+        return Configured
+
+    @staticmethod
+    def stale_tool() -> ToolModuleInfo:
+        """A resolved tool left by an earlier setup version.
+
+        Returns:
+            The tool info.
+        """
+        return ToolModuleInfo(module_id="modules:old", setup_id="setups:stale", tool_name="Old tool")
+
+    async def test_answers_the_runtime_setup_built_from_the_hook_result(self) -> None:
+        """The reply is the runtime model (config-only field hidden) of what the hook returned, sent once."""
+
+        def hook(module: Any, context: Any, data: LcSetup) -> LcSetup:
+            assert context is module.context
+            assert module.status == ModuleStatus.RUNNING
+            return data.model_copy(update={"internal": f"indexed:{data.name}:{data.timeout}"})
+
+        module = LcHarness.instance(self.with_hook(BaseModule, hook))
+        sink = LcSink()
+
+        await module.start_config_setup(LcSetup(name="docs", timeout=7), sink)
+
+        (reply,) = sink.sent
+        assert isinstance(reply, LcSetup)
+        assert reply.model_dump() == {"name": "docs", "internal": "indexed:docs:7"}
+        assert module.context.callbacks.set_config_setup is sink
         assert module.status == ModuleStatus.STOPPING
-        callback.assert_awaited_once()
+        assert "send_message" not in vars(module.context.callbacks)
 
-    async def test_error_sets_failed(self) -> None:
-        """start_config_setup sets FAILED on exception."""
-        cls = _make_module_cls()
-        module = _instantiate(cls)
+    @pytest.mark.parametrize(
+        ("base", "kept"),
+        [(ArchetypeModule, False), (ToolModule, True), (BaseModule, True)],
+    )
+    async def test_only_a_tool_composing_module_drops_inherited_resolved_tools_before_the_hook(
+        self, base: type[BaseModule], kept: bool
+    ) -> None:
+        """A new setup version of an archetype re-resolves its tools: the hook never sees the stale ones."""
+        seen: list[list[str]] = []
 
-        callback = AsyncMock()
-        setup_data = _LcSetupModel()
+        def hook(module: Any, context: Any, data: LcSetup) -> LcSetup:
+            seen.append(sorted(data.resolved_tools))
+            return data
 
-        with patch.object(module, "_resolve_tools", new_callable=AsyncMock, side_effect=RuntimeError("resolve fail")):
-            await module.start_config_setup(setup_data, callback)
+        module = LcHarness.instance(self.with_hook(base, hook))
+        sink = LcSink()
 
-        assert module.status == ModuleStatus.FAILED
-        # Regression: nothing was sent, so the servicer waited out the whole config-setup timeout.
-        (reply,) = callback.await_args.args
-        assert reply == ModuleCodeModel(code="INTERNAL", message="config setup failed: resolve fail")
+        await module.start_config_setup(LcSetup(resolved_tools={"setups:stale": self.stale_tool()}), sink)
 
+        assert seen == [["setups:stale"] if kept else []]
+        assert sink.labels() == ["setup"]
 
-class TestTriggerHandlerIsolation:
-    """Tests for per-instance trigger_handlers (not ClassVar)."""
+    async def test_an_archetype_hook_finds_its_selected_tool_resolved_in_the_context(self) -> None:
+        """Tools are resolved before the hook, from the live peer: stale entries are gone, the cache is installed.
 
-    def test_init_creates_empty_dict(self) -> None:
-        """__init__ sets trigger_handlers to an empty dict."""
-        cls = _make_module_cls()
-        module = _instantiate(cls)
+        The registry and the peer's published schema (through a ``Struct``) are real; the selection enables
+        one trigger, yet the cache keeps the peer's whole catalogue for agents sharing the setup.
+        """
+        seen: dict[str, Any] = {}
 
-        assert module.trigger_handlers == {}
-        assert isinstance(module.trigger_handlers, dict)
+        def hook(module: Any, context: Any, data: LcToolSetup) -> LcToolSetup:
+            seen["cache"] = {
+                setup_id: sorted(tool.name for tool in info.tools)
+                for setup_id, info in context.tool_cache.entries.items()
+            }
+            seen["labels"] = sorted(tool.display_name for tool in context.tool_cache.entries["setups:search"].tools)
+            seen["resolved"] = sorted(data.resolved_tools)
+            return data
 
-    def test_two_instances_independent(self) -> None:
-        """Mutating one instance's trigger_handlers does not affect another."""
-        cls = _make_module_cls()
-        m1 = _instantiate(cls)
-        m2 = _instantiate(cls)
-
-        m1.trigger_handlers["proto"] = (Mock(),)
-
-        assert "proto" in m1.trigger_handlers
-        assert "proto" not in m2.trigger_handlers
-
-    def test_not_a_class_attribute(self) -> None:
-        """trigger_handlers lives on the instance, not the class."""
-        cls = _make_module_cls()
-        module = _instantiate(cls)
-
-        assert "trigger_handlers" in module.__dict__
-        assert "trigger_handlers" not in cls.__dict__
-
-    async def test_start_stores_handlers_on_instance(self) -> None:
-        """start() stores init_handlers result on self.trigger_handlers."""
-        cls = _make_module_cls()
-        module = _instantiate(cls)
-
-        fake_handlers = {"proto": (Mock(),)}
-        module.triggers_discoverer = Mock()
-        module.triggers_discoverer.init_handlers = Mock(return_value=fake_handlers)
-
-        callback = AsyncMock()
-        with (
-            patch.object(module, "initialize", new_callable=AsyncMock),
-            patch.object(module, "_run_lifecycle", new_callable=AsyncMock),
-            patch.object(module, "stop", new_callable=AsyncMock),
-        ):
-            await module.start(
-                _LcInputModel(root=_LcInputTrigger()),
-                _LcSetupModel(),
-                callback,
+        module = LcHarness.instance(
+            self.with_hook(
+                ArchetypeModule,
+                hook,
+                setup=LcToolSetup,
+                strategies={"communication": LcHarness.peer_communication()},
             )
+        )
+        await LcHarness.publish(module.context.registry, "setups:search", "setups:unselected")
+        before = module.context.tool_cache
+        sink = LcSink()
 
-        assert module.trigger_handlers is fake_handlers
-
-    async def test_run_passes_instance_handlers_to_get_trigger(self) -> None:
-        """run() passes self.trigger_handlers as first arg to get_trigger."""
-        cls = _make_module_cls()
-        module = _instantiate(cls)
-
-        mock_handler = AsyncMock()
-        fake_handlers = {"lc_test": (mock_handler,)}
-        module.trigger_handlers = fake_handlers
-
-        module.triggers_discoverer = Mock()
-        module.triggers_discoverer.get_trigger.return_value = mock_handler
-
-        input_data = _LcInputModel(root=_LcInputTrigger(message="hi"))
-        await module.run(input_data, _LcSetupModel())
-
-        module.triggers_discoverer.get_trigger.assert_called_once_with(
-            fake_handlers,
-            "lc_test",
-            input_data.root,
+        await module.start_config_setup(
+            LcToolSetup(
+                search=[{"setup_id": "setups:search", "triggers": {"lc_alpha": True}}],
+                resolved_tools={"setups:stale": self.stale_tool()},
+            ),
+            sink,
         )
 
-    async def test_two_concurrent_modules_isolated_handlers(self) -> None:
-        """Two module instances from the same class get independent handler dicts."""
-        cls = _make_module_cls()
-        m1 = _instantiate(cls)
-        m2 = _instantiate(cls)
+        assert seen == {
+            "cache": {"setups:search": ["lc_alpha", "lc_beta"]},
+            "labels": ["Double", "Echo"],
+            "resolved": ["setups:search"],
+        }
+        assert module.context.tool_cache is not before
+        assert sorted(module.context.tool_cache.entries) == ["setups:search"]
+        assert type(module.context.communication).calls == [("10.0.0.5", 50055, "modules:lc-tool", True)]
+        assert sink.labels() == ["setup"]
+        assert module.status == ModuleStatus.STOPPING
 
-        h1 = {"proto": (Mock(),)}
-        h2 = {"proto": (Mock(),)}
-        m1.triggers_discoverer = Mock()
-        m1.triggers_discoverer.init_handlers = Mock(return_value=h1)
-        m2.triggers_discoverer = Mock()
-        m2.triggers_discoverer.init_handlers = Mock(return_value=h2)
+    async def test_stopping_after_config_setup_sends_nothing_to_the_config_callback(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """No output stream was opened: ``stop`` runs the cleanup and neither ends a stream nor logs an error."""
+        module = LcHarness.instance(self.with_hook(BaseModule, lambda _module, _context, data: data))
+        sink = LcSink(type(module).journal)
+        await module.start_config_setup(LcSetup(), sink)
 
-        callback = AsyncMock()
-        with (
-            patch.object(m1, "initialize", new_callable=AsyncMock),
-            patch.object(m1, "_run_lifecycle", new_callable=AsyncMock),
-            patch.object(m1, "stop", new_callable=AsyncMock),
-            patch.object(m2, "initialize", new_callable=AsyncMock),
-            patch.object(m2, "_run_lifecycle", new_callable=AsyncMock),
-            patch.object(m2, "stop", new_callable=AsyncMock),
-        ):
-            await asyncio.gather(
-                m1.start(_LcInputModel(root=_LcInputTrigger()), _LcSetupModel(), callback),
-                m2.start(_LcInputModel(root=_LcInputTrigger()), _LcSetupModel(), callback),
-            )
+        with caplog.at_level("INFO", logger="digitalkin"):
+            await module.stop()
 
-        assert m1.trigger_handlers is h1
-        assert m2.trigger_handlers is h2
-        assert m1.trigger_handlers is not m2.trigger_handlers
+        assert type(module).journal == ["send:setup", "cleanup"]
+        assert module.status == ModuleStatus.STOPPED
+        assert [record.getMessage() for record in caplog.records if record.levelname in {"WARNING", "ERROR"}] == []
 
-    async def test_stop_only_flushes_own_handlers(self) -> None:
-        """Stopping one module does not flush another module's handlers."""
-        cls = _make_module_cls()
-        m1 = _instantiate(cls)
-        m2 = _instantiate(cls)
-        m1.context.callbacks.send_message = AsyncMock()
-        m2.context.callbacks.send_message = AsyncMock()
+    async def test_a_failing_hook_answers_one_internal_frame(self) -> None:
+        """Without a reply the servicer would wait out the whole config-setup timeout."""
 
-        h1 = AsyncMock()
-        h2 = AsyncMock()
-        m1.trigger_handlers = {"proto": (h1,)}
-        m2.trigger_handlers = {"proto": (h2,)}
+        def hook(module: Any, context: Any, data: LcSetup) -> LcSetup:
+            msg = "bucket missing"
+            raise FileNotFoundError(msg)
 
-        with patch.object(m1, "cleanup", new_callable=AsyncMock):
-            await m1.stop()
+        module = LcHarness.instance(self.with_hook(BaseModule, hook))
+        sink = LcSink()
 
-        h1.flush_file_history.assert_awaited_once()
-        h2.flush_file_history.assert_not_called()
+        await module.start_config_setup(LcSetup(), sink)
+
+        assert sink.sent == [ModuleCodeModel(code="INTERNAL", message="config setup failed: bucket missing")]
+        assert module.status == ModuleStatus.FAILED
+
+    async def test_a_hook_result_that_is_not_a_valid_setup_is_a_failure_too(self) -> None:
+        def hook(module: Any, context: Any, data: LcSetup) -> Any:
+            return LcSetup.model_construct(name=["not", "a", "name"])
+
+        module = LcHarness.instance(self.with_hook(BaseModule, hook))
+        sink = LcSink()
+
+        await module.start_config_setup(LcSetup(), sink)
+
+        assert sink.labels() == ["INTERNAL"]
+        assert sink.sent[0].message.startswith("config setup failed: 1 validation error for LcSetup")
+        assert module.status == ModuleStatus.FAILED
+
+    @pytest.mark.security
+    async def test_the_failure_message_is_redacted(self, caplog: pytest.LogCaptureFixture) -> None:
+        """Any exception's message is redacted before it leaves the module or reaches the log (frames kept)."""
+
+        def hook(module: Any, context: Any, data: LcSetup) -> LcSetup:
+            msg = "Client error '401' for url 'https://api.x/files?api_key=SECRET', Authorization: Bearer abc.def"
+            raise RuntimeError(msg)
+
+        module = LcHarness.instance(self.with_hook(BaseModule, hook))
+        sink = LcSink()
+
+        with caplog.at_level("WARNING", logger="digitalkin"):
+            await module.start_config_setup(LcSetup(), sink)
+
+        (reply,) = sink.sent
+        assert "SECRET" not in reply.message
+        assert "abc.def" not in reply.message
+        assert reply.message.startswith("config setup failed: ")
+        assert "https://api.x/files?<redacted>" in reply.message
+        (record,) = [record for record in caplog.records if record.exc_info is not None]
+        assert str(record.exc_info[1]) == "RuntimeError: " + reply.message.removeprefix("config setup failed: ")
+        assert ", in hook\n" in caplog.text
+        assert "SECRET" not in caplog.text
+        assert "abc.def" not in caplog.text

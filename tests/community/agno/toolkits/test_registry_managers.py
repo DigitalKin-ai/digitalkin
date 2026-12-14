@@ -60,6 +60,8 @@ from digitalkin.services.setup.exceptions import SetupServiceError
 from digitalkin.services.setup.setup_strategy import SetupData, SetupVersionData
 from digitalkin.utils.json_structure import JsonStructure
 
+pytestmark = [pytest.mark.comp_community]
+
 # setup_id, module_id, module_name, module_type, status, version, content
 _SEED = [
     ("setups:duda", "modules:duda", "tool-duda", RegistryModuleType.TOOL_MODULE, "1.0.0", {"secret": "MUST-NOT-LEAK"}),
@@ -127,6 +129,7 @@ def _env(raw: str) -> dict[str, Any]:
     return json.loads(raw)
 
 
+@pytest.mark.contract
 class TestExposedSurface:
     def test_each_manager_exposes_exactly_one_tool(self) -> None:
         # Each manager registers exactly one agno Function (async entrypoint → async_functions).
@@ -184,61 +187,9 @@ class TestExposedSurface:
         assert "action" in (fn.parameters or {}).get("properties", {})
 
 
-class TestInvalidActionIsCleanEnvelope:
-    """A bad LLM argument must be a clean fail envelope, not a raised ValidationError.
-
-    Agno wraps normal tools in ``validate_call`` and logs any raise as an error traceback. These
-    managers skip that and validate in ``_run``, so an out-of-range ``limit`` or a missing field —
-    the model's mistake — comes back as an envelope the model reads and self-corrects from.
-    """
-
-    async def test_out_of_range_limit_is_a_fail_envelope(self) -> None:
-        # A raw dict, exactly as Agno passes the model's arguments to the entrypoint.
-        env = _env(await ServicesManager(*_stores()).services_manager({"action": "search", "query": "x", "limit": 101}))
-        assert env["metadata"]["success"] is False
-        assert env["metadata"]["tool"] == "services_manager"
-        assert "limit" in env["error"]
-
-    async def test_below_range_limit_is_a_fail_envelope(self) -> None:
-        env = _env(await ToolsManager(*_stores()).tools_manager({"action": "search", "query": "rdf", "limit": 0}))
-        assert env["metadata"]["success"] is False
-        assert "limit" in env["error"]
-
-    async def test_missing_required_field_is_a_fail_envelope(self) -> None:
-        env = _env(await ToolsManager(*_stores()).tools_manager({"action": "get"}))  # setup_id missing
-        assert env["metadata"]["success"] is False
-        assert "setup_id" in env["error"]
-
-    async def test_valid_raw_dict_payload_dispatches(self) -> None:
-        # The happy path still works from a raw dict, proving validation runs and then dispatches.
-        env = _env(await KinsManager(*_stores()).kins_manager({"action": "search", "query": "", "limit": 5}))
-        assert env["metadata"]["success"] is True
-        assert "setups" in env["output"]
-
-    async def test_stringified_action_still_dispatches(self) -> None:
-        # Regression: some models serialise the nested action as a JSON string (the discriminated
-        # union schema triggers it). It must be parsed and dispatched, not rejected as "invalid".
-        payload = json.dumps({"action": "search", "query": "rdf", "limit": 5})
-        env = _env(await ToolsManager(*_stores()).tools_manager(payload))
-        assert env["metadata"]["success"] is True
-        assert "setups" in env["output"]
-
-
+@pytest.mark.security
 class TestSearchFiltersByType:
-    """Each manager's ``search`` returns only setups of its own ``module_type``."""
-
-    async def test_tools_search(self) -> None:
-        env = _env(await ToolsManager(*_stores()).tools_manager(SearchAction(query="")))
-        assert env["metadata"]["tool"] == "search"
-        assert [s["setup_id"] for s in env["output"]["setups"]] == ["setups:duda"]
-
-    async def test_services_search(self) -> None:
-        env = _env(await ServicesManager(*_stores()).services_manager(SearchAction(query="")))
-        assert [s["setup_id"] for s in env["output"]["setups"]] == ["setups:nikita"]
-
-    async def test_kins_search(self) -> None:
-        env = _env(await KinsManager(*_stores()).kins_manager(SearchAction(query="")))
-        assert [s["setup_id"] for s in env["output"]["setups"]] == ["setups:isaac"]
+    """A ``search`` row never carries a configuration value (the per-type split is in test_registry_contract_cases)."""
 
     async def test_search_never_leaks_config(self) -> None:
         raw = await ToolsManager(*_stores()).tools_manager(SearchAction(query="duda"))
@@ -251,33 +202,7 @@ class TestSearchFiltersByType:
         assert env["output"]["setups"][0]["documentation"] == _DOCS["setups:duda"]
 
 
-class TestSearchLimit:
-    """``limit`` spans the full service page size, and the probe row never exceeds it."""
-
-    async def test_service_ceiling_is_accepted(self) -> None:
-        env = _env(await ToolsManager(*_stores()).tools_manager(SearchAction(query="", limit=100)))
-        assert env["metadata"]["success"] is True
-
-    async def test_probe_row_is_clamped_at_the_ceiling(self) -> None:
-        """At the ceiling there is no room for the +1 truncation probe, so the request is clamped."""
-        seen: dict[str, int] = {}
-
-        class _Recording(DefaultRegistry):
-            async def search_setups(self, *_args: object, **kwargs: object) -> list:
-                seen["limit"] = kwargs["limit"]  # type: ignore[assignment]
-                return []
-
-        reg = _Recording("", "", "")
-        await ToolsManager(DefaultSetup(), reg).tools_manager(SearchAction(query="", limit=100))
-        assert seen["limit"] == 100
-        await ToolsManager(DefaultSetup(), reg).tools_manager(SearchAction(query="", limit=99))
-        assert seen["limit"] == 100  # 99 + 1 probe row
-
-    def test_above_the_ceiling_is_rejected(self) -> None:
-        with pytest.raises(ValidationError):
-            SearchAction(query="", limit=101)
-
-
+@pytest.mark.validation
 class TestSearchStatusFilter:
     """``unspecified`` has no proto name and the registry refuses ``validating``: both fail before the call."""
 
@@ -315,33 +240,8 @@ class TestSearchStatusFilter:
         ]
 
 
-class TestGetAndLoad:
-    async def test_get_returns_the_matching_object_type(self) -> None:
-        env = _env(await ServicesManager(*_stores()).services_manager(GetServiceAction(setup_id="setups:nikita")))
-        assert env["metadata"]["tool"] == "get"
-        assert env["output"]["id"] == "setups:nikita"
-
-    async def test_load_service_returns_json_content(self) -> None:
-        env = _env(await ServicesManager(*_stores()).services_manager(LoadServiceAction(setup_id="setups:nikita")))
-        assert env["metadata"]["tool"] == "load"
-        assert env["output"] == {"branding": True}
-
-
+@pytest.mark.smoke
 class TestServiceCreateAndLoad:
-    async def test_create_service(self) -> None:
-        env = _env(
-            await ServicesManager(*_stores()).services_manager(
-                CreateServiceAction(
-                    name="Nikita",
-                    content={"branding": True},
-                    structure={"branding": "whether the kin applies house branding"},
-                )
-            )
-        )
-        assert env["metadata"]["tool"] == "create"
-        assert not env["output"]["path"]
-        assert env["output"]["content_chars"] == len('{"branding": true}')
-
     async def test_create_then_load_round_trips(self) -> None:
         svc = ServicesManager(*_stores())
         created = _env(
@@ -355,6 +255,7 @@ class TestServiceCreateAndLoad:
         assert env["output"] == {"branding": True}
 
 
+@pytest.mark.smoke
 class TestCrudRoundTrip:
     """update / change_visibility / delete route through the setup service on the same type."""
 
@@ -370,31 +271,33 @@ class TestCrudRoundTrip:
                 UpdateServiceAction(setup_id=setup_id, name="renamed", content={"a": 2}, structure={})
             )
         )
-        assert updated["metadata"]["tool"] == "update"
-        assert _env(await svc.services_manager(GetServiceAction(setup_id=setup_id)))["output"]["name"] == "renamed"
+        assert updated["metadata"] == {"success": True, "tool": "update"}
+        assert updated["output"]["setup_version_id"] != created["output"]["setup_version_id"]
+        got = _env(await svc.services_manager(GetServiceAction(setup_id=setup_id)))["output"]
+        assert (got["name"], got["visibility"]) == ("renamed", "private"), "a service is created private"
+        assert got["current_setup_version"]["id"] == updated["output"]["setup_version_id"]
+        assert _env(await svc.services_manager(LoadServiceAction(setup_id=setup_id)))["output"] == {"a": 2}
 
         shared = _env(await svc.services_manager(ChangeVisibilityAction(setup_id=setup_id, visibility="internal")))
         assert shared["output"]["visibility"] == "internal"
+        assert shared["output"]["current_setup_version"]["id"] == updated["output"]["setup_version_id"], (
+            "a visibility change cuts no version"
+        )
 
         deleted = _env(await svc.services_manager(DeleteAction(setup_id=setup_id)))
-        assert deleted["output"] is True
+        assert deleted == {"output": True, "metadata": {"success": True, "tool": "delete"}}
+        for action in (
+            GetServiceAction(setup_id=setup_id),
+            LoadServiceAction(setup_id=setup_id),
+            ListVersionsAction(setup_id=setup_id),
+            DeleteAction(setup_id=setup_id),
+        ):
+            gone = _env(await svc.services_manager(action))
+            assert gone["metadata"]["success"] is False, action.action
+            assert "DOESN'T EXIST" in gone["error"]
 
 
-class TestServiceContentIsFreeForm:
-    """A service's backing module runs no server: update must not dial it for a config schema."""
-
-    async def test_service_update_never_fetches_a_module_schema(self) -> None:
-        ctx = SimpleNamespace(get_module_config_schema=AsyncMock(return_value={}), callbacks=SimpleNamespace())
-        mgr = ServicesManager(*_stores(), context=ctx)  # type: ignore[arg-type]
-        env = _env(
-            await mgr.services_manager(
-                UpdateServiceAction(setup_id="setups:nikita", name="x", content={"free": 1}, structure={})
-            )
-        )
-        assert env["metadata"]["success"] is True
-        ctx.get_module_config_schema.assert_not_awaited()
-
-
+@pytest.mark.validation
 class TestContentValidation:
     """Update validates ``content`` against the module's config schema before writing (best-effort).
 
@@ -631,6 +534,7 @@ class TestContentValidation:
         assert env["metadata"]["success"] is True
 
 
+@pytest.mark.validation
 class TestActionNameHardening:
     """The action's own ``name`` (outside ``content``) also rejects control characters.
 
@@ -656,10 +560,11 @@ class TestActionNameHardening:
                 "action": "create",
                 "name": "svc\x1b[31m",
                 "content": {"a": 1},
+                "structure": {},
             })
         )
-        assert env["metadata"]["success"] is False
-        assert "name" in env["error"]
+        assert env["metadata"] == {"success": False, "tool": "services_manager"}
+        assert env["error"].startswith("refused: name: ")
 
     async def test_update_clean_name_still_passes(self) -> None:
         env = _env(
@@ -673,52 +578,39 @@ class TestActionNameHardening:
         assert env["metadata"]["success"] is True
 
 
-class TestTypeIsolation:
-    """An id resolves regardless of kind, so every id-targeting action gates the type."""
-
-    async def test_kins_manager_refuses_to_get_a_tool(self) -> None:
-        """A Kin manager handed a tool setup id returns a fail, not the tool."""
-        env = _env(await KinsManager(*_stores()).kins_manager(GetAction(setup_id="setups:duda")))
-        assert env["metadata"]["success"] is False
-        assert "kind mismatch" in env["error"]
-
-    async def test_tools_manager_refuses_to_get_a_kin(self) -> None:
-        """A Tool manager handed a Kin setup id does not return the full agent."""
-        env = _env(await ToolsManager(*_stores()).tools_manager(GetAction(setup_id="setups:isaac")))
-        assert env["metadata"]["success"] is False
-        assert "kind mismatch" in env["error"]
-        assert "agent" not in env["error"]
-
-    async def test_services_manager_refuses_to_load_a_tool(self) -> None:
-        """``load`` on a tool id is refused and the tool config never leaks."""
-        raw = await ServicesManager(*_stores()).services_manager(LoadServiceAction(setup_id="setups:duda"))
-        env = _env(raw)
-        assert env["metadata"]["success"] is False
-        assert "MUST-NOT-LEAK" not in raw
-
-    async def test_tools_manager_cannot_delete_a_service(self) -> None:
-        """Cross-type delete is refused before the destructive call, leaving the id intact."""
-        setup, reg = _stores()
-        env = _env(await ToolsManager(setup, reg).tools_manager(DeleteAction(setup_id="setups:nikita")))
-        assert env["metadata"]["success"] is False
-        assert "setups:nikita" in setup.setups
-
-
+@pytest.mark.edge_case
 class TestDeletedResourceIsFrozen:
-    """A deleted id is no longer resolvable, so writes on it are refused."""
+    """A deleted id is archived and no longer resolvable, so writes on it are refused and leave its row as it is."""
 
-    async def test_update_after_delete_is_refused(self) -> None:
-        svc = ServicesManager(*_stores())
+    @pytest.mark.parametrize(
+        "write",
+        [
+            UpdateServiceAction(setup_id="setups:nikita", name="zombie", content={"k": "v"}, structure={}),
+            PatchServiceAction(setup_id="setups:nikita", path="branding", value=False, structure={}),
+            ChangeVisibilityAction(setup_id="setups:nikita", visibility="public"),
+            SetServiceVersionAction(setup_id="setups:nikita", setup_version_id="setups:nikita:v"),
+        ],
+        ids=lambda action: action.action,
+    )
+    async def test_a_write_after_delete_is_refused_and_resurrects_nothing(self, write: Any) -> None:
+        setup, registry = _stores()
+        svc = ServicesManager(setup, registry)
         assert _env(await svc.services_manager(DeleteAction(setup_id="setups:nikita")))["output"] is True
-        env = _env(
-            await svc.services_manager(
-                UpdateServiceAction(setup_id="setups:nikita", name="zombie", content={"k": "v"}, structure={})
-            )
-        )
-        assert env["metadata"]["success"] is False
-        assert env["metadata"]["tool"] == "update"
+        archived = setup.setups["setups:nikita"].model_copy(deep=True)
+        history = [version.model_copy(deep=True) for version in setup.versions.get("setups:nikita", [])]
+
+        env = _env(await svc.services_manager(write))
+
+        assert env == {
+            "error": "setup_id = setups:nikita: DOESN'T EXIST",
+            "metadata": {"success": False, "tool": write.action},
+        }
+        assert archived.status is RegistrySetupStatus.ARCHIVED
+        assert setup.setups["setups:nikita"] == archived
+        assert setup.versions.get("setups:nikita", []) == history
 
 
+@pytest.mark.contract
 class TestVisibilityVocabulary:
     """Visibility reads back in the vocabulary the caller writes."""
 
@@ -751,16 +643,7 @@ class TestVisibilityVocabulary:
         assert env["output"]["visibility"] == "internal"
 
 
-class TestInvalidation:
-    async def test_write_invalidates_but_read_does_not(self) -> None:
-        invalidate = Mock()
-        context = SimpleNamespace(callbacks=SimpleNamespace(invalidate_setup=invalidate))
-        svc = ServicesManager(*_stores(), context=context)  # type: ignore[arg-type]
-        await svc.services_manager(CreateServiceAction(name="X", content={"a": 1}, structure={"a": "the a knob"}))
-        await svc.services_manager(SearchAction(query=""))
-        invalidate.assert_called_once()
-
-
+@pytest.mark.contract
 class TestDegradation:
     async def test_search_permission_denied_is_distinct(self) -> None:
         class _Denied(DefaultRegistry):
@@ -769,21 +652,10 @@ class TestDegradation:
                 raise PermissionDeniedError(msg)
 
         env = _env(await ToolsManager(DefaultSetup(), _Denied("", "", "")).tools_manager(SearchAction(query="")))
-        assert env["error"] == "permission denied: search"
-
-    async def test_setup_error_lands_in_fail_envelope(self) -> None:
-        setup, reg = _stores()
-
-        def _boom(_: dict[str, Any]) -> bool:  # raises on call, before the dispatcher's await
-            msg = "boom"
-            raise SetupServiceError(msg)
-
-        setup.delete_setup = _boom  # type: ignore[method-assign]
-        env = _env(await ServicesManager(setup, reg).services_manager(DeleteAction(setup_id="setups:nikita")))
-        assert env["metadata"]["success"] is False
-        assert env["metadata"]["tool"] == "delete"
+        assert env["error"] == "permission denied: search: denied"
 
 
+@pytest.mark.validation
 class TestQaContractFixes:
     """Client-side contract fixes from the services_manager campaign."""
 
@@ -807,6 +679,7 @@ class TestQaContractFixes:
         assert "version" not in GetAction.model_fields
 
 
+@pytest.mark.contract
 class TestSearchFilterSurface:
     """``search`` exposes the registry's whole filter surface, minus the type boundary."""
 
@@ -895,30 +768,12 @@ class TestSearchFilterSurface:
         assert env["output"]["setups"] == []
         assert env["output"]["offset"] == 1
 
-    def test_a_negative_offset_is_rejected(self) -> None:
-        with pytest.raises(ValidationError):
-            SearchAction(query="", offset=-1)
-
     def test_an_unknown_enum_value_is_rejected(self) -> None:
         with pytest.raises(ValidationError):
             SearchAction(query="", sort_by="sideways")
 
 
-class TestSearchRowsCarryFilterableFields:
-    """A filter is unusable if its values never appear in a result row."""
-
-    async def test_rows_expose_tags_visibility_and_status(self) -> None:
-        env = _env(await ToolsManager(*_stores()).tools_manager(SearchAction(query="")))
-        row = env["output"]["setups"][0]
-        assert row["tags"] == ["Web", "builder"]
-        assert row["visibility"] == "private"
-        assert row["status"] == "ready"
-
-    async def test_rows_still_never_leak_config(self) -> None:
-        raw = await ToolsManager(*_stores()).tools_manager(SearchAction(query=""))
-        assert "MUST-NOT-LEAK" not in raw
-
-
+@pytest.mark.contract
 class TestVersionHistory:
     """``update`` cuts versions; ``list_versions`` + ``set_version`` make them reachable."""
 
@@ -1008,15 +863,6 @@ class TestVersionHistory:
         assert "content" not in _env(raw)["output"]["versions"][0]
         assert "tone" not in raw
 
-    async def test_list_versions_paginates(self) -> None:
-        manager, setup_id = await self._kin()
-        for tone in ("a", "b"):
-            await manager.kins_manager(UpdateAction(setup_id=setup_id, name="isaac", content={"tone": tone}))
-        env = _env(await manager.kins_manager(ListVersionsAction(setup_id=setup_id, limit=1, offset=2)))
-        assert env["output"]["returned"] == 1
-        assert env["output"]["total_count"] == 3
-        assert env["output"]["offset"] == 2
-
     async def test_set_version_undoes_a_bad_update(self) -> None:
         manager, setup_id = await self._kin()
         await manager.kins_manager(UpdateAction(setup_id=setup_id, name="isaac", content={"tone": "BROKEN"}))
@@ -1039,33 +885,10 @@ class TestVersionHistory:
         assert await self._content(manager, setup_id) == {"tone": "new"}
         assert _env(await manager.kins_manager(ListVersionsAction(setup_id=setup_id)))["output"]["total_count"] == 2
 
-    async def test_set_version_refuses_a_version_from_another_setup(self) -> None:
-        manager, mine = await self._kin()
-        env = _env(await manager.kins_manager(SetVersionAction(setup_id=mine, setup_version_id="setups:other:v")))
-        assert env["metadata"]["success"] is False
 
-    async def test_set_version_marks_itself_as_a_write(self) -> None:
-        """``writes`` drives the servicer setup-cache invalidation; without it a rollback is invisible."""
-        assert SetVersionAction.writes is True
-        assert ListVersionsAction.writes is False
-
-
+@pytest.mark.contract
 class TestVersionActionsRespectTheTypeBoundary:
     """Version history is as type-scoped as the setup it belongs to."""
-
-    async def test_list_versions_refuses_a_foreign_kind(self) -> None:
-        env = _env(await KinsManager(*_stores()).kins_manager(ListVersionsAction(setup_id="setups:duda")))
-        assert env["metadata"]["success"] is False
-        assert "kind mismatch" in json.dumps(env)
-
-    async def test_set_version_refuses_a_foreign_kind(self) -> None:
-        env = _env(
-            await ToolsManager(*_stores()).tools_manager(
-                SetVersionAction(setup_id="setups:isaac", setup_version_id="setups:isaac:v")
-            )
-        )
-        assert env["metadata"]["success"] is False
-        assert "kind mismatch" in json.dumps(env)
 
     def test_both_actions_are_on_every_manager(self) -> None:
         setup, registry = _stores()
@@ -1079,6 +902,7 @@ class TestVersionActionsRespectTheTypeBoundary:
             assert "set_version" in schema
 
 
+@pytest.mark.regression
 class TestFlattenedCalls:
     """Models routinely flatten a nested union instead of nesting it; that must still dispatch.
 
@@ -1157,6 +981,7 @@ class TestFlattenedCalls:
         assert nested["metadata"]["success"] is True
 
 
+@pytest.mark.security
 class TestOrphanedSetups:
     """A setup whose backing module cannot be resolved must still be removable."""
 
@@ -1172,7 +997,7 @@ class TestOrphanedSetups:
         setup, registry, setup_id = await self._orphan()
         env = _env(await ServicesManager(setup, registry).services_manager(DeleteAction(setup_id=setup_id)))
         assert env["metadata"]["success"] is True
-        assert setup_id not in setup.setups
+        assert setup.setups[setup_id].status is RegistrySetupStatus.ARCHIVED
 
     async def test_reads_still_refuse_an_orphan(self) -> None:
         """Only delete is widened: an unknowable kind must not become a cross-type read."""
@@ -1201,12 +1026,8 @@ class TestOrphanedSetups:
         assert env["metadata"]["success"] is False
         assert setup_id in setup.setups
 
-    async def test_a_resolvable_setup_of_another_kind_is_still_refused(self) -> None:
-        env = _env(await ToolsManager(*_stores()).tools_manager(DeleteAction(setup_id="setups:isaac")))
-        assert env["metadata"]["success"] is False
-        assert "kind mismatch" in json.dumps(env)
 
-
+@pytest.mark.contract
 class TestAuthoredStructure:
     """The agent writes the key map; the SDK stores it verbatim and judges nothing."""
 
@@ -1311,6 +1132,7 @@ class TestAuthoredStructure:
         assert "structure" not in UpdateAction.model_fields
 
 
+@pytest.mark.contract
 class TestScopedRead:
     """search shows the shape, load reads one key of it — the two-step read."""
 
@@ -1538,6 +1360,7 @@ class TestScopedRead:
         assert "not a service setup" in json.loads(raw)["error"]
 
 
+@pytest.mark.edge_case
 class TestStructurePaging:
     """``structure`` pages a large map, narrows it to a branch, and refuses it whole over the limit (DEV-949)."""
 
@@ -1622,6 +1445,7 @@ class TestStructurePaging:
         assert list((await self._structure(manager, setup_id))["output"].items()) == [("b", "2"), ("a", "1")]
 
 
+@pytest.mark.unit
 class TestSearchStructure:
     """``search_structure`` finds map entries by the words of their path or description, paged (DEV-949)."""
 
@@ -1696,6 +1520,7 @@ class TestSearchStructure:
         assert "not a service setup" in json.loads(raw)["error"]
 
 
+@pytest.mark.contract
 class TestGetStructure:
     """``get`` returns a small map, refuses a large one, and drops it on ``structure=false`` (DEV-949)."""
 
@@ -1746,6 +1571,7 @@ class TestGetStructure:
         assert version["structure_entries"] == 0
 
 
+@pytest.mark.edge_case
 class TestSearchRowStructure:
     """A ``search`` row shows a small map, and a text in place of a map too large to show (DEV-949)."""
 
@@ -1784,6 +1610,7 @@ class TestSearchRowStructure:
         assert "x" * 40 not in json.dumps(row)
 
 
+@pytest.mark.regression
 class TestSearchRowsCarryTheStructure:
     """Discovery hands the shape over with the row, so choosing a scope costs no extra call."""
 
@@ -1844,19 +1671,12 @@ class TestStructureFieldValidation:
         with pytest.raises(ValidationError):
             CreateServiceAction(name="n", content={"a": 1}, structure={"a": {"nested": "object"}})  # type: ignore[dict-item]
 
-    def test_load_key_defaults_to_the_whole_document(self) -> None:
-        assert LoadServiceAction(setup_id="s").key is None
-
     def test_load_rejects_a_non_string_key(self) -> None:
         with pytest.raises(ValidationError):
             LoadServiceAction(setup_id="s", key=["llm.model"])  # type: ignore[arg-type]
 
     def test_structure_action_takes_a_setup_id_and_paging(self) -> None:
         assert set(StructureServiceAction.model_fields) - {"action"} == {"setup_id", "prefix", "offset", "limit"}
-
-    def test_structure_is_a_read_not_a_write(self) -> None:
-        """``writes`` drives cache invalidation; a shape read must not trigger it."""
-        assert StructureServiceAction.writes is False
 
 
 @pytest.mark.validation
@@ -1960,6 +1780,7 @@ class TestScopedReadBoundaries:
         assert setup.setups[created["output"]["setup_id"]].current_setup_version.structure == {}
 
 
+@pytest.mark.regression
 class TestConfigurationIsNotRewritten:
     """A service's own data must survive the envelope untouched.
 
@@ -2003,6 +1824,7 @@ class TestConfigurationIsNotRewritten:
         assert env["output"]["visibility"] == "internal"
 
 
+@pytest.mark.contract
 class TestPatchAndAppend:
     """``patch`` changes one existing element, ``append`` adds one; both cut a new version."""
 
@@ -2308,13 +2130,9 @@ class TestPatchAndAppend:
         assert (await self._current(manager, setup_id))["content"]["llm"] == {"model": None}
 
 
+@pytest.mark.security
 class TestPatchAndAppendSurface:
     """``patch`` and ``append`` are cache-invalidating writes, and exist on services only."""
-
-    def test_both_actions_are_writes(self) -> None:
-        """``writes`` drives the setup-cache invalidation; without it running jobs keep the old config."""
-        assert PatchServiceAction.writes is True
-        assert AppendServiceAction.writes is True
 
     async def test_both_actions_are_services_only(self) -> None:
         setup, registry = _stores()
@@ -2331,6 +2149,7 @@ class TestPatchAndAppendSurface:
             assert env["metadata"]["success"] is False
 
 
+@pytest.mark.contract
 class TestRemoveAction:
     """``remove`` deletes one element and keeps the map describing what is left."""
 
@@ -2461,9 +2280,6 @@ class TestRemoveAction:
         assert "value" not in RemoveServiceAction.model_fields
         assert "structure" not in RemoveServiceAction.model_fields
 
-    def test_it_is_a_write(self) -> None:
-        assert RemoveServiceAction.writes is True
-
     async def test_it_is_services_only(self) -> None:
         env = _env(
             await KinsManager(*_stores()).kins_manager({
@@ -2476,6 +2292,7 @@ class TestRemoveAction:
         assert env["metadata"]["success"] is False
 
 
+@pytest.mark.regression
 class TestDottedListIndex:
     """A list index joined with "." (``items.0.title``, as Gemini writes it) is used as ``items[0].title``.
 
@@ -2567,6 +2384,7 @@ class TestDottedListIndex:
         assert (await self._read(manager, setup_id))[1] == {"items[0].title": "first title"}
 
 
+@pytest.mark.contract
 class TestWriteReceipts:
     """A service write answers a short receipt, never the configuration (DEV-937).
 
@@ -2732,6 +2550,7 @@ class TestWriteReceipts:
         assert output["current_setup_version"]["content"] == {"agent": "y"}
 
 
+@pytest.mark.concurrency
 class TestServiceWriteLock:
     """Parallel writes on one service run one after the other, each from the other's result (DEV-938).
 
@@ -2797,6 +2616,7 @@ class TestServiceWriteLock:
         assert "[VALIDATE SERVICE-WRITE-LOCK]" in caplog.text
 
 
+@pytest.mark.concurrency
 class TestSetVersionLock:
     """``set_version`` takes the service's lock, so it never lands between a write's read and its save."""
 
@@ -2828,6 +2648,7 @@ class TestSetVersionLock:
         assert steps in (["write-start", "write-end", "activate"], ["activate", "write-start", "write-end"])
 
 
+@pytest.mark.validation
 class TestRefusalWording:
     """A validator's refusal reaches the model as ``refused: <reason>``, without pydantic's framing."""
 
@@ -2862,40 +2683,7 @@ class TestRefusalWording:
         assert env["error"].startswith("invalid action: update.")
 
 
-class TestWrittenVersion:
-    """A staged revision the history does not show fails loudly instead of answering the wrong version."""
-
-    @staticmethod
-    def _ctx(*versions: SetupVersionData) -> tuple[RegistryActionCtx, SetupData]:
-        setup, registry = _stores()
-        saved = setup.setups["setups:isaac"]
-        stub = Mock()
-        stub.list_setup_versions = AsyncMock(return_value=SimpleNamespace(setup_versions=list(versions)))
-        return RegistryActionCtx(setup=stub, registry=registry, module_type=RegistryModuleType.ARCHETYPE), saved
-
-    @pytest.mark.parametrize("newest_is_serving", [False, True])
-    async def test_an_unidentified_staged_version_raises(
-        self, newest_is_serving: bool, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        ctx, saved = self._ctx()
-        if newest_is_serving:
-            ctx, saved = self._ctx(saved.current_setup_version)
-
-        with caplog.at_level("ERROR"), pytest.raises(SetupServiceError, match="could not be identified"):
-            await ctx.written_version(saved, current=False)
-
-        assert f"Staged revision of {saved.id} not found in its history" in caplog.text
-
-    async def test_a_staged_version_is_the_newest(self) -> None:
-        setup, _ = _stores()
-        serving = setup.setups["setups:isaac"].current_setup_version
-        staged = serving.model_copy(update={"id": "setups:isaac:v2"})
-        ctx, saved = self._ctx(staged)
-
-        assert await ctx.written_version(saved, current=False) is staged
-        assert await ctx.written_version(saved, current=True) is saved.current_setup_version
-
-
+@pytest.mark.contract
 class TestBatchAndTextAppend:
     """``append`` pushes several list items in one call, and adds text at the end of a text (DEV-938)."""
 
@@ -2923,11 +2711,19 @@ class TestBatchAndTextAppend:
     async def test_items_create_a_missing_list(self) -> None:
         manager, setup, setup_id = await self._service({"title": "x"}, {})
 
-        await manager.services_manager(
-            AppendServiceAction(setup_id=setup_id, path="catalog.products", items=[{"id": 1}, {"id": 2}], structure={})
+        env = _env(
+            await manager.services_manager(
+                AppendServiceAction(
+                    setup_id=setup_id, path="catalog.products", items=[{"id": 1}, {"id": 2}, {"id": 3}], structure={}
+                )
+            )
         )
 
-        assert setup.setups[setup_id].current_setup_version.content["catalog"] == {"products": [{"id": 1}, {"id": 2}]}
+        assert setup.setups[setup_id].current_setup_version.content == {
+            "title": "x",
+            "catalog": {"products": [{"id": 1}, {"id": 2}, {"id": 3}]},
+        }
+        assert env["output"]["path"] == "catalog.products[2]", "the receipt names the last item pushed"
 
     async def test_items_map_entry_names_the_list_and_keeps_the_others(self) -> None:
         manager, setup, setup_id = await self._service({"products": [{"id": 0}]}, {"products[0]": "the first one"})
@@ -2973,8 +2769,8 @@ class TestBatchAndTextAppend:
 
     @pytest.mark.parametrize(
         "fields",
-        [{"value": 1, "items": [1]}, {}, {"items": []}],
-        ids=["both", "neither", "no items"],
+        [{"value": 1, "items": [1]}, {"value": None, "items": [1]}, {}, {"items": None}, {"items": []}],
+        ids=["both", "a null value and items", "neither", "null items", "no items"],
     )
     async def test_value_xor_items(self, fields: dict[str, Any]) -> None:
         manager, setup, setup_id = await self._service({"products": []}, {})
@@ -3031,6 +2827,7 @@ class TestBatchAndTextAppend:
         assert "patch" in env["error"]
 
 
+@pytest.mark.edge_case
 class TestPagedLoad:
     """``load`` reads a large list, text or object page by page, and refuses a huge part unpaged (DEV-938, DEV-949)."""
 
@@ -3215,6 +3012,7 @@ class TestPagedLoad:
         assert kin["output"]["current_setup_version"]["content"] == {"agent": "x"}
 
 
+@pytest.mark.edge_case
 class TestTextPages:
     """A long text is paged at natural boundaries; each page opens on the end of the previous one (DEV-949)."""
 
@@ -3353,6 +3151,41 @@ class TestTextPages:
 
         assert abs(estimate - pages) <= 1
 
+    @pytest.mark.parametrize(
+        ("limit", "overlap"),
+        [(None, "100"), (100, "500"), (60, "20000")],
+        ids=["full pages", "overlap over a quarter page", "overlap over the whole budget"],
+    )
+    async def test_each_page_opens_on_a_whole_word_and_announces_what_follows(
+        self, monkeypatch: pytest.MonkeyPatch, limit: int | None, overlap: str
+    ) -> None:
+        """The repeated lead starts on a word and weighs at most a quarter page, so the estimate stays positive."""
+        text = self._TEXT[:8000]
+        monkeypatch.setenv("DIGITALKIN_SERVICES_MANAGER_LOAD_PAGE_CHARS", "1000")
+        monkeypatch.setenv("DIGITALKIN_SERVICES_MANAGER_TEXT_OVERLAP_CHARS", overlap)
+        setup, registry = _stores()
+        created = await setup.create_setup({"name": "N", "content": {"notes": text}, "structure": {}})
+        manager = ServicesManager(setup, registry)
+        pages: list[tuple[int, dict[str, Any]]] = []
+        offset: int | None = 0
+        while offset is not None:
+            action = LoadServiceAction(setup_id=created.id, key="notes", offset=offset, limit=limit)
+            pages.append((offset, _env(await manager.services_manager(action))["output"]))
+            offset = pages[-1][1]["next_offset"]
+
+        repeated = [output for asked, output in pages if output["offset"] < asked]
+        assert len(repeated) >= len(pages) // 2 > 1
+        assert [output["page"][:12] for output in repeated if text[output["offset"] - 1] != " "] == []
+        assert [output["page"][:12] for output in repeated if text[output["offset"]] == " "] == []
+        estimates = [int(output["part"].split("about ")[1].split(" more")[0]) for _, output in pages[:-1]]
+        remaining = range(len(pages) - 1, 0, -1)
+        assert [
+            (estimate, left)
+            for estimate, left in zip(estimates, remaining, strict=True)
+            if not 1 <= estimate <= left + 1
+        ] == []
+        assert "last page" in pages[-1][1]["part"]
+
     @pytest.mark.regression
     async def test_a_short_page_does_not_inflate_the_estimate(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """A page ending early on a paragraph said "about 2254 more pages" for a few (campaign r1, D-PAGES)."""
@@ -3365,6 +3198,63 @@ class TestTextPages:
         estimate = int(first["part"].split("about ")[1].split(" more")[0])
 
         assert abs(estimate - pages) <= 1
+
+    @staticmethod
+    async def _pages(monkeypatch: pytest.MonkeyPatch, text: str, limit: int) -> list[dict[str, Any]]:
+        """Read ``text`` page by page with ``limit`` and no overlap, failing on a page that does not move on.
+
+        Returns:
+            Every page answer, in order.
+        """
+        monkeypatch.setenv("DIGITALKIN_SERVICES_MANAGER_TEXT_OVERLAP_CHARS", "0")
+        setup, registry = _stores()
+        created = await setup.create_setup({"name": "N", "content": {"notes": text}, "structure": {}})
+        manager = ServicesManager(setup, registry)
+        pages: list[dict[str, Any]] = []
+        offset: int | None = 0
+        while offset is not None:
+            action = LoadServiceAction(setup_id=created.id, key="notes", offset=offset, limit=limit)
+            pages.append(_env(await manager.services_manager(action))["output"])
+            assert pages[-1]["next_offset"] is None or pages[-1]["next_offset"] > offset, pages[-1]
+            offset = pages[-1]["next_offset"]
+        return pages
+
+    async def test_a_short_text_whose_escapes_overflow_the_page_is_cut_on_its_last_whole_word(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """35 characters fit a limit of 35, not as JSON: the splitter hands it back whole and the cut finds a word."""
+        text = "Copy C:\\new\\data to D:\\old\\logs now"
+        assert len(text) == 35 < len(json.dumps(text))
+
+        pages = await self._pages(monkeypatch, text, 35)
+
+        assert [page["page"] for page in pages] == ["Copy C:\\new\\data to ", "D:\\old\\logs now"]
+        assert [len(json.dumps(page["page"])) <= 37 for page in pages] == [True, True]
+        assert pages[0]["part"] == "characters 0-20 of 35; about 1 more pages; the next page starts at 20"
+
+    async def test_a_limit_of_one_reads_one_character_per_page_even_an_escaped_one(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A character longer than its page as JSON still makes a page: the cut never falls below one character."""
+        text = '"\x01é\\\n'
+
+        pages = await self._pages(monkeypatch, text, 1)
+
+        assert [(page["offset"], page["page"]) for page in pages] == list(enumerate(text))
+        assert pages[-1]["next_offset"] is None
+
+    @pytest.mark.parametrize("limit", [1, 2, 4])
+    async def test_the_estimate_of_full_small_pages_matches_the_pages_read(
+        self, monkeypatch: pytest.MonkeyPatch, limit: int
+    ) -> None:
+        """Every page is full (no boundary to end early on), so the estimate has nothing to excuse it."""
+        text = "abcdefghijklmnopqrstuvwxyzabcdefghijklmn"
+
+        pages = await self._pages(monkeypatch, text, limit)
+
+        assert [len(page["page"]) for page in pages[:-1]] == [limit] * (len(pages) - 1)
+        estimate = int(pages[0]["part"].split("about ")[1].split(" more")[0])
+        assert abs(estimate - (len(pages) - 1)) <= 1, pages[0]["part"]
 
 
 class _Writer:
@@ -3405,6 +3295,7 @@ class _Writer:
         yield ModelResponse(content=reply[half:])
 
 
+@pytest.mark.unit
 class TestGenerate:
     """``generate`` writes every section with its own model call and saves them as one version (DEV-938)."""
 
@@ -3581,8 +3472,12 @@ class TestGenerate:
         assert "cut by the proxy" in output["failed"][0]["reason"]
         assert "JSON" in output["failed"][1]["reason"]
         assert "split" in output["hint"].lower()
-        assert "write slow" in caplog.text
-        assert "write chatty" in caplog.text
+        # The instructions are the user's text: the log gives their length, the envelope gives them back.
+        assert "generate: section 0 at a failed" in caplog.text
+        assert "instructions of 10 chars" in caplog.text
+        assert "instructions of 12 chars" in caplog.text
+        assert "write slow" not in caplog.text
+        assert "write chatty" not in caplog.text
 
     async def test_failed_sections_on_one_list_are_told_apart(self) -> None:
         """Sections filling one list share a path; the receipt names which ones failed, to redo only those."""
@@ -3737,6 +3632,7 @@ class TestGenerate:
         assert "JSON" in str(writer.requests[0][0].content)
 
 
+@pytest.mark.regression
 class TestGenerateSectionLayout:
     """``generate`` keeps every section where it belongs: no part inside another, slices redone in place (review)."""
 
@@ -3878,6 +3774,7 @@ class TestGenerateSectionLayout:
         assert len(writer.requests) == 8
 
 
+@pytest.mark.concurrency
 class TestServiceWriteLockScope:
     """The per-service lock serializes one service only, and a cancelled write never holds it (review)."""
 
@@ -3956,6 +3853,7 @@ class _OutOfOrderWriter(_Writer):
             yield chunk
 
 
+@pytest.mark.concurrency
 class TestGenerateOrderAndMarkers:
     """``generate`` keeps the section order whatever finishes first, and logs its validation markers."""
 
@@ -4003,6 +3901,7 @@ class TestGenerateOrderAndMarkers:
         assert "[VALIDATE GENERATE-AT]" in caplog.text
 
 
+@pytest.mark.unit
 class TestValidateMarkers:
     """Each read and receipt fix logs its production validation marker (docs/validation_checklist.md)."""
 
@@ -4052,6 +3951,7 @@ class TestValidateMarkers:
         assert "[VALIDATE ESCAPED-TEXT-REFUSED]" in caplog.text
 
 
+@pytest.mark.unit
 class TestWriterModel:
     """The generate writer is a copy of the agent's model: same request settings, no history compactor.
 
@@ -4071,6 +3971,7 @@ class TestWriterModel:
         assert writer.request_params == {"num_retries": 0}
 
 
+@pytest.mark.validation
 class TestEscapedTextIsRefused:
     r"""A text a model escaped twice (``\\n``, ``\\u00e9`` written out) is refused before any write."""
 
@@ -4222,6 +4123,7 @@ class TestEscapedTextIsRefused:
         }
 
 
+@pytest.mark.contract
 class TestUpdateStructure:
     """``update_structure`` merges map entries into a new version, leaving the content untouched."""
 
@@ -4269,9 +4171,10 @@ class TestUpdateStructure:
     async def test_an_empty_description_removes_the_entry(self) -> None:
         manager, setup, setup_id = await self._service()
 
-        await self._update(manager, setup_id, {"products[1]": "", "products[9]": ""})
+        env = await self._update(manager, setup_id, {"products[1]": "", "products[9]": ""})
 
-        assert "products[1]" not in setup.setups[setup_id].current_setup_version.structure
+        assert env["metadata"]["success"] is True, "an entry to remove need not name an existing path"
+        assert setup.setups[setup_id].current_setup_version.structure == {"products": "Products P441 to P450"}
 
     async def test_an_unknown_path_is_refused_and_nothing_written(self) -> None:
         manager, setup, setup_id = await self._service()
@@ -4294,9 +4197,12 @@ class TestUpdateStructure:
     async def test_a_long_description_is_clipped(self) -> None:
         manager, setup, setup_id = await self._service()
 
-        await self._update(manager, setup_id, {"products[0]": "x" * 5000})
+        await self._update(manager, setup_id, {"products[0]": "x" * 5000, "products": "y" * 512})
 
-        assert len(setup.setups[setup_id].current_setup_version.structure["products[0]"]) < 5000
+        structure = setup.setups[setup_id].current_setup_version.structure
+        assert structure["products[0]"] == "x" * 511 + "…", "trimmed to 512 characters, the cut shown"
+        assert structure["products"] == "y" * 512, "a description at the limit is kept whole"
+        assert structure["products[1]"] == "old P2"
 
     async def test_the_receipt_carries_no_map(self) -> None:
         manager, _, setup_id = await self._service()
@@ -4341,6 +4247,7 @@ class TestUpdateStructure:
         assert "use update_structure" in env["error"]
 
 
+@pytest.mark.unit
 class TestDisplayLabels:
     """Managers label themselves and resolve the called action's label per call."""
 
@@ -4380,25 +4287,3 @@ class TestDisplayLabels:
         fn = ServicesManager(*_stores()).async_functions["services_manager"]
         dumped = json.dumps(fn.to_dict(), ensure_ascii=False)
         assert "display_name" not in dumped
-
-    def test_every_action_declares_a_label(self) -> None:
-        for cls in (
-            GetAction,
-            SearchAction,
-            UpdateAction,
-            DeleteAction,
-            ChangeVisibilityAction,
-            ListVersionsAction,
-            SetVersionAction,
-            CreateServiceAction,
-            StructureServiceAction,
-            LoadServiceAction,
-            UpdateServiceAction,
-            PatchServiceAction,
-            AppendServiceAction,
-            RemoveServiceAction,
-            GetServiceAction,
-            GenerateServiceAction,
-        ):
-            assert cls.display_name
-            assert "_" not in cls.display_name

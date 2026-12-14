@@ -11,12 +11,12 @@ class ServicesMode(str, Enum):
 
 
 class Context(Enum):
-    """Owner/scope of a file in the filesystem service.
+    """Owner/scope of a record or a file in the storage and filesystem services.
 
-    Mirrors the filesystem proto context kinds. MISSIONS/SETUP are the read/write
-    owner contexts this strategy operates on; USERS/ORGANIZATIONS are read-only
-    cross-owner scopes whose concrete id is resolved server-side from the request
-    metadata (the client sends only the kind).
+    Mirrors the proto context kinds. MISSIONS/SETUP are the read/write owner contexts.
+    USERS is a cross-owner listing scope whose concrete id is resolved server-side from the
+    request metadata (the client sends only the kind). ORGANIZATIONS has no backend yet:
+    both strategies refuse it before any call.
     """
 
     UNSPECIFIED = "unspecified"

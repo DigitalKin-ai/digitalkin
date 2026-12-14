@@ -37,6 +37,10 @@ the configuration every module needs, so a module no longer declares a
   The server's `ca.crt` is used only when `SERVER_CHANNEL_MTLS=true`: handing a
   root CA to gRPC turns on client authentication. A missing file raises
   `SecurityError` at startup, so secure mode fails closed.
+- **Security mode.** `CLIENT_CHANNEL_SECURITY` and `SERVER_CHANNEL_SECURITY` accept
+  only `secure` or `insecure` (case and surrounding spaces ignored). Any other value
+  (`secured`, `tls`, `true`, empty) refuses to start with a message quoting it,
+  instead of running in plaintext.
 
 The module server is therefore just:
 
@@ -67,7 +71,7 @@ generated from the classes below.
 | `SERVER_`                                                      | `ServerSettings`                                       | module gRPC server: concurrency, workers, reflection, health check                              |
 | `SERVER_CHANNEL_`                                              | `ServerChannelSettings`                                | listen address, security, advertised host                                                       |
 | `SERVER_GRPC_`                                                 | `GrpcServerSettings`                                   | compression and `SERVER_GRPC_OPTIONS_*` channel options                                         |
-| `CLIENT_`                                                      | `ClientSettings`                                       | unary query retries, backoff and deadline                                                       |
+| `CLIENT_`                                                      | `ClientSettings`                                       | unary query retries, backoff and deadline, parked-cost flush budget                              |
 | `CLIENT_CHANNEL_`                                              | `ClientChannelSettings`                                | services-provider address and security                                                          |
 | `CLIENT_GRPC_`                                                 | `GrpcClientSettings`                                   | compression and `CLIENT_GRPC_OPTIONS_*` channel options                                         |
 | `CLIENT_GRPC_RETRY_`                                           | `GrpcClientRetrySettings`                              | channel-level retry policy                                                                      |
@@ -170,7 +174,9 @@ base_url: str = Field(default_factory=lambda: MyModuleEnvManager.proxy().base_ur
 
 ### Refusing to boot without the required variables
 
-`unset_required()` reports every field marked `env_required` whose value is empty.
+`unset_required()` reports every field marked `env_required` whose value is empty,
+descending into composed settings (`ServerSettings.channel`) under their own prefix,
+as the template renders them.
 The same marker selects the variables of the minimum template, so the boot check
 and `.env.minimum` cannot disagree. Check it in the entry point, before building
 the server:
@@ -212,6 +218,15 @@ The generator and `unset_required()` read three markers from `json_schema_extra`
 
 A variable with no default and no marker is rendered commented out, so copying a
 template never feeds an empty string to a typed field.
+
+A default with whitespace, `#`, `$` or a quote is quoted so `sh`, Compose and
+python-dotenv read it literally. One that holds a single quote or a backslash pair
+next to a `$` or a backtick has no such quoting (`sh` expands inside the double
+quotes python-dotenv needs): it is rendered commented out, with a note, and the
+field's default applies.
+
+Classes are listed by declaring module, then alphabetically within a module (not
+in declaration order).
 
 ## Generating the templates
 
@@ -324,6 +339,8 @@ tracing backend).
 | unprefixed or historical name   | `validation_alias="NAME"`                                           | `ModuleSettings.services_mode` → `SERVICE_MODE`                          |
 | name built at runtime           | pass `_env_prefix` from `__init__`; the generator skips such fields | `BulkheadServiceSettings("storage")` → `DIGITALKIN_BULKHEAD_STORAGE_MAX` |
 | secret                          | `SecretStr`, rendered in clear only in the templates                | `RedisPoolSettings.url`                                                  |
+| list, dict, tuple, nested model | the template writes the default as JSON, as pydantic-settings parses it | `X_TAGS='["a","b"]'`                                             |
+| multi-line description          | every line is a comment in the template                            | any `Field(description="a\nb")`                                          |
 | default computed on the machine | `json_schema_extra={"env_example": ""}`                             | `ServerSettings.max_concurrent_rpcs`                                     |
 | nested model                    | `env_nested_delimiter="__"` on the class                            | `SERVER_CHANNEL_CREDENTIALS__KEY_PATH`                                   |
 | gRPC channel option             | field with an `alias`, added to the `options` property              | `SERVER_GRPC_OPTIONS_KEEPALIVE_TIME`                                     |

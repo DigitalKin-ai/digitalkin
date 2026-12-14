@@ -26,8 +26,9 @@ from digitalkin.services.storage.storage_strategy import StorageStrategy
 
 _LOADED_TOOLS_COLLECTION = "loaded_tools"
 
-# The storage service caps a list() at 100 records; ask for the cap rather than the
-# default 20, so a heavily-loaded mission rehydrates completely.
+# The storage service caps a list() page at 100 records; ask for the cap rather than the
+# default 20 and read on until list_page reports no next page, so a heavily-loaded mission
+# rehydrates completely.
 _LIST_LIMIT = 100
 
 
@@ -101,16 +102,26 @@ class LoadedToolStore:
     async def list_setup_ids(self) -> list[str]:
         """List the tool setup ids loaded so far in this mission.
 
+        Pages are read until ``list_page`` reports no next page: a page of records this client
+        cannot read comes back short, or empty, and still has a next one.
+
         Returns:
             The persisted setup ids, or an empty list if none exist or the
             collection is not registered.
         """
-        try:
+        try:  # Any failure, the config check included, skips this turn only # ruff: ignore[too-many-statements-in-try-clause]
             # Checked first so a module that never opted into runtime tool loading pays no
             # storage round-trip on every turn.
             if self.COLLECTION not in self._storage.config:
                 return []
-            records = await self._storage.list(collection=self.COLLECTION, limit=_LIST_LIMIT)
+            records, offset = await self._storage.list_page(collection=self.COLLECTION, limit=_LIST_LIMIT)
+            while offset is not None:
+                # TODO(validate): LOADED-TOOLS-PAGED a mission with more than 100 loaded tools rehydrates every one
+                logger.info("[VALIDATE LOADED-TOOLS-PAGED] LoadedToolStore: listing from offset %d", offset)
+                page, offset = await self._storage.list_page(
+                    collection=self.COLLECTION, limit=_LIST_LIMIT, offset=offset
+                )
+                records += page
         except Exception:
             # The tools stay loaded in storage; only this turn runs without them.
             logger.warning("LoadedToolStore: could not list loaded tools", exc_info=True)

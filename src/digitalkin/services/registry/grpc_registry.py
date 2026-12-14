@@ -135,7 +135,6 @@ class GrpcRegistry(RegistryStrategy, GrpcClientWrapper, GrpcErrorHandlerMixin):
         Returns:
             SetupInfo with mapped fields.
         """
-        status_name = setup_enums_pb2.SetupStatus.Name(descriptor.status).removeprefix("SETUP_STATUS_")
         visibility_name = common_enums_pb2.Visibility.Name(descriptor.visibility).removeprefix("VISIBILITY_")
         config = {
             key: GrpcRegistry._plain_value(value, descriptor.id, key) for key, value in descriptor.config.fields.items()
@@ -150,7 +149,7 @@ class GrpcRegistry(RegistryStrategy, GrpcClientWrapper, GrpcErrorHandlerMixin):
             setup_id=descriptor.id,
             name=descriptor.name,
             documentation=descriptor.documentation or None,
-            status=RegistrySetupStatus[status_name],
+            status=GrpcRegistry._setup_status(descriptor.status, descriptor.id),
             visibility=RegistryVisibility[visibility_name],
             organization_id=descriptor.organization_id or None,
             owner_id=descriptor.owner_id or None,
@@ -167,6 +166,32 @@ class GrpcRegistry(RegistryStrategy, GrpcClientWrapper, GrpcErrorHandlerMixin):
             tags=list(descriptor.tags),
             config=config or None,
         )
+
+    @staticmethod
+    def _setup_status(number: int, setup_id: str) -> RegistrySetupStatus:
+        """Read a wire setup status by its name.
+
+        A number this protocol pin has no name for (a newer registry) reads as ``UNSPECIFIED``,
+        as ``RegistrySetupStatus`` reads any unrecognised value, instead of failing the read.
+
+        Args:
+            number: The wire ``SetupStatus`` number.
+            setup_id: Setup the status belongs to, for the log.
+
+        Returns:
+            The matching member, or ``UNSPECIFIED``.
+        """
+        value = setup_enums_pb2.SetupStatus.DESCRIPTOR.values_by_number.get(number)
+        if value is None:
+            # TODO(validate): REGISTRY-UNKNOWN-SETUP-STATUS an unknown setup status number reads as UNSPECIFIED
+            logger.warning(
+                "[VALIDATE REGISTRY-UNKNOWN-SETUP-STATUS] setup %s has status number %d, unknown to this protocol "
+                "pin: read as UNSPECIFIED",
+                setup_id,
+                number,
+            )
+            return RegistrySetupStatus.UNSPECIFIED
+        return RegistrySetupStatus(value.name)
 
     @staticmethod
     def _plain_value(value: struct_pb2.Value, setup_id: str, path: str) -> Any:
@@ -224,22 +249,31 @@ class GrpcRegistry(RegistryStrategy, GrpcClientWrapper, GrpcErrorHandlerMixin):
         """
         logger.debug("Discovering module by ID: %s", module_id)
 
-        async with self.handle_grpc_errors("GetModule", RegistryServiceError):
-            try:
-                response = await self.exec_grpc_query(
-                    "GetModule",
-                    registry_dto_pb2.GetModuleRequest(module_id=module_id),
+        try:
+            response = await self.exec_grpc_query(
+                "GetModule",
+                registry_dto_pb2.GetModuleRequest(module_id=module_id),
+            )
+        except PermissionDeniedError:
+            raise
+        except ServerError as e:
+            # Horizon answers an unknown module with the NOT_FOUND status, not the in-band result.
+            if isinstance(e.__cause__, grpc.RpcError) and e.__cause__.code() == grpc.StatusCode.NOT_FOUND:
+                # TODO(validate): REGISTRY-NOT-FOUND-STATUS an unknown module (NOT_FOUND status) is module-not-found
+                logger.warning(
+                    "[VALIDATE REGISTRY-NOT-FOUND-STATUS] Module not found in registry (status): %s", module_id
                 )
-            except PermissionDeniedError:
-                raise
-            except ServerError as e:
-                msg = f"Failed to discover module '{module_id}': {e}"
-                logger.error(msg)
-                raise RegistryServiceError(msg) from e
+                raise RegistryModuleNotFoundError(module_id) from e
+            msg = f"Failed to discover module '{module_id}': {e}"
+            logger.error(msg)
+            raise RegistryServiceError(msg) from e
 
-            if response.result.WhichOneof("outcome") == "error" and response.result.error.code == "NOT_FOUND":
-                logger.warning("Module not found in registry: %s", module_id)
-                raise RegistryModuleNotFoundError(module_id)
+        # Raised before handle_grpc_errors, which re-raises every RegistryServiceError as the base class.
+        if response.result.WhichOneof("outcome") == "error" and response.result.error.code == "NOT_FOUND":
+            # TODO(validate): REGISTRY-MODULE-NOT-FOUND an unknown module raises RegistryModuleNotFoundError
+            logger.warning("[VALIDATE REGISTRY-MODULE-NOT-FOUND] Module not found in registry: %s", module_id)
+            raise RegistryModuleNotFoundError(module_id)
+        async with self.handle_grpc_errors("GetModule", RegistryServiceError):
             self.raise_on_error(response.result, RegistryServiceError)
 
             descriptor = response.result.module_descriptor
@@ -428,24 +462,33 @@ class GrpcRegistry(RegistryStrategy, GrpcClientWrapper, GrpcErrorHandlerMixin):
             Current module status after heartbeat.
 
         Raises:
+            RegistryModuleNotFoundError: If the registry answers the ``NOT_FOUND`` status.
             PermissionDeniedError: If the caller is not permitted.
             RegistryServiceError: If gRPC call fails.
         """
         logger.debug("Sending heartbeat: %s", module_id)
 
-        async with self.handle_grpc_errors("Heartbeat", RegistryServiceError):
-            try:
-                response = await self.exec_grpc_query(
-                    "Heartbeat",
-                    registry_dto_pb2.HeartbeatRequest(module_id=module_id),
+        # The call runs before handle_grpc_errors, which re-raises every RegistryServiceError as the base class.
+        try:
+            response = await self.exec_grpc_query(
+                "Heartbeat",
+                registry_dto_pb2.HeartbeatRequest(module_id=module_id),
+            )
+        except PermissionDeniedError:
+            raise
+        except ServerError as e:
+            # HeartbeatResponse has no outcome: the registry answers an unknown module with the NOT_FOUND status.
+            if isinstance(e.__cause__, grpc.RpcError) and e.__cause__.code() == grpc.StatusCode.NOT_FOUND:
+                # TODO(validate): REGISTRY-HEARTBEAT-NOT-FOUND an unknown module's heartbeat is module-not-found
+                logger.warning(
+                    "[VALIDATE REGISTRY-HEARTBEAT-NOT-FOUND] Heartbeat for a module not in registry: %s", module_id
                 )
-            except PermissionDeniedError:
-                raise
-            except ServerError as e:
-                msg = f"Failed to send heartbeat for '{module_id}': {e}"
-                logger.error(msg)
-                raise RegistryServiceError(msg) from e
+                raise RegistryModuleNotFoundError(module_id) from e
+            msg = f"Failed to send heartbeat for '{module_id}': {e}"
+            logger.error(msg)
+            raise RegistryServiceError(msg) from e
 
+        async with self.handle_grpc_errors("Heartbeat", RegistryServiceError):
             status_name = module_enums_pb2.ModuleStatus.Name(response.status).removeprefix("MODULE_STATUS_")
             logger.debug("Heartbeat response: module_id=%s status=%s", module_id, status_name)
             return RegistryModuleStatus[status_name]
@@ -457,7 +500,7 @@ class GrpcRegistry(RegistryStrategy, GrpcClientWrapper, GrpcErrorHandlerMixin):
             setup_id: The setup identifier.
 
         Returns:
-            SetupInfo if successful, None if the registry answers ``NOT_FOUND``.
+            SetupInfo if successful, None if the registry answers ``NOT_FOUND``, as a status or in-band.
 
         Raises:
             PermissionDeniedError: If the caller is not permitted.
@@ -473,6 +516,13 @@ class GrpcRegistry(RegistryStrategy, GrpcClientWrapper, GrpcErrorHandlerMixin):
             except PermissionDeniedError:
                 raise
             except ServerError as e:
+                # Horizon answers an unknown or archived setup with the NOT_FOUND status, not the in-band result.
+                if isinstance(e.__cause__, grpc.RpcError) and e.__cause__.code() == grpc.StatusCode.NOT_FOUND:
+                    # TODO(validate): REGISTRY-NOT-FOUND-STATUS an unknown setup (NOT_FOUND status) reads as None
+                    logger.info(
+                        "[VALIDATE REGISTRY-NOT-FOUND-STATUS] Setup not found in registry (status): %s", setup_id
+                    )
+                    return None
                 msg = f"Failed to get setup '{setup_id}': {e}"
                 logger.error(msg)
                 raise RegistryServiceError(msg) from e
@@ -515,14 +565,13 @@ class GrpcRegistry(RegistryStrategy, GrpcClientWrapper, GrpcErrorHandlerMixin):
         Returns:
             SetupSummary with mapped fields.
         """
-        status_name = setup_enums_pb2.SetupStatus.Name(summary.status).removeprefix("SETUP_STATUS_")
         visibility_name = common_enums_pb2.Visibility.Name(summary.visibility).removeprefix("VISIBILITY_")
         type_name = module_enums_pb2.ModuleType.Name(summary.module_type).removeprefix("MODULE_TYPE_")
         return SetupSummary(
             setup_id=summary.id,
             name=summary.name,
             documentation=summary.documentation or None,
-            status=RegistrySetupStatus[status_name],
+            status=GrpcRegistry._setup_status(summary.status, summary.id),
             visibility=RegistryVisibility[visibility_name],
             organization_id=summary.organization_id or None,
             module_id=summary.module_id or None,

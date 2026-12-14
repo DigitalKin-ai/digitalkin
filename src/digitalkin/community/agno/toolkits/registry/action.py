@@ -193,10 +193,11 @@ class SearchAction(RegistryAction):
             else:
                 # A text, never an object, so it cannot be mistaken for a map entry (DEV-949).
                 logger.info(
-                    "service row map too large, replaced by a hint: setup_id=%s entries=%d chars=%d",
+                    "service row map too large, replaced by a hint: setup_id=%s entries=%d chars=%d structure=%s",
                     setup.setup_id,
                     len(setup.structure),
                     chars,
+                    setup.structure,
                 )
                 row["structure"] = (
                     f"Structure too large to show here ({len(setup.structure)} entries, {chars} characters): "

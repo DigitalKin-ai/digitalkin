@@ -11,7 +11,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar
 
-from pydantic import BaseModel
+from pydantic import AliasChoices, BaseModel
+
+from digitalkin.logger import logger
 
 if TYPE_CHECKING:
     from pydantic.annotated_handlers import GetJsonSchemaHandler
@@ -85,28 +87,49 @@ class ConditionalSchemaMixin(BaseModel):
     ) -> tuple[dict[tuple[str, Any], list[tuple[str, bool]]], set[str]]:
         """Collect conditional fields grouped by trigger and show_when value.
 
+        A field is keyed by the name the schema publishes it under: its alias, or its Python name.
+
         Args:
             model_fields: The model's field definitions.
             props: The schema properties dict.
 
         Returns:
-            Tuple of (conditions dict, fields to remove set).
+            Tuple of (conditions dict, published names to remove set).
         """
         conditions: dict[tuple[str, Any], list[tuple[str, bool]]] = {}
         fields_to_remove: set[str] = set()
 
         for field_name, field_info in model_fields.items():
             cond = ConditionalSchemaMixin.get_conditional_metadata(field_info)
-            if cond is None or field_name not in props:
+            if cond is None:
                 continue
+            alias = field_info.validation_alias
+            published = next(
+                (
+                    name
+                    for name in (
+                        field_info.serialization_alias,
+                        *(alias.choices if isinstance(alias, AliasChoices) else (alias,)),
+                        field_name,
+                    )
+                    if isinstance(name, str) and name in props
+                ),
+                None,
+            )
+            if published is None:
+                logger.debug("Conditional field %s is not in the schema: no clause for it", field_name)
+                continue
+            if published != field_name:
+                # TODO(validate): CONDITIONAL-ALIAS an aliased Conditional field moves under allOf, out of properties
+                logger.info("[VALIDATE CONDITIONAL-ALIAS] Conditional field %s published as %s", field_name, published)
 
             show_key = tuple(cond.show_when) if isinstance(cond.show_when, list) else cond.show_when
             key = (cond.trigger, show_key)
 
             if key not in conditions:
                 conditions[key] = []
-            conditions[key].append((field_name, cond.required_when_shown))
-            fields_to_remove.add(field_name)
+            conditions[key].append((published, cond.required_when_shown))
+            fields_to_remove.add(published)
 
         return conditions, fields_to_remove
 
@@ -163,14 +186,17 @@ class ConditionalSchemaMixin(BaseModel):
         """
         schema = handler(core_schema)
         props = schema.get("properties", {})
-        if not props:
-            return schema
-
         conditions, fields_to_remove = cls._collect_conditions(cls.model_fields, props)
         if not conditions:
             return schema
 
-        all_of = schema.setdefault("allOf", [])
+        # A copy: the author's allOf list belongs to model_config, and every generation would stack the clauses on it.
+        all_of = schema["allOf"] = [*schema.get("allOf", ())]
+        if all_of:
+            # TODO(validate): CONDITIONAL-ALLOF-COPY a model declaring its own allOf publishes it once per generation
+            logger.info(
+                "[VALIDATE CONDITIONAL-ALLOF-COPY] %s keeps its %d own allOf clauses", cls.__name__, len(all_of)
+            )
 
         for (trigger, show_when), field_list in conditions.items():
             then_props: dict[str, Any] = {}
@@ -187,6 +213,17 @@ class ConditionalSchemaMixin(BaseModel):
                 then_clause["required"] = then_required
 
             all_of.append({"if": if_clause, "then": then_clause})
+
+        # additionalProperties ignores the names declared under allOf: list every published name instead.
+        if schema.get("additionalProperties") is False:
+            del schema["additionalProperties"]
+            schema["propertyNames"] = {"enum": list(props)}
+            # TODO(validate): CONDITIONAL-FORBID-NAMES an extra='forbid' form accepts a shown field, not unknown keys
+            logger.info(
+                "[VALIDATE CONDITIONAL-FORBID-NAMES] %s schema: additionalProperties false now propertyNames %s",
+                cls.__name__,
+                schema["propertyNames"]["enum"],
+            )
 
         for field_name in fields_to_remove:
             del props[field_name]

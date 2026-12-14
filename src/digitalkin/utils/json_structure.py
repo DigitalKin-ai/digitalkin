@@ -8,19 +8,20 @@ backend does for ``GetSetupRequest.structure_key``. ``patch``, ``append`` and ``
 element in the same grammar, for the services manager actions of the same names; ``prune``,
 ``misplaced`` and ``forget`` keep the map in step with those edits.
 
-The path grammar is a cross-repo contract: the agent writes it, the backend resolves it
-against stored JSON, and this reads it the same way. Three rules, normative:
+The path grammar is the SDK's: the agent writes it and this reads it. Three rules, normative:
 
 - a plain object key joins with ``.`` — ``prompts.system``;
 - a key that is empty or carries ``.`` ``[`` ``]`` ``"`` ``\\`` is bracket-quoted with
   ``"``, with ``"`` and ``\\`` backslash-escaped — ``limits["max.tokens"]``;
 - a list element is indexed — ``tools[0]``.
 
-A resolver that splits naively on ``.`` gets the second rule wrong silently, returning the
-wrong key or nothing. That is the one real interop risk in the design.
+The setup backend does not read the second rule: it matches the whole text against a top-level
+key, else reads ``[n]`` as an index and splits on ``.``. ``dotted`` writes a path in that form;
+a path it cannot express is read whole and resolved here.
 """
 
 import json
+import re
 from typing import Any, ClassVar
 
 from digitalkin.logger import logger
@@ -77,13 +78,46 @@ class JsonStructure:
         return values
 
     @classmethod
+    def dotted(cls, path: str) -> str | None:
+        """Write a path the way the setup backend resolves ``GetSetupRequest.structure_key``.
+
+        The backend matches the whole text against a top-level key first, then splits on ``.`` after reading
+        ``[n]`` as an index; it knows no quoting. One key is sent bare only when that walk reads the same key
+        (no ``.``, no ``[n]``): ``["notes.md"]`` absent at the top would be walked to ``notes`` → ``md``. A
+        longer path is sent when none of its keys is empty or holds ``.`` ``[`` ``]`` and no index is
+        negative. The empty path (the whole document) and a leading index (the content is an object) are
+        not sent.
+
+        Args:
+            path: A key path in the grammar above.
+
+        Returns:
+            The path in the backend's form, or ``None`` when the backend cannot address it as this grammar does.
+
+        Raises:
+            ValueError: The path is malformed.
+        """
+        segments = cls._decode(path)
+        if not segments or isinstance(segments[0], int):
+            return None
+        if len(segments) == 1:
+            return None if not segments[0] or re.search(r"\.|\[\d+\]", segments[0]) else segments[0]
+        if any(
+            segment < 0 if isinstance(segment, int) else not segment or bool(set(segment) & set(".[]"))
+            for segment in segments
+        ):
+            return None
+        # The first segment is a key, so the joined text starts with the "." cut here.
+        return "".join(f"[{segment}]" if isinstance(segment, int) else f".{segment}" for segment in segments)[1:]
+
+    @classmethod
     def canonical(cls, content: Any, path: str) -> str:
         """Write a list index joined with "." (``items.0.title``) the grammar's way (``items[0].title``).
 
-        Models (Gemini) often index a list that way. The backend resolves only the bracket form, so such a
-        path names nothing there. A digit key becomes an index only where ``content`` holds a list at that
-        point: an object key ``"0"`` stays a key, and so does a digit key below an element that does not
-        exist yet.
+        Models (Gemini) often index a list that way. The setup backend reads both forms, but this grammar,
+        the map and the edits key a list element by its bracket form only. A digit key becomes an index only
+        where ``content`` holds a list at that point: an object key ``"0"`` stays a key, and so does a digit
+        key below an element that does not exist yet.
 
         Args:
             content: The document the path addresses.
@@ -438,14 +472,22 @@ class JsonStructure:
             The misplaced entry paths, in order; empty when every entry is in place.
 
         Raises:
-            ValueError: ``path`` or an entry is empty, malformed, or carries a negative list index.
+            ValueError: ``path`` or an entry is empty, malformed, or carries a negative list index; a refused
+                entry is named in the message.
         """
         branch = cls._target(path)
-        return [
-            entry
-            for entry in entries
-            if cls._decode(entry)[: len(branch)] != branch or not cls._walk(content, entry)[0]
-        ]
+        misplaced: list[str] = []
+        for entry in entries:
+            try:
+                segments = cls._target(entry)
+            except ValueError as error:
+                msg = f"structure key {entry!r}: {error}"
+                # TODO(validate): STRUCTURE-KEY-REFUSED an empty or negative-index structure key refuses the edit
+                logger.info("[VALIDATE STRUCTURE-KEY-REFUSED] json structure: refused the edit of %s, %s", path, msg)
+                raise ValueError(msg) from error
+            if segments[: len(branch)] != branch or not cls._follow(content, segments)[0]:
+                misplaced.append(entry)
+        return misplaced
 
     @classmethod
     def _walk(cls, content: dict[str, Any], path: str) -> tuple[bool, Any]:
@@ -542,7 +584,7 @@ class JsonStructure:
 
         Raises:
             ValueError: A quoted key is not closed by ``"]"``. An unterminated bracket or
-                a non-integer index surfaces as IndexError or ValueError from the scan
+                a non-ASCII-digit index surfaces as IndexError or ValueError from the scan
                 itself; :meth:`_decode` translates both.
         """
         segments: list[str | int] = []
@@ -562,7 +604,14 @@ class JsonStructure:
             cursor += 1
             if path[cursor] != '"':
                 end = path.index("]", cursor)
-                segments.append(int(path[cursor:end]))
+                index = path[cursor:end]
+                # ASCII digits only, behind an optional "-": int() would also read "1_0", " 1 ", "+1" and "٣".
+                if not (index.removeprefix("-").isascii() and index.removeprefix("-").isdigit()):
+                    # TODO(validate): STRUCTURE-INDEX-ASCII a bracket index that is not plain ASCII digits is refused
+                    logger.debug("[VALIDATE STRUCTURE-INDEX-ASCII] index %r refused in %r", index, path)
+                    msg = f"index {index!r} is not made of ASCII digits"
+                    raise ValueError(msg)
+                segments.append(int(index))
                 cursor = end + 1
                 continue
             cursor += 1

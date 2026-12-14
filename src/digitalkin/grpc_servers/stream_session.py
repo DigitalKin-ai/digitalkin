@@ -2,7 +2,8 @@
 
 The session is a thin descriptor:
 module output flows through the Redis stream ``task:{task_id}:stream``.
-The session only carries identity and a stop event for graceful cancellation.
+The session only carries identity, a stop event for graceful cancellation and the count of
+clients reading the task through ``Stream``.
 """
 
 from __future__ import annotations
@@ -19,9 +20,12 @@ class StreamSession:
 
     Attributes:
         task_id: Client-provided reference ID (universal key).
+        readers: Clients reading the task through ``Stream``; while any is attached, a dial-back that gives up
+            leaves the module running.
     """
 
     task_id: str
+    readers: int
     _stop_event: asyncio.Event
 
     def __init__(self, task_id: str) -> None:
@@ -31,6 +35,7 @@ class StreamSession:
             task_id: Client-provided task reference ID.
         """
         self.task_id = task_id
+        self.readers = 0
         self._stop_event = asyncio.Event()
 
     def stop(self) -> None:

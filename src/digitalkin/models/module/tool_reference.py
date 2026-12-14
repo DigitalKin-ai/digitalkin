@@ -16,23 +16,28 @@ from digitalkin.models.module.utility import UtilityProtocol
 from digitalkin.models.settings.module import get_module_settings
 from digitalkin.services.communication.communication_strategy import CommunicationStrategy
 from digitalkin.services.registry import RegistryStrategy
+from digitalkin.services.registry.exceptions import RegistryModuleNotFoundError
 
 
 class ToolSelection(BaseModel):
     """Single tool selection with trigger filtering."""
 
     setup_id: str = Field(description="Setup ID of the selected tool.")
-    triggers: dict[str, bool] = Field(min_length=1, max_length=100, description="Trigger protocols with enabled state.")
+    triggers: dict[str, bool] = Field(
+        max_length=100, description="Trigger protocols with enabled state; empty for the whole tool."
+    )
 
     def enabled(self, available: Collection[str]) -> set[str]:
         """Name the triggers of the module this selection turns on.
 
-        A trigger set to true is on. A trigger absent from the selection is on too when the selection
-        names a trigger the module no longer exposes (SDK utility protocols aside) next to one it still
-        does: it was saved before the module renamed or added triggers, which are on by default.
-        Otherwise an absent trigger stays off, so a selection limited on purpose keeps its scope, and a
-        selection sharing no name with the module (a module answering with the wrong surface) stays
-        closed.
+        A selection recording no trigger (``{}``: the front saves it for a tool offering no trigger
+        choice, and when it rewrites a selection stored as a bare setup id) turns them all on. A trigger set to true
+        is on. A trigger absent from the selection is on too when the selection names a trigger the
+        module no longer exposes (SDK utility protocols aside) next to one it still does: it was saved
+        before the module renamed or added triggers, which are on by default. Otherwise an absent
+        trigger stays off, so a selection limited on purpose keeps its scope (all false: nothing on),
+        and a selection sharing no name with the module (a module answering with the wrong surface)
+        stays closed.
 
         Args:
             available: The triggers the module exposes.
@@ -40,6 +45,8 @@ class ToolSelection(BaseModel):
         Returns:
             The available triggers that are on.
         """
+        if not self.triggers:
+            return set(available)
         on = {name for name, enabled in self.triggers.items() if enabled and name in available}
         if self.predates(available):
             on |= {name for name in available if name not in self.triggers}
@@ -73,6 +80,8 @@ class ToolReference(BaseModel):
 
         react-jsonschema-form sends selections as a list; a placeholder row with no
         ``setupId`` would otherwise become ``setup_id=""`` and hit ``get_setup("")``.
+        A bare setup id (the value stored before selections carried triggers, which the
+        front still reads) is the whole tool, as ``triggers: {}``.
 
         Args:
             data: Raw validation input — a list of selection dicts from the frontend, or a dict.
@@ -85,13 +94,25 @@ class ToolReference(BaseModel):
         kept: list[object] = []
         for e in data:
             if isinstance(e, dict):
-                sid = (e.get("setup_id") or e.get("setupId") or "").strip()
+                sid = e.get("setup_id") or e.get("setupId") or ""
+                if isinstance(sid, str):
+                    sid = sid.strip()
+                else:
+                    # TODO(validate): SETUP-ID-NOT-STRING a non-string setupId is refused with a ValidationError
+                    logger.info("[VALIDATE SETUP-ID-NOT-STRING] tool_reference_input: setupId is not a string: %r", e)
                 if sid:
-                    kept.append({"setup_id": sid, "triggers": e.get("triggers", {})})
+                    # No default: ``{}`` turns the whole tool on, a row without triggers is refused.
+                    kept.append({"setup_id": sid, "triggers": e.get("triggers")})
                     continue
             elif isinstance(e, ToolSelection):
                 if e.setup_id.strip():
                     kept.append(e)
+                    continue
+            elif isinstance(e, str):
+                if sid := e.strip():
+                    # TODO(validate): TOOL-SELECTION-BARE-ID a kin stored as bare setup ids runs with the whole tools
+                    logger.info("[VALIDATE TOOL-SELECTION-BARE-ID] tool %s stored as a bare setup id: whole tool", sid)
+                    kept.append({"setup_id": sid, "triggers": {}})
                     continue
             else:
                 kept.append(e)
@@ -149,8 +170,6 @@ class ToolReference(BaseModel):
                 return None
             if tool_info is None or not trim:
                 return tool_info
-            if not any(entry.triggers.values()):
-                return tool_info
             enabled = entry.enabled([t.name for t in tool_info.tools])
             return tool_info.model_copy(
                 update={"tools": [t for t in tool_info.tools if t.name in enabled]},
@@ -160,7 +179,7 @@ class ToolReference(BaseModel):
         return [r for r in results if r is not None]
 
     @staticmethod
-    async def _resolve_single(
+    async def _resolve_single(  # ruff: ignore[complex-structure]
         entry: "ToolSelection",
         registry: RegistryStrategy,
         communication: CommunicationStrategy,
@@ -183,8 +202,8 @@ class ToolReference(BaseModel):
             communication: Communication service for module schemas.
 
         Returns:
-            ToolModuleInfo on success; ``None`` on registry miss or when no
-            enabled trigger matches the module's advertised triggers.
+            ToolModuleInfo on success; ``None`` on registry miss or when the
+            selection turns none of the module's advertised triggers on.
         """
         setup = await registry.get_setup(entry.setup_id)
         if not setup or not setup.module_id:
@@ -193,7 +212,14 @@ class ToolReference(BaseModel):
                 entry.setup_id,
             )
             return None
-        info = await registry.discover_by_id(setup.module_id)
+        try:
+            info = await registry.discover_by_id(setup.module_id)
+        except RegistryModuleNotFoundError:
+            # TODO(validate): TOOL-MODULE-GONE a registry not-found reads as module_not_discovered, without a trace
+            logger.debug(
+                "[VALIDATE TOOL-MODULE-GONE] setup_id=%s module_id=%s not found", entry.setup_id, setup.module_id
+            )
+            info = None
         if not info:
             logger.warning(
                 "Tool resolve failed: setup_id=%s tool_name=%s module_id=%s reason=module_not_discovered",
@@ -230,7 +256,14 @@ class ToolReference(BaseModel):
                 sorted(unknown),
                 sorted(available),
             )
-        if entry.predates(available) and (added := sorted(available - set(entry.triggers))):
+        if not entry.triggers:
+            # TODO(validate): TRIGGER-EMPTY-WHOLE-TOOL a selection saved with triggers {} gets the whole tool
+            logger.info(
+                "[VALIDATE TRIGGER-EMPTY-WHOLE-TOOL] Tool '%s' selection records no trigger: all %d turned on",
+                entry.setup_id,
+                len(available),
+            )
+        elif entry.predates(available) and (added := sorted(available - set(entry.triggers))):
             # TODO(validate): TRIGGER-DEFAULT-ON a kin saved before its tool renamed triggers gets the new ones on
             logger.warning(
                 "[VALIDATE TRIGGER-DEFAULT-ON] Tool '%s' selection predates the module's triggers: %s turned on "
@@ -239,7 +272,7 @@ class ToolReference(BaseModel):
                 added,
             )
 
-        post_count = len(entry.enabled(available)) if enabled_triggers else len(tool_info.tools)
+        on = entry.enabled(available)
         logger.debug(
             "[perf] tool_resolve: setup_id=%s slug=%s "
             "user_triggers_enabled=%d user_triggers_total=%d "
@@ -249,7 +282,7 @@ class ToolReference(BaseModel):
             len(enabled_triggers),
             len(entry.triggers),
             len(available),
-            post_count,
+            len(on),
         )
         if logger.isEnabledFor(logging.DEBUG):
             logger.debug(
@@ -259,13 +292,19 @@ class ToolReference(BaseModel):
                 sorted(available),
             )
 
-        if post_count == 0:
+        if not on:
             if not available:
                 reason = "module_exposes_no_triggers"
             elif enabled_triggers and not (enabled_triggers & available):
                 reason = "all_user_triggers_unknown"
             else:
                 reason = "post_filter_empty"
+                # TODO(validate): TRIGGER-FALSE-OFF a selection turning no trigger on is dropped, not the whole module
+                logger.info(
+                    "[VALIDATE TRIGGER-FALSE-OFF] Tool '%s' selection turns no trigger on, dropped: %s",
+                    entry.setup_id,
+                    dict(entry.triggers),
+                )
             logger.warning(
                 "Tool resolved with 0 functions, dropped: "
                 "setup_id=%s slug=%s reason=%s user_enabled=%d module_available=%d",
@@ -318,7 +357,6 @@ class _ToolReferenceInputSchema:
                     "triggers": {
                         "type": "object",
                         "additionalProperties": {"type": "boolean"},
-                        "minProperties": 1,
                         "maxProperties": 100,
                     },
                 },

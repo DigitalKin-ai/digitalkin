@@ -1,499 +1,864 @@
-"""Unit tests for ModuleServicer gRPC service.
+"""ModuleServicer over a real gRPC round-trip, serving real modules.
 
-This module contains comprehensive tests for the ModuleServicer class, which handles
-module lifecycle, monitoring, and schema introspection operations.
+``ServedModule`` builds the servicer through its own ``__init__`` (LOCAL services, real
+``SingleJobManager``) and puts it behind a real ``grpc.aio`` server with the interceptors
+``ModuleServer`` installs. Requests and replies cross protobuf serialization, the config setup runs
+the real ``BaseModule.start_config_setup`` pipeline, and only Redis (the fan-out publish) is a fake.
+The status mapping of a failed job is the one place where the job manager is scripted.
 """
 
-from collections.abc import Iterator
-from typing import TYPE_CHECKING, Any
-from unittest.mock import AsyncMock, Mock, patch
+from __future__ import annotations
+
+import asyncio
+import json
+import time
+from types import SimpleNamespace
+from typing import TYPE_CHECKING, Any, Literal
 
 import grpc
 import pytest
 from agentic_mesh_protocol.module.v1 import module_dto_pb2
 from agentic_mesh_protocol.setup.v1 import setup_messages_pb2
 from google.protobuf import json_format, struct_pb2
-from pydantic import BaseModel, ValidationError
 
-from digitalkin.core.job_manager.base_job_manager import BaseJobManager
+from digitalkin.core.task_manager.redis.redis_signal import SharedRedisListener
+from digitalkin.grpc_servers import module_servicer as module_servicer_module
 from digitalkin.grpc_servers.exceptions import PermissionDeniedError
-from digitalkin.grpc_servers.module_servicer import ModuleServicer
 from digitalkin.models.module.module import ModuleCodeModel
-from digitalkin.models.settings.module import get_module_settings
-from digitalkin.modules._base_module import BaseModule
-from tests.fixtures.grpc_fixtures import FakeContext
+from digitalkin.models.settings.server.servicer import get_module_servicer_settings
+from digitalkin.models.settings.task_manager import get_job_manager_settings
+from digitalkin.services.setup.exceptions import SetupNotFoundError
+from digitalkin.services.setup.setup_strategy import SetupVersionData
+from digitalkin.services.user_profile.user_profile_strategy import UserProfileStrategy
+from tests.grpc_server.grpc_server_support import (
+    BareModule,
+    CodeFieldModule,
+    CostedModule,
+    ProbeModule,
+    ServedModule,
+)
 
 if TYPE_CHECKING:
-    import asyncio
+    from collections.abc import AsyncIterator
 
-MODULE_ID = "modules:test"
+pytestmark = [pytest.mark.comp_grpc_server, pytest.mark.grpc, pytest.mark.timeout(30)]
+
+MODULE_ID = "modules:probe"
+
+# (rpc, request message, ``ModuleResult`` outcome field, module classmethod, text of the INTERNAL abort)
+SCHEMA_RPCS = [
+    ("GetModuleInput", "GetModuleInputRequest", "input_schema", "get_input_format", "input format"),
+    ("GetModuleOutput", "GetModuleOutputRequest", "output_schema", "get_output_format", "output format"),
+    ("GetModuleSetup", "GetModuleSetupRequest", "setup_schema", "get_setup_format", "setup format"),
+    ("GetModuleSecret", "GetModuleSecretRequest", "secret_schema", "get_secret_format", "secret format"),
+    (
+        "GetConfigSetupModule",
+        "GetConfigSetupModuleRequest",
+        "config_setup_schema",
+        "get_config_setup_format",
+        "config setup format",
+    ),
+    ("GetModuleCost", "GetModuleCostRequest", "cost_schema", "get_cost_format", "cost format"),
+    (
+        "GetModuleSelectInput",
+        "GetModuleSelectInputRequest",
+        "select_input_schema",
+        "get_select_input_format",
+        "select input format",
+    ),
+]
 
 
-# Mock Module Class for testing
-class MockModule(BaseModule):
-    """Mock module class for testing purposes."""
+class BrokenSchemaModule(ProbeModule):
+    """Every schema builder fails."""
 
-    name = "test_module"
-    description = "Test module for unit tests"
-
-    @classmethod
-    def discover(cls) -> None:
-        """Mock discover method."""
-
-    @classmethod
-    def create_input_model(cls, input_data: dict[str, Any]) -> dict[str, Any]:
-        """Mock input model creation."""
-        return input_data
-
-    @classmethod
-    def create_output_model(cls, output_data: dict[str, Any]) -> dict[str, Any]:
-        """Mock output model creation."""
-        return output_data
-
-    @classmethod
-    async def create_setup_model(cls, setup_data: dict[str, Any], *, config_fields: bool = False) -> dict[str, Any]:  # noqa: ARG003
-        """Mock setup model creation."""
-        return setup_data
-
-    @classmethod
-    def create_config_setup_model(cls, config_setup_data: dict[str, Any]) -> dict[str, Any]:
-        """Mock config setup model creation."""
-        return config_setup_data
-
-    @classmethod
-    async def get_input_format(cls, *, llm_format: bool = False) -> str:  # noqa: ARG003
-        """Mock input format schema."""
-        return '{"type": "object", "properties": {"message": {"type": "string"}}}'
+    name = "BrokenSchemaModule"
 
     @classmethod
-    async def get_select_input_format(cls) -> str:
-        """Mock select input format schema."""
-        return '{"type": "object", "properties": {"trigger": {"type": "string"}}}'
+    async def _fail(cls, **_kwargs: Any) -> str:
+        msg = "schema build failed"
+        raise RuntimeError(msg)
 
-    @classmethod
-    async def get_output_format(cls, *, llm_format: bool = False) -> str:  # noqa: ARG003
-        """Mock output format schema."""
-        return '{"type": "object", "properties": {"result": {"type": "string"}}}'
+    get_input_format = get_output_format = get_setup_format = get_secret_format = _fail
+    get_config_setup_format = get_cost_format = get_select_input_format = _fail
 
-    @classmethod
-    async def get_setup_format(cls, *, llm_format: bool = False) -> str:  # noqa: ARG003
-        """Mock setup format schema."""
-        return '{"type": "object", "properties": {"config": {"type": "string"}}}'
 
-    @classmethod
-    async def get_secret_format(cls, *, llm_format: bool = False) -> str:  # noqa: ARG003
-        """Mock secret format schema."""
-        return '{"type": "object", "properties": {"api_key": {"type": "string"}}}'
+class _DenyList(UserProfileStrategy):
+    """Access backend refusing the listed setups; records every check."""
 
-    @classmethod
-    async def get_config_setup_format(cls, *, llm_format: bool = False) -> str:  # noqa: ARG003
-        """Mock config setup format schema."""
-        return '{"type": "object", "properties": {"setup_config": {"type": "string"}}}'
+    def __init__(self, *denied: str) -> None:
+        super().__init__(mission_id="", setup_id="", setup_version_id="")
+        self.denied = set(denied)
+        self.checks: list[tuple[str, str]] = []
 
-    @classmethod
-    async def get_cost_format(cls, *, llm_format: bool = False) -> str:  # noqa: ARG003
-        """Mock cost format schema."""
-        return '{"type": "object", "properties": {"tokens": {"type": "number"}}}'
+    async def get_user_profile(self) -> dict[str, Any] | None:
+        return None
+
+    async def check_resource_access(
+        self, resource: Literal["setup_id", "module_id", "mission_id", "storage_id", "file_id"], resource_id: str
+    ) -> bool:
+        self.checks.append((resource, resource_id))
+        return resource_id not in self.denied
+
+
+class _SetupBackend:
+    """Setup service boundary: counts fetches, can be gated, failed, or emptied per setup id."""
+
+    def __init__(self) -> None:
+        self.fetches: list[dict[str, str]] = []
+        self.gate: asyncio.Event | None = None
+        self.error: Exception | None = None
+        self.missing: set[str] = set()
+
+    async def get_setup(self, setup_dict: dict[str, str]) -> Any:
+        self.fetches.append(dict(setup_dict))
+        fetch_number = len(self.fetches)
+        if self.gate is not None:
+            await self.gate.wait()
+        if self.error is not None:
+            raise self.error
+        if setup_dict["setup_id"] in self.missing:
+            # As GrpcSetup and DefaultSetup: a missing setup raises, get_setup never answers None.
+            raise SetupNotFoundError(setup_dict["setup_id"])
+        version = SetupVersionData.model_construct(
+            id=f"setup_versions:{fetch_number}", setup_id=setup_dict["setup_id"], content={"fetch": fetch_number}
+        )
+        return SimpleNamespace(current_setup_version=version)
+
+
+class _Call:
+    """Request builders and the error-unwrapping call used by every class below."""
+
+    @staticmethod
+    def schema_request(request_name: str, module_id: str = MODULE_ID, *, llm_format: bool = False) -> Any:
+        request = module_dto_pb2.__dict__[request_name](module_id=module_id)
+        if "llm_format" in request.DESCRIPTOR.fields_by_name:
+            request.llm_format = llm_format
+        return request
+
+    @staticmethod
+    def config_request(
+        content: dict[str, Any],
+        version_content: dict[str, Any] | None = None,
+        setup_id: str = "setups:9",
+    ) -> module_dto_pb2.ConfigSetupModuleRequest:
+        return module_dto_pb2.ConfigSetupModuleRequest(
+            mission_id="missions:1",
+            setup_version=setup_messages_pb2.SetupVersion(
+                id="setup_versions:9",
+                setup_id=setup_id,
+                version="v7",
+                content=json_format.ParseDict(
+                    content if version_content is None else version_content, struct_pb2.Struct()
+                ),
+            ),
+            content=json_format.ParseDict(content, struct_pb2.Struct()),
+        )
+
+    @staticmethod
+    async def failure(call: Any) -> tuple[grpc.StatusCode, str]:
+        with pytest.raises(grpc.aio.AioRpcError) as error:
+            await call
+        return error.value.code(), error.value.details()
 
 
 @pytest.fixture
-def mock_job_manager():
-    """Create a mock job manager for testing."""
-    manager = AsyncMock(spec=BaseJobManager)
-    manager.tasks = {}
-    manager.create_config_setup_instance_job = AsyncMock(return_value="test-config-job-id")
-    manager.generate_config_setup_module_response = AsyncMock(return_value={"updated": "config"})
-    return manager
-
-
-@pytest.fixture
-def mock_setup_strategy():
-    """Create a mock setup strategy."""
-    setup_mock = Mock()
-    setup_data = Mock()
-    setup_data.current_setup_version.content = {"test": "setup"}
-    setup_data.current_setup_version.setup_id = "setups:123"
-    setup_data.current_setup_version.id = "setup_versions:123"
-    setup_mock.get_setup = AsyncMock(return_value=setup_data)
-    return setup_mock
-
-
-@pytest.fixture
-def module_servicer(mock_job_manager, mock_setup_strategy):
-    """Create a ModuleServicer instance with mocked dependencies."""
-    # Create instance without calling __init__
-    servicer = ModuleServicer.__new__(ModuleServicer)
-    servicer.module_class = MockModule
-    servicer.job_manager = mock_job_manager
-    servicer.setup = mock_setup_strategy
-    servicer.user_profile = AsyncMock()
-    servicer.user_profile.check_resource_access = AsyncMock(return_value=True)
-    servicer._redis_client = AsyncMock()
-    servicer._setup_cache = {}
-    servicer._setup_inflight: dict[str, asyncio.Future] = {}
-    servicer._registry_cache = None
-    servicer._tool_cache_by_setup = {}
-    servicer._communication_cache = None
-
-    return servicer
-
-
-@pytest.fixture
-def fake_context():
-    """Create a fake gRPC context for testing."""
-    return FakeContext()
-
-
-def config_setup_request(content: dict[str, Any] | None = None) -> module_dto_pb2.ConfigSetupModuleRequest:
-    """Build a ConfigSetupModuleRequest for setup version ``setup_versions:123``."""
-    setup_version = setup_messages_pb2.SetupVersion(
-        id="setup_versions:123",
-        setup_id="setups:123",
-        version="v1",
-        content=json_format.ParseDict({"existing": "config"} if content is None else content, struct_pb2.Struct()),
-    )
-    return module_dto_pb2.ConfigSetupModuleRequest(
-        mission_id="missions:456",
-        setup_version=setup_version,
-        content=json_format.ParseDict({"new": "config"}, struct_pb2.Struct()),
-    )
-
-
-class TestGetModuleInput:
-    """Tests for GetModuleInput endpoint."""
-
-    @pytest.fixture(autouse=True)
-    def module_id_env(self, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
-        """Serve as ``MODULE_ID``, set the way a deployment sets it: ``DIGITALKIN_MODULE_ID``.
-
-        Yields:
-            Nothing; the settings cache is cleared on both sides so no other test sees the id.
-        """
-        monkeypatch.setenv("DIGITALKIN_MODULE_ID", MODULE_ID)
-        get_module_settings.cache_clear()
-        yield
-        get_module_settings.cache_clear()
-
-    @pytest.mark.validation
-    async def test_get_module_input_other_module_id_is_not_found(self, module_servicer, fake_context):
-        """A request addressed to another module aborts with NOT_FOUND before the input format is built."""
-        request = module_dto_pb2.GetModuleInputRequest(module_id="modules:other")
-
-        with (
-            patch.object(MockModule, "get_input_format", AsyncMock(return_value="{}")) as get_format,
-            pytest.raises(Exception, match="RPC aborted"),
-        ):
-            await module_servicer.GetModuleInput(request, fake_context)
-
-        assert fake_context.get_code() == grpc.StatusCode.NOT_FOUND
-        assert fake_context.get_details() == f"module modules:other is not served here (this module is {MODULE_ID})"
-        get_format.assert_not_awaited()
-
-    async def test_get_module_input_success(self, module_servicer, fake_context):
-        """The input schema rides in ``result.input_schema``, identified by the module id."""
-        request = module_dto_pb2.GetModuleInputRequest(module_id=MODULE_ID, llm_format=False)
-
-        response = await module_servicer.GetModuleInput(request, fake_context)
-
-        assert response.result.WhichOneof("outcome") == "input_schema"
-        assert response.result.identifier == MODULE_ID
-        assert "message" in json_format.MessageToDict(response.result.input_schema)["properties"]
-        assert fake_context.get_code() == grpc.StatusCode.OK
-
-    async def test_get_module_input_llm_format(self, module_servicer, fake_context):
-        """The llm_format flag is forwarded to the module."""
-        request = module_dto_pb2.GetModuleInputRequest(module_id=MODULE_ID, llm_format=True)
-
-        with patch.object(MockModule, "get_input_format", AsyncMock(return_value="{}")) as get_format:
-            response = await module_servicer.GetModuleInput(request, fake_context)
-
-        get_format.assert_awaited_once_with(llm_format=True)
-        assert response.result.WhichOneof("outcome") == "input_schema"
-
-    async def test_get_module_input_not_implemented(self, module_servicer, fake_context):
-        """A module without an input format aborts with UNIMPLEMENTED."""
-        with patch.object(MockModule, "get_input_format", side_effect=NotImplementedError("Not implemented")):
-            request = module_dto_pb2.GetModuleInputRequest(module_id=MODULE_ID, llm_format=False)
-
-            with pytest.raises(Exception, match="RPC aborted"):
-                await module_servicer.GetModuleInput(request, fake_context)
-
-        assert fake_context.get_code() == grpc.StatusCode.UNIMPLEMENTED
-        assert "Not implemented" in fake_context.get_details()
-
-    async def test_get_module_input_failure_is_internal(self, module_servicer, fake_context):
-        """An unexpected failure aborts with INTERNAL, not UNKNOWN."""
-        with patch.object(MockModule, "get_input_format", side_effect=RuntimeError("boom")):
-            request = module_dto_pb2.GetModuleInputRequest(module_id=MODULE_ID)
-
-            with pytest.raises(Exception, match="RPC aborted"):
-                await module_servicer.GetModuleInput(request, fake_context)
-
-        assert fake_context.get_code() == grpc.StatusCode.INTERNAL
-        assert "boom" in fake_context.get_details()
-
-
-class TestGetModuleSelectInput:
-    """Tests for GetModuleSelectInput endpoint."""
-
-    async def test_get_module_select_input_success(self, module_servicer, fake_context):
-        """The select input schema rides in ``result.select_input_schema``."""
-        request = module_dto_pb2.GetModuleSelectInputRequest(module_id=MODULE_ID)
-
-        response = await module_servicer.GetModuleSelectInput(request, fake_context)
-
-        assert response.result.WhichOneof("outcome") == "select_input_schema"
-        assert response.result.identifier == MODULE_ID
-        assert "trigger" in json_format.MessageToDict(response.result.select_input_schema)["properties"]
-
-    async def test_get_module_select_input_failure_is_internal(self, module_servicer, fake_context):
-        """A failing select input format aborts with INTERNAL."""
-        with patch.object(MockModule, "get_select_input_format", side_effect=RuntimeError("boom")):
-            request = module_dto_pb2.GetModuleSelectInputRequest(module_id=MODULE_ID)
-
-            with pytest.raises(Exception, match="RPC aborted"):
-                await module_servicer.GetModuleSelectInput(request, fake_context)
-
-        assert fake_context.get_code() == grpc.StatusCode.INTERNAL
-
-
-class TestGetModuleOutput:
-    """Tests for GetModuleOutput endpoint."""
-
-    async def test_get_module_output_success(self, module_servicer, fake_context):
-        """The output schema rides in ``result.output_schema``."""
-        request = module_dto_pb2.GetModuleOutputRequest(module_id=MODULE_ID, llm_format=False)
-
-        response = await module_servicer.GetModuleOutput(request, fake_context)
-
-        assert response.result.WhichOneof("outcome") == "output_schema"
-        assert response.result.identifier == MODULE_ID
-        assert "result" in json_format.MessageToDict(response.result.output_schema)["properties"]
-
-    async def test_get_module_output_not_implemented(self, module_servicer, fake_context):
-        """A module without an output format aborts with UNIMPLEMENTED."""
-        with patch.object(MockModule, "get_output_format", side_effect=NotImplementedError("Not implemented")):
-            request = module_dto_pb2.GetModuleOutputRequest(module_id=MODULE_ID, llm_format=False)
-
-            with pytest.raises(Exception, match="RPC aborted"):
-                await module_servicer.GetModuleOutput(request, fake_context)
-
-        assert fake_context.get_code() == grpc.StatusCode.UNIMPLEMENTED
-
-
-class TestGetModuleSetup:
-    """Tests for GetModuleSetup endpoint."""
-
-    async def test_get_module_setup_success(self, module_servicer, fake_context):
-        """The setup schema rides in ``result.setup_schema``."""
-        request = module_dto_pb2.GetModuleSetupRequest(module_id=MODULE_ID, llm_format=False)
-
-        response = await module_servicer.GetModuleSetup(request, fake_context)
-
-        assert response.result.WhichOneof("outcome") == "setup_schema"
-        assert response.result.identifier == MODULE_ID
-        assert "config" in json_format.MessageToDict(response.result.setup_schema)["properties"]
-
-    async def test_get_module_setup_not_implemented(self, module_servicer, fake_context):
-        """A module without a setup format aborts with UNIMPLEMENTED."""
-        with patch.object(MockModule, "get_setup_format", side_effect=NotImplementedError("Not implemented")):
-            request = module_dto_pb2.GetModuleSetupRequest(module_id=MODULE_ID, llm_format=False)
-
-            with pytest.raises(Exception, match="RPC aborted"):
-                await module_servicer.GetModuleSetup(request, fake_context)
-
-        assert fake_context.get_code() == grpc.StatusCode.UNIMPLEMENTED
-
-
-class TestGetModuleSecret:
-    """Tests for GetModuleSecret endpoint."""
-
-    async def test_get_module_secret_success(self, module_servicer, fake_context):
-        """The secret schema rides in ``result.secret_schema``."""
-        request = module_dto_pb2.GetModuleSecretRequest(module_id=MODULE_ID, llm_format=False)
-
-        response = await module_servicer.GetModuleSecret(request, fake_context)
-
-        assert response.result.WhichOneof("outcome") == "secret_schema"
-        assert response.result.identifier == MODULE_ID
-        assert "api_key" in json_format.MessageToDict(response.result.secret_schema)["properties"]
-
-    async def test_get_module_secret_not_implemented(self, module_servicer, fake_context):
-        """A module without a secret format aborts with UNIMPLEMENTED."""
-        with patch.object(MockModule, "get_secret_format", side_effect=NotImplementedError("Not implemented")):
-            request = module_dto_pb2.GetModuleSecretRequest(module_id=MODULE_ID, llm_format=False)
-
-            with pytest.raises(Exception, match="RPC aborted"):
-                await module_servicer.GetModuleSecret(request, fake_context)
-
-        assert fake_context.get_code() == grpc.StatusCode.UNIMPLEMENTED
-
-
-class TestGetConfigSetupModule:
-    """Tests for GetConfigSetupModule endpoint."""
-
-    async def test_get_config_setup_module_success(self, module_servicer, fake_context):
-        """The config setup schema rides in ``result.config_setup_schema``."""
-        request = module_dto_pb2.GetConfigSetupModuleRequest(module_id=MODULE_ID, llm_format=False)
-
-        response = await module_servicer.GetConfigSetupModule(request, fake_context)
-
-        assert response.result.WhichOneof("outcome") == "config_setup_schema"
-        assert response.result.identifier == MODULE_ID
-        assert "setup_config" in json_format.MessageToDict(response.result.config_setup_schema)["properties"]
-
-    async def test_get_config_setup_module_not_implemented(self, module_servicer, fake_context):
-        """A module without a config setup format aborts with UNIMPLEMENTED."""
-        with patch.object(MockModule, "get_config_setup_format", side_effect=NotImplementedError("Not implemented")):
-            request = module_dto_pb2.GetConfigSetupModuleRequest(module_id=MODULE_ID, llm_format=False)
-
-            with pytest.raises(Exception, match="RPC aborted"):
-                await module_servicer.GetConfigSetupModule(request, fake_context)
-
-        assert fake_context.get_code() == grpc.StatusCode.UNIMPLEMENTED
-
-
-class TestGetModuleCost:
-    """Tests for GetModuleCost endpoint."""
-
-    async def test_get_module_cost_success(self, module_servicer, fake_context):
-        """The cost schema rides in ``result.cost_schema``."""
-        request = module_dto_pb2.GetModuleCostRequest(module_id=MODULE_ID)
-
-        response = await module_servicer.GetModuleCost(request, fake_context)
-
-        assert response.result.WhichOneof("outcome") == "cost_schema"
-        assert response.result.identifier == MODULE_ID
-        assert "tokens" in json_format.MessageToDict(response.result.cost_schema)["properties"]
-
-    async def test_get_module_cost_not_implemented(self, module_servicer, fake_context):
-        """A module without a cost format aborts with UNIMPLEMENTED."""
-        with patch.object(MockModule, "get_cost_format", side_effect=NotImplementedError("Not implemented")):
-            request = module_dto_pb2.GetModuleCostRequest(module_id=MODULE_ID)
-
-            with pytest.raises(Exception, match="RPC aborted"):
-                await module_servicer.GetModuleCost(request, fake_context)
-
-        assert fake_context.get_code() == grpc.StatusCode.UNIMPLEMENTED
-
-
-class TestConfigSetupModule:
-    """Tests for ConfigSetupModule endpoint."""
-
-    async def test_config_setup_module_success(self, module_servicer, fake_context, mock_job_manager):
-        """The configured setup version rides in ``result.setup_version``, identified by its id."""
-        response = await module_servicer.ConfigSetupModule(config_setup_request(), fake_context)
-
-        assert response.result.WhichOneof("outcome") == "setup_version"
-        assert response.result.identifier == "setup_versions:123"
-        assert response.result.setup_version.setup_id == "setups:123"
-        assert json_format.MessageToDict(response.result.setup_version.content) == {"updated": "config"}
-        mock_job_manager.create_config_setup_instance_job.assert_awaited_once()
-        mock_job_manager.generate_config_setup_module_response.assert_awaited_once_with("test-config-job-id")
-
-    async def test_config_setup_module_access_denied(self, module_servicer, fake_context, mock_job_manager):
-        """A setup the caller may not access aborts with PERMISSION_DENIED before any job starts."""
-        module_servicer.user_profile.check_resource_access = AsyncMock(return_value=False)
-
-        with pytest.raises(Exception, match="RPC aborted"):
-            await module_servicer.ConfigSetupModule(config_setup_request(), fake_context)
-
-        assert fake_context.get_code() == grpc.StatusCode.PERMISSION_DENIED
-        assert "setups:123" in fake_context.get_details()
-        module_servicer.user_profile.check_resource_access.assert_awaited_once_with("setup_id", "setups:123")
-        mock_job_manager.create_config_setup_instance_job.assert_not_awaited()
-
-    async def test_config_setup_module_start_failure_is_internal(
-            self, module_servicer, fake_context, mock_job_manager
-    ):
-        """Regression: a module failing to start escaped the servicer and surfaced as UNKNOWN."""
-        mock_job_manager.create_config_setup_instance_job = AsyncMock(side_effect=RuntimeError("boom"))
-
-        with pytest.raises(Exception, match="RPC aborted"):
-            await module_servicer.ConfigSetupModule(config_setup_request(), fake_context)
-
-        assert fake_context.get_code() == grpc.StatusCode.INTERNAL
-        assert "module failed to start config setup: boom" in fake_context.get_details()
-        mock_job_manager.generate_config_setup_module_response.assert_not_awaited()
+async def served(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[ServedModule]:
+    async with ServedModule(ProbeModule, monkeypatch) as module:
+        yield module
+
+
+@pytest.mark.contract
+class TestSchemaRpcs:
+    """Each schema RPC answers with its own ``ModuleResult`` outcome, identified by the module id."""
+
+    @pytest.mark.parametrize("llm_format", [False, True])
+    @pytest.mark.parametrize(("rpc", "request_name", "field", "builder", "_label"), SCHEMA_RPCS)
+    async def test_reply_carries_the_schema_of_that_rpc_in_the_requested_form(
+        self, served: ServedModule, rpc: str, request_name: str, field: str, builder: str, _label: str, llm_format: bool
+    ) -> None:
+        builders = {
+            "get_input_format": ProbeModule.get_input_format,
+            "get_output_format": ProbeModule.get_output_format,
+            "get_setup_format": ProbeModule.get_setup_format,
+            "get_secret_format": ProbeModule.get_secret_format,
+            "get_config_setup_format": ProbeModule.get_config_setup_format,
+            "get_cost_format": ProbeModule.get_cost_format,
+        }
+        if builder in builders:
+            expected = json.loads(await builders[builder](llm_format=llm_format))
+        else:
+            expected = json.loads(await ProbeModule.get_select_input_format())
+
+        response = await served.stub.__dict__[rpc](_Call.schema_request(request_name, llm_format=llm_format))
+
+        assert response.result.WhichOneof("outcome") == field
+        assert json_format.MessageToDict(response.result, preserving_proto_field_name=True) == {
+            "identifier": MODULE_ID,
+            field: expected,
+        }
+
+    async def test_setup_forms_differ_by_the_fields_they_are_documented_to_carry(self, served: ServedModule) -> None:
+        """Runtime setup: hidden fields, no config-only ones. Config setup: the reverse. LLM form: wrapped."""
+        runtime = await served.stub.GetModuleSetup(_Call.schema_request("GetModuleSetupRequest"))
+        config = await served.stub.GetConfigSetupModule(_Call.schema_request("GetConfigSetupModuleRequest"))
+        config_llm = await served.stub.GetConfigSetupModule(
+            _Call.schema_request("GetConfigSetupModuleRequest", llm_format=True)
+        )
+
+        runtime_fields = set(runtime.result.setup_schema["properties"])
+        assert {"temperature", "max_tokens", "seen_user"} <= runtime_fields
+        assert "model_name" not in runtime_fields
+        assert set(config.result.config_setup_schema["properties"]) == {"model_name", "temperature", "max_tokens"}
+        assert set(config_llm.result.config_setup_schema) == {"json_schema", "ui_schema"}
+        assert config.result.config_setup_schema["properties"]["max_tokens"]["default"] == 1024
+
+    async def test_input_schema_offers_the_module_trigger_and_the_sdk_utility_protocols(
+        self, served: ServedModule
+    ) -> None:
+        response = await served.stub.GetModuleInput(_Call.schema_request("GetModuleInputRequest"))
+
+        mapping = dict(response.result.input_schema["properties"]["root"]["discriminator"]["mapping"])
+        assert set(mapping) == {"probe", "healthcheck_ping", "healthcheck_services", "healthcheck_status"}
+        assert "cost_limits" in response.result.input_schema["properties"]
+
+    async def test_cost_schema_lists_every_declared_cost_under_its_key(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Two costs, one without a description and one with a rate past 2**53."""
+        async with ServedModule(CostedModule, monkeypatch) as costed:
+            plain = await costed.stub.GetModuleCost(_Call.schema_request("GetModuleCostRequest"))
+            llm = await costed.stub.GetModuleCost(_Call.schema_request("GetModuleCostRequest", llm_format=True))
+
+        assert json_format.MessageToDict(plain.result.cost_schema) == {
+            "llm_input": {
+                "name": "llm_input",
+                "type": "TOKEN_INPUT",
+                "description": "prompt tokens",
+                "unit": "token",
+                "rate": 0.25,
+            },
+            "search": {"name": "search", "type": "API_CALL", "description": None, "unit": "call", "rate": 2**53 + 2},
+        }
+        assert set(llm.result.cost_schema) == {"json_schema", "ui_schema"}
+        assert plain.result.identifier == llm.result.identifier == MODULE_ID
+
+    @pytest.mark.parametrize("llm_format", [False, True])
+    async def test_module_without_costs_answers_ok_with_an_empty_cost_schema(
+        self, monkeypatch: pytest.MonkeyPatch, llm_format: bool
+    ) -> None:
+        """No costs is a valid state, not a missing method: UNIMPLEMENTED would fail every schema read of the tool."""
+        async with ServedModule(BareModule, monkeypatch) as bare:
+            response = await bare.stub.GetModuleCost(
+                _Call.schema_request("GetModuleCostRequest", llm_format=llm_format)
+            )
+
+        assert (response.result.identifier, json_format.MessageToDict(response.result.cost_schema)) == (MODULE_ID, {})
+
+
+@pytest.mark.validation
+class TestSchemaRpcRefusals:
+    async def test_input_of_another_module_is_not_found(self, served: ServedModule) -> None:
+        code, details = await _Call.failure(
+            served.stub.GetModuleInput(_Call.schema_request("GetModuleInputRequest", "modules:other"))
+        )
+
+        assert code == grpc.StatusCode.NOT_FOUND
+        assert details == "module modules:other is not served here (this module is modules:probe)"
 
     @pytest.mark.parametrize(
-        ("code", "status"),
+        ("module_id", "violation"),
         [
-            (str(grpc.StatusCode.DEADLINE_EXCEEDED), grpc.StatusCode.DEADLINE_EXCEEDED),
-            (str(grpc.StatusCode.NOT_FOUND), grpc.StatusCode.NOT_FOUND),
-            ("INVALID_ARGUMENT", grpc.StatusCode.INVALID_ARGUMENT),
-            ("OK", grpc.StatusCode.INTERNAL),
+            ("", "module_id: value is required"),
+            ("probe", "module_id: does not have prefix `modules:`"),
+            ("modules:" + "x" * 249, "module_id: must be at most 256 characters"),
+        ],
+        ids=["empty", "no_prefix", "257_chars"],
+    )
+    @pytest.mark.parametrize(("rpc", "request_name", "_field", "_builder", "_label"), SCHEMA_RPCS)
+    async def test_malformed_module_id_is_refused_before_the_servicer(
+        self,
+        served: ServedModule,
+        rpc: str,
+        request_name: str,
+        _field: str,
+        _builder: str,
+        _label: str,
+        module_id: str,
+        violation: str,
+    ) -> None:
+        code, details = await _Call.failure(served.stub.__dict__[rpc](_Call.schema_request(request_name, module_id)))
+
+        assert code == grpc.StatusCode.INVALID_ARGUMENT
+        assert details.startswith(f"invalid {request_name}: ")
+        assert violation in details.removeprefix(f"invalid {request_name}: ").split("; ")
+
+    async def test_longest_valid_module_id_reaches_the_servicer(self, served: ServedModule) -> None:
+        """256 characters pass the validation: the refusal that follows is the servicer's own NOT_FOUND."""
+        longest = "modules:" + "x" * 248
+
+        code, details = await _Call.failure(
+            served.stub.GetModuleInput(_Call.schema_request("GetModuleInputRequest", longest))
+        )
+
+        assert code == grpc.StatusCode.NOT_FOUND
+        assert longest in details
+
+    @pytest.mark.parametrize(
+        ("rpc", "request_name", "detail"),
+        [
+            ("GetModuleInput", "GetModuleInputRequest", "BareModule' class does not define an 'input_format'."),
+            ("GetModuleOutput", "GetModuleOutputRequest", "'BareModule' class does not define an 'output_format'."),
+            ("GetModuleSecret", "GetModuleSecretRequest", "BareModule' class does not define a 'secret_format'."),
+            ("GetModuleSetup", "GetModuleSetupRequest", "'BareModule' class does not define a 'setup_format'."),
+            (
+                "GetConfigSetupModule",
+                "GetConfigSetupModuleRequest",
+                "'BareModule' class does not define a 'setup_format'.",
+            ),
         ],
     )
-    async def test_config_setup_module_failure_keeps_its_status(
-            self, module_servicer, fake_context, mock_job_manager, code: str, status: grpc.StatusCode
-    ):
-        """Regression: a timed-out or vanished job read as INTERNAL; the status it names now rides through."""
-        mock_job_manager.generate_config_setup_module_response = AsyncMock(
-            return_value=ModuleCodeModel(code=code, message="config setup failed")
+    async def test_module_without_the_format_is_unimplemented(
+        self, monkeypatch: pytest.MonkeyPatch, rpc: str, request_name: str, detail: str
+    ) -> None:
+        async with ServedModule(BareModule, monkeypatch) as bare:
+            code, details = await _Call.failure(bare.stub.__dict__[rpc](_Call.schema_request(request_name)))
+
+        assert code == grpc.StatusCode.UNIMPLEMENTED
+        assert details.endswith(detail)
+
+    @pytest.mark.parametrize(("rpc", "request_name", "_field", "_builder", "label"), SCHEMA_RPCS)
+    async def test_failing_schema_builder_is_internal_and_names_the_schema(
+        self, monkeypatch: pytest.MonkeyPatch, rpc: str, request_name: str, _field: str, _builder: str, label: str
+    ) -> None:
+        async with ServedModule(BrokenSchemaModule, monkeypatch) as broken:
+            code, details = await _Call.failure(broken.stub.__dict__[rpc](_Call.schema_request(request_name)))
+
+        assert code == grpc.StatusCode.INTERNAL
+        assert details == f"Failed to get {label}: schema build failed"
+
+
+@pytest.mark.lifecycle
+class TestConfigSetupModule:
+    """The real config-setup pipeline: validate, run the module, cache, fan out, answer."""
+
+    async def test_answer_is_the_setup_the_module_produced(self, served: ServedModule) -> None:
+        """The module doubles ``max_tokens`` past 2**53 and reads a request header; config-only fields are gone."""
+        response = await served.stub.ConfigSetupModule(
+            _Call.config_request({"model_name": "gpt", "temperature": 0.1, "max_tokens": 2**52 + 1}),
+            metadata=(("x-user", "u-42"),),
         )
 
-        with pytest.raises(Exception, match="RPC aborted"):
-            await module_servicer.ConfigSetupModule(config_setup_request(), fake_context)
+        result = response.result
+        assert result.WhichOneof("outcome") == "setup_version"
+        assert result.identifier == "setup_versions:9"
+        assert (result.setup_version.id, result.setup_version.setup_id, result.setup_version.version) == (
+            "setup_versions:9",
+            "setups:9",
+            "v7",
+        )
+        assert json_format.MessageToDict(result.setup_version.content) == {
+            "temperature": 0.1,
+            "max_tokens": 2**53 + 2,
+            "seen_user": "u-42",
+        }
 
-        assert fake_context.get_code() == status
-        assert fake_context.get_details() == "config setup failed"
+    async def test_configured_setup_replaces_the_cached_one_and_drops_that_setup_tools_only(
+        self, served: ServedModule
+    ) -> None:
+        servicer = served.servicer
+        stale = SetupVersionData.model_construct(id="setup_versions:old", setup_id="setups:9", content={"old": True})
+        other = SetupVersionData.model_construct(id="setup_versions:o", setup_id="setups:other", content={})
+        servicer._cache_setup("setups:9", stale)
+        servicer._cache_setup("setups:other", other)
+        servicer.set_tool_cache("setups:9", "stale tools")
+        servicer.set_tool_cache("setups:other", "other tools")
 
-    async def test_config_setup_module_module_failure_is_internal(
-            self, module_servicer, fake_context, mock_job_manager
-    ):
-        """A module reporting a ModuleCodeModel aborts with INTERNAL and its message, caching nothing."""
-        mock_job_manager.generate_config_setup_module_response = AsyncMock(
-            return_value=ModuleCodeModel(code="CONFIG_FAILED", message="tool unreachable")
+        await served.stub.ConfigSetupModule(_Call.config_request({"model_name": "gpt", "max_tokens": 10}))
+
+        resolved = await servicer.resolve_setup("setups:9", "missions:1")
+        assert (resolved.id, resolved.setup_id) == ("setup_versions:9", "setups:9")
+        assert resolved.content == {"temperature": 0.5, "max_tokens": 20, "seen_user": ""}
+        assert await servicer.resolve_setup("setups:other", "missions:1") is other
+        assert servicer.get_tool_cache("setups:9") is None
+        assert servicer.get_tool_cache("setups:other") == "other tools"
+
+    async def test_peers_are_told_to_invalidate_setup_then_tools_for_that_setup(self, served: ServedModule) -> None:
+        """``published_at_ns`` is the wall-clock publish time a peer measures the fan-out latency from."""
+        before = time.time_ns()
+        await served.stub.ConfigSetupModule(_Call.config_request({"model_name": "gpt"}, setup_id="setups:fanout"))
+        after = time.time_ns()
+
+        (first_channel, first), (second_channel, second) = served.redis.published
+        assert (first_channel, second_channel) == ("signal_ch:_global_", "signal_ch:_global_")
+        assert first == {
+            "action": "invalidate_setup",
+            "setup_id": "setups:fanout",
+            "published_at_ns": first["published_at_ns"],
+            "origin": SharedRedisListener.PROCESS_ID,
+        }
+        assert second == {**first, "action": "invalidate_tools"}
+        assert isinstance(first["published_at_ns"], int)
+        assert before <= first["published_at_ns"] <= after
+
+    async def test_fan_out_failure_does_not_fail_the_configuration(self, served: ServedModule) -> None:
+        served.redis.fail = True
+
+        response = await served.stub.ConfigSetupModule(_Call.config_request({"model_name": "gpt", "max_tokens": 3}))
+
+        assert response.result.setup_version.content["max_tokens"] == 6
+        assert (await served.servicer.resolve_setup("setups:9", "missions:1")).content["max_tokens"] == 6
+
+    async def test_module_failure_is_internal_and_leaves_nothing_cached_or_running(self, served: ServedModule) -> None:
+        servicer = served.servicer
+        servicer._cache_setup("setups:9", SetupVersionData.model_construct(id="old", setup_id="setups:9", content={}))
+        servicer.set_tool_cache("setups:9", "tools")
+
+        code, details = await _Call.failure(
+            served.stub.ConfigSetupModule(_Call.config_request({"model_name": "explode"}))
         )
 
-        with pytest.raises(Exception, match="RPC aborted"):
-            await module_servicer.ConfigSetupModule(config_setup_request(), fake_context)
+        assert code == grpc.StatusCode.INTERNAL
+        assert details == "config setup failed: tool unreachable"
+        assert "setups:9" not in servicer._setup_cache
+        assert servicer.get_tool_cache("setups:9") == "tools"
+        assert served.redis.published == []
+        assert servicer.job_manager._config_sessions == {}
 
-        assert fake_context.get_code() == grpc.StatusCode.INTERNAL
-        assert fake_context.get_details() == "tool unreachable"
-        assert "setups:123" not in module_servicer._setup_cache
+    async def test_module_that_does_not_answer_in_time_is_deadline_exceeded(
+        self, served: ServedModule, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("DIGITALKIN_JOB_MANAGER_CONFIG_SETUP_TIMEOUT", "0.3")
+        get_job_manager_settings.cache_clear()
 
-    @pytest.mark.regression
-    async def test_a_setup_not_matching_the_model_is_invalid_argument(self, module_servicer, fake_context):
-        """A malformed setup must name its bad fields, not escape as an UNKNOWN servicer crash.
+        code, details = await _Call.failure(
+            served.stub.ConfigSetupModule(_Call.config_request({"model_name": "hang"}), timeout=3)
+        )
 
-        Production (archetype-ada, 2026-09-09) raised pydantic's ValidationError straight out
-        of the servicer: grpc logged "Unexpected [ValidationError] raised by servicer method"
-        and the caller got UNKNOWN with a stack trace instead of the three missing field names.
-        """
+        assert code == grpc.StatusCode.DEADLINE_EXCEEDED
+        assert "did not respond within 0.3 seconds" in details
+        assert served.servicer.job_manager._config_sessions == {}
 
-        class _Expected(BaseModel):
-            agent_setup: dict
-            tools: list
-            knowledge: dict
+    async def test_setup_model_with_a_field_named_code_is_configured(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        async with ServedModule(CodeFieldModule, monkeypatch) as coded:
+            response = await coded.stub.ConfigSetupModule(_Call.config_request({"code": "SUMMER24", "label": "promo"}))
 
-        try:
-            _Expected()
-        except ValidationError as error:
-            mismatch = error
-
-        with (
-            patch.object(MockModule, "create_setup_model", side_effect=mismatch),
-            pytest.raises(Exception, match="RPC aborted"),
-        ):
-            await module_servicer.ConfigSetupModule(config_setup_request({}), fake_context)
-
-        assert fake_context.get_code() == grpc.StatusCode.INVALID_ARGUMENT
-        details = fake_context.get_details()
-        assert "setup_versions:123" in details
-        assert "agent_setup" in details
-        assert "tools" in details
-        assert "knowledge" in details
+        assert json_format.MessageToDict(response.result.setup_version.content) == {
+            "code": "SUMMER24",
+            "label": "promo",
+        }
 
 
-class TestSetupAccessGate:
-    """Setup access control gating resolve_setup."""
+@pytest.mark.validation
+class TestConfigSetupRefusals:
+    @pytest.mark.parametrize(
+        ("content", "version_content", "fields"),
+        [
+            ({"temperature": "hot", "max_tokens": {"a": 1}}, {}, "temperature, max_tokens"),
+            ({"max_tokens": 5}, {"model_name": ["not", "a", "string"]}, "model_name"),
+            ({"max_tokens": 1.5}, {}, "max_tokens"),
+            ({"max_tokens": 5}, {"model_name": None}, "model_name"),
+        ],
+        ids=["request_content", "setup_version_content", "fractional_int", "setup_version_null_config_field"],
+    )
+    async def test_content_not_matching_the_setup_model_names_its_fields(
+        self, served: ServedModule, content: dict[str, Any], version_content: dict[str, Any], fields: str
+    ) -> None:
+        code, details = await _Call.failure(
+            served.stub.ConfigSetupModule(_Call.config_request(content, version_content))
+        )
 
-    async def test_resolve_setup_denied_raises(self, module_servicer: ModuleServicer) -> None:
-        """A denied setup blocks resolve_setup with PermissionDeniedError before any fetch."""
-        module_servicer.user_profile.check_resource_access = AsyncMock(return_value=False)
+        assert code == grpc.StatusCode.INVALID_ARGUMENT
+        assert details == (
+            f"setup version setup_versions:9 does not match the module's setup model (missing/invalid: {fields})"
+        )
+        assert served.servicer.job_manager._config_sessions == {}
+        assert served.redis.published == []
+
+    async def test_request_without_a_setup_version_is_refused_by_validation(self, served: ServedModule) -> None:
+        request = module_dto_pb2.ConfigSetupModuleRequest(
+            mission_id="missions:1", content=json_format.ParseDict({"model_name": "gpt"}, struct_pb2.Struct())
+        )
+
+        code, details = await _Call.failure(served.stub.ConfigSetupModule(request))
+
+        assert code == grpc.StatusCode.INVALID_ARGUMENT
+        assert details == "invalid ConfigSetupModuleRequest: setup_version: value is required"
+
+
+@pytest.mark.security
+class TestConfigSetupAccess:
+    async def test_denied_setup_is_refused_before_anything_is_touched(self, served: ServedModule) -> None:
+        servicer = served.servicer
+        servicer.user_profile = _DenyList("setups:9")
+        cached = SetupVersionData.model_construct(id="setup_versions:kept", setup_id="setups:9", content={})
+        servicer._cache_setup("setups:9", cached)
+
+        code, details = await _Call.failure(
+            served.stub.ConfigSetupModule(_Call.config_request({"model_name": "explode"}))
+        )
+
+        assert code == grpc.StatusCode.PERMISSION_DENIED
+        assert details == "access denied to setup setups:9"
+        assert servicer.user_profile.checks == [("setup_id", "setups:9")]
+        assert servicer._setup_cache["setups:9"][1] is cached
+        assert served.redis.published == []
+
+    async def test_access_is_checked_on_the_setup_being_configured_not_on_a_neighbour(
+        self, served: ServedModule
+    ) -> None:
+        served.servicer.user_profile = _DenyList("setups:someone-else")
+
+        response = await served.stub.ConfigSetupModule(_Call.config_request({"model_name": "gpt"}))
+
+        assert response.result.identifier == "setup_versions:9"
+        assert served.servicer.user_profile.checks == [("setup_id", "setups:9")]
+
+
+@pytest.mark.security
+class TestConfigSetupFailureText:
+    """A config-setup failure reaches the caller as text, so it goes through ``ToolError.redact``.
+
+    Every other module failure text is redacted (changelog 1.0.7): a library error quoting a URL key or a
+    bearer token must not hand the credential to whoever called ``ConfigSetupModule``.
+    """
+
+    async def test_module_failure_text_carries_no_credential(self, served: ServedModule) -> None:
+        code, details = await _Call.failure(served.stub.ConfigSetupModule(_Call.config_request({"model_name": "leak"})))
+
+        assert code == grpc.StatusCode.INTERNAL
+        assert details.startswith("config setup failed: ")
+        assert "https://api.example.com/v1/models" in details
+        assert "sk-live-4242" not in details
+        assert "tok-9f8e7d" not in details
+
+    async def test_start_failure_text_carries_no_credential(self, served: ServedModule) -> None:
+        served.servicer.job_manager = _ScriptedJobs(
+            start_error=RuntimeError(
+                "cannot reach redis://default:s3cr3t-pass@cache.internal:6379/0 (Authorization: Bearer tok-9f8e7d)"
+            )
+        )
+
+        code, details = await _Call.failure(served.stub.ConfigSetupModule(_Call.config_request({"model_name": "gpt"})))
+
+        assert code == grpc.StatusCode.INTERNAL
+        assert details.startswith("module failed to start config setup: cannot reach redis://")
+        assert "s3cr3t-pass" not in details
+        assert "tok-9f8e7d" not in details
+
+
+class _ScriptedJobs:
+    """Job manager boundary for the status mapping: answers a prepared job outcome."""
+
+    def __init__(self, outcome: Any = None, start_error: Exception | None = None) -> None:
+        self.outcome = outcome
+        self.start_error = start_error
+        self.started: list[tuple[Any, ...]] = []
+        self.tasks: dict[str, Any] = {}
+
+    async def create_config_setup_instance_job(
+        self,
+        config_setup_data: Any,
+        mission_id: str,
+        setup_id: str,
+        setup_version_id: str,
+        request_metadata: Any = None,
+    ) -> str:
+        if self.start_error is not None:
+            raise self.start_error
+        self.started.append((config_setup_data.model_dump(), mission_id, setup_id, setup_version_id, request_metadata))
+        return "job-1"
+
+    async def generate_config_setup_module_response(self, job_id: str) -> Any:
+        assert job_id == "job-1"
+        return self.outcome
+
+
+@pytest.mark.contract
+class TestFailedJobStatus:
+    """A failed job names its gRPC status (with or without the ``StatusCode.`` prefix); a free code is INTERNAL."""
+
+    @pytest.mark.parametrize("as_dict", [False, True], ids=["model", "queue_dict"])
+    @pytest.mark.parametrize(
+        ("code", "message", "status", "details"),
+        [
+            ("StatusCode.DEADLINE_EXCEEDED", "too slow", grpc.StatusCode.DEADLINE_EXCEEDED, "too slow"),
+            ("StatusCode.NOT_FOUND", "Module job-1 not found", grpc.StatusCode.NOT_FOUND, "Module job-1 not found"),
+            ("INVALID_ARGUMENT", "bad", grpc.StatusCode.INVALID_ARGUMENT, "bad"),
+            ("PERMISSION_DENIED", "no", grpc.StatusCode.PERMISSION_DENIED, "no"),
+            ("INTERNAL", "config setup failed: x", grpc.StatusCode.INTERNAL, "config setup failed: x"),
+            ("MODULE_FAILED", "tool unreachable", grpc.StatusCode.INTERNAL, "tool unreachable"),
+            ("not_found", "lowercase is a free code", grpc.StatusCode.INTERNAL, "lowercase is a free code"),
+            ("OK", "a failure cannot be OK", grpc.StatusCode.INTERNAL, "a failure cannot be OK"),
+            ("StatusCode.OK", "nor prefixed OK", grpc.StatusCode.INTERNAL, "nor prefixed OK"),
+            ("UNAVAILABLE", None, grpc.StatusCode.UNAVAILABLE, "Config setup failed"),
+            ("MODULE_FAILED", "", grpc.StatusCode.INTERNAL, "Config setup failed"),
+        ],
+    )
+    async def test_abort_status_and_message(
+        self,
+        served: ServedModule,
+        code: str,
+        message: str | None,
+        status: grpc.StatusCode,
+        details: str,
+        as_dict: bool,
+    ) -> None:
+        outcome = ModuleCodeModel(code=code, message=message)
+        jobs = _ScriptedJobs(outcome.model_dump(mode="json") if as_dict else outcome)
+        served.servicer.job_manager = jobs
+
+        assert await _Call.failure(served.stub.ConfigSetupModule(_Call.config_request({"model_name": "gpt"}))) == (
+            status,
+            details,
+        )
+        assert "setups:9" not in served.servicer._setup_cache
+        assert served.redis.published == []
+
+    async def test_job_that_cannot_start_is_internal_and_is_never_awaited(self, served: ServedModule) -> None:
+        jobs = _ScriptedJobs(start_error=RuntimeError("no free slot"))
+        served.servicer.job_manager = jobs
+
+        code, details = await _Call.failure(served.stub.ConfigSetupModule(_Call.config_request({"model_name": "gpt"})))
+
+        assert (code, details) == (grpc.StatusCode.INTERNAL, "module failed to start config setup: no free slot")
+        assert served.redis.published == []
+
+    async def test_job_receives_the_request_content_the_ids_and_the_caller_headers(self, served: ServedModule) -> None:
+        """The job runs on ``content``, not on ``setup_version.content``; ids are not swapped."""
+        jobs = _ScriptedJobs({"temperature": 0.25})
+        served.servicer.job_manager = jobs
+
+        response = await served.stub.ConfigSetupModule(
+            _Call.config_request({"model_name": "from-content", "max_tokens": 7}, {"model_name": "from-version"}),
+            metadata=(("x-user", "u-42"), ("x-mission-id", "missions:header")),
+        )
+
+        ((config, mission_id, setup_id, setup_version_id, headers),) = jobs.started
+        assert (config["model_name"], config["max_tokens"]) == ("from-content", 7)
+        assert (mission_id, setup_id, setup_version_id) == ("missions:1", "setups:9", "setup_versions:9")
+        assert (headers["x-user"], headers["x-mission-id"]) == ("u-42", "missions:header")
+        assert json_format.MessageToDict(response.result.setup_version.content) == {"temperature": 0.25}
+
+
+class _Clock:
+    """Stands in for ``time`` inside ``module_servicer``."""
+
+    def __init__(self) -> None:
+        self.now = 1_000.0
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def time_ns(self) -> int:
+        return int(self.now * 1e9)
+
+
+@pytest.fixture
+def resolving(served: ServedModule, monkeypatch: pytest.MonkeyPatch) -> tuple[Any, _SetupBackend, _DenyList, _Clock]:
+    """The served servicer with a counting setup backend, an access backend and a controlled clock."""
+    backend, access, clock = _SetupBackend(), _DenyList(), _Clock()
+    served.servicer.setup = backend
+    served.servicer.user_profile = access
+    monkeypatch.setattr(module_servicer_module, "time", clock)
+    return served.servicer, backend, access, clock
+
+
+@pytest.mark.security
+class TestResolveSetupAccess:
+    async def test_denied_setup_is_never_fetched(self, resolving: tuple[Any, _SetupBackend, _DenyList, _Clock]) -> None:
+        servicer, backend, access, _ = resolving
+        access.denied = {"setups:x"}
+
+        with pytest.raises(PermissionDeniedError, match=r"^access denied to setup setups:x$"):
+            await servicer.resolve_setup("setups:x", "missions:m")
+
+        assert access.checks == [("setup_id", "setups:x")]
+        assert backend.fetches == []
+
+    async def test_cached_setup_is_still_refused_once_access_is_revoked(
+        self, resolving: tuple[Any, _SetupBackend, _DenyList, _Clock]
+    ) -> None:
+        """The cache is shared by every caller of the process: the access check runs before the cache hit."""
+        servicer, backend, access, _ = resolving
+        await servicer.resolve_setup("setups:a", "missions:owner")
+        await servicer.resolve_setup("setups:b", "missions:owner")
+
+        access.denied = {"setups:a"}
+
         with pytest.raises(PermissionDeniedError):
-            await module_servicer.resolve_setup("setups:x", "missions:m")
-        module_servicer.user_profile.check_resource_access.assert_awaited_once_with("setup_id", "setups:x")
-        module_servicer.setup.get_setup.assert_not_called()
+            await servicer.resolve_setup("setups:a", "missions:intruder")
+        assert (await servicer.resolve_setup("setups:b", "missions:intruder")).setup_id == "setups:b"
+        assert [fetch["setup_id"] for fetch in backend.fetches] == ["setups:a", "setups:b"]
+        assert access.checks[-2:] == [("setup_id", "setups:a"), ("setup_id", "setups:b")]
+
+    async def test_caller_joining_a_fetch_in_flight_is_checked_too(
+        self, resolving: tuple[Any, _SetupBackend, _DenyList, _Clock]
+    ) -> None:
+        servicer, backend, access, _ = resolving
+        backend.gate = asyncio.Event()
+        leader = asyncio.create_task(servicer.resolve_setup("setups:a", "missions:owner"))
+        while not backend.fetches:  # ruff: ignore[async-busy-wait]
+            await asyncio.sleep(0)
+
+        access.denied = {"setups:a"}
+        with pytest.raises(PermissionDeniedError):
+            await servicer.resolve_setup("setups:a", "missions:intruder")
+
+        backend.gate.set()
+        assert (await leader).setup_id == "setups:a"
+
+
+@pytest.mark.unit
+class TestResolveSetupCache:
+    async def test_hit_within_ttl_and_refetch_exactly_at_ttl(
+        self, resolving: tuple[Any, _SetupBackend, _DenyList, _Clock], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        servicer, backend, _, clock = resolving
+        monkeypatch.setenv("DIGITALKIN_MODULE_SERVICER_SETUP_CACHE_TTL", "60")
+        get_module_servicer_settings.cache_clear()
+        first = await servicer.resolve_setup("setups:a", "missions:1")
+
+        clock.now += 59.999
+        assert await servicer.resolve_setup("setups:a", "missions:2") is first
+        clock.now += 0.001
+        second = await servicer.resolve_setup("setups:a", "missions:3")
+
+        assert backend.fetches == [
+            {"setup_id": "setups:a", "mission_id": "missions:1"},
+            {"setup_id": "setups:a", "mission_id": "missions:3"},
+        ]
+        assert (first.content, second.content) == ({"fetch": 1}, {"fetch": 2})
+
+    async def test_a_hit_does_not_extend_the_ttl(
+        self, resolving: tuple[Any, _SetupBackend, _DenyList, _Clock], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        servicer, backend, _, clock = resolving
+        monkeypatch.setenv("DIGITALKIN_MODULE_SERVICER_SETUP_CACHE_TTL", "60")
+        get_module_servicer_settings.cache_clear()
+        await servicer.resolve_setup("setups:a", "missions:1")
+
+        clock.now += 40
+        await servicer.resolve_setup("setups:a", "missions:1")
+        clock.now += 20
+        await servicer.resolve_setup("setups:a", "missions:1")
+
+        assert len(backend.fetches) == 2
+
+    async def test_full_cache_evicts_the_oldest_setup_only(
+        self, resolving: tuple[Any, _SetupBackend, _DenyList, _Clock], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        servicer, backend, _, _ = resolving
+        monkeypatch.setenv("DIGITALKIN_MODULE_SERVICER_SETUP_CACHE_MAX", "2")
+        get_module_servicer_settings.cache_clear()
+        for setup_id in ("setups:a", "setups:b", "setups:c"):
+            await servicer.resolve_setup(setup_id, "missions:1")
+
+        await servicer.resolve_setup("setups:b", "missions:1")
+        await servicer.resolve_setup("setups:c", "missions:1")
+        assert len(backend.fetches) == 3
+
+        await servicer.resolve_setup("setups:a", "missions:1")
+        assert [fetch["setup_id"] for fetch in backend.fetches] == ["setups:a", "setups:b", "setups:c", "setups:a"]
+
+    async def test_unknown_setup_is_a_lookup_error_and_is_asked_again_next_time(
+        self, resolving: tuple[Any, _SetupBackend, _DenyList, _Clock]
+    ) -> None:
+        servicer, backend, _, _ = resolving
+        backend.missing = {"setups:ghost"}
+
+        for _ in range(2):
+            with pytest.raises(LookupError) as error:
+                await servicer.resolve_setup("setups:ghost", "missions:1")
+            assert error.value.args == ("setups:ghost",)
+
+        backend.missing = set()
+        assert (await servicer.resolve_setup("setups:ghost", "missions:1")).content == {"fetch": 3}
+
+    async def test_invalidate_setup_cache_forces_a_refetch_of_every_setup(
+        self, resolving: tuple[Any, _SetupBackend, _DenyList, _Clock]
+    ) -> None:
+        servicer, backend, _, _ = resolving
+        for setup_id in ("setups:a", "setups:b"):
+            await servicer.resolve_setup(setup_id, "missions:1")
+
+        servicer.invalidate_setup_cache()
+        for setup_id in ("setups:a", "setups:b"):
+            await servicer.resolve_setup(setup_id, "missions:1")
+
+        assert len(backend.fetches) == 4
+
+
+@pytest.mark.concurrency
+class TestResolveSetupCoalescing:
+    async def test_concurrent_cold_callers_share_one_fetch_per_setup(
+        self, resolving: tuple[Any, _SetupBackend, _DenyList, _Clock]
+    ) -> None:
+        servicer, backend, access, _ = resolving
+        backend.gate = asyncio.Event()
+        callers = [
+            asyncio.create_task(servicer.resolve_setup(f"setups:{'ab'[i % 2]}", f"missions:{i}")) for i in range(8)
+        ]
+        while len(access.checks) < 8:  # ruff: ignore[async-busy-wait]
+            await asyncio.sleep(0)
+        await asyncio.sleep(0.01)
+
+        backend.gate.set()
+        results = await asyncio.gather(*callers)
+
+        assert sorted(fetch["setup_id"] for fetch in backend.fetches) == ["setups:a", "setups:b"]
+        assert len({id(r) for r in results}) == 2
+        assert [r.setup_id for r in results] == ["setups:a", "setups:b"] * 4
+
+    async def test_failed_fetch_reaches_every_waiter_and_the_next_call_fetches_again(
+        self, resolving: tuple[Any, _SetupBackend, _DenyList, _Clock]
+    ) -> None:
+        servicer, backend, access, _ = resolving
+        backend.gate, backend.error = asyncio.Event(), ConnectionError("setup service down")
+        callers = [asyncio.create_task(servicer.resolve_setup("setups:a", "missions:1")) for _ in range(3)]
+        while len(access.checks) < 3:  # ruff: ignore[async-busy-wait]
+            await asyncio.sleep(0)
+        await asyncio.sleep(0.01)
+
+        backend.gate.set()
+        outcomes = await asyncio.gather(*callers, return_exceptions=True)
+
+        assert [type(o) for o in outcomes] == [ConnectionError] * 3
+        assert len(backend.fetches) == 1
+        backend.error = None
+        assert (await servicer.resolve_setup("setups:a", "missions:1")).content == {"fetch": 2}
+
+    async def test_cancelling_the_fetching_caller_does_not_cancel_the_callers_waiting_on_it(
+        self, resolving: tuple[Any, _SetupBackend, _DenyList, _Clock]
+    ) -> None:
+        servicer, backend, access, _ = resolving
+        backend.gate = asyncio.Event()
+        leader = asyncio.create_task(servicer.resolve_setup("setups:a", "missions:cancelled"))
+        while not backend.fetches:  # ruff: ignore[async-busy-wait]
+            await asyncio.sleep(0)
+        waiter = asyncio.create_task(servicer.resolve_setup("setups:a", "missions:bystander"))
+        while len(access.checks) < 2:  # ruff: ignore[async-busy-wait]
+            await asyncio.sleep(0)
+        await asyncio.sleep(0.01)
+
+        leader.cancel()
+        backend.gate.set()
+        outcome = (await asyncio.gather(waiter, return_exceptions=True))[0]
+
+        assert not isinstance(outcome, BaseException), f"bystander got {outcome!r}"
+        assert outcome.setup_id == "setups:a"
+
+    async def test_fetch_in_flight_during_a_configuration_does_not_replace_the_configured_setup(
+        self, served: ServedModule, resolving: tuple[Any, _SetupBackend, _DenyList, _Clock]
+    ) -> None:
+        """ConfigSetupModule drops the cached setup "so concurrent/subsequent starts refetch the reconfigured version"."""
+        servicer, backend, _, _ = resolving
+        backend.gate = asyncio.Event()
+        before = asyncio.create_task(servicer.resolve_setup("setups:9", "missions:before"))
+        while not backend.fetches:  # ruff: ignore[async-busy-wait]
+            await asyncio.sleep(0)
+
+        await served.stub.ConfigSetupModule(_Call.config_request({"model_name": "gpt", "max_tokens": 10}))
+        backend.gate.set()
+        assert (await before).content == {"fetch": 1}
+
+        after = await servicer.resolve_setup("setups:9", "missions:after")
+        assert (after.id, after.content.get("max_tokens")) == ("setup_versions:9", 20)

@@ -157,7 +157,7 @@ class ModuleContext:
             user_profile: UserProfileStrategy.
             task_manager: Optional, injected by SingleJobManager (RedisTaskManager).
             setup: Optional setup service, borrowed from the servicer (shared channel).
-            metadata: dict defining differents Module metadata.
+            metadata: Static facts about the module; ``BaseModule`` sets ``name`` (the module's ``name``).
             helpers: dict different user defined helpers.
             session: dict referring the session IDs or informations.
             callbacks: Functions allowing user to agent interaction.
@@ -393,6 +393,18 @@ class ModuleContext:
             return None
         cached = self.tool_cache.get(setup_id)
         if cached is not None:
+            if setup_id not in self.tool_cache.dynamic:
+                # A hit in the shared ``declared`` layer (another agent of the setup selects it) is
+                # still a load for this mission: only the ``dynamic`` layer is re-attached next turn.
+                self.tool_cache.add_dynamic(cached)
+                # TODO(validate): LOADED-DECLARED-TOOL a loaded tool the setup declares for another agent
+                # is attached again on the mission's next turn
+                logger.info(
+                    "[VALIDATE LOADED-DECLARED-TOOL] resolve_tool: setup '%s' found in the shared declared layer; "
+                    "added to the mission's dynamic layer",
+                    setup_id,
+                    extra=self.session.current_ids(),
+                )
             logger.debug(
                 "resolve_tool: cache hit for setup '%s' (authz re-checked)", setup_id, extra=self.session.current_ids()
             )
@@ -531,32 +543,44 @@ class ModuleContext:
             **kwargs: Any,
         ) -> AsyncGenerator[dict, None]:  # Tool kwargs are dynamically typed
             kwargs["protocol"] = protocol
-            wrapped_input = {"root": kwargs}
-            async for output_proto in communication.call_module(
+            outputs = communication.call_module(
                 module_address=tool_module_info.address,
                 module_port=tool_module_info.port,
-                input_data=wrapped_input,
+                input_data={"root": kwargs},
                 setup_id=tool_module_info.setup_id,
                 mission_id=session.mission_id,
                 metadata=grpc_metadata,
-            ):
-                frame = json_format.MessageToDict(output_proto)
-                kind = StreamFrame.classify(frame)
-                if isinstance(kind, ModuleCodeModel):
-                    raise ToolCallError(kind.failure_text())
-                # A fatal stream.error (e.g. SETUP_ACCESS_DENIED) must abort the tool call,
-                # not surface as a benign result — otherwise the parent run never terminates.
-                if isinstance(kind, StreamErrorOutput) and kind.fatal:
-                    raise ToolCallError(kind.failure_text())
-                if isinstance(kind, StreamCancelledOutput):
-                    logger.info(
-                        "tool '%s' was cancelled: %s",
-                        tool_function.__name__,
-                        kind.reason,
-                        extra=session.current_ids(),
-                    )
-                    raise ToolCallError(kind.failure_text())
-                yield frame
+            )
+            try:
+                async for output_proto in outputs:
+                    frame = json_format.MessageToDict(output_proto)
+                    kind = StreamFrame.classify(frame)
+                    if isinstance(kind, ModuleCodeModel):
+                        raise ToolCallError(kind.failure_text())
+                    # A fatal stream.error (e.g. SETUP_ACCESS_DENIED) must abort the tool call,
+                    # not surface as a benign result — otherwise the parent run never terminates.
+                    if isinstance(kind, StreamErrorOutput) and kind.fatal:
+                        raise ToolCallError(kind.failure_text())
+                    if isinstance(kind, StreamCancelledOutput):
+                        logger.info(
+                            "tool '%s' was cancelled: %s",
+                            tool_function.__name__,
+                            kind.reason,
+                            extra=session.current_ids(),
+                        )
+                        raise ToolCallError(kind.failure_text())
+                    yield frame
+            finally:
+                # Closed here, not by the GC: call_module's finally releases the M2M slot and
+                # unregisters the dial-back, which must not wait for the error to be released.
+                await outputs.aclose()
+                # TODO(validate): TOOL-STREAM-CLOSED an aborted (ToolCallError) or abandoned tool call
+                # releases its M2M slot and dial-back before the error reaches the caller
+                logger.debug(
+                    "[VALIDATE TOOL-STREAM-CLOSED] tool '%s' closed its module stream",
+                    tool_function.__name__,
+                    extra=session.current_ids(),
+                )
 
         tool_function.__name__ = tool_module_info.slug + "__" + tool_def.name
         tool_function.__doc__ = tool_def.description

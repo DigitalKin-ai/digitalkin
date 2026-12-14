@@ -1,12 +1,15 @@
 """This module contains the abstract base class for cost strategies."""
 
 from abc import ABC, abstractmethod
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 from pydantic import BaseModel
 
 from digitalkin.models.services.cost import AmountLimit, CostType, QuantityLimit
 from digitalkin.services.base_strategy import BaseStrategy
+
+if TYPE_CHECKING:
+    from digitalkin.core.task_manager.redis.redis_outbox import RedisOutbox
 
 
 class CostConfig(BaseModel):
@@ -40,14 +43,24 @@ class CostData(BaseModel):
 
 
 class CostStrategy(BaseStrategy, ABC):
-    """Abstract base class for cost strategies."""
+    """Abstract base class for cost strategies.
+
+    Attributes:
+        outbox: Durable copy of the costs a strategy parks, set by the job manager when Redis is available.
+    """
+
+    outbox: "RedisOutbox | None" = None
 
     @abstractmethod
     async def set_limits(self, limits: list[QuantityLimit | AmountLimit]) -> None:
-        """Set cost limits for this session.
+        """Set the limits ``check_limit`` reads for this session.
+
+        Nothing in the SDK calls ``check_limit``: no admission refuses work past a limit. A module that wants
+        a limit enforced calls it before spending. ``add`` records every cost, one past its limit too: the
+        spend already happened, dropping it would under-bill.
 
         Args:
-            limits: List of CostLimit objects to enforce.
+            limits: The limits, one per cost config name.
         """
 
     @abstractmethod
@@ -69,7 +82,20 @@ class CostStrategy(BaseStrategy, ABC):
         cost_config_name: str,
         quantity: float,
     ) -> None:
-        """Register a new cost."""
+        """Register a new cost, once: a strategy backed by a service may park a cost no answer confirmed."""
+
+    async def flush(self) -> None:
+        """Send the costs parked for a later resend; called before the run's ``stream.end``.
+
+        A strategy that parks nothing has nothing to send.
+        """
+
+    async def recover(self) -> None:
+        """Resend the costs a stopped process left in the outbox; called once at server start.
+
+        Only the costs of a task still live can be billed: a backend that authenticates the task refuses the
+        others, which are kept for manual billing. A strategy that parks nothing has nothing to recover.
+        """
 
     @abstractmethod
     async def get(
@@ -90,6 +116,8 @@ class CostStrategy(BaseStrategy, ABC):
     async def get_cost_config(self) -> list[CostConfig]:
         """Get cost configuration for the current setup version.
 
+        Horizon does not implement it (``UNIMPLEMENTED``).
+
         Returns:
             List of CostConfig objects from the database.
         """
@@ -97,6 +125,8 @@ class CostStrategy(BaseStrategy, ABC):
     @abstractmethod
     async def set_cost_config(self, configs: list[CostConfig]) -> bool:
         """Store cost configuration for the current setup version.
+
+        Horizon does not implement it (``UNIMPLEMENTED``).
 
         Args:
             configs: List of CostConfig objects to store.

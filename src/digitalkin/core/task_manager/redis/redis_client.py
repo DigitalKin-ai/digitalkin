@@ -104,9 +104,20 @@ class RedisClient:  # ruff: ignore[too-many-public-methods]
             return False
 
     async def close(self) -> None:
-        """Close both connection pools."""
-        await self._client.aclose()
-        await self._blocking_client.aclose()
+        """Close both connection pools.
+
+        The blocking pool is closed even when closing the default pool raises; that error then propagates.
+        """
+        try:
+            await self._client.aclose()
+        except Exception as e:
+            # TODO(validate): REDIS-CLOSE-BOTH-POOLS blocking pool closed even when closing the default pool raises
+            logger.warning(
+                "[VALIDATE REDIS-CLOSE-BOTH-POOLS] Default pool failed to close (%r), closing the blocking pool", e
+            )
+            raise
+        finally:
+            await self._blocking_client.aclose()
         logger.debug("RedisClient closed")
 
     async def hset(self, name: str, mapping: dict[str, str | bytes]) -> int:
@@ -131,6 +142,18 @@ class RedisClient:  # ruff: ignore[too-many-public-methods]
             All field-value pairs as bytes.
         """
         return await self._client.hgetall(name)  # type: ignore[return-value]
+
+    async def hdel(self, name: str, *keys: str) -> int:
+        """Delete fields of a Redis hash.
+
+        Args:
+            name: Redis hash key.
+            *keys: Fields to delete.
+
+        Returns:
+            Number of fields deleted.
+        """
+        return await self._client.hdel(name, *keys)
 
     async def publish(self, channel: str, message: str | bytes) -> int:
         """Publish a message to a Redis pub/sub channel.

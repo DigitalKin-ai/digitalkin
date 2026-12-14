@@ -5,7 +5,7 @@ import importlib.util
 import logging
 import pkgutil
 import sys
-from fnmatch import fnmatch
+from fnmatch import fnmatch, fnmatchcase
 from pathlib import Path
 from typing import ClassVar
 
@@ -27,15 +27,8 @@ class ModuleDiscoverer:
         max_file_size: Maximum file size allowed for import (bytes).
     """
 
-    FORBIDDEN_MODULE_PATTERNS: ClassVar[set[str]] = {
-        "__pycache__",
-        ".pyc",
-        ".pyo",
-        ".pyd",
-        "test_",
-        "_test",
-        "conftest",
-    }
+    # Glob patterns matched against each component of a dotted module name, never against the whole name.
+    FORBIDDEN_MODULE_PATTERNS: ClassVar[set[str]] = {"__pycache__", "test_*", "*_test", "conftest"}
 
     _trigger_handlers_cls: ClassVar[dict[str, list[type[TriggerHandler]]]] = {}
 
@@ -120,7 +113,8 @@ class ModuleDiscoverer:
             if not fnmatch(module_file.name, self.file_pattern):
                 return False
             if not self._is_safe_module_name(module_name):
-                logger.debug("Skipping unsafe module: %s", module_name)
+                # TODO(validate): DISCOVERY-TEST-NAME-COMPONENT only test_*, *_test, conftest or __pycache__ parts skip
+                logger.info("[VALIDATE DISCOVERY-TEST-NAME-COMPONENT] Skipping unsafe module: %s", module_name)
                 return False
             if not self._safe_import_module(module_name, module_file):
                 return False
@@ -145,8 +139,13 @@ class ModuleDiscoverer:
         Returns:
             Path to the module's .py file.
         """
-        rel = module_name.replace(f"{package_name}.", "").replace(".", "/")
-        return base_path / f"{rel}.py"
+        rel = module_name.removeprefix(f"{package_name}.")
+        if f"{package_name}." in rel:
+            # TODO(validate): DISCOVERY-SUBPACKAGE-PATH triggers of a subpackage ending with the root name are imported
+            logger.info(
+                "[VALIDATE DISCOVERY-SUBPACKAGE-PATH] %s: only the %s. prefix stripped", module_name, package_name
+            )
+        return base_path / f"{rel.replace('.', '/')}.py"
 
     @staticmethod
     def _validate_package_name(package_name: str) -> None:
@@ -198,7 +197,9 @@ class ModuleDiscoverer:
         try:  # ruff: ignore[too-many-statements-in-try-clause]
             resolved_module = module_path.resolve()
             resolved_base = base_path.resolve()
-            if not str(resolved_module).startswith(str(resolved_base)):
+            if not resolved_module.is_relative_to(resolved_base):
+                # TODO(validate): DISCOVERY-PATH-CONTAINMENT a file outside the package dir (sibling too) is refused
+                logger.warning("[VALIDATE DISCOVERY-PATH-CONTAINMENT] %s is outside %s", resolved_module, resolved_base)
                 msg = "Path traversal attempt: %s"
                 raise UnsafePackageError(msg, module_path)
             if not resolved_module.exists() or not resolved_module.is_file():
@@ -212,7 +213,7 @@ class ModuleDiscoverer:
             raise UnsafePackageError(msg, module_path) from e
 
     def _is_safe_module_name(self, module_name: str) -> bool:
-        """Check module name against forbidden patterns.
+        """Check each component of a module name against the forbidden patterns.
 
         Args:
             module_name: Full dotted module name.
@@ -220,9 +221,10 @@ class ModuleDiscoverer:
         Returns:
             True if safe, False otherwise.
         """
-        if not module_name or not all(part.isidentifier() for part in module_name.split(".")):
+        parts = module_name.split(".")
+        if not all(part.isidentifier() for part in parts):
             return False
-        return not any(p in module_name for p in self.FORBIDDEN_MODULE_PATTERNS)
+        return not any(fnmatchcase(part, p) for part in parts for p in self.FORBIDDEN_MODULE_PATTERNS)
 
     def _safe_import_module(self, module_name: str, module_path: Path) -> bool:
         """Import a module by spec and execute it.

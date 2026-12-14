@@ -3,6 +3,8 @@
 import re
 from typing import ClassVar
 
+from digitalkin.logger import logger
+
 
 class GatewayValidator:
     """Validation + sanitization helpers used by the gateway surface.
@@ -12,12 +14,16 @@ class GatewayValidator:
     so they're shared across all calls without a module-level binding.
     """
 
-    _ID_PATTERN: ClassVar[re.Pattern[str]] = re.compile(r"^[a-zA-Z0-9_:.-]{1,256}$")
-    _ADDRESS_PATTERN: ClassVar[re.Pattern[str]] = re.compile(r"^[a-zA-Z0-9_.-]{1,253}:\d{1,5}$")
+    # Used with ``fullmatch``: ``$`` would also match before a trailing newline.
+    _ID_PATTERN: ClassVar[re.Pattern[str]] = re.compile(r"[a-zA-Z0-9_:.-]{1,256}")
+    _ADDRESS_PATTERN: ClassVar[re.Pattern[str]] = re.compile(r"[a-zA-Z0-9_.-]{1,253}:\d{1,5}")
     # Wildcard bind addresses — invalid as dial-back targets even though
     # servers commonly bind to them. (S104 flags the literal as a bind hint.)
     _WILDCARD_HOSTS: ClassVar[frozenset[str]] = frozenset({"[::]", "0.0.0.0", "::"})  # ruff: ignore[hardcoded-bind-all-interfaces]
-    _MASK_PATTERN: ClassVar[re.Pattern[str]] = re.compile(r"://([^:/@]*):([^@]+)@")
+    # Userinfo password up to the last '@' (where urlparse, hence redis-py, splits it from the host),
+    # and every ``?password=`` / ``&ssl_password=`` query value redis-py hands to the connection.
+    _MASK_PATTERN: ClassVar[re.Pattern[str]] = re.compile(r"(://[^:/]*:).+@", re.DOTALL)
+    _MASK_QUERY_PATTERN: ClassVar[re.Pattern[str]] = re.compile(r"([?&][^&=#]*password=)[^&#]*")
     _MAX_TCP_PORT: ClassVar[int] = 65535
 
     @classmethod
@@ -38,7 +44,12 @@ class GatewayValidator:
         """
         if not isinstance(value, str) or not value:
             return f"{field_name} is required"
-        if not cls._ID_PATTERN.match(value):
+        if not cls._ID_PATTERN.fullmatch(value):
+            if value[-1] == "\n" and cls._ID_PATTERN.fullmatch(value[:-1]):
+                # TODO(validate): VALIDATOR-TRAILING-NEWLINE an id or address ending in a newline is refused
+                logger.warning(
+                    "[VALIDATE VALIDATOR-TRAILING-NEWLINE] %s refused for its trailing newline: %r", field_name, value
+                )
             return f"{field_name} contains invalid characters"
         return None
 
@@ -61,7 +72,12 @@ class GatewayValidator:
         """
         if not isinstance(value, str) or not value:
             return f"{field_name} is required"
-        if not cls._ADDRESS_PATTERN.match(value):
+        if not cls._ADDRESS_PATTERN.fullmatch(value):
+            if value[-1] == "\n" and cls._ADDRESS_PATTERN.fullmatch(value[:-1]):
+                # TODO(validate): VALIDATOR-TRAILING-NEWLINE an id or address ending in a newline is refused
+                logger.warning(
+                    "[VALIDATE VALIDATOR-TRAILING-NEWLINE] %s refused for its trailing newline: %r", field_name, value
+                )
             return f"{field_name} must be host:port"
         host, _, port_str = value.partition(":")
         port = int(port_str)
@@ -75,11 +91,22 @@ class GatewayValidator:
     def mask_redis_url(cls, url: str) -> str:
         """Mask the password in a Redis URL for safe logging.
 
+        Covers ``user:pwd@host`` and ``:pwd@host`` (a password holding ``@`` included) and
+        ``?password=pwd`` query values.
+
         Args:
             url: Redis connection URL of the form ``redis://user:pwd@host:port/db``.
 
         Returns:
             URL with the password segment replaced by ``****``.
         """
-        # xavou: propose change to be able to use either this or :secret@host. make sure to protect the pwd from the log
-        return cls._MASK_PATTERN.sub(r"://\1:****@", url)
+        masked, query_passwords = cls._MASK_QUERY_PATTERN.subn(r"\1****", url)
+        if query_passwords:
+            # TODO(validate): REDIS-URL-MASK-QUERY-PASSWORD a ?password= value never reaches a log line or error
+            logger.info(
+                "[VALIDATE REDIS-URL-MASK-QUERY-PASSWORD] Masked %d query password(s) in a Redis URL", query_passwords
+            )
+        if url.count("@") > 1:
+            # TODO(validate): REDIS-URL-MASK-AT-SIGN credentials holding '@' are masked up to the last '@'
+            logger.info("[VALIDATE REDIS-URL-MASK-AT-SIGN] Masked Redis URL credentials holding '@' up to the last '@'")
+        return cls._MASK_PATTERN.sub(r"\1****@", masked)

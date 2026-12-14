@@ -201,6 +201,8 @@ class ToolCallMetadata(BaseModel):
     def extract_tool_metadata(output: dict[str, Any]) -> "ToolOutputMetadata | None":
         """Extract tool metadata from a tool's output if present.
 
+        An absent ``api_calls_made`` counts as zero calls, so it alone does not mark the cost as tracked.
+
         Args:
             output: The tool output dictionary.
 
@@ -214,10 +216,17 @@ class ToolCallMetadata(BaseModel):
         if not metadata or not isinstance(metadata, dict):
             return None
 
+        if "api_calls_made" not in metadata:
+            # TODO(validate): TOOL-COST-NO-CALL-COUNT a tool metadata with neither api_calls_made nor
+            # cost_estimate_usd gives cost_tracked false and tool_metadata.api_calls_made 0
+            logger.info(
+                "[VALIDATE TOOL-COST-NO-CALL-COUNT] Tool metadata has no api_calls_made, counted as 0: %s", metadata
+            )
+
         try:
             return ToolOutputMetadata(
                 response_time_ms=metadata.get("response_time_ms"),
-                api_calls_made=metadata.get("api_calls_made", 1),
+                api_calls_made=metadata.get("api_calls_made", 0),
                 cost_estimate_usd=metadata.get("cost_estimate_usd"),
                 tavily_credits_used=metadata.get("tavily_credits_used"),
                 search_depth=metadata.get("search_depth"),

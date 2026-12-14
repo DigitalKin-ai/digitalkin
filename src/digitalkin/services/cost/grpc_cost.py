@@ -1,15 +1,23 @@
 """This module implements the gRPC Cost strategy."""
 
+import asyncio
+import json
+import uuid
 from typing import Literal
 
+import grpc
 from agentic_mesh_protocol.cost.v1 import cost_dto_pb2, cost_enums_pb2, cost_messages_pb2, cost_service_pb2_grpc
 from agentic_mesh_protocol.pagination.v1 import pagination_pb2
+from google.protobuf import json_format
 
+from digitalkin.grpc_servers.exceptions import ServerError, TransientServerError
+from digitalkin.grpc_servers.interceptors.request_ids import RequestContext
 from digitalkin.grpc_servers.utils.grpc_client_wrapper import GrpcClientWrapper
 from digitalkin.grpc_servers.utils.grpc_error_handler import GrpcErrorHandlerMixin
 from digitalkin.logger import logger
 from digitalkin.models.grpc_servers.models import ClientConfig
 from digitalkin.models.services.cost import AmountLimit, CostType, QuantityLimit
+from digitalkin.models.settings.client.client import get_client_settings
 from digitalkin.services.cost.cost_strategy import (
     CostConfig,
     CostData,
@@ -36,19 +44,132 @@ class GrpcCost(CostStrategy, GrpcClientWrapper, GrpcErrorHandlerMixin):
         self.config = config
         self._limits: dict[str, QuantityLimit | AmountLimit] = {}
         self._accumulated: dict[str, float] = {}
+        # Costs no answer confirmed, each with the metadata of its first send (its key, then the task ids
+        # bound then: a resend from shutdown, where none is bound, still names the task) and its config name.
+        self._parked: list[tuple[tuple[tuple[str, str], ...], cost_dto_pb2.CreateCostRequest, str]] = []
         self._init_channel(client_config)
         self.stub = self._get_or_create_stub(cost_service_pb2_grpc.CostServiceStub)
         logger.debug("Channel client 'Cost' initialized successfully")
 
-    async def close(self) -> None:
-        """Release this instance's pooled gRPC channel ref."""
-        await self.close_channel()
+    async def flush(self) -> None:
+        """Resend the parked costs while the run is live: once it ends, the backend refuses its task.
 
-    async def set_limits(self, limits: list[QuantityLimit | AmountLimit]) -> None:
-        """Set cost limits for this session.
+        Bounded by ``CLIENT_COST_FLUSH_TIMEOUT`` (10 s) so an unresponsive cost service cannot hold
+        back the run's ``stream.end``; a cost still parked is tried once more at ``close``.
+        """
+        if not self._parked:
+            return
+        # TODO(validate): COST-FLUSH-BEFORE-EOS parked costs are resent before stream.end, while the task authenticates
+        logger.info(
+            "[VALIDATE COST-FLUSH-BEFORE-EOS] resending %d parked costs before stream.end",
+            len(self._parked),
+            extra={"mission_id": self.mission_id},
+        )
+        try:
+            await asyncio.wait_for(self._resend_parked(), timeout=get_client_settings().cost_flush_timeout)
+        except asyncio.TimeoutError:  # not the builtin before Python 3.11
+            # TODO(validate): COST-FLUSH-BUDGET a slow cost service delays stream.end by the flush budget at most
+            logger.warning(
+                "[VALIDATE COST-FLUSH-BUDGET] flush budget spent, %d costs still parked",
+                len(self._parked),
+                extra={"mission_id": self.mission_id},
+            )
+
+    async def close(self) -> None:
+        """Resend the parked costs, log each one still unconfirmed with its request, release the channel ref.
+
+        The resend has the budget of ``flush``: a hanging cost service cannot hold the task's cleanup. ``close``
+        runs after ``stream.end``, once Horizon closed the run: a resend lands only while Horizon still holds the
+        task's authentication in its cache (2 minutes); a refused one is logged as unbillable.
+        """
+        try:
+            await asyncio.wait_for(self._resend_parked(), timeout=get_client_settings().cost_flush_timeout)
+        except asyncio.TimeoutError:
+            pass  # what is still parked is logged below
+        finally:
+            for metadata, request, cost_config_name in self._parked:
+                content = json_format.MessageToDict(request, preserving_proto_field_name=True)
+                if self.outbox is not None and await self.outbox.keep(
+                    "cost", metadata[0][1], self._outbox_entry(metadata, request, cost_config_name)
+                ):
+                    # TODO(validate): COST-HANDED-OFF a cost unconfirmed at close is resent by the next server start
+                    # (billed only while its task is still live, else COST-UNBILLABLE)
+                    logger.warning(
+                        "[VALIDATE COST-HANDED-OFF] cost unconfirmed at close left in the outbox, key=%s: %s",
+                        metadata[0][1],
+                        content,
+                        extra={"mission_id": self.mission_id},
+                    )
+                    continue
+                # TODO(validate): COST-LOST a cost never confirmed is logged with its key and content at close
+                logger.error(
+                    "[VALIDATE COST-LOST] cost still unconfirmed at close, key=%s: %s",
+                    metadata[0][1],
+                    content,
+                    extra={"mission_id": self.mission_id},
+                )
+            self._parked.clear()
+            await self.close_channel()
+
+    async def recover(self) -> None:
+        """Resend the costs a stopped process left in the outbox, under their own keys and task ids.
+
+        Only the costs of a task still live are recovered: Horizon's ``CreateCost`` authenticates the task, and
+        refuses it (``UNAUTHENTICATED``) once its run is no longer ``streaming``, after a 2-minute cache. A process
+        that crashed leaves its run ``streaming`` until Horizon fails it after 10 minutes without output, so a
+        restart within that window bills its costs. A cost refused because its task ended is logged as unbillable
+        and kept in the dead letters for manual billing. A cost still unconfirmed stays in the outbox for the next
+        start. A cost the backend refuses otherwise, or an entry that cannot be read, moves to the dead letters.
+        """
+        if self.outbox is None:
+            return
+        for key, entry in (await self.outbox.entries("cost")).items():
+            try:
+                data = json.loads(entry)
+                self._parked.append((
+                    tuple((name, value) for name, value in data["metadata"]),
+                    json_format.ParseDict(data["request"], cost_dto_pb2.CreateCostRequest()),
+                    data["config"],
+                ))
+            except (ValueError, KeyError, TypeError, json_format.ParseError) as error:  # ruff: ignore[try-except-in-loop]
+                await self.outbox.bury("cost", key, entry, f"unreadable entry: {error!r}")
+        if not self._parked:
+            return
+        # TODO(validate): COST-RECOVERED the costs a crashed process left are resent at the next server start
+        logger.info("[VALIDATE COST-RECOVERED] resending %d costs left in the outbox", len(self._parked))
+        try:
+            await self._resend_parked()
+        finally:
+            self._parked.clear()
+
+    @staticmethod
+    def _outbox_entry(
+        metadata: tuple[tuple[str, str], ...], request: cost_dto_pb2.CreateCostRequest, cost_config_name: str
+    ) -> str:
+        """Serialize a parked cost for the outbox: readable, for a reconciliation done by hand.
 
         Args:
-            limits: List of CostLimit objects to enforce.
+            metadata: Its ``x-idempotency-key`` first, then the task ids of its first send.
+            request: The cost.
+            cost_config_name: The config the cost was priced with.
+
+        Returns:
+            The JSON entry.
+        """
+        return json.dumps({
+            "metadata": metadata,
+            "request": json_format.MessageToDict(request, preserving_proto_field_name=True),
+            "config": cost_config_name,
+        })
+
+    async def set_limits(self, limits: list[QuantityLimit | AmountLimit]) -> None:
+        """Set the limits ``check_limit`` reads for this session.
+
+        Nothing in the SDK calls ``check_limit``: no admission refuses work past a limit. A module that wants a limit
+        enforced calls it before spending.
+
+        Args:
+            limits: The limits, one per cost config name; ``add`` never drops a cost past one.
         """
         self._limits = {limit.name: limit for limit in limits}
         self._accumulated = {}
@@ -89,7 +210,12 @@ class GrpcCost(CostStrategy, GrpcClientWrapper, GrpcErrorHandlerMixin):
         cost_config_name: str,
         quantity: float,
     ) -> None:
-        """Create a new record in the cost database.
+        """Record one cost exactly once, or park it to resend under the same key.
+
+        Steps: check the cost locally, mint one idempotency key for it, send that key on every
+        attempt, check the answer is this cost. When no answer confirms it (outage, open circuit),
+        the cost is parked instead of raised: it is resent under its key after the next confirmed
+        cost and at ``close``, and one still unconfirmed at ``close`` is logged with its content.
 
         Args:
             name: The name of the cost
@@ -97,7 +223,8 @@ class GrpcCost(CostStrategy, GrpcClientWrapper, GrpcErrorHandlerMixin):
             quantity: The quantity of the cost
 
         Raises:
-            CostServiceError: If the cost config is invalid
+            CostServiceError: The config is unknown, or the backend refused the cost or answered another one.
+            ServerError: The backend answered a final error status.
         """
         logger.debug("debug:add cost_name=%s cost_config_name=%s quantity=%s", name, cost_config_name, quantity)
         async with self.handle_grpc_errors("CreateCost", CostServiceError):
@@ -126,9 +253,152 @@ class GrpcCost(CostStrategy, GrpcClientWrapper, GrpcErrorHandlerMixin):
                 unit=valid_data.unit,
                 type=valid_data.cost_type.name,
             )
-            response: cost_dto_pb2.CreateCostResponse = await self.exec_grpc_query("CreateCost", request)
-            self.raise_on_error(response.result, CostServiceError)
-            logger.debug("Cost added with cost_dict: %s", valid_data.model_dump())
+            # One key per cost, never per attempt nor per content: two identical costs stay two costs.
+            metadata = (("x-idempotency-key", uuid.uuid4().hex), *RequestContext.as_metadata())
+            try:
+                await self._create(request, metadata, cost_config_name)
+            except TransientServerError as error:
+                self._parked.append((metadata, request, cost_config_name))
+                if self.outbox is not None:
+                    await self.outbox.keep(
+                        "cost", metadata[0][1], self._outbox_entry(metadata, request, cost_config_name)
+                    )
+                # TODO(validate): COST-PARKED an unconfirmed cost is kept and resent under its key, the task goes on
+                logger.warning(
+                    "[VALIDATE COST-PARKED] cost %s parked under key=%s (%d parked): %s",
+                    name,
+                    metadata[0][1],
+                    len(self._parked),
+                    error,
+                    extra={"mission_id": self.mission_id},
+                )
+                return
+        if self._parked:
+            # The backend just confirmed a cost: resend what an outage parked.
+            await self._resend_parked()
+
+    async def _create(
+        self,
+        request: cost_dto_pb2.CreateCostRequest,
+        metadata: tuple[tuple[str, str], ...],
+        cost_config_name: str,
+    ) -> None:
+        """Send one CreateCost; count it against the limits once the answer is this cost.
+
+        Args:
+            request: The cost to record.
+            metadata: Its ``x-idempotency-key`` first, the same on every attempt and every resend, then the
+                task ids of its first send.
+            cost_config_name: The config the cost was priced with.
+
+        Raises:
+            TransientServerError: No answer confirmed the cost: a resend must reuse ``metadata``.
+            ServerError: The backend answered a final error status.
+            CostServiceError: The backend refused the cost or answered another one.
+        """
+        response: cost_dto_pb2.CreateCostResponse = await self.exec_grpc_query("CreateCost", request, metadata=metadata)
+        self.raise_on_error(response.result, CostServiceError)
+        if not response.result.HasField("cost"):
+            msg = f"CreateCost answered neither a cost nor an error for {request.name}"
+            # TODO(validate): COST-EMPTY-RESULT-REFUSED an answer without outcome is not taken as recorded
+            logger.error("[VALIDATE COST-EMPTY-RESULT-REFUSED] %s", msg)
+            raise CostServiceError(msg)
+        stored = response.result.cost
+        # A replayed key answers the cost it first recorded. Only the fields the SDK sets are compared:
+        # the backend rebuilds the mission id from its record id.
+        if (stored.name, stored.quantity) != (request.name, request.quantity):
+            msg = (
+                f"CreateCost under key {metadata[0][1]} answered cost {stored.name!r} x{stored.quantity}, "
+                f"not {request.name!r} x{request.quantity}"
+            )
+            # TODO(validate): COST-ANSWER-MISMATCH an answer for another cost is refused, not counted as recorded
+            logger.error("[VALIDATE COST-ANSWER-MISMATCH] %s", msg, extra={"mission_id": self.mission_id})
+            raise CostServiceError(msg)
+        # TODO(validate): COST-IDEMPOTENCY-KEY every attempt and resend of one cost carries one x-idempotency-key
+        logger.debug("[VALIDATE COST-IDEMPOTENCY-KEY] cost %s confirmed under key=%s", request.name, metadata[0][1])
+        # Recorded usage counts against the limits check_limit reads.
+        self._accumulated[f"{cost_config_name}_quantity"] = (
+            self._accumulated.get(f"{cost_config_name}_quantity", 0) + request.quantity
+        )
+        self._accumulated[f"{cost_config_name}_amount"] = (
+            self._accumulated.get(f"{cost_config_name}_amount", 0) + request.cost
+        )
+        # TODO(validate): COST-USAGE-ACCUMULATED a recorded cost consumes the limit of its config
+        logger.debug("[VALIDATE COST-USAGE-ACCUMULATED] %s usage: %s", cost_config_name, self._accumulated)
+        limit = self._limits.get(cost_config_name)
+        if limit is not None and self._accumulated[f"{cost_config_name}_{limit.limit_type}"] > limit.max_value:
+            # A cost already spent is recorded whatever its limit: dropping it would under-bill. The SDK enforces
+            # no limit: a module that wants one calls check_limit before spending.
+            # TODO(validate): COST-LIMIT-PASSED a cost past its limit is recorded and reported, never dropped
+            logger.warning(
+                "[VALIDATE COST-LIMIT-PASSED] cost %s recorded past the %s limit of %s: %s > %s",
+                request.name,
+                limit.limit_type,
+                cost_config_name,
+                self._accumulated[f"{cost_config_name}_{limit.limit_type}"],
+                limit.max_value,
+                extra={"mission_id": self.mission_id},
+            )
+
+    async def _resend_parked(self) -> None:
+        """Resend the parked costs under their own keys, oldest first, until one is still unconfirmed.
+
+        A cost the backend refuses is dropped and logged with its content: a resend would be refused the same way.
+        An ``UNAUTHENTICATED`` refusal means its task is no longer live (the run ended, or no task was bound): Horizon
+        bills a cost only through a live task, so the cost is logged as unbillable, its reason saying so in the
+        dead letters, for manual billing.
+        """
+        parked, self._parked = self._parked, []
+        index = 0
+        try:
+            while index < len(parked):
+                metadata, request, cost_config_name = parked[index]
+                try:
+                    await self._create(request, metadata, cost_config_name)
+                except TransientServerError:
+                    return
+                except (ServerError, CostServiceError) as error:
+                    cause = error.__cause__
+                    reason = str(error)
+                    if isinstance(cause, grpc.RpcError) and cause.code() == grpc.StatusCode.UNAUTHENTICATED:
+                        reason = f"task not live, unbillable: {error}"
+                        # TODO(validate): COST-UNBILLABLE a cost replayed after its task ended is logged with its name,
+                        # quantity and ids, and kept in outbox:dead:cost for manual billing
+                        logger.error(
+                            "[VALIDATE COST-UNBILLABLE] cost %s x%s refused on resend, its task is no longer live: "
+                            "unbillable, key=%s",
+                            request.name,
+                            request.quantity,
+                            metadata[0][1],
+                            extra={"mission_id": request.mission_id, "task_id": dict(metadata).get("x-task-id")},
+                        )
+                    else:
+                        # TODO(validate): COST-LOST a parked cost refused on resend is logged with its key and content
+                        logger.error(
+                            "[VALIDATE COST-LOST] parked cost refused on resend, key=%s: %s (%s)",
+                            metadata[0][1],
+                            json_format.MessageToDict(request, preserving_proto_field_name=True),
+                            error,
+                            extra={"mission_id": request.mission_id},
+                        )
+                    if self.outbox is not None:
+                        await self.outbox.bury(
+                            "cost", metadata[0][1], self._outbox_entry(metadata, request, cost_config_name), reason
+                        )
+                else:
+                    if self.outbox is not None:
+                        await self.outbox.release("cost", metadata[0][1])
+                    # TODO(validate): COST-RESENT a parked cost is confirmed under its first key and task ids
+                    logger.info(
+                        "[VALIDATE COST-RESENT] parked cost %s confirmed under key=%s",
+                        request.name,
+                        metadata[0][1],
+                        extra={"mission_id": self.mission_id},
+                    )
+                index += 1
+        finally:
+            # Unsent costs go back ahead of any parked meanwhile, so the order stays oldest first.
+            self._parked[:0] = parked[index:]
 
     async def _list_all(
         self,
@@ -139,8 +409,9 @@ class GrpcCost(CostStrategy, GrpcClientWrapper, GrpcErrorHandlerMixin):
 
         ``PaginationRequest.limit`` is capped at 100, so pages of 100 are read until
         ``bulk.pagination.total_count`` items were seen, or — when the backend leaves the
-        total at 0 — until a short page. A result whose cost type is ``UNSPECIFIED`` has no
-        SDK ``CostType`` and is dropped with its content logged.
+        total at 0 — until a short page. A page whose first result equals the previous page's
+        is a backend ignoring the offset and ends the listing. A result whose cost type is
+        ``UNSPECIFIED`` or unknown to the SDK has no ``CostType`` and is dropped with its content logged.
 
         Args:
             operation: Listing RPC name.
@@ -155,14 +426,22 @@ class GrpcCost(CostStrategy, GrpcClientWrapper, GrpcErrorHandlerMixin):
         while True:
             request.pagination.CopyFrom(pagination_pb2.PaginationRequest(limit=100, offset=offset))
             response = await self.exec_grpc_query(operation, request)
-            if response.results and response.results[0].identifier == previous_first:
+            # The whole first result, not its identifier: costs sharing one name share it.
+            if response.results and response.results[0] == previous_first:
                 logger.warning("%s ignored offset %d (page repeated), listing stopped", operation, offset)
                 return kept
             for result in self.successful_results(operation, response.results):
-                if (
-                    result.cost if result.HasField("cost") else result.config
-                ).type == cost_enums_pb2.COST_TYPE_UNSPECIFIED:
+                kind = (result.cost if result.HasField("cost") else result.config).type
+                if kind == cost_enums_pb2.COST_TYPE_UNSPECIFIED:
                     logger.warning("%s dropped result with an unspecified cost type: %s", operation, result)
+                    continue
+                if kind not in cost_enums_pb2.CostType.values():
+                    # TODO(validate): COST-UNKNOWN-TYPE-DROPPED a newer backend's cost type no longer fails the listing
+                    logger.warning(
+                        "[VALIDATE COST-UNKNOWN-TYPE-DROPPED] %s dropped result with a cost type the SDK lacks: %s",
+                        operation,
+                        result,
+                    )
                     continue
                 kept.append(result)
             offset += len(response.results)
@@ -173,7 +452,7 @@ class GrpcCost(CostStrategy, GrpcClientWrapper, GrpcErrorHandlerMixin):
                 return kept
             if not total and len(response.results) < request.pagination.limit:
                 return kept
-            previous_first = response.results[0].identifier
+            previous_first = response.results[0]
 
     async def get(self, name: str) -> list[CostData]:
         """Get the costs of the mission carrying a name.
@@ -224,6 +503,9 @@ class GrpcCost(CostStrategy, GrpcClientWrapper, GrpcErrorHandlerMixin):
     async def get_cost_config(self) -> list[CostConfig]:
         """Get the cost configuration of the setup version, across all pages.
 
+        Horizon answers ``ListCostConfigs`` with ``UNIMPLEMENTED``: there the call raises ``ServerError``. Costs are
+        priced from the configuration the module declares (``services_config_params``).
+
         Returns:
             List of CostConfig objects from the database.
         """
@@ -233,7 +515,8 @@ class GrpcCost(CostStrategy, GrpcClientWrapper, GrpcErrorHandlerMixin):
                 CostConfig.model_validate({
                     "cost_name": result.config.name,
                     "cost_type": cost_enums_pb2.CostType.Name(result.config.type),
-                    "description": result.config.description,
+                    # No presence on the wire: an empty description is the absent one.
+                    "description": result.config.description or None,
                     "unit": result.config.unit,
                     "rate": result.config.rate,
                 })
@@ -245,11 +528,14 @@ class GrpcCost(CostStrategy, GrpcClientWrapper, GrpcErrorHandlerMixin):
     async def set_cost_config(self, configs: list[CostConfig]) -> bool:
         """Replace the cost configuration of the setup version.
 
+        Horizon answers ``SetCostConfig`` with ``UNIMPLEMENTED``: there the call raises ``ServerError`` and the
+        configuration pricing ``add`` stays the one the module declares.
+
         Args:
             configs: List of CostConfig objects to store.
 
         Returns:
-            True when no configuration failed to store.
+            True when no configuration failed to store; the stored configuration then prices later costs.
         """
         async with self.handle_grpc_errors("SetCostConfig", CostServiceError):
             request = cost_dto_pb2.SetCostConfigRequest(
@@ -266,10 +552,16 @@ class GrpcCost(CostStrategy, GrpcClientWrapper, GrpcErrorHandlerMixin):
                 ],
             )
             response: cost_dto_pb2.SetCostConfigResponse = await self.exec_grpc_query("SetCostConfig", request)
-            self.successful_results("SetCostConfig", response.results)
+            stored = len(self.successful_results("SetCostConfig", response.results)) == len(response.results)
             logger.debug(
                 "Cost configs stored: %d processed, %d failed",
                 response.bulk.total_processed,
                 response.bulk.total_failed,
             )
-            return response.bulk.total_failed == 0
+            if not stored or response.bulk.total_failed:
+                return False
+            # Later costs are priced by what was stored, as DefaultCost does.
+            self.config = {config.cost_name: config for config in configs}
+            # TODO(validate): COST-CONFIG-PRICES-ADD a configuration stored by set_cost_config prices later costs
+            logger.debug("[VALIDATE COST-CONFIG-PRICES-ADD] add() now prices from: %s", list(self.config))
+            return True

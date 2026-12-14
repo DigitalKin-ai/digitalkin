@@ -1,255 +1,426 @@
 """Mission-scoped lifetime of runtime-loaded tools.
 
-The invariant under test, in one line: a tool the agent loads mid-conversation must
-survive every later turn of *that* mission and appear in no other mission of the same
-setup. Both halves used to be wrong in opposite directions — the archetype either
-rebuilt its toolkits from the setup (load lost next turn) or from the whole shared
-tool cache (load leaked into unrelated missions).
+A tool the agent loads mid-conversation must survive every later turn of *that* mission and appear in no other
+mission of the same setup. The store runs against the real ``DefaultStorage`` (reloaded from disk between
+turns, held to the backend's 100-record page), and rehydration against a real ``ModuleContext``; only the
+registry, the remote module and storage outages are faked.
 """
 
-from types import SimpleNamespace
-from unittest.mock import AsyncMock
+import logging
+from collections.abc import AsyncIterator
+from pathlib import Path
 
 import pytest
+from pydantic import BaseModel
+from tests.community.agno.agno_llm_storage_backend import StorageBackend
+from tests.modules.tool_slice_support import (
+    CappedStorage,
+    Contexts,
+    InMemoryRegistry,
+    LogTap,
+    SchemaCommunication,
+    Schemas,
+)
 
-from digitalkin.grpc_servers.exceptions import PermissionDeniedError
 from digitalkin.models.module.loaded_tools import (
     LOADED_TOOLS_STORAGE_CONFIG,
     LoadedToolRecord,
     LoadedToolStore,
 )
-from digitalkin.models.module.module_context import ModuleContext, Session
-from digitalkin.models.module.tool_cache import ToolCache, ToolModuleInfo
-from digitalkin.models.services.registry import ModuleInfo, RegistryModuleType, SetupInfo
+from digitalkin.models.module.module_context import ModuleContext
+from digitalkin.models.module.tool_cache import SelectedTool, ToolCache, ToolDefinition, ToolModuleInfo
+from digitalkin.models.services.registry import SetupInfo
+from digitalkin.services.storage.storage_strategy import StorageRecord
+
+pytestmark = [pytest.mark.comp_modules]
+
+MISSION, OTHER_MISSION = "missions:m1", "missions:m2"
+DOCS, FILES, REVOKED, DELETED, FLAPPING, ORPHAN, UNREACHABLE = (
+    "setups:docs",
+    "setups:files",
+    "setups:revoked",
+    "setups:deleted",
+    "setups:flapping",
+    "setups:orphan",
+    "setups:unreachable",
+)
 
 
-def _info(setup_id: str, module_id: str = "modules:tool", name: str = "Tool") -> ToolModuleInfo:
-    """A minimal resolved tool entry."""
-    return ToolModuleInfo(module_id=module_id, setup_id=setup_id, tool_name=name)
+class OtherRecord(BaseModel):
+    """Another writer's payload sitting in the same collection."""
+
+    note: str
 
 
-def _registry_resolving(setup_id: str, module_id: str, name: str) -> AsyncMock:
-    """Mock registry that resolves ``setup_id`` to a tool module."""
-    registry = AsyncMock()
-    registry.get_setup.return_value = SetupInfo(setup_id=setup_id, name=name, module_id=module_id)
-    registry.discover_by_id.return_value = ModuleInfo(
-        module_id=module_id,
-        module_type=RegistryModuleType.TOOL_MODULE,
-        address="localhost",
-        port=50051,
-        version="1.0.0",
-        module_name=name,
-    )
-    return registry
+@pytest.fixture(autouse=True)
+def storage_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """``DefaultStorage`` writes ``<mission_id>_local_storage.json`` in the working directory."""
+    monkeypatch.chdir(tmp_path)
+    return tmp_path
 
 
-def _communication() -> AsyncMock:
-    """Mock communication whose module exposes a single ``search`` protocol."""
-    comm = AsyncMock()
-    comm.get_module_schemas.return_value = {
-        "input": {"json_schema": {"$defs": {"SearchInput": {"properties": {"protocol": {"const": "search"}}}}}}
-    }
-    return comm
+@pytest.fixture(autouse=True)
+async def release_storage_clients() -> AsyncIterator[None]:
+    """Release the ``GrpcStorage`` clients a test built, so the circuit breaker does not outlive it."""
+    yield
+    await StorageBackend.close_all()
 
 
-def _storage(*, registered: bool = True, records: list[str] | None = None) -> AsyncMock:
-    """Mock storage strategy for the ``loaded_tools`` collection."""
-    storage = AsyncMock()
-    storage.config = dict(LOADED_TOOLS_STORAGE_CONFIG) if registered else {}
-    # The strategy hands back the model instance it validated on write, not a raw dict.
-    storage.list.return_value = [SimpleNamespace(data=LoadedToolRecord(setup_id=sid)) for sid in (records or [])]
-    return storage
+class Stage:
+    """Registry and modules of the rehydration tests, and one context per turn."""
+
+    def __init__(self) -> None:
+        self.registry = InMemoryRegistry()
+        self.registry.add_tool(DOCS, "modules:rag", "Doc Search")
+        self.registry.add_tool(FILES, "modules:files", "File Manager")
+        self.registry.add_tool(REVOKED, "modules:rag", "Revoked Search")
+        self.registry.add_tool(FLAPPING, "modules:files", "Flapping")
+        self.registry.add_tool(UNREACHABLE, "modules:down", "Unreachable")
+        self.registry.setups[ORPHAN] = SetupInfo(setup_id=ORPHAN, name="Orphan", module_id="modules:gone")
+        self.registry.denied.add(REVOKED)
+        self.registry.failing[FLAPPING] = ConnectionError("registry flapping")
+        self.communication = SchemaCommunication({
+            "modules:rag": Schemas.handwritten("search", "edit"),
+            "modules:files": Schemas.handwritten("list_files"),
+        })
+        self.communication.failing["modules:down"] = ConnectionError("module unreachable")
+        self.shared = ToolCache()
+        self.shared.add(ToolModuleInfo(module_id="modules:declared", setup_id="setups:declared", tool_name="Declared"))
+
+    def turn(self, storage: CappedStorage, mission_id: str = MISSION) -> ModuleContext:
+        """A fresh context, as every user message builds one, over the setup's shared declared layer."""
+        return Contexts.build(
+            self.registry, self.communication, storage, tool_cache=self.shared.mission_view(), mission_id=mission_id
+        )
 
 
-def _context(
-    tool_cache: ToolCache, *, storage: AsyncMock | None = None, registry: AsyncMock | None = None
-) -> ModuleContext:
-    """Build a bare ModuleContext exposing only what the load path touches."""
-    ctx = ModuleContext.__new__(ModuleContext)
-    ctx.tool_cache = tool_cache
-    ctx.registry = registry or _registry_resolving("setups:new", "modules:tool", "Tool")
-    ctx.communication = _communication()
-    ctx.storage = storage or _storage()
-    ctx.session = Session(job_id="job-1", mission_id="missions:m1", setup_id="setups:s1", setup_version_id="sv-1")
-    return ctx
+@pytest.fixture
+def stage() -> Stage:
+    return Stage()
 
 
-class TestToolCacheLayers:
-    """The declared/dynamic split — different lifetimes, never the same dict."""
+@pytest.mark.idempotency
+class TestLoadedToolStorePersistence:
+    """Loaded ids are written once per id under the mission and read back whole on a later turn."""
 
-    def test_add_goes_to_declared_and_add_dynamic_to_dynamic(self) -> None:
-        """Setup-declared and runtime-loaded tools land in separate layers."""
-        cache = ToolCache()
-        cache.add(_info("setups:declared"))
-        cache.add_dynamic(_info("setups:loaded"))
-
-        assert set(cache.declared) == {"setups:declared"}
-        assert set(cache.dynamic) == {"setups:loaded"}
-
-    def test_entries_merges_both_layers(self) -> None:
-        """Consumers reading ``entries`` see declared + dynamic."""
-        cache = ToolCache()
-        cache.add(_info("setups:declared"))
-        cache.add_dynamic(_info("setups:loaded"))
-
-        assert set(cache.entries) == {"setups:declared", "setups:loaded"}
-        assert set(cache.list_tools()) == {"setups:declared", "setups:loaded"}
-
-    def test_entries_is_a_copy_so_it_cannot_corrupt_the_shared_layer(self) -> None:
-        """``entries`` must not hand out the shared declared mapping."""
-        cache = ToolCache()
-        cache.add(_info("setups:declared"))
-
-        cache.entries["setups:injected"] = _info("setups:injected")
-
-        assert "setups:injected" not in cache.declared
-
-    def test_get_prefers_the_mission_layer(self) -> None:
-        """A runtime load of an already-declared setup wins for this mission."""
-        cache = ToolCache()
-        cache.add(_info("setups:x", name="Declared"))
-        cache.add_dynamic(_info("setups:x", name="Loaded"))
-
-        found = cache.get("setups:x")
-
-        assert found is not None
-        assert found.tool_name == "Loaded"
-
-    def test_mission_view_isolates_dynamic_between_missions(self) -> None:
-        """Two missions off one shared cache never see each other's loads."""
-        shared = ToolCache()
-        shared.add(_info("setups:declared"))
-
-        mission_a = shared.mission_view()
-        mission_b = shared.mission_view()
-        mission_a.add_dynamic(_info("setups:loaded-by-a"))
-
-        assert set(mission_a.entries) == {"setups:declared", "setups:loaded-by-a"}
-        assert set(mission_b.entries) == {"setups:declared"}
-        assert set(shared.declared) == {"setups:declared"}
-        assert shared.dynamic == {}
-
-
-class TestResolveToolWritesToMissionLayer:
-    """``resolve_tool`` is the runtime loader — its writes must not escape the mission."""
-
-    @pytest.mark.asyncio
-    async def test_resolution_lands_in_dynamic_not_declared(self) -> None:
-        """The regression: a runtime load written to ``declared`` leaked across missions."""
-        shared = ToolCache()
-        shared.add(_info("setups:declared"))
-        ctx = _context(shared.mission_view())
-
-        info = await ctx.resolve_tool("setups:new")
-
-        assert info is not None
-        assert "setups:new" in ctx.tool_cache.dynamic
-        assert "setups:new" not in ctx.tool_cache.declared
-        # The object every other mission of this setup shares stays untouched.
-        assert set(shared.declared) == {"setups:declared"}
-        assert shared.dynamic == {}
-
-    @pytest.mark.asyncio
-    async def test_cache_hit_on_dynamic_still_checks_permission(self) -> None:
-        """A second load of the same id skips discovery but never the authz gate."""
-        registry = _registry_resolving("setups:new", "modules:tool", "Tool")
-        ctx = _context(ToolCache(), registry=registry)
-
-        first = await ctx.resolve_tool("setups:new")
-        second = await ctx.resolve_tool("setups:new")
-
-        assert first is second
-        assert registry.get_setup.await_count == 2
-        assert registry.discover_by_id.await_count == 1
-
-
-class TestLoadedToolStore:
-    """Persistence of loaded ids — mission-scoped and fail-soft."""
-
-    @pytest.mark.asyncio
-    async def test_save_then_list_round_trips_the_setup_id(self) -> None:
-        """A saved id comes back for the next turn of the same mission."""
-        storage = _storage(records=["setups:loaded"])
-
-        assert await LoadedToolStore(storage).save("setups:loaded") is True
-        assert await LoadedToolStore(storage).list_setup_ids() == ["setups:loaded"]
-        storage.upsert.assert_awaited_once()
-
-    @pytest.mark.asyncio
-    async def test_unregistered_collection_degrades_without_touching_storage(self) -> None:
-        """A module that never opted in must not crash, and must not pay an RPC."""
-        storage = _storage(registered=False, records=["setups:loaded"])
+    async def test_saving_an_id_again_keeps_one_record_keyed_by_the_setup_id_under_the_mission(self) -> None:
+        storage = CappedStorage(MISSION)
         store = LoadedToolStore(storage)
 
-        assert await store.save("setups:loaded") is False
-        assert await store.list_setup_ids() == []
-        storage.upsert.assert_not_awaited()
-        storage.list.assert_not_awaited()
+        with LogTap.capture() as logs:
+            assert [await store.save(sid) for sid in (FILES, DOCS, FILES, FILES)] == [True, True, True, True]
+            assert await store.list_setup_ids() == [FILES, DOCS]
 
-    @pytest.mark.asyncio
-    async def test_storage_failure_is_swallowed(self) -> None:
-        """A storage outage must not propagate into the run through the HITL runner."""
-        storage = _storage()
-        storage.upsert.side_effect = RuntimeError("storage down")
-        storage.list.side_effect = RuntimeError("storage down")
+        assert logs.problems() == []
+        assert logs.at(logging.INFO, "LoadedToolStore:") == [
+            *(f"LoadedToolStore: persisted loaded tool '{sid}'" for sid in (FILES, DOCS, FILES, FILES)),
+            f"LoadedToolStore: 2 loaded tool(s) to rehydrate: ['{FILES}', '{DOCS}']",
+        ]
+        assert [(r.context, r.collection, r.record_id, r.data) for r in storage.storage.values()] == [
+            (MISSION, "loaded_tools", FILES, LoadedToolRecord(setup_id=FILES)),
+            (MISSION, "loaded_tools", DOCS, LoadedToolRecord(setup_id=DOCS)),
+        ]
+        assert LoadedToolStore.COLLECTION == "loaded_tools"
+        assert {"loaded_tools": LoadedToolRecord} == LOADED_TOOLS_STORAGE_CONFIG
+
+    async def test_ids_come_back_on_the_next_turn_of_the_same_mission_only(self) -> None:
+        first_turn = LoadedToolStore(CappedStorage(MISSION))
+        await first_turn.save(DOCS)
+        await LoadedToolStore(CappedStorage(OTHER_MISSION)).save(FILES)
+
+        assert await LoadedToolStore(CappedStorage(MISSION)).list_setup_ids() == [DOCS]
+        assert await LoadedToolStore(CappedStorage(OTHER_MISSION)).list_setup_ids() == [FILES]
+
+    async def test_more_loads_than_the_storage_default_page_are_all_listed(self) -> None:
+        """The storage service answers 20 records unless asked for more."""
+        storage = CappedStorage(MISSION)
+        store = LoadedToolStore(storage)
+        ids = [f"setups:tool-{index:02d}" for index in range(37)]
+        for setup_id in ids:
+            await store.save(setup_id)
+
+        assert await store.list_setup_ids() == ids
+
+    async def test_forget_removes_that_id_alone_and_tolerates_an_unknown_one(self) -> None:
+        storage = CappedStorage(MISSION)
+        store = LoadedToolStore(storage)
+        for setup_id in (DOCS, FILES, DELETED):
+            await store.save(setup_id)
+
+        await store.forget(FILES)
+        await store.forget(FILES)
+        await store.forget("setups:never-loaded")
+
+        assert await store.list_setup_ids() == [DOCS, DELETED]
+        assert await LoadedToolStore(CappedStorage(MISSION)).list_setup_ids() == [DOCS, DELETED]
+
+
+@pytest.mark.edge_case
+class TestLoadedToolStoreFailSoft:
+    """Every method returns instead of raising, and an unregistered collection costs no storage round-trip."""
+
+    async def test_an_unregistered_collection_degrades_without_a_storage_call(self) -> None:
+        storage = CappedStorage(MISSION, registered=False)
         store = LoadedToolStore(storage)
 
-        assert await store.save("setups:loaded") is False
+        with LogTap.capture() as logs:
+            saved = await store.save(DOCS)
+            listed = await store.list_setup_ids()
+            await store.forget(DOCS)
+
+        assert (saved, listed) == (False, [])
+        assert storage.backend_calls == []
+        assert storage.storage == {}
+        assert logs.problems() == [
+            (
+                "LoadedToolStore: collection 'loaded_tools' is not registered on this module "
+                "(add LOADED_TOOLS_STORAGE_CONFIG to services_config_params); "
+                f"tool '{DOCS}' will not survive the current turn"
+            )
+        ]
+
+    @pytest.mark.parametrize("failing_call", ["update", "store"])
+    async def test_a_failed_write_reports_the_id_as_not_persisted(self, failing_call: str) -> None:
+        storage = CappedStorage(MISSION)
+        store = LoadedToolStore(storage)
+        await store.save(FILES)
+        storage.down.add(failing_call)
+
+        with LogTap.capture() as logs:
+            saved = await store.save(DOCS)
+
+        assert saved is False
+        assert logs.problems() == [
+            f"LoadedToolStore: could not persist loaded tool '{DOCS}'; it will not survive this turn"
+        ]
+        assert logs.at(logging.INFO, "persisted") == []
+        storage.down.clear()
+        assert await store.list_setup_ids() == [FILES]
+
+    async def test_a_failed_listing_runs_the_turn_without_the_tools_and_loses_none(self) -> None:
+        storage = CappedStorage(MISSION)
+        store = LoadedToolStore(storage)
+        await store.save(DOCS)
+        await store.save(FILES)
+        storage.down.add("list")
+
         assert await store.list_setup_ids() == []
 
+        storage.down.clear()
+        assert await store.list_setup_ids() == [DOCS, FILES]
 
+    async def test_a_failed_forget_is_swallowed_and_the_id_stays(self) -> None:
+        storage = CappedStorage(MISSION)
+        store = LoadedToolStore(storage)
+        await store.save(DOCS)
+        storage.down.add("remove")
+
+        await store.forget(DOCS)
+
+        assert await store.list_setup_ids() == [DOCS]
+
+
+@pytest.mark.parity
+class TestLoadedToolStoreAgainstBackendRules:
+    """What only the production storage service does: other writers' records, and pages capped at 100."""
+
+    async def test_records_that_are_not_loaded_tools_are_skipped_wherever_they_sit(self) -> None:
+        storage = CappedStorage(MISSION)
+        store = LoadedToolStore(storage)
+        await store.save(DOCS)
+        await store.save(FILES)
+
+        def foreign(record_id: str, data: BaseModel) -> StorageRecord:
+            return StorageRecord(context=MISSION, collection="loaded_tools", record_id=record_id, data=data)
+
+        storage.foreign = [
+            foreign("someone-else", OtherRecord(note="not a tool")),
+            foreign("blank", LoadedToolRecord(setup_id="")),
+            foreign("lookalike", ToolDefinition(name="setup_id", description="has no setup_id field")),
+            # Another model that does carry a setup_id: its id is someone else's, never guessed to be a load.
+            foreign("twin-field", SelectedTool(setup_id="setups:someone-elses-selection", name="Selected")),
+        ]
+
+        with LogTap.capture() as logs:
+            assert await store.list_setup_ids() == [DOCS, FILES]
+
+        assert logs.at(logging.INFO, "to rehydrate") == [
+            f"LoadedToolStore: 2 loaded tool(s) to rehydrate: ['{DOCS}', '{FILES}']"
+        ]
+
+    async def test_a_mission_filling_exactly_one_backend_page_lists_it_whole(self) -> None:
+        """100 records is the most the storage service answers in one call: the store must ask for all of them."""
+        storage = CappedStorage(MISSION)
+        store = LoadedToolStore(storage)
+        ids = [f"setups:tool-{index:03d}" for index in range(100)]
+        for setup_id in ids:
+            await store.save(setup_id)
+
+        assert await store.list_setup_ids() == ids
+        assert await LoadedToolStore(CappedStorage(MISSION)).list_setup_ids() == ids
+
+    async def test_a_mission_with_more_loads_than_one_backend_page_lists_them_all(self) -> None:
+        storage = CappedStorage(MISSION)
+        store = LoadedToolStore(storage)
+        ids = [f"setups:tool-{index:03d}" for index in range(103)]
+        for setup_id in ids:
+            await store.save(setup_id)
+
+        assert await store.list_setup_ids() == ids
+
+    async def test_a_page_of_records_this_client_cannot_read_does_not_hide_the_loads_after_it(self) -> None:
+        """Over gRPC a record the client cannot read is left out of its page: a page of 100 comes back empty."""
+        backend = StorageBackend()
+        for index in range(103):
+            backend.seed(LoadedToolStore.COLLECTION, f"r{index:03d}", {"setup_id": f"setups:tool-{index:03d}"})
+        backend.unreadable.update(f"r{index:03d}" for index in range(100))
+
+        assert await LoadedToolStore(backend.client(dict(LOADED_TOOLS_STORAGE_CONFIG))).list_setup_ids() == [
+            f"setups:tool-{index:03d}" for index in range(100, 103)
+        ]
+        assert [name for name, _ in backend.calls if name == "ListRecords"] == ["ListRecords"] * 2
+
+
+@pytest.mark.lifecycle
 class TestRehydrateLoadedTools:
     """What ``prepare()`` runs on every turn to make a load outlive its turn."""
 
-    @pytest.mark.asyncio
-    async def test_restores_persisted_tools_into_the_dynamic_layer(self) -> None:
-        """The next turn gets the tool back without the agent re-loading it."""
-        ctx = _context(ToolCache(), storage=_storage(records=["setups:new"]))
+    async def test_a_load_survives_into_the_next_turn_of_its_mission_and_no_other(self, stage: Stage) -> None:
+        first = stage.turn(CappedStorage(MISSION))
+        loaded = await first.resolve_tool(DOCS)
+        assert await first.persist_loaded_tool(DOCS) is True
+        assert await first.resolve_tool(FILES) is not None  # loaded but never persisted: lasts this turn only
 
-        restored = await ctx.rehydrate_loaded_tools()
+        # The module changed its triggers between the two messages.
+        stage.communication.inputs["modules:rag"] = Schemas.handwritten("search", "edit", "summarize")
+        second = stage.turn(CappedStorage(MISSION))
+        elsewhere = stage.turn(CappedStorage(OTHER_MISSION), OTHER_MISSION)
+
+        assert await second.rehydrate_loaded_tools() == 1
+        assert await elsewhere.rehydrate_loaded_tools() == 0
+
+        assert list(second.tool_cache.dynamic) == [DOCS]
+        restored = second.tool_cache.dynamic[DOCS]
+        assert restored is not loaded
+        assert (restored.module_id, [t.name for t in restored.tools]) == (
+            "modules:rag",
+            ["search", "edit", "summarize"],
+        )
+        assert elsewhere.tool_cache.dynamic == {}
+        assert list(second.tool_cache.declared) == list(stage.shared.declared) == ["setups:declared"]
+        assert stage.shared.dynamic == {}
+
+    async def test_one_pass_restores_what_resolves_forgets_what_is_gone_and_keeps_what_merely_failed(
+        self, stage: Stage
+    ) -> None:
+        storage = CappedStorage(MISSION)
+        store = LoadedToolStore(storage)
+        for setup_id in (REVOKED, DOCS, DELETED, FLAPPING, ORPHAN, UNREACHABLE, FILES):
+            await store.save(setup_id)
+        context = stage.turn(storage)
+
+        with LogTap.capture() as logs:
+            restored = await context.rehydrate_loaded_tools()
+
+        assert restored == 2
+        assert sorted(context.tool_cache.dynamic) == [DOCS, FILES]
+        # Revoked, deleted and module-less ids are dropped for good; a registry or module hiccup is retried next turn.
+        assert await store.list_setup_ids() == [DOCS, FLAPPING, UNREACHABLE, FILES]
+        assert logs.at(logging.WARNING, "rehydrate_loaded_tools") == [
+            f"rehydrate_loaded_tools: access to '{REVOKED}' was revoked; dropping it from the mission",
+            f"rehydrate_loaded_tools: '{DELETED}' no longer exists; dropping it from the mission",
+            f"rehydrate_loaded_tools: could not restore '{FLAPPING}': registry flapping",
+            f"rehydrate_loaded_tools: '{ORPHAN}' no longer exists; dropping it from the mission",
+            f"rehydrate_loaded_tools: could not restore '{UNREACHABLE}': module unreachable",
+        ]
+        assert logs.at(logging.INFO, "rehydrate_loaded_tools") == [
+            "rehydrate_loaded_tools: restored 2/7 loaded tool(s)"
+        ]
+
+    async def test_a_kept_id_is_restored_once_the_registry_answers_again(self, stage: Stage) -> None:
+        storage = CappedStorage(MISSION)
+        await LoadedToolStore(storage).save(FLAPPING)
+        assert await stage.turn(storage).rehydrate_loaded_tools() == 0
+
+        del stage.registry.failing[FLAPPING]
+        later = stage.turn(CappedStorage(MISSION))
+
+        assert await later.rehydrate_loaded_tools() == 1
+        assert [t.name for t in later.tool_cache.dynamic[FLAPPING].tools] == ["list_files"]
+
+    @pytest.mark.security
+    async def test_every_turn_checks_access_again(self, stage: Stage) -> None:
+        storage = CappedStorage(MISSION)
+        await LoadedToolStore(storage).save(DOCS)
+        await LoadedToolStore(storage).save(FILES)
+        assert await stage.turn(storage).rehydrate_loaded_tools() == 2
+
+        stage.registry.denied.add(DOCS)
+        next_turn = stage.turn(CappedStorage(MISSION))
+
+        assert await next_turn.rehydrate_loaded_tools() == 1
+        assert list(next_turn.tool_cache.dynamic) == [FILES]
+        assert await LoadedToolStore(CappedStorage(MISSION)).list_setup_ids() == [FILES]
+        assert sorted(stage.registry.called("get_setup")) == [DOCS, DOCS, FILES, FILES]
+
+    @pytest.mark.security
+    async def test_a_revoked_load_is_dropped_even_when_the_setup_also_declares_the_tool(self, stage: Stage) -> None:
+        """The shared declared layer is no shortcut around the permission gate: a stored id is checked every turn."""
+        storage = CappedStorage(MISSION)
+        await LoadedToolStore(storage).save(DOCS)
+        await LoadedToolStore(storage).save(FILES)
+        stage.shared.add(ToolModuleInfo(module_id="modules:rag", setup_id=DOCS, tool_name="Declared Docs"))
+        stage.registry.denied.add(DOCS)
+        context = stage.turn(storage)
+
+        with LogTap.capture() as logs:
+            restored = await context.rehydrate_loaded_tools()
 
         assert restored == 1
-        assert "setups:new" in ctx.tool_cache.dynamic
+        assert list(context.tool_cache.dynamic) == [FILES]
+        assert sorted(stage.registry.called("get_setup")) == [DOCS, FILES]
+        assert await LoadedToolStore(CappedStorage(MISSION)).list_setup_ids() == [FILES]
+        assert logs.at(logging.WARNING, "rehydrate_loaded_tools") == [
+            f"rehydrate_loaded_tools: access to '{DOCS}' was revoked; dropping it from the mission"
+        ]
 
-    @pytest.mark.asyncio
-    async def test_nothing_persisted_is_a_no_op(self) -> None:
-        """A mission that never loaded a tool pays no resolution."""
-        registry = _registry_resolving("setups:new", "modules:tool", "Tool")
-        ctx = _context(ToolCache(), storage=_storage(records=[]), registry=registry)
+    async def test_a_tool_already_in_the_mission_layer_is_not_resolved_again(self, stage: Stage) -> None:
+        storage = CappedStorage(MISSION)
+        await LoadedToolStore(storage).save(DOCS)
+        await LoadedToolStore(storage).save(FILES)
+        context = stage.turn(storage)
+        already = await context.resolve_tool(DOCS)
+        stage.registry.calls.clear()
 
-        assert await ctx.rehydrate_loaded_tools() == 0
-        registry.get_setup.assert_not_awaited()
+        assert await context.rehydrate_loaded_tools() == 1
 
-    @pytest.mark.asyncio
-    async def test_revoked_tool_is_dropped_from_the_mission(self) -> None:
-        """Access lost between turns: forget the id instead of retrying it forever."""
-        registry = _registry_resolving("setups:gone", "modules:tool", "Tool")
-        registry.get_setup.side_effect = PermissionDeniedError("nope")
-        storage = _storage(records=["setups:gone"])
-        ctx = _context(ToolCache(), storage=storage, registry=registry)
+        assert stage.registry.called("get_setup") == [FILES]
+        assert context.tool_cache.dynamic[DOCS] is already
+        assert sorted(context.tool_cache.dynamic) == [DOCS, FILES]
 
-        assert await ctx.rehydrate_loaded_tools() == 0
-        assert ctx.tool_cache.dynamic == {}
-        storage.remove.assert_awaited_once()
+    @pytest.mark.parametrize("registered", [True, False], ids=["nothing-loaded", "collection-not-registered"])
+    async def test_a_mission_without_loads_resolves_nothing(self, stage: Stage, registered: bool) -> None:
+        storage = CappedStorage(MISSION, registered=registered)
+        context = stage.turn(storage)
 
-    @pytest.mark.asyncio
-    async def test_deleted_tool_is_dropped_from_the_mission(self) -> None:
-        """A setup that no longer exists resolves to None and is forgotten."""
-        registry = _registry_resolving("setups:gone", "modules:tool", "Tool")
-        registry.get_setup.return_value = None
-        storage = _storage(records=["setups:gone"])
-        ctx = _context(ToolCache(), storage=storage, registry=registry)
+        assert await context.rehydrate_loaded_tools() == 0
 
-        assert await ctx.rehydrate_loaded_tools() == 0
-        storage.remove.assert_awaited_once()
+        assert stage.registry.calls == []
+        assert context.tool_cache.dynamic == {}
+        assert storage.backend_calls == (["list"] if registered else [])
+        assert await context.persist_loaded_tool(DOCS) is registered
 
-    @pytest.mark.asyncio
-    async def test_transient_failure_keeps_the_id_for_a_later_retry(self) -> None:
-        """A registry hiccup must not silently un-load the user's tool."""
-        registry = _registry_resolving("setups:new", "modules:tool", "Tool")
-        registry.get_setup.side_effect = RuntimeError("registry flapping")
-        storage = _storage(records=["setups:new"])
-        ctx = _context(ToolCache(), storage=storage, registry=registry)
+    @pytest.mark.parametrize("outage", ["list", "remove"])
+    async def test_a_storage_outage_never_fails_the_turn(self, stage: Stage, outage: str) -> None:
+        storage = CappedStorage(MISSION)
+        await LoadedToolStore(storage).save(REVOKED)
+        await LoadedToolStore(storage).save(FILES)
+        storage.down.add(outage)
+        context = stage.turn(storage)
 
-        assert await ctx.rehydrate_loaded_tools() == 0
-        storage.remove.assert_not_awaited()
+        restored = await context.rehydrate_loaded_tools()
+
+        assert restored == (0 if outage == "list" else 1)
+        assert list(context.tool_cache.dynamic) == ([] if outage == "list" else [FILES])
+        storage.down.clear()
+        assert await LoadedToolStore(storage).list_setup_ids() == [REVOKED, FILES]

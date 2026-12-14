@@ -1,576 +1,236 @@
-"""Comprehensive tests for cost limit enforcement.
+"""Cost limits: ``set_limits`` then ``check_limit``, on both cost strategies.
 
-Tests the CostLimit functionality in CostStrategy:
-- QuantityLimit enforcement (max tokens, calls, etc.)
-- AmountLimit enforcement (max cost in dollars)
-- Accumulated tracking
-- check_limit method returning bool
-- Limit boundary conditions
-
-These tests validate production cost control requirements:
-- Budget enforcement for API usage
-- Token limit enforcement for LLM calls
-- Graceful handling of limit exceeded scenarios
+``DefaultCost`` and ``GrpcCost`` each carry their own copy of the limit logic, so every test runs on
+both; the gRPC one talks to the protocol-validating backend of ``cost_backend``. Usage is only ever
+produced by ``add``: no test writes the accumulated counters by hand.
 """
 
+from __future__ import annotations
+
+import logging
+import math
+from typing import TYPE_CHECKING
+
 import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
+from tests.services.cost.cost_backend import CostBackend
 
+from digitalkin.grpc_servers.utils.grpc_client_wrapper import GrpcClientWrapper
+from digitalkin.models.grpc_servers.models import ClientConfig
 from digitalkin.models.services.cost import AmountLimit, CostTypeEnum, QuantityLimit
-from digitalkin.services.cost.cost_strategy import CostConfig
+from digitalkin.models.settings.utils.channel import ControlFlow, SecurityMode
+from digitalkin.services.cost.cost_strategy import CostConfig, CostStrategy
 from digitalkin.services.cost.default_cost import DefaultCost
+from digitalkin.services.cost.exceptions import CostServiceError
+from digitalkin.services.cost.grpc_cost import GrpcCost
 
-# Set timeout for all tests in this file
-pytestmark = pytest.mark.timeout(10)
+if TYPE_CHECKING:
+    from collections.abc import AsyncIterator
 
-
-# ============================================================================
-# Fixtures
-# ============================================================================
-
-
-@pytest.fixture
-def sample_config() -> dict[str, CostConfig]:
-    """Create sample cost configuration."""
-    return {
-        "gpt4_input": CostConfig(
-            cost_name="gpt4_input",
-            cost_type="TOKEN_INPUT",
-            description="GPT-4 input tokens",
-            unit="tokens",
-            rate=0.00003,  # $0.03 per 1k tokens
-        ),
-        "gpt4_output": CostConfig(
-            cost_name="gpt4_output",
-            cost_type="TOKEN_OUTPUT",
-            description="GPT-4 output tokens",
-            unit="tokens",
-            rate=0.00006,  # $0.06 per 1k tokens
-        ),
-        "api_call": CostConfig(
-            cost_name="api_call",
-            cost_type="API_CALL",
-            description="API call",
-            unit="calls",
-            rate=0.001,  # $0.001 per call
-        ),
-        "storage": CostConfig(
-            cost_name="storage",
-            cost_type="STORAGE",
-            description="Storage",
-            unit="GB",
-            rate=0.02,  # $0.02 per GB
-        ),
-        "compute_time": CostConfig(
-            cost_name="compute_time",
-            cost_type="TIME",
-            description="Compute time",
-            unit="hours",
-            rate=0.05,  # $0.05 per hour
-        ),
-    }
+pytestmark = [pytest.mark.comp_services, pytest.mark.timeout(30)]
 
 
-@pytest.fixture
-def cost_service(sample_config: dict[str, CostConfig]) -> DefaultCost:
-    """Create a DefaultCost service instance."""
-    return DefaultCost(
-        mission_id="missions:test",
-        setup_id="setup:test",
-        setup_version_id="setup_version:test",
-        config=sample_config,
+class Budget:
+    """Ids, configurations and limit factories shared by the tests."""
+
+    MISSION = "missions:alpha"
+    SETUP = "setups:alpha"
+    VERSION = "setup_versions:alpha-2"
+
+    @staticmethod
+    def configs(api_rate: float = 0.25) -> dict[str, CostConfig]:
+        """``api`` costs 0.25 per call (exact in binary), ``llm`` is priced per token, ``free`` costs nothing."""
+        return {
+            "llm": CostConfig(cost_name="llm", cost_type="TOKEN_INPUT", unit="tokens", rate=0.000003),
+            "api": CostConfig(cost_name="api", cost_type="API_CALL", unit="calls", rate=api_rate),
+            "free": CostConfig(cost_name="free", cost_type="OTHER", unit="units", rate=0.0),
+        }
+
+    @staticmethod
+    def quantity(name: str, max_value: float) -> QuantityLimit:
+        return QuantityLimit(name=name, type=CostTypeEnum.API_CALL, max_value=max_value)
+
+    @staticmethod
+    def amount(name: str, max_value: float) -> AmountLimit:
+        return AmountLimit(name=name, type=CostTypeEnum.API_CALL, max_value=max_value)
+
+
+@pytest.fixture(params=["default", "grpc"])
+async def cost(request: pytest.FixtureRequest) -> AsyncIterator[CostStrategy]:
+    """Each cost strategy in turn; the gRPC one records through a live backend.
+
+    Yields:
+        The strategy under test.
+    """
+    if request.param == "default":
+        yield DefaultCost(Budget.MISSION, Budget.SETUP, Budget.VERSION, Budget.configs())
+        return
+    async with CostBackend() as backend:
+        client = GrpcCost(Budget.MISSION, Budget.SETUP, Budget.VERSION, Budget.configs(), backend.config())
+        yield client
+        await client.close()
+    await GrpcClientWrapper.close_all_cached_channels()
+
+
+@pytest.mark.edge_case
+class TestLimitDecision:
+    """A quantity limit bounds the units, an amount limit bounds ``rate * quantity``; the bound is inclusive."""
+
+    @pytest.mark.parametrize(
+        ("limit", "config_name", "quantity", "within"),
+        [
+            pytest.param(Budget.quantity("api", 100.0), "api", 100.0, True, id="quantity-at-the-limit"),
+            pytest.param(
+                Budget.quantity("api", 100.0), "api", math.nextafter(100.0, math.inf), False, id="quantity-one-ulp-over"
+            ),
+            pytest.param(Budget.quantity("api", 10.0), "api", 20.0, False, id="quantity-limit-ignores-the-rate"),
+            pytest.param(Budget.quantity("api", 0.0), "api", 0.0, True, id="quantity-zero-budget-zero-usage"),
+            pytest.param(Budget.quantity("api", 0.0), "api", 5e-324, False, id="quantity-zero-budget-any-usage"),
+            pytest.param(Budget.amount("api", 25.0), "api", 100.0, True, id="amount-at-the-limit"),
+            pytest.param(Budget.amount("api", 25.0), "api", 100.5, False, id="amount-over"),
+            pytest.param(Budget.amount("api", 25.0), "api", 50.0, True, id="amount-limit-prices-with-the-rate"),
+            pytest.param(Budget.amount("free", 0.0), "free", 1e12, True, id="amount-of-a-free-cost-is-zero"),
+            pytest.param(Budget.quantity("free", 5.0), "free", 6.0, False, id="quantity-of-a-free-cost-still-counts"),
+        ],
     )
+    async def test_the_limit_kind_decides_what_is_compared_to_the_bound(
+        self, cost: CostStrategy, limit: QuantityLimit | AmountLimit, config_name: str, quantity: float, within: bool
+    ) -> None:
+        await cost.set_limits([limit])
+
+        assert await cost.check_limit(config_name, quantity) is within
+
+    async def test_a_limit_naming_a_config_this_setup_does_not_price_still_allows_what_fits(
+        self, cost: CostStrategy
+    ) -> None:
+        """Limits come with the invocation, the configuration with the setup version: their names need not match."""
+        await cost.set_limits([Budget.quantity("embed", 10.0), Budget.quantity("api", 10.0)])
+
+        assert [await cost.check_limit("embed", 10.0), await cost.check_limit("api", 11.0)] == [True, False]
 
 
-# ============================================================================
-# Test: CostLimit Model (Discriminated Union)
-# ============================================================================
+@pytest.mark.unit
+class TestLimitBookkeeping:
+    """A limit constrains the config it names; ``set_limits`` replaces the limits; what ``add`` recorded counts."""
+
+    async def test_without_limits_any_quantity_is_within(self, cost: CostStrategy) -> None:
+        assert await cost.check_limit("api", 1e300) is True
+
+    async def test_each_config_answers_to_its_own_limit_whatever_their_order(self, cost: CostStrategy) -> None:
+        await cost.set_limits([Budget.quantity("llm", 1e12), Budget.amount("free", 0.0), Budget.quantity("api", 10.0)])
+
+        assert [
+            await cost.check_limit("llm", 1e12),
+            await cost.check_limit("api", 10.0),
+            await cost.check_limit("api", 11.0),
+            await cost.check_limit("free", 1e15),
+        ] == [True, True, False, True]
+
+    async def test_a_new_list_of_limits_replaces_the_previous_one(self, cost: CostStrategy) -> None:
+        await cost.set_limits([Budget.quantity("api", 10.0), Budget.quantity("llm", 100.0)])
+        assert await cost.check_limit("api", 11.0) is False
+
+        await cost.set_limits([Budget.quantity("llm", 5.0)])
+
+        assert [await cost.check_limit("api", 11.0), await cost.check_limit("llm", 6.0)] == [True, False]
+
+        await cost.set_limits([])
+
+        assert await cost.check_limit("llm", 6.0) is True
 
 
-class TestCostLimitModel:
-    """Tests for QuantityLimit and AmountLimit Pydantic models."""
+@pytest.mark.contract
+class TestLimitEnforcement:
+    """``set_limits``: "limits: List of CostLimit objects to enforce"; what ``add`` recorded counts against them."""
 
-    def test_quantity_limit_creation(self) -> None:
-        """Test QuantityLimit creation."""
-        limit = QuantityLimit(
-            name="gpt4_input",
-            type=CostTypeEnum.TOKEN_INPUT,
-            max_value=10000.0,
-        )
+    @pytest.mark.parametrize(
+        ("limit", "fits", "exceeds"),
+        [
+            pytest.param(Budget.quantity("api", 100.0), 40.0, 40.5, id="quantity"),
+            pytest.param(Budget.amount("api", 25.0), 40.0, 40.5, id="amount"),
+        ],
+    )
+    async def test_a_recorded_cost_consumes_the_limit_of_its_config_only(
+        self, cost: CostStrategy, limit: QuantityLimit | AmountLimit, fits: float, exceeds: float
+    ) -> None:
+        """``check_limit``: "check if adding this cost would exceed any limits".
 
-        assert limit.name == "gpt4_input"
-        assert limit.type == CostTypeEnum.TOKEN_INPUT
-        assert limit.max_value == 10000.0
-        assert limit.limit_type == "quantity"
+        60 calls are recorded (15.0 at 0.25 each): 40 more reach the bound exactly, 40.5 pass it.
+        """
+        await cost.set_limits([limit])
+        await cost.add("first batch", "api", 60.0)
+        await cost.add("unrelated", "llm", 1e9)
 
-    def test_amount_limit_creation(self) -> None:
-        """Test AmountLimit creation."""
-        limit = AmountLimit(
-            name="api_call",
-            type=CostTypeEnum.API_CALL,
-            max_value=1.0,
-        )
+        assert await cost.check_limit("api", fits) is True
+        assert await cost.check_limit("api", exceeds) is False
 
-        assert limit.name == "api_call"
-        assert limit.type == CostTypeEnum.API_CALL
-        assert limit.max_value == 1.0
-        assert limit.limit_type == "amount"
+    @pytest.mark.parametrize(
+        "limit",
+        [
+            pytest.param(Budget.quantity("api", 10.0), id="quantity"),
+            pytest.param(Budget.amount("api", 2.5), id="amount"),
+        ],
+    )
+    async def test_a_cost_past_its_limit_is_recorded_reported_and_check_limit_turns_false(
+        self, cost: CostStrategy, limit: QuantityLimit | AmountLimit, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """The spend already happened: dropping it would under-bill. The SDK never calls ``check_limit`` itself.
 
-    def test_quantity_limit_serialization(self) -> None:
-        """Test QuantityLimit serializes correctly."""
-        limit = QuantityLimit(
-            name="storage",
-            type=CostTypeEnum.STORAGE,
-            max_value=100.0,
-        )
+        6 calls fit (1.5 at 0.25 each); 6 more make 12 (3.0), past the limit.
+        """
+        await cost.set_limits([limit])
+        await cost.add("first", "api", 6.0)
 
-        data = limit.model_dump()
+        with caplog.at_level(logging.WARNING, logger="digitalkin"):
+            await cost.add("second", "api", 6.0)
+        await cost.add("unrelated", "llm", 1e9)
 
-        assert data["name"] == "storage"
-        assert data["type"] == CostTypeEnum.STORAGE
-        assert data["max_value"] == 100.0
-        assert data["limit_type"] == "quantity"
-
-    def test_amount_limit_serialization(self) -> None:
-        """Test AmountLimit serializes correctly."""
-        limit = AmountLimit(
-            name="gpt4_output",
-            type=CostTypeEnum.TOKEN_OUTPUT,
-            max_value=5.0,
-        )
-
-        data = limit.model_dump()
-
-        assert data["name"] == "gpt4_output"
-        assert data["type"] == CostTypeEnum.TOKEN_OUTPUT
-        assert data["max_value"] == 5.0
-        assert data["limit_type"] == "amount"
-
-
-# ============================================================================
-# Test: set_limits Method
-# ============================================================================
-
-
-class TestSetLimits:
-    """Tests for CostStrategy.set_limits method."""
-
-    async def test_set_single_quantity_limit(self, cost_service: DefaultCost) -> None:
-        """Test setting a single quantity limit."""
-        limits = [
-            QuantityLimit(name="gpt4_input", type=CostTypeEnum.TOKEN_INPUT, max_value=10000.0),
+        assert [(found.name, found.quantity) for found in await cost.get_filtered()] == [
+            ("first", 6.0),
+            ("second", 6.0),
+            ("unrelated", 1e9),
         ]
-
-        await cost_service.set_limits(limits)
-
-        assert "gpt4_input" in cost_service._limits
-        assert cost_service._limits["gpt4_input"].max_value == 10000.0
-
-    async def test_set_single_amount_limit(self, cost_service: DefaultCost) -> None:
-        """Test setting a single amount limit."""
-        limits = [
-            AmountLimit(name="gpt4_input", type=CostTypeEnum.TOKEN_INPUT, max_value=1.0),
+        passed = [
+            record.getMessage() for record in caplog.records if "[VALIDATE COST-LIMIT-PASSED]" in record.getMessage()
         ]
-
-        await cost_service.set_limits(limits)
-
-        assert "gpt4_input" in cost_service._limits
-        assert cost_service._limits["gpt4_input"].max_value == 1.0
-
-    async def test_set_multiple_limits(self, cost_service: DefaultCost) -> None:
-        """Test setting multiple limits of different types."""
-        limits = [
-            QuantityLimit(name="gpt4_input", type=CostTypeEnum.TOKEN_INPUT, max_value=10000.0),
-            AmountLimit(name="gpt4_output", type=CostTypeEnum.TOKEN_OUTPUT, max_value=5.0),
-            QuantityLimit(name="api_call", type=CostTypeEnum.API_CALL, max_value=1000.0),
-        ]
-
-        await cost_service.set_limits(limits)
-
-        assert len(cost_service._limits) == 3
-        assert "gpt4_input" in cost_service._limits
-        assert "gpt4_output" in cost_service._limits
-        assert "api_call" in cost_service._limits
-
-    async def test_set_limits_resets_accumulated(self, cost_service: DefaultCost) -> None:
-        """Test that set_limits resets accumulated values."""
-        # First, set some accumulated values manually
-        cost_service._accumulated["gpt4_input_quantity"] = 5000.0
-        cost_service._accumulated["gpt4_input_amount"] = 0.15
-
-        # Set new limits
-        limits = [
-            QuantityLimit(name="gpt4_input", type=CostTypeEnum.TOKEN_INPUT, max_value=10000.0),
-        ]
-
-        await cost_service.set_limits(limits)
-
-        # Accumulated should be reset
-        assert cost_service._accumulated == {}
-
-    async def test_set_limits_replaces_existing(self, cost_service: DefaultCost) -> None:
-        """Test that set_limits replaces existing limits."""
-        # Set initial limits
-        await cost_service.set_limits([
-            QuantityLimit(name="gpt4_input", type=CostTypeEnum.TOKEN_INPUT, max_value=10000.0),
-        ])
-
-        assert cost_service._limits["gpt4_input"].max_value == 10000.0
-
-        # Replace with new limits
-        await cost_service.set_limits([
-            QuantityLimit(name="gpt4_input", type=CostTypeEnum.TOKEN_INPUT, max_value=20000.0),
-        ])
-
-        assert cost_service._limits["gpt4_input"].max_value == 20000.0
-
-
-# ============================================================================
-# Test: check_limit Method
-# ============================================================================
-
-
-class TestCheckLimit:
-    """Tests for CostStrategy.check_limit method."""
-
-    async def test_check_limit_no_limit_set(self, cost_service: DefaultCost) -> None:
-        """Test check_limit returns True when no limit is set."""
-        assert await cost_service.check_limit("gpt4_input", 100000.0) is True
-
-    async def test_check_limit_quantity_under_limit(self, cost_service: DefaultCost) -> None:
-        """Test check_limit returns True when quantity is under limit."""
-        await cost_service.set_limits([
-            QuantityLimit(name="gpt4_input", type=CostTypeEnum.TOKEN_INPUT, max_value=10000.0),
-        ])
-
-        assert await cost_service.check_limit("gpt4_input", 5000.0) is True
-
-    async def test_check_limit_quantity_exceeds_limit(self, cost_service: DefaultCost) -> None:
-        """Test check_limit returns False when quantity exceeds limit."""
-        await cost_service.set_limits([
-            QuantityLimit(name="gpt4_input", type=CostTypeEnum.TOKEN_INPUT, max_value=10000.0),
-        ])
-
-        assert await cost_service.check_limit("gpt4_input", 15000.0) is False
-
-    async def test_check_limit_amount_under_limit(self, cost_service: DefaultCost) -> None:
-        """Test check_limit returns True when projected amount is under limit."""
-        await cost_service.set_limits([
-            AmountLimit(name="gpt4_input", type=CostTypeEnum.TOKEN_INPUT, max_value=1.0),
-        ])
-
-        # 10000 tokens * $0.00003/token = $0.30
-        assert await cost_service.check_limit("gpt4_input", 10000.0) is True
-
-    async def test_check_limit_amount_exceeds_limit(self, cost_service: DefaultCost) -> None:
-        """Test check_limit returns False when projected amount exceeds limit."""
-        await cost_service.set_limits([
-            AmountLimit(name="gpt4_input", type=CostTypeEnum.TOKEN_INPUT, max_value=0.10),
-        ])
-
-        # 10000 tokens * $0.00003/token = $0.30, which exceeds $0.10 limit
-        assert await cost_service.check_limit("gpt4_input", 10000.0) is False
-
-    async def test_check_limit_with_accumulated_quantity(self, cost_service: DefaultCost) -> None:
-        """Test check_limit considers accumulated quantity."""
-        await cost_service.set_limits([
-            QuantityLimit(name="gpt4_input", type=CostTypeEnum.TOKEN_INPUT, max_value=10000.0),
-        ])
-
-        # Simulate previous usage
-        cost_service._accumulated["gpt4_input_quantity"] = 8000.0
-
-        # Adding 3000 would exceed (8000 + 3000 = 11000 > 10000)
-        assert await cost_service.check_limit("gpt4_input", 3000.0) is False
-
-    async def test_check_limit_with_accumulated_amount(self, cost_service: DefaultCost) -> None:
-        """Test check_limit considers accumulated amount."""
-        await cost_service.set_limits([
-            AmountLimit(name="gpt4_input", type=CostTypeEnum.TOKEN_INPUT, max_value=0.50),
-        ])
-
-        # Simulate previous usage: $0.30 already spent
-        cost_service._accumulated["gpt4_input_amount"] = 0.30
-
-        # 10000 tokens * $0.00003 = $0.30 more, total $0.60 > $0.50
-        assert await cost_service.check_limit("gpt4_input", 10000.0) is False
-
-        # But 5000 tokens = $0.15 more, total $0.45 <= $0.50
-        assert await cost_service.check_limit("gpt4_input", 5000.0) is True
-
-    async def test_check_limit_exact_boundary(self, cost_service: DefaultCost) -> None:
-        """Test check_limit at exact boundary (equal to limit)."""
-        await cost_service.set_limits([
-            QuantityLimit(name="gpt4_input", type=CostTypeEnum.TOKEN_INPUT, max_value=10000.0),
-        ])
-
-        # Exactly at limit should pass
-        assert await cost_service.check_limit("gpt4_input", 10000.0) is True
-
-    async def test_check_limit_config_not_found(self, cost_service: DefaultCost) -> None:
-        """Test check_limit returns True when config doesn't exist."""
-        await cost_service.set_limits([
-            QuantityLimit(name="nonexistent", type=CostTypeEnum.CUSTOM, max_value=100.0),
-        ])
-
-        # Returns True - config doesn't exist, can't calculate
-        assert await cost_service.check_limit("nonexistent", 1000.0) is True
-
-
-# ============================================================================
-# Test: Accumulated Tracking
-# ============================================================================
-
-
-class TestAccumulatedTracking:
-    """Tests for accumulated value tracking."""
-
-    async def test_accumulated_quantity_tracking(self, cost_service: DefaultCost) -> None:
-        """Test that quantity is tracked correctly via manual accumulation."""
-        await cost_service.set_limits([
-            QuantityLimit(name="api_call", type=CostTypeEnum.API_CALL, max_value=100.0),
-        ])
-
-        # Simulate tracking by adding costs and manually updating accumulated
-        await cost_service.add("call_1", "api_call", 25.0)
-        cost_service._accumulated["api_call_quantity"] = 25.0
-
-        await cost_service.add("call_2", "api_call", 30.0)
-        cost_service._accumulated["api_call_quantity"] = 55.0
-
-        await cost_service.add("call_3", "api_call", 20.0)
-        cost_service._accumulated["api_call_quantity"] = 75.0
-
-        assert cost_service._accumulated["api_call_quantity"] == 75.0
-
-    async def test_accumulated_affects_check_limit(self, cost_service: DefaultCost) -> None:
-        """Test that accumulated values affect check_limit results."""
-        await cost_service.set_limits([
-            QuantityLimit(name="api_call", type=CostTypeEnum.API_CALL, max_value=100.0),
-        ])
-
-        # Initially should allow 50
-        assert await cost_service.check_limit("api_call", 50.0) is True
-
-        # Accumulate 60
-        cost_service._accumulated["api_call_quantity"] = 60.0
-
-        # Now 50 more should exceed
-        assert await cost_service.check_limit("api_call", 50.0) is False
-
-        # But 40 more should still work
-        assert await cost_service.check_limit("api_call", 40.0) is True
-
-    async def test_accumulated_reset_on_new_limits(self, cost_service: DefaultCost) -> None:
-        """Test that accumulated values reset when limits are re-set."""
-        await cost_service.set_limits([
-            QuantityLimit(name="api_call", type=CostTypeEnum.API_CALL, max_value=100.0),
-        ])
-
-        cost_service._accumulated["api_call_quantity"] = 50.0
-
-        # Re-set limits (simulating new session)
-        await cost_service.set_limits([
-            QuantityLimit(name="api_call", type=CostTypeEnum.API_CALL, max_value=100.0),
-        ])
-
-        # Accumulated should be reset
-        assert cost_service._accumulated.get("api_call_quantity", 0) == 0
-
-
-# ============================================================================
-# Test: Edge Cases
-# ============================================================================
-
-
-class TestLimitEdgeCases:
-    """Edge cases for cost limit functionality."""
-
-    async def test_zero_quantity(self, cost_service: DefaultCost) -> None:
-        """Test handling of zero quantity."""
-        await cost_service.set_limits([
-            QuantityLimit(name="gpt4_input", type=CostTypeEnum.TOKEN_INPUT, max_value=10000.0),
-        ])
-
-        # Zero quantity should pass check
-        assert await cost_service.check_limit("gpt4_input", 0.0) is True
-
-    async def test_very_small_quantities(self, cost_service: DefaultCost) -> None:
-        """Test handling of very small quantities."""
-        await cost_service.set_limits([
-            QuantityLimit(name="gpt4_input", type=CostTypeEnum.TOKEN_INPUT, max_value=1.0),
-        ])
-
-        # Accumulate many small quantities
-        total = 0.0
-        for _ in range(100):
-            total += 0.009
-            cost_service._accumulated["gpt4_input_quantity"] = total
-
-        # Total = 100 * 0.009 = 0.9, still under limit
-        assert cost_service._accumulated["gpt4_input_quantity"] < 1.0
-
-        # Next small one should still pass
-        assert await cost_service.check_limit("gpt4_input", 0.009) is True
-
-        # But a larger one should fail
-        assert await cost_service.check_limit("gpt4_input", 0.2) is False
-
-    async def test_floating_point_precision(self, cost_service: DefaultCost) -> None:
-        """Test floating point precision in limit calculations."""
-        await cost_service.set_limits([
-            AmountLimit(name="api_call", type=CostTypeEnum.API_CALL, max_value=0.001),
-        ])
-
-        # rate = 0.001 per call, limit = 0.001
-        # 1 call should exactly hit the limit (pass)
-        assert await cost_service.check_limit("api_call", 1.0) is True
-
-        # Accumulate that call
-        cost_service._accumulated["api_call_amount"] = 0.001
-
-        # Even tiny addition should exceed
-        assert await cost_service.check_limit("api_call", 0.001) is False
-
-    async def test_very_large_limit(self, cost_service: DefaultCost) -> None:
-        """Test handling of very large limits."""
-        await cost_service.set_limits([
-            QuantityLimit(name="gpt4_input", type=CostTypeEnum.TOKEN_INPUT, max_value=1e12),
-        ])
-
-        # Large but valid usage should pass
-        assert await cost_service.check_limit("gpt4_input", 1e11) is True
-
-    async def test_limit_with_zero_rate_config(self, sample_config: dict[str, CostConfig]) -> None:
-        """Test limit checking with zero rate config."""
-        # Add a zero-rate config
-        sample_config["free_tier"] = CostConfig(
-            cost_name="free_tier",
-            cost_type="OTHER",
-            description="Free tier",
-            unit="requests",
-            rate=0.0,
+        assert len(passed) == 1
+        assert passed[0].startswith(
+            f"[VALIDATE COST-LIMIT-PASSED] cost second recorded past the {limit.limit_type} limit of api"
         )
-
-        cost_service = DefaultCost(
-            mission_id="missions:test",
-            setup_id="setup:test",
-            setup_version_id="setup_version:test",
-            config=sample_config,
-        )
-
-        await cost_service.set_limits([
-            QuantityLimit(name="free_tier", type=CostTypeEnum.CUSTOM, max_value=100.0),
-        ])
-
-        # Should work with zero rate - quantity check still applies
-        assert await cost_service.check_limit("free_tier", 50.0) is True
-        assert await cost_service.check_limit("free_tier", 150.0) is False  # Exceeds quantity
+        assert await cost.check_limit("api", 0.0) is False
+        assert await cost.check_limit("llm", 1.0) is True
 
 
-# ============================================================================
-# Test: Independent Limits for Different Configs
-# ============================================================================
+@pytest.mark.property
+class TestLimitProperties:
+    """Invariants of the decision that hold for any bound, rate and quantity."""
 
+    @settings(max_examples=150, deadline=None)
+    @given(
+        remote=st.booleans(),
+        by_amount=st.booleans(),
+        max_value=st.floats(min_value=0, max_value=1e15),
+        rate=st.floats(min_value=0, max_value=1e6),
+        low=st.floats(min_value=0, max_value=1e15),
+        extra=st.floats(min_value=0, max_value=1e15),
+    )
+    async def test_what_fits_keeps_fitting_when_the_quantity_shrinks(
+        self, remote: bool, by_amount: bool, max_value: float, rate: float, low: float, extra: float
+    ) -> None:
+        if remote:
+            cost: CostStrategy = GrpcCost(
+                Budget.MISSION,
+                Budget.SETUP,
+                Budget.VERSION,
+                Budget.configs(rate),
+                ClientConfig(host="127.0.0.1", port=1, mode=ControlFlow.ASYNC, security=SecurityMode.INSECURE),
+            )
+        else:
+            cost = DefaultCost(Budget.MISSION, Budget.SETUP, Budget.VERSION, Budget.configs(rate))
+        await cost.set_limits([Budget.amount("api", max_value) if by_amount else Budget.quantity("api", max_value)])
 
-class TestIndependentLimits:
-    """Tests for independent limits on different configs."""
-
-    async def test_independent_quantity_limits(self, cost_service: DefaultCost) -> None:
-        """Test that quantity limits for different configs are independent."""
-        await cost_service.set_limits([
-            QuantityLimit(name="gpt4_input", type=CostTypeEnum.TOKEN_INPUT, max_value=10000.0),
-            QuantityLimit(name="gpt4_output", type=CostTypeEnum.TOKEN_OUTPUT, max_value=5000.0),
-        ])
-
-        # Use up gpt4_input limit via accumulated
-        cost_service._accumulated["gpt4_input_quantity"] = 10000.0
-
-        # gpt4_input should now fail
-        assert await cost_service.check_limit("gpt4_input", 1.0) is False
-
-        # But gpt4_output should still have its full limit
-        assert await cost_service.check_limit("gpt4_output", 4000.0) is True
-
-    async def test_mixed_limit_types(self, cost_service: DefaultCost) -> None:
-        """Test mixing quantity and amount limits on different configs."""
-        await cost_service.set_limits([
-            QuantityLimit(name="gpt4_input", type=CostTypeEnum.TOKEN_INPUT, max_value=10000.0),
-            AmountLimit(name="api_call", type=CostTypeEnum.API_CALL, max_value=0.50),
-        ])
-
-        # gpt4_input uses quantity tracking
-        cost_service._accumulated["gpt4_input_quantity"] = 8000.0
-        assert await cost_service.check_limit("gpt4_input", 3000.0) is False
-
-        # api_call uses amount tracking
-        cost_service._accumulated["api_call_amount"] = 0.40
-        # 200 calls * 0.001 = $0.20, total would be $0.60 > $0.50
-        assert await cost_service.check_limit("api_call", 200.0) is False
-
-
-# ============================================================================
-# Test: Concurrent Usage Simulation
-# ============================================================================
-
-
-class TestConcurrentUsageSimulation:
-    """Tests simulating concurrent usage patterns."""
-
-    async def test_burst_usage_pattern(self, cost_service: DefaultCost) -> None:
-        """Test burst usage pattern checking against limits."""
-        await cost_service.set_limits([
-            QuantityLimit(name="api_call", type=CostTypeEnum.API_CALL, max_value=100.0),
-        ])
-
-        # Simulate checking before 50 calls
-        total = 0.0
-        for _ in range(50):
-            assert await cost_service.check_limit("api_call", 1.0) is True
-            total += 1.0
-            cost_service._accumulated["api_call_quantity"] = total
-
-        # 50 more should still work
-        for _ in range(50):
-            assert await cost_service.check_limit("api_call", 1.0) is True
-            total += 1.0
-            cost_service._accumulated["api_call_quantity"] = total
-
-        # Next one should fail
-        assert await cost_service.check_limit("api_call", 1.0) is False
-
-    async def test_mixed_config_burst(self, cost_service: DefaultCost) -> None:
-        """Test burst usage across multiple configs."""
-        await cost_service.set_limits([
-            QuantityLimit(name="gpt4_input", type=CostTypeEnum.TOKEN_INPUT, max_value=50000.0),
-            QuantityLimit(name="gpt4_output", type=CostTypeEnum.TOKEN_OUTPUT, max_value=25000.0),
-            QuantityLimit(name="api_call", type=CostTypeEnum.API_CALL, max_value=100.0),
-        ])
-
-        input_total = 0.0
-        output_total = 0.0
-        call_total = 0.0
-
-        # Simulate realistic LLM usage pattern
-        for _ in range(10):
-            # Each "turn" uses input, output, and API call
-            assert await cost_service.check_limit("gpt4_input", 2000.0) is True
-            input_total += 2000.0
-            cost_service._accumulated["gpt4_input_quantity"] = input_total
-
-            assert await cost_service.check_limit("gpt4_output", 1000.0) is True
-            output_total += 1000.0
-            cost_service._accumulated["gpt4_output_quantity"] = output_total
-
-            assert await cost_service.check_limit("api_call", 1.0) is True
-            call_total += 1.0
-            cost_service._accumulated["api_call_quantity"] = call_total
-
-        # Totals: input=20k, output=10k, calls=10
-        assert cost_service._accumulated["gpt4_input_quantity"] == 20000.0
-        assert cost_service._accumulated["gpt4_output_quantity"] == 10000.0
-        assert cost_service._accumulated["api_call_quantity"] == 10.0
-
-        # All should have room for more
-        assert await cost_service.check_limit("gpt4_input", 5000.0) is True
-        assert await cost_service.check_limit("gpt4_output", 5000.0) is True
-        assert await cost_service.check_limit("api_call", 10.0) is True
+        assert await cost.check_limit("api", 0.0) is True
+        if await cost.check_limit("api", low + extra):
+            assert await cost.check_limit("api", low) is True
+        await cost.close()

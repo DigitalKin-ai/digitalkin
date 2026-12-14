@@ -57,6 +57,14 @@ class TaskProfiler:
                 stale.unlink()
             except OSError:  # ruff: ignore[try-except-in-loop]
                 logger.debug("Profiler rotation: could not delete %s", stale)
+            else:
+                # TODO(validate): PROFILER-KEEP-N-ALL-BACKENDS viztracer .json and yappi .pstats stay at KEEP_N files
+                logger.info(
+                    "[VALIDATE PROFILER-KEEP-N-ALL-BACKENDS] Profiler rotation deleted %s (keep %d most recent %s)",
+                    stale,
+                    keep_n,
+                    suffixes,
+                )
 
     def start(self) -> None:
         """Start the profiler. No-op when mode is NONE."""
@@ -94,7 +102,10 @@ class TaskProfiler:
             self._yappi_started = False
 
     def stop(self) -> None:
-        """Stop the profiler, log summary, and save output. No-op when mode is NONE."""
+        """Stop the profiler, log summary, and save output. No-op when mode is NONE.
+
+        The output directory is then trimmed to ``profiler_keep_n`` files of the backend's extension.
+        """
         if self._mode == ProfilerMode.NONE:
             return
         if self._profiler is None and not self._yappi_started:
@@ -135,7 +146,10 @@ class TaskProfiler:
                 Path(path).write_text(self._profiler.output_html(), encoding="utf-8")
                 logger.info("Pyinstrument profile saved: %s", path)
                 logger.info("Pyinstrument summary:\n%s", self._profiler.output_text())
-                self._rotate_profiles(self._output_dir, get_profiling_settings().profiler_keep_n, (".html",))
+
+            self._rotate_profiles(
+                self._output_dir, get_profiling_settings().profiler_keep_n, (os.path.splitext(path)[1],)
+            )
 
         except Exception:
             logger.exception("Failed to stop/save profiler %s for task %s", self._mode.value, self._task_id)

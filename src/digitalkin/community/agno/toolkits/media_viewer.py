@@ -70,11 +70,19 @@ class MediaViewerTools(Toolkit):
         if not content_type or "/" not in content_type:
             return None
         main_type, subtype = content_type.split("/", 1)
-        if main_type.strip().lower() not in {"image", "audio", "video"}:
+        main_type = main_type.strip().lower()
+        if main_type not in {"image", "audio", "video"}:
             return None
         subtype = subtype.split(";", 1)[0].strip().lower()
         if not subtype:
             return None
+        if subtype == "mpeg" and main_type != "audio":
+            # TODO(validate): MEDIA-VIEWER-VIDEO-MPEG-FORMAT a video/mpeg upload reaches the provider as format mpeg
+            # (Bedrock accepts it) instead of the audio format mp3
+            logger.info(
+                "[VALIDATE MEDIA-VIEWER-VIDEO-MPEG-FORMAT] MediaViewerTools: %s keeps format mpeg", content_type
+            )
+            return subtype
         return {
             "jpg": "jpeg",
             "mpeg": "mp3",
@@ -99,17 +107,18 @@ class MediaViewerTools(Toolkit):
         Returns:
             The image content for visual perception.
         """
-        record = await self._fetch(file_id)
-        if isinstance(record, ToolResult):
-            return record
+        fetched = await self._fetch(file_id)
+        if isinstance(fetched, ToolResult):
+            return fetched
+        record, mime_type, short_format = fetched
         logger.info("MediaViewerTools: returning image %s (%s)", record.name, record.content_type)
         return ToolResult(
             content=f"Image: {record.name} ({record.size_bytes} bytes)",
             images=[
                 Image(
                     content=record.content,
-                    mime_type=record.content_type,
-                    format=self.media_format(record.content_type),
+                    mime_type=mime_type,
+                    format=short_format,
                 )
             ],
         )
@@ -123,17 +132,18 @@ class MediaViewerTools(Toolkit):
         Returns:
             The audio content for auditory perception.
         """
-        record = await self._fetch(file_id)
-        if isinstance(record, ToolResult):
-            return record
+        fetched = await self._fetch(file_id)
+        if isinstance(fetched, ToolResult):
+            return fetched
+        record, mime_type, short_format = fetched
         logger.info("MediaViewerTools: returning audio %s (%s)", record.name, record.content_type)
         return ToolResult(
             content=f"Audio: {record.name} ({record.size_bytes} bytes)",
             audios=[
                 Audio(
                     content=record.content,
-                    mime_type=record.content_type,
-                    format=self.media_format(record.content_type),
+                    mime_type=mime_type,
+                    format=short_format,
                 )
             ],
         )
@@ -147,29 +157,31 @@ class MediaViewerTools(Toolkit):
         Returns:
             The video content for visual perception.
         """
-        record = await self._fetch(file_id)
-        if isinstance(record, ToolResult):
-            return record
+        fetched = await self._fetch(file_id)
+        if isinstance(fetched, ToolResult):
+            return fetched
+        record, mime_type, short_format = fetched
         logger.info("MediaViewerTools: returning video %s (%s)", record.name, record.content_type)
         return ToolResult(
             content=f"Video: {record.name} ({record.size_bytes} bytes)",
             videos=[
                 Video(
                     content=record.content,
-                    mime_type=record.content_type,
-                    format=self.media_format(record.content_type),
+                    mime_type=mime_type,
+                    format=short_format,
                 )
             ],
         )
 
-    async def _fetch(self, file_id: str) -> ToolResult | FilesystemRecord:
-        """Fetch a media file with its content.
+    async def _fetch(self, file_id: str) -> ToolResult | tuple[FilesystemRecord, str | None, str | None]:
+        """Fetch a media file with its content, typed for Agno.
 
         Args:
             file_id: The unique identifier of the media.
 
         Returns:
-            The record on success, or a ToolResult carrying the error for the model.
+            The record with its MIME type and short format, both ``None`` for a non-media MIME type
+            so Agno detects the type itself, or a ToolResult carrying the error for the model.
         """
         try:
             record = await self._filesystem.get_file(file_id, context=Context.MISSIONS, include_content=True)
@@ -178,4 +190,15 @@ class MediaViewerTools(Toolkit):
             return ToolResult(content=f"Error: could not fetch media {file_id}: {error}")
         if not record.content:
             return ToolResult(content=f"Media '{record.name}' has no content available.")
-        return record
+        short_format = self.media_format(record.content_type)
+        if short_format is None:
+            # TODO(validate): MEDIA-VIEWER-NON-MEDIA-MIME-DROPPED an upload stored without a media MIME type reaches
+            # the provider typed by Agno (data:image/png from magic bytes), not as data:application/octet-stream
+            logger.info(
+                "[VALIDATE MEDIA-VIEWER-NON-MEDIA-MIME-DROPPED] MediaViewerTools: content type %r of %s (%s) dropped",
+                record.content_type,
+                record.name,
+                record.id,
+            )
+            return record, None, None
+        return record, record.content_type, short_format

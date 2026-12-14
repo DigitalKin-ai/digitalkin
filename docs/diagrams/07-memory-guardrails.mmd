@@ -9,7 +9,6 @@ flowchart TD
 
     subgraph "TTL-Managed — Redis"
         K2["task:{id}:stream: 600s, 360s after EOS"]
-        K3["task:{id}:cursor: 360s"]
         K4["cancel:{id}: 600s"]
         K5["idem:{id}: 1h, 360s after EOS"]
     end

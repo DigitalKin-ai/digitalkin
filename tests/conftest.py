@@ -55,6 +55,48 @@ _SETTINGS_FACTORIES = (
 )
 
 
+def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
+    """Refuse a test without exactly one component marker and at least one kind marker (``docs/testing.md``).
+
+    Args:
+        items: The collected tests.
+
+    Raises:
+        pytest.UsageError: A test misses its component or kind marker; every such test is listed.
+    """
+    kinds = {
+        "chaos",
+        "concurrency",
+        "contract",
+        "e2e",
+        "edge_case",
+        "grpc",
+        "idempotency",
+        "integration",
+        "lifecycle",
+        "parity",
+        "performance",
+        "property",
+        "regression",
+        "security",
+        "smoke",
+        "stability",
+        "stress",
+        "unit",
+        "validation",
+        "wire",
+    }
+    wrong = []
+    for item in items:
+        names = {mark.name for mark in item.iter_markers()}
+        components = sorted(name for name in names if name.startswith("comp_"))
+        if len(components) != 1 or not names & kinds:
+            wrong.append(f"{item.nodeid}: components {components}, kinds {sorted(names & kinds)}")
+    if wrong:
+        msg = "Every test needs one comp_* marker (file pytestmark) and a kind marker:\n" + "\n".join(wrong)
+        raise pytest.UsageError(msg)
+
+
 @pytest.fixture(autouse=True)
 def _clear_settings_cache() -> None:
     """Clear every ``@lru_cache get_*_settings()`` factory before each test.

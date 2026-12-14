@@ -2,7 +2,7 @@
 
 from functools import lru_cache
 
-from pydantic import Field, NonNegativeFloat, NonNegativeInt
+from pydantic import Field, NonNegativeFloat, NonNegativeInt, PositiveFloat
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from digitalkin.models.settings.client.channel import ClientChannelSettings
@@ -21,6 +21,8 @@ class ClientSettings(BaseSettings):
         max_retries (NonNegativeInt): Retry attempts for a failed unary query.
         backoff_base_ms (NonNegativeFloat): Base backoff in milliseconds for query retries.
         timeout (NonNegativeFloat): Default per-query deadline in seconds.
+        upload_timeout (PositiveFloat): Deadline in seconds of one UploadFiles call, which is never resent.
+        cost_flush_timeout (NonNegativeFloat): Seconds a run's stop() and close() spend resending parked costs.
 
     """
 
@@ -39,6 +41,13 @@ class ClientSettings(BaseSettings):
         default=50.0, description="Base backoff in milliseconds for query retries."
     )
     timeout: NonNegativeFloat = Field(default=30.0, description="Default per-query deadline in seconds.")
+    upload_timeout: PositiveFloat = Field(
+        default=300.0, description="Deadline in seconds of one UploadFiles call (up to 100 files), never resent."
+    )
+    cost_flush_timeout: NonNegativeFloat = Field(
+        default=10.0,
+        description="Seconds a run's stop() spends resending parked costs before stream.end, and close() after it.",
+    )
 
 
 @lru_cache(maxsize=1)

@@ -534,7 +534,8 @@ class AgnoHitlRunner:
         """Forward a fresh run's events, storing the user's request as soon as the run has started.
 
         Stored on the first event, once Agno has loaded the session for this run, so the run's own
-        history never holds it twice, and in a task beside the stream so the first event is not delayed. A
+        history never holds it twice (a continue of the run leaves it out, see :meth:`_continue_stream`),
+        and in a task beside the stream so the first event is not delayed. A
         run cut by a timeout, a cancel or a crash, or saved as an error (left out of the history by Agno),
         leaves the request for the next run of the mission; the save of a completed run drops it.
 
@@ -998,24 +999,42 @@ class AgnoHitlRunner:
             if isinstance(tool.result, str):
                 tool.result = settle(tool.result)
 
-    def _continue_stream(self, run_output: RunOutput | TeamRunOutput, agui_tools: list[AgUiTool] | None) -> Any:
-        """Open the host's ``acontinue_run`` event stream for a paused run.
+    async def _continue_stream(
+        self, run_output: RunOutput | TeamRunOutput, agui_tools: list[AgUiTool] | None
+    ) -> AsyncIterator[Any]:
+        """Stream the host's ``acontinue_run`` for a paused run, its kept request out of the history.
+
+        Agno leaves the continued run out of the history it reads, not the run's kept request
+        (``<run_id>:request``), whose message the run already holds: a ``StorageDb`` leaves it out of
+        the sessions it reads while the continue streams. The stored copy stays until the run
+        completes.
 
         Args:
             run_output: The paused run, its tool results already written.
             agui_tools: Frontend tools to re-pass to Agno.
 
-        Returns:
-            The Agno event stream.
+        Yields:
+            The Agno events.
         """
-        # The run output is a TeamRunOutput exactly when the host is a Team.
-        return self._agent.acontinue_run(  # type: ignore[call-overload]
-            run_response=run_output,
-            stream=True,
-            stream_events=True,
-            yield_run_output=True,
-            dependencies={self._dependency_key: agui_tools or []},
-        )
+        db = vars(self._agent).get("db")  # vars(): test fakes may not carry a db attribute at all
+        # Only a StorageDb keeps a request.
+        hidden = db.continued_requests if isinstance(db, StorageDb) else None
+        request = "" if hidden is None else f"{run_output.run_id}:request"
+        if hidden is not None:
+            hidden.add(request)
+        try:
+            # The run output is a TeamRunOutput exactly when the host is a Team.
+            async for event in self._agent.acontinue_run(  # type: ignore[call-overload]
+                run_response=run_output,
+                stream=True,
+                stream_events=True,
+                yield_run_output=True,
+                dependencies={self._dependency_key: agui_tools or []},
+            ):
+                yield event
+        finally:
+            if hidden is not None:
+                hidden.discard(request)
 
     async def _load_paused_tools(self, run_output: RunOutput | TeamRunOutput) -> bool:
         """Resolve ``load_manager`` calls in a paused run, writing each tool result in place.

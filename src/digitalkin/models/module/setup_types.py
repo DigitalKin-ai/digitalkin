@@ -6,7 +6,7 @@ import types
 import typing
 from typing import TYPE_CHECKING, Any, ClassVar, Generic, TypeVar, cast, get_args, get_origin
 
-from pydantic import BaseModel, ConfigDict, Field, create_model
+from pydantic import BaseModel, Field, create_model
 from pydantic.json_schema import SkipJsonSchema
 
 from digitalkin.logger import logger
@@ -60,6 +60,7 @@ class SetupModel(BaseModel, Generic[SetupModelT]):
 
         clean_fields: dict[str, Any] = {}
         excluded_fields: set[str] = set()
+        refreshed_models: dict[type, type] = {}
 
         for name, field_info in cls.model_fields.items():
             extra = field_info.json_schema_extra or {}
@@ -78,7 +79,7 @@ class SetupModel(BaseModel, Generic[SetupModelT]):
                 if DynamicSchemaResolver.has_dynamic(field_info):
                     current_field_info = await cls._refresh_field_schema(name, field_info)
 
-                refreshed_annotation = await cls._refresh_annotation(current_annotation)
+                refreshed_annotation = await cls._refresh_annotation(current_annotation, refreshed_models)
                 if refreshed_annotation is not None:
                     current_annotation = refreshed_annotation
                     current_field_info = copy.deepcopy(current_field_info)
@@ -106,8 +107,8 @@ class SetupModel(BaseModel, Generic[SetupModelT]):
     def _hidden_field(field_info: "FieldInfo") -> tuple[Any, Any]:
         """Keep a filtered-out field, optional, out of the JSON schema and out of ``model_dump``.
 
-        The field stays declared so a stored payload carrying it still validates under ``extra="forbid"``, and
-        computed fields, ``model_post_init`` and validators reading it still find it.
+        The field stays declared, aliases included, so a stored payload carrying it still validates under
+        ``extra="forbid"``, and computed fields, ``model_post_init`` and validators reading it still find it.
 
         Args:
             field_info: The setup class's field.
@@ -115,226 +116,64 @@ class SetupModel(BaseModel, Generic[SetupModelT]):
         Returns:
             The ``(annotation, FieldInfo)`` pair for ``create_model``.
         """
-        if field_info.default_factory is not None:
-            hidden = Field(default_factory=field_info.default_factory, exclude=True)
-        else:
-            hidden = Field(default=None if field_info.is_required() else field_info.default, exclude=True)
+        # A copy keeps the alias, validation_alias and serialization_alias: a payload stored under the alias is read.
+        hidden = copy.copy(field_info)
+        hidden.exclude = True
+        if field_info.is_required():
+            hidden.default = None
+        # TODO(validate): SETUP-HIDDEN-ALIAS a filtered-out field is read under its alias and kept out of the schema
+        logger.debug("[VALIDATE SETUP-HIDDEN-ALIAS] hidden field keeps alias %r", field_info.alias)
         return cast("Any", SkipJsonSchema)[cast("Any", typing.Optional)[field_info.annotation]], hidden
 
     @classmethod
-    def _get_base_model_type(cls, annotation: "type | None") -> "type[BaseModel] | None":
-        """Extract BaseModel type from annotation.
+    async def _refresh_annotation(cls, annotation: Any, done: "dict[type, type]") -> Any:
+        """Refresh the dynamic fields of every model an annotation holds, at any depth.
 
-        Args:
-            annotation: Type annotation to inspect.
-
-        Returns:
-            BaseModel subclass if found, None otherwise.
-        """
-        if annotation is None:
-            return None
-
-        if isinstance(annotation, type) and issubclass(annotation, BaseModel):
-            return annotation
-
-        origin = get_origin(annotation)
-        if origin is None:
-            return None
-
-        args = get_args(annotation)
-        return cls._extract_base_model_from_args(origin, args)
-
-    @classmethod
-    def _extract_base_model_from_args(
-        cls,
-        origin: type,
-        args: "tuple[type, ...]",
-    ) -> "type[BaseModel] | None":
-        """Extract BaseModel from generic type arguments.
-
-        Args:
-            origin: Generic origin type (list, dict, Union, etc.).
-            args: Type arguments.
-
-        Returns:
-            BaseModel subclass if found, None otherwise.
-        """
-        if origin is typing.Union or origin is types.UnionType:
-            return cls._find_base_model_in_args(args)
-
-        if origin in {list, set, frozenset} and args:
-            return cls._check_base_model(args[0])
-
-        dict_value_index = 1
-        if origin is dict and len(args) > dict_value_index:
-            return cls._check_base_model(args[dict_value_index])
-
-        if origin is tuple:
-            return cls._find_base_model_in_args(args, skip_ellipsis=True)
-
-        return None
-
-    @classmethod
-    def _check_base_model(cls, arg: type) -> "type[BaseModel] | None":
-        """Check if arg is a BaseModel subclass.
-
-        Args:
-            arg: Type to check.
-
-        Returns:
-            The type if it's a BaseModel subclass, None otherwise.
-        """
-        if isinstance(arg, type) and issubclass(arg, BaseModel):
-            return arg
-        return None
-
-    @classmethod
-    def _find_base_model_in_args(
-        cls,
-        args: "tuple[type, ...]",
-        *,
-        skip_ellipsis: bool = False,
-    ) -> "type[BaseModel] | None":
-        """Find first BaseModel in type args.
-
-        Args:
-            args: Type arguments to search.
-            skip_ellipsis: Skip ellipsis in tuple types.
-
-        Returns:
-            First BaseModel subclass found, None otherwise.
-        """
-        for arg in args:
-            if arg is type(None):
-                continue
-            if skip_ellipsis and arg is ...:
-                continue
-            if (result := cls._check_base_model(arg)) is not None:
-                return result
-        return None
-
-    @classmethod
-    def _find_all_base_models_in_args(
-        cls,
-        args: "tuple[type, ...]",
-    ) -> "list[type[BaseModel]]":
-        """Find all BaseModel subclasses in type args.
-
-        Args:
-            args: Type arguments to search.
-
-        Returns:
-            List of BaseModel subclasses found.
-        """
-        results: list[type[BaseModel]] = []
-        for arg in args:
-            if arg is type(None):
-                continue
-            if (result := cls._check_base_model(arg)) is not None:
-                results.append(result)
-        return results
-
-    @classmethod
-    async def _refresh_annotation(cls, annotation: Any) -> "type | None":
-        """Refresh dynamic fields in an annotation, handling Unions and single models.
+        Optional, unions, containers and nested containers are rebuilt around the refreshed models; every other
+        branch is kept as declared.
 
         Args:
             annotation: Type annotation to refresh.
+            done: Per-refresh memo of model to refreshed model: a model met twice is refreshed once, and a model
+                met while it is being refreshed (a self-referencing one) is left as declared.
 
         Returns:
-            Refreshed annotation, or None if no changes were made.
+            The refreshed annotation, or None if nothing changed.
         """
-        if annotation is None:
-            return None
+        if isinstance(annotation, type) and issubclass(annotation, BaseModel):
+            if annotation not in done:
+                done[annotation] = annotation
+                done[annotation] = await cls._refresh_nested_model(annotation, done)
+            return None if done[annotation] is annotation else done[annotation]
 
-        refreshed_union = await cls._refresh_union_variants(annotation)
-        if refreshed_union is not None:
-            return refreshed_union
-
-        nested_model = cls._get_base_model_type(annotation)
-        if nested_model is None:
-            return None
-
-        refreshed = await cls._refresh_nested_model(nested_model)
-        if refreshed is nested_model:
-            return None
-
-        return cls._rebuild_generic_annotation(annotation, nested_model, refreshed)
-
-    @classmethod
-    def _rebuild_generic_annotation(
-        cls, annotation: type, original: "type[BaseModel]", refreshed: "type[BaseModel]"
-    ) -> type:
-        """Rebuild a generic annotation replacing the original BaseModel with the refreshed one.
-
-        Args:
-            annotation: Original generic annotation (e.g. list[MyModel]).
-            original: The original BaseModel subclass found in the annotation.
-            refreshed: The refreshed replacement model.
-
-        Returns:
-            Rebuilt annotation, or the refreshed model if annotation is not generic.
-        """
         origin = get_origin(annotation)
         if origin is None:
-            return refreshed
-
+            return None
         args = get_args(annotation)
-        new_args = tuple(refreshed if a is original else a for a in args)
-        if origin in {list, set, frozenset}:
-            return origin[new_args[0]]
-        if origin is dict:
-            return dict[new_args[0], new_args[1]]  # type: ignore[valid-type]
-        if origin is tuple:
-            return tuple[new_args]  # type: ignore[valid-type]
-        return refreshed
-
-    @classmethod
-    async def _refresh_union_variants(
-        cls,
-        annotation: "type",
-    ) -> "type | None":
-        """Refresh dynamic fields in all BaseModel variants of a Union annotation.
-
-        Args:
-            annotation: A Union type annotation potentially containing multiple BaseModel subclasses.
-
-        Returns:
-            Rebuilt annotation with refreshed variants, or None if no changes were made.
-        """
-        origin = get_origin(annotation)
-        if origin is not typing.Union and origin is not types.UnionType:
+        refreshed = [await cls._refresh_annotation(arg, done) for arg in args]
+        if all(arg is None for arg in refreshed):
             return None
-
-        args = get_args(annotation)
-        models = cls._find_all_base_models_in_args(args)
-        if len(models) <= 1:
-            return None
-
-        replacements: dict[type, type] = {}
-        for model in models:
-            refreshed = await cls._refresh_nested_model(model)
-            if refreshed is not model:
-                replacements[model] = refreshed
-
-        if not replacements:
-            return None
-
-        new_args = [replacements.get(a, a) for a in args]
-        rebuilt = new_args[0]
-        for arg in new_args[1:]:
-            rebuilt |= arg
+        new_args = tuple(new if new is not None else old for new, old in zip(refreshed, args, strict=True))
+        if origin is typing.Union or origin is types.UnionType:
+            rebuilt = new_args[0]
+            for arg in new_args[1:]:
+                rebuilt |= arg
+        else:
+            rebuilt = origin[new_args]
+        # TODO(validate): NESTED-REFRESH-DEEP dynamic fields of models in Optional, nested containers, unions refreshed
+        logger.debug("[VALIDATE NESTED-REFRESH-DEEP] %s refreshed as %s", annotation, rebuilt)
         return rebuilt
 
     @classmethod
-    async def _refresh_nested_model(cls, model_cls: "type[BaseModel]") -> "type[BaseModel]":
+    async def _refresh_nested_model(cls, model_cls: "type[BaseModel]", done: "dict[type, type]") -> "type[BaseModel]":
         """Refresh dynamic fields in a nested BaseModel.
 
         Args:
             model_cls: Nested model class to refresh.
+            done: Per-refresh memo shared with :meth:`_refresh_annotation`.
 
         Returns:
-            New model class with refreshed fields, or original if no changes.
+            Subclass of the model with refreshed fields, or original if no changes.
         """
         has_changes = False
         clean_fields: dict[str, Any] = {}
@@ -347,7 +186,7 @@ class SetupModel(BaseModel, Generic[SetupModelT]):
                 current_field_info = await cls._refresh_field_schema(name, field_info)
                 has_changes = True
 
-            refreshed_annotation = await cls._refresh_annotation(current_annotation)
+            refreshed_annotation = await cls._refresh_annotation(current_annotation, done)
             if refreshed_annotation is not None:
                 current_annotation = refreshed_annotation
                 current_field_info = copy.deepcopy(current_field_info)
@@ -359,20 +198,10 @@ class SetupModel(BaseModel, Generic[SetupModelT]):
         if not has_changes:
             return model_cls
 
-        root_extra = model_cls.model_config.get("json_schema_extra", {})
-
-        extra_bases = tuple(b for b in model_cls.__bases__ if b is not BaseModel)
-        base: type | tuple[type, ...] = (BaseModel, *extra_bases) if extra_bases else BaseModel
-
-        return create_model(
-            model_cls.__name__,
-            __base__=base,
-            __config__=ConfigDict(
-                arbitrary_types_allowed=True,
-                json_schema_extra=copy.deepcopy(root_extra) if isinstance(root_extra, dict) else root_extra,
-            ),
-            **clean_fields,
-        )
+        # TODO(validate): NESTED-REFRESH-ON-CLASS refreshed nested model subclasses the declared one (config, docstring,
+        # validators, parent models kept)
+        logger.debug("[VALIDATE NESTED-REFRESH-ON-CLASS] %s refreshed as a subclass", model_cls.__name__)
+        return create_model(model_cls.__name__, __base__=model_cls, __doc__=model_cls.__doc__, **clean_fields)
 
     @classmethod
     async def _refresh_field_schema(cls, field_name: str, field_info: "FieldInfo") -> "FieldInfo":
@@ -435,17 +264,24 @@ class SetupModel(BaseModel, Generic[SetupModelT]):
         if registry and communication:
             self.resolved_tools.clear()
         cache = ToolCache()
-        await self._collect_tools_recursive(self, cache, registry, communication)
+        # One resolution per (setup_id, triggers) for the whole build, shared by references with that selection.
+        resolving: dict[tuple[str, frozenset[tuple[str, bool]]], asyncio.Task[list[ToolModuleInfo]]] = {}
+        try:
+            await self._collect_tools_recursive(self, cache, registry, communication, resolving)
+        finally:
+            for task in resolving.values():
+                task.cancel()
         counts = " ".join(f"{sid}={len(info.tools)}" for sid, info in cache.entries.items())
         logger.info("Tool cache built: %d entries [%s]", len(cache.entries), counts)
         return cache
 
-    async def _collect_tools_recursive(  # ruff: ignore[complex-structure]
+    async def _collect_tools_recursive(
         self,
         model_instance: BaseModel,
         cache: ToolCache,
         registry: "RegistryStrategy | None",
         communication: "CommunicationStrategy | None",
+        resolving: "dict[tuple[str, frozenset[tuple[str, bool]]], asyncio.Task[list[ToolModuleInfo]]]",
     ) -> None:
         """Recursively walk model fields to find and resolve ToolReferences.
 
@@ -454,44 +290,50 @@ class SetupModel(BaseModel, Generic[SetupModelT]):
             cache: ToolCache to populate.
             registry: Optional registry for resolving uncached tools.
             communication: Optional communication for module schemas.
+            resolving: Per-build resolutions by (setup_id, triggers), shared by every reference with that selection.
         """
         # Gather across ToolReferences so multiple refs don't serialise their RPCs.
         tool_ref_tasks: list[Awaitable[None]] = []
         nested_models: list[BaseModel] = []
-        for field_name, field_value in model_instance.__dict__.items():
-            if field_value is None:
-                continue
+        # Containers append their items to the list being walked, so any container depth is reached.
+        fields: list[tuple[str, Any]] = list(model_instance.__dict__.items())
+        for field_name, field_value in fields:
             if isinstance(field_value, ToolReference):
                 tool_ref_tasks.append(
-                    self._collect_from_tool_ref(field_name, field_value, cache, registry, communication)
+                    self._collect_from_tool_ref(field_name, field_value, cache, registry, communication, resolving)
                 )
             elif isinstance(field_value, BaseModel):
                 nested_models.append(field_value)
-            elif isinstance(field_value, (list, dict)):
-                items = field_value if isinstance(field_value, list) else field_value.values()
-                for item in items:
-                    if isinstance(item, ToolReference):
-                        tool_ref_tasks.append(
-                            self._collect_from_tool_ref(field_name, item, cache, registry, communication)
-                        )
-                    elif isinstance(item, BaseModel):
-                        nested_models.append(item)
+            elif isinstance(field_value, (list, tuple, set, frozenset, dict)):
+                # TODO(validate): TOOL-WALK-CONTAINERS ToolReferences in a tuple or a nested container are resolved
+                logger.debug(
+                    "[VALIDATE TOOL-WALK-CONTAINERS] Walking %s in '%s'", type(field_value).__name__, field_name
+                )
+                fields.extend(
+                    (field_name, item)
+                    for item in (field_value.values() if isinstance(field_value, dict) else field_value)
+                )
         if tool_ref_tasks:
             await asyncio.gather(*tool_ref_tasks)
         if nested_models:
             await asyncio.gather(
-                *(self._collect_tools_recursive(m, cache, registry, communication) for m in nested_models),
+                *(self._collect_tools_recursive(m, cache, registry, communication, resolving) for m in nested_models),
             )
 
-    async def _collect_from_tool_ref(
+    async def _collect_from_tool_ref(  # ruff: ignore[complex-structure, too-many-branches]
         self,
         field_name: str,
         tool_ref: ToolReference,
         cache: ToolCache,
         registry: "RegistryStrategy | None",
         communication: "CommunicationStrategy | None",
+        resolving: "dict[tuple[str, frozenset[tuple[str, bool]]], asyncio.Task[list[ToolModuleInfo]]]",
     ) -> None:
         """Resolve and cache tools from a single ToolReference.
+
+        A selection (setup_id and triggers) another reference already started resolving is awaited, not resolved
+        again; its failure is shared by every reference with that selection. A different selection of the same
+        setup_id resolves on its own, since a selection turning no trigger on drops the module.
 
         Args:
             field_name: Field name for logging.
@@ -499,19 +341,33 @@ class SetupModel(BaseModel, Generic[SetupModelT]):
             cache: ToolCache to populate.
             registry: Optional registry for resolution.
             communication: Optional communication for schemas.
+            resolving: Per-build resolutions by (setup_id, triggers), shared by every reference with that selection.
         """
         if not tool_ref.selected_tools:
             return
 
-        has_uncached = any(
-            entry.setup_id and entry.setup_id not in self.resolved_tools for entry in tool_ref.selected_tools
-        )
-        if has_uncached and registry and communication:
+        if registry and communication:
+            shared: list[asyncio.Task[list[ToolModuleInfo]]] = []
+            for entry in tool_ref.selected_tools:
+                if not entry.setup_id.strip() or entry.setup_id in self.resolved_tools:
+                    continue
+                key = (entry.setup_id, frozenset(entry.triggers.items()))
+                if key not in resolving:
+                    resolving[key] = asyncio.ensure_future(
+                        ToolReference(selected_tools=[entry]).resolve(registry, communication, trim=False)
+                    )
+                else:
+                    # TODO(validate): TOOL-RESOLVE-ONCE a shared selection is resolved once per build
+                    logger.debug(
+                        "[VALIDATE TOOL-RESOLVE-ONCE] '%s': %s joins an identical selection", field_name, key[0]
+                    )
+                shared.append(resolving[key])
             try:
-                infos = await tool_ref.resolve(registry, communication, trim=False)
-                for info in infos:
-                    self.resolved_tools[info.setup_id] = info
-                    logger.info("Resolved tool '%s' -> module_id=%s", info.setup_id, info.module_id)
+                for infos in await asyncio.gather(*shared):
+                    for info in infos:
+                        if info.setup_id not in self.resolved_tools:
+                            self.resolved_tools[info.setup_id] = info
+                            logger.info("Resolved tool '%s' -> module_id=%s", info.setup_id, info.module_id)
             except Exception:
                 logger.exception("Failed to resolve ToolReference '%s'", field_name)
 

@@ -20,6 +20,8 @@ from digitalkin.models.settings.server.channel import get_server_channel_setting
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, AsyncIterator
 
+    from google.protobuf import struct_pb2
+
     from digitalkin.models.grpc_servers.m2m import _M2MCallEntry
 
 
@@ -29,6 +31,12 @@ class M2MCallRegistry:
     def __init__(self) -> None:
         """Initialize the registry."""
         self._entries: dict[str, _M2MCallEntry] = {}
+        # Per call: the last seq a dial-back delivered (the cursor a ``stream.resume`` is answered with), and the
+        # dial-back delivering it now, so the end of a leg a re-dial replaced does not end the call.
+        self._cursors: dict[str, int] = {}
+        self._legs: dict[str, AsyncIterator[Any]] = {}
+        # Per cut call: the task ending it after ``call_resume_grace_s``, cancelled by a re-dial or the call's end.
+        self._graces: dict[str, asyncio.Task[None]] = {}
         self._semaphore = asyncio.Semaphore(get_gateway_settings().m2m.call_max_concurrent)
         self._breakers: OrderedDict[str, CircuitBreaker] = OrderedDict()
         self._sweeper: asyncio.Task[None] | None = None
@@ -38,11 +46,16 @@ class M2MCallRegistry:
         self._entries[entry.task_id] = entry
 
     def unregister(self, task_id: str) -> _M2MCallEntry | None:
-        """Remove the call entry.
+        """Remove the call entry and its dial-back state.
 
         Returns:
             The removed entry, or ``None`` if absent.
         """
+        grace = self._graces.pop(task_id, None)
+        if grace is not None:
+            grace.cancel()
+        self._cursors.pop(task_id, None)
+        self._legs.pop(task_id, None)
         return self._entries.pop(task_id, None)
 
     def get(self, task_id: str) -> _M2MCallEntry | None:
@@ -127,7 +140,10 @@ class M2MCallRegistry:
             self._sweeper = asyncio.create_task(self._sweep_loop(), name="m2m_call_sweeper")
 
     async def stop(self) -> None:
-        """Cancel the TTL sweeper task."""
+        """Cancel the TTL sweeper task and the resume windows still open."""
+        for grace in self._graces.values():
+            grace.cancel()
+        self._graces.clear()
         if self._sweeper is not None:
             self._sweeper.cancel()
             with contextlib.suppress(asyncio.CancelledError):
@@ -135,7 +151,7 @@ class M2MCallRegistry:
             self._sweeper = None
 
     async def _sweep_loop(self) -> None:
-        """Reap entries past their TTL and unblock waiting consumers."""
+        """Reap entries whose lease lapsed (no reader for ``call_ttl_s``) and unblock waiting consumers."""
         while True:
             m2m = get_gateway_settings().m2m
             try:
@@ -146,7 +162,7 @@ class M2MCallRegistry:
             for tid, entry in list(self._entries.items()):
                 if entry.expires_at >= now:
                     continue
-                self._entries.pop(tid, None)
+                self.unregister(tid)
                 try:
                     entry.output_queue.put_nowait(None)
                 except asyncio.QueueFull:
@@ -157,7 +173,7 @@ class M2MCallRegistry:
                     )
                 self.breaker_for(entry.target_key).record_failure()
                 logger.warning(
-                    "[m2m-sweeper] reaped task_id=%s target=%s (TTL %.1fs exceeded)",
+                    "[m2m-sweeper] reaped task_id=%s target=%s (no reader for %.1fs)",
                     tid,
                     entry.target_key,
                     m2m.call_ttl_s,
@@ -172,15 +188,23 @@ class M2MCallRegistry:
         self,
         task_id: str,
         request_iterator: AsyncIterator[Any],
+        *,
+        resume: bool = False,
     ) -> AsyncGenerator[Any, None]:
         """Serve a dial-back BiDi initiated by a remote gateway.
 
-        Yields the cached query first, then pushes inbound Structs onto
-        the registered ``output_queue`` until ``stream.end`` or fatal
-        ``stream.error``.
+        Answers ``stream.init`` with the cached query and ``stream.resume`` with the last seq received, then pushes
+        inbound Structs onto the registered ``output_queue`` until ``stream.end`` or fatal ``stream.error``, then
+        ``None``. A leg cut before either keeps the call for ``call_resume_grace_s``: a re-dial resumes it, else the
+        call gets ``None``.
+
+        Args:
+            task_id: The outbound call the dial-back belongs to.
+            request_iterator: The remote gateway's frames after its handshake.
+            resume: The handshake was ``stream.resume``.
 
         Yields:
-            StreamResponse (the cached query).
+            StreamResponse: the cached query, or the cursor in ``seq`` on a resume.
         """
         handle = self._entries[task_id]
         log_extra = {
@@ -189,28 +213,98 @@ class M2MCallRegistry:
             "mission_id": handle.mission_id,
             "target_key": handle.target_key,
         }
-        logger.info("[m2m-dialback] dial-back received, replying with query", extra=log_extra)
-        yield gateway_messages_pb2.StreamResponse(seq=0, task_id=task_id, data=handle.query)
+        self._legs[task_id] = request_iterator
+        grace = self._graces.pop(task_id, None)
+        if grace is not None:
+            grace.cancel()
+        if resume:
+            cursor = self._cursors.get(task_id, 0)
+            # TODO(validate): M2M-RESUME-CURSOR a target re-dialing a cut call resumes after the last frame received
+            logger.info("[VALIDATE M2M-RESUME-CURSOR] stream.resume answered with cursor %d", cursor, extra=log_extra)
+            yield gateway_messages_pb2.StreamResponse(seq=cursor, task_id=task_id)
+        else:
+            logger.info("[m2m-dialback] dial-back received, replying with query", extra=log_extra)
+            yield gateway_messages_pb2.StreamResponse(seq=0, task_id=task_id, data=handle.query)
 
+        ended = False
         try:
             async for upstream in request_iterator:
                 if not (upstream.data and len(upstream.data.fields) > 0):
                     continue
 
                 kind = StreamFrame.classify(upstream.data)
+                self._cursors[task_id] = upstream.from_seq
 
-                try:
-                    handle.output_queue.put_nowait(upstream.data)
-                except asyncio.QueueFull:
+                if not await self._hold(handle, upstream.data):
+                    # TODO(validate): M2M-DROP-BY-SIZE a dropped output is logged by kind, seq and size, never content
                     logger.warning(
-                        "[m2m-dialback] output_queue full — DROPPED output (content=%s)",
-                        str(upstream.data)[:2048],
+                        "[VALIDATE M2M-DROP-BY-SIZE] [m2m-dialback] output_queue full — DROPPED output %s seq=%d "
+                        "(%d bytes)",
+                        type(kind).__name__,
+                        upstream.from_seq,
+                        upstream.data.ByteSize(),
                         extra=log_extra,
                     )
 
                 # Breaker outcome is recorded only in call_module.
                 if isinstance(kind, EndOfStreamOutput) or (isinstance(kind, StreamErrorOutput) and kind.fatal):
+                    ended = True
                     return
         finally:
-            with contextlib.suppress(asyncio.QueueFull):
-                handle.output_queue.put_nowait(None)
+            if ended:
+                await self._hold(handle, None)
+            elif self._legs.get(task_id) is request_iterator:
+                self._graces[task_id] = asyncio.create_task(self._close_unresumed(handle), name=f"m2m_grace_{task_id}")
+            if self._entries.get(task_id) is not handle:
+                # A leg that outlived its call wrote a cursor nobody will read.
+                self._cursors.pop(task_id, None)
+
+    async def _close_unresumed(self, handle: _M2MCallEntry) -> None:
+        """End a cut call with ``None`` unless a re-dial or the call's end cancels this within ``call_resume_grace_s``.
+
+        Args:
+            handle: The call whose dial-back was cut.
+        """
+        grace = get_gateway_settings().m2m.call_resume_grace_s
+        log_extra = {"task_id": handle.task_id, "setup_id": handle.setup_id, "mission_id": handle.mission_id}
+        logger.warning(
+            "[m2m-dialback] dial-back to %s cut before stream.end; waiting %.1fs for stream.resume",
+            handle.target_key,
+            grace,
+            extra=log_extra,
+        )
+        await asyncio.sleep(grace)
+        del self._graces[handle.task_id]
+        # TODO(validate): M2M-RESUME-GRACE a cut call no re-dial resumed fails after call_resume_grace_s
+        logger.warning(
+            "[VALIDATE M2M-RESUME-GRACE] no stream.resume from %s within %.1fs: call cut",
+            handle.target_key,
+            grace,
+            extra=log_extra,
+        )
+        await self._hold(handle, None)
+
+    async def _hold(self, handle: _M2MCallEntry, item: struct_pb2.Struct | None) -> bool:
+        """Queue ``item`` for the caller; a full queue holds it while the caller is still registered.
+
+        The hold is bounded by ``call_timeout_s``, the caller's own per-output deadline.
+
+        Args:
+            handle: The call entry whose queue takes the item.
+            item: An output, or ``None`` for the end of the dial-back.
+
+        Returns:
+            False when the item was not queued.
+        """
+        try:
+            handle.output_queue.put_nowait(item)
+        except asyncio.QueueFull:
+            if self._entries.get(handle.task_id) is not handle:
+                return False
+            # TODO(validate): M2M-FULL-QUEUE-HELD a slow caller loses no output beyond the queue bound
+            logger.info("[VALIDATE M2M-FULL-QUEUE-HELD] output_queue full, holding the output for %s", handle.task_id)
+            try:
+                await asyncio.wait_for(handle.output_queue.put(item), timeout=get_gateway_settings().m2m.call_timeout_s)
+            except asyncio.TimeoutError:  # not the builtin before Python 3.11
+                return False
+        return True

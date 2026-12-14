@@ -8,6 +8,7 @@ amplification across the mesh.
 
 import asyncio
 import logging
+import uuid
 from pathlib import Path
 from typing import Any, ClassVar
 
@@ -15,7 +16,12 @@ import grpc
 import grpc.aio
 
 from digitalkin.core.resilience.bulkhead import Bulkhead
-from digitalkin.grpc_servers.exceptions import CircuitOpenError, ServerError
+from digitalkin.grpc_servers.exceptions import (
+    CircuitOpenError,
+    PermissionDeniedError,
+    ServerError,
+    TransientServerError,
+)
 from digitalkin.grpc_servers.interceptors.permission import PermissionClientInterceptor
 from digitalkin.grpc_servers.interceptors.request_ids import RequestIdClientInterceptor
 from digitalkin.grpc_servers.utils.circuit_breaker import CircuitBreaker
@@ -44,6 +50,7 @@ class GrpcClientWrapper:
     _ref_counts: ClassVar[dict[str, int]] = {}
     _evicted_refs: ClassVar[dict[grpc.aio.Channel, int]] = {}
     _stub_cache: ClassVar[dict[tuple[str, type], Any]] = {}
+    _service_refs: ClassVar[dict[str, int]] = {}
 
     _RETRYABLE_CODES: ClassVar[set[grpc.StatusCode]] = {
         grpc.StatusCode.UNAVAILABLE,
@@ -53,11 +60,9 @@ class GrpcClientWrapper:
 
     # Codes that count toward opening the circuit (service-health failures).
     # Application-level codes (NOT_FOUND, INVALID_ARGUMENT, …) mean the service
-    # responded, so they never trip the breaker.
-    _CIRCUIT_FAILURE_CODES: ClassVar[set[grpc.StatusCode]] = _RETRYABLE_CODES | {
-        grpc.StatusCode.UNKNOWN,
-        grpc.StatusCode.RESOURCE_EXHAUSTED,
-    }
+    # responded, so they never trip the breaker. RESOURCE_EXHAUSTED is one of them:
+    # the storage service answers it for a deterministic quota refusal.
+    _CIRCUIT_FAILURE_CODES: ClassVar[set[grpc.StatusCode]] = _RETRYABLE_CODES | {grpc.StatusCode.UNKNOWN}
 
     @staticmethod
     def _build_channel_credentials(config: ClientConfig) -> grpc.ChannelCredentials | None:
@@ -100,6 +105,7 @@ class GrpcClientWrapper:
 
         Channels are keyed by (address, security, compression) and ref-counted.
         Multiple instances sharing the same config reuse one HTTP/2 connection.
+        Holders are also counted per ``service_name``, which scopes the breaker and bulkhead.
 
         Args:
             config: Client configuration for the channel.
@@ -107,6 +113,9 @@ class GrpcClientWrapper:
         Returns:
             An async gRPC channel (may be shared with other instances).
         """
+        GrpcClientWrapper._service_refs[self.service_name] = (
+            GrpcClientWrapper._service_refs.get(self.service_name, 0) + 1
+        )
         cache_key = GrpcClientWrapper.channel_cache_key(config)
         if cache_key in GrpcClientWrapper._channel_cache:
             GrpcClientWrapper._ref_counts[cache_key] += 1
@@ -117,7 +126,9 @@ class GrpcClientWrapper:
 
         credentials = self._build_channel_credentials(config)
         grpc_compression = config.compression.to_grpc()
-        interceptors = [RequestIdClientInterceptor(), PermissionClientInterceptor()]
+        interceptors = [*RequestIdClientInterceptor.for_every_call(), PermissionClientInterceptor()]
+        # TODO(validate): REQUEST-IDS-ON-STREAMS dial-back and M2M Stream calls carry x-task-id/x-setup-id/x-mission-id
+        logger.info("[VALIDATE REQUEST-IDS-ON-STREAMS] channel %s sends request IDs on streaming calls too", cache_key)
         if credentials is not None:
             channel = grpc.aio.secure_channel(
                 config.address,
@@ -170,16 +181,28 @@ class GrpcClientWrapper:
         """Release this instance's ref on the cached channel.
 
         The underlying channel is only closed when the last ref is released.
-        When the last ref is released, the corresponding circuit breaker
-        singleton is also removed to prevent unbounded accumulation.
+        The service's circuit breaker and bulkhead are removed with it, unless another
+        holder of the same ``service_name`` (on another channel) still serves the service.
         """
         if self._channel is None:
             return
         if self._channel_cache_key is None:
             await self._channel.close()
-        elif await GrpcClientWrapper.release_cached_channel(self._channel_cache_key, self._channel):
-            CircuitBreaker.remove(self.service_name)
-            Bulkhead.remove(self.service_name)
+        else:
+            refs = GrpcClientWrapper._service_refs.pop(self.service_name, 1) - 1
+            if refs:
+                GrpcClientWrapper._service_refs[self.service_name] = refs
+            if await GrpcClientWrapper.release_cached_channel(self._channel_cache_key, self._channel):
+                if refs:
+                    # TODO(validate): SERVICE-BREAKER-KEPT closing one of a service's targets keeps its breaker
+                    logger.info(
+                        "[VALIDATE SERVICE-BREAKER-KEPT] %s channel closed, breaker and bulkhead kept for %d holder(s)",
+                        self.service_name,
+                        refs,
+                    )
+                else:
+                    CircuitBreaker.remove(self.service_name)
+                    Bulkhead.remove(self.service_name)
         self._channel = None
 
     @classmethod
@@ -247,14 +270,17 @@ class GrpcClientWrapper:
         cls._ref_counts.clear()
         cls._evicted_refs.clear()
         cls._stub_cache.clear()
+        cls._service_refs.clear()
         CircuitBreaker.clear_all()
 
-    async def exec_grpc_query(  # ruff: ignore[too-many-locals]
+    async def exec_grpc_query(  # ruff: ignore[complex-structure, too-many-branches, too-many-locals, too-many-statements]
         self,
         query_endpoint: str,
         request: Any,
         timeout: float | None = None,
         metadata: tuple[tuple[str, str], ...] | None = None,
+        *,
+        retry: bool = True,
     ) -> Any:
         """Execute a gRPC query with circuit breaker protection and retry.
 
@@ -270,14 +296,20 @@ class GrpcClientWrapper:
             query_endpoint: rpc query name (e.g., "GetSetup", "CreateSetupVersion")
             request: gRPC protobuf request object
             timeout: Per-call timeout in seconds. ``None`` applies no client-side deadline.
-            metadata: Optional gRPC metadata pairs (e.g. an idempotency key); the same
-                metadata is sent on every retry attempt.
+            metadata: Optional gRPC metadata pairs; the same metadata is sent on every retry attempt.
+                Without an ``x-idempotency-key`` among them, one is minted for this call: a resend
+                the server already applied is recognised by a backend that reads it. A caller that
+                sends the same write again later (a parked cost) passes its own.
+            retry: Resend on a transient status. False sends the call once: for a write the backend
+                cannot recognise as a resend.
 
         Returns:
             gRPC protobuf response object.
 
         Raises:
-            ServerError: gRPC error with status code and details for caller to handle.
+            PermissionDeniedError: The peer answered PERMISSION_DENIED (counted as an answer by the breaker).
+            TransientServerError: The circuit is open, or every attempt ended on a retryable status.
+            ServerError: The peer answered any other status, final for this request.
         """
         rpc_method = getattr(self.stub, query_endpoint, None)
         if rpc_method is None:
@@ -288,14 +320,18 @@ class GrpcClientWrapper:
 
         cb = CircuitBreaker.get_or_create(self.service_name)
         try:
-            cb.check()
+            probe = cb.check()
         except CircuitOpenError as e:
             error_msg = f"[gRPC-client:{self.service_name}.{query_endpoint}] {e}"
-            raise ServerError(error_msg) from e
+            raise TransientServerError(error_msg) from e
 
+        if metadata is None or all(key != "x-idempotency-key" for key, _ in metadata):
+            # TODO(validate): CALL-IDEMPOTENCY-KEY every unary call carries one key on all its attempts
+            logger.debug("[VALIDATE CALL-IDEMPOTENCY-KEY] %s.%s keyed", self.service_name, query_endpoint)
+            metadata = (*(metadata or ()), ("x-idempotency-key", uuid.uuid4().hex))
         client_settings = get_client_settings()
         eff_timeout = timeout if timeout is not None else client_settings.timeout
-        max_retries = client_settings.max_retries
+        max_retries = client_settings.max_retries if retry else 0
         backoff_base_ms = client_settings.backoff_base_ms
         backoff_delays = tuple(backoff_base_ms / 1000 * (2**i) for i in range(max_retries))
         last_error: grpc.RpcError | None = None
@@ -307,6 +343,15 @@ class GrpcClientWrapper:
 
                 try:
                     response = await rpc_method(request, timeout=eff_timeout, metadata=metadata)
+                except PermissionDeniedError:
+                    # TODO(validate): DENIAL-COUNTS-AS-ANSWER a denial ends a failure streak, closes a half-open circuit
+                    logger.info(
+                        "[VALIDATE DENIAL-COUNTS-AS-ANSWER] %s.%s denied: the peer answered, recorded as a success",
+                        self.service_name,
+                        query_endpoint,
+                    )
+                    cb.record_success()
+                    raise
                 except grpc.RpcError as e:
                     last_error = e
                     if e.code() in self._RETRYABLE_CODES and attempt < max_retries:
@@ -329,6 +374,13 @@ class GrpcClientWrapper:
                         )
                         cb.record_failure()
                     else:
+                        if e.code() == grpc.StatusCode.RESOURCE_EXHAUSTED:
+                            # TODO(validate): QUOTA-NOT-BREAKER-FAILURE RESOURCE_EXHAUSTED keeps the breaker closed
+                            logger.debug(
+                                "[VALIDATE QUOTA-NOT-BREAKER-FAILURE] %s.%s: quota refusal, the circuit stays closed",
+                                self.service_name,
+                                query_endpoint,
+                            )
                         cb.record_success()
                     break
                 else:
@@ -354,7 +406,15 @@ class GrpcClientWrapper:
                 type(request).__name__,
             )
             error_msg = f"[gRPC-client:{self.service_name}.{query_endpoint}] [{status_code}] {details}{suffix}"
-            raise ServerError(error_msg) from last_error
+            raise (TransientServerError if retried else ServerError)(error_msg) from last_error
         finally:
-            # Free a half-open probe the loop never resolved (e.g. CancelledError mid-call or backoff).
-            cb.release_probe()
+            # Free the half-open probe this call holds if the loop never resolved it (e.g. CancelledError
+            # mid-call or backoff); a call that is not the probe leaves the slot to the probe in flight.
+            if probe:
+                # TODO(validate): PROBE-SLOT-OWNER one half-open probe at a time, a cancelled bystander frees nothing
+                logger.info(
+                    "[VALIDATE PROBE-SLOT-OWNER] %s.%s half-open probe ended, its slot freed by its owner only",
+                    self.service_name,
+                    query_endpoint,
+                )
+                cb.release_probe()

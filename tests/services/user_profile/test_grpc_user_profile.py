@@ -1,878 +1,495 @@
-"""Comprehensive tests for GrpcUserProfile service.
+"""GrpcUserProfile against a UserProfileService that speaks the published protocol over a real channel.
 
-This test suite validates the GrpcUserProfile service implementation, including:
-- Getting user profiles by mission_id
-- Handling missing user profiles
-- Validating user profile data structure
-- Error handling and edge cases
+The backend (``user_profile_backend.UserProfileBackend``) validates every request with its
+``buf.validate`` rules and answers from protobuf messages; it shares no code with the SDK. Nothing
+replaces ``exec_grpc_query``: the retry policy, the permission interceptor and the error mapping
+all run as in production. Profiles are compared as whole dicts, so a dropped, renamed or
+re-typed field fails the test.
 """
 
-import asyncio
-import logging
-import types
-from concurrent import futures
-from typing import Any
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any
+from unittest.mock import patch
 
 import grpc
-import grpc_testing
 import pytest
-from agentic_mesh_protocol.pagination.v1 import bulk_pb2
-from agentic_mesh_protocol.user_profile.v1 import (
-    user_profile_dto_pb2,
-    user_profile_messages_pb2,
-    user_profile_service_pb2,
-    user_profile_service_pb2_grpc,
-)
-from tests.fixtures.grpc_fixtures import FakeContext
-from tests.services.user_profile.mock_user_profile_servicer import MockUserProfileServicer
+from agentic_mesh_protocol.user_profile.v1 import user_profile_dto_pb2, user_profile_messages_pb2
+from google.protobuf import struct_pb2, timestamp_pb2
+from tests.services.user_profile.user_profile_backend import UserProfileBackend
 
-from digitalkin.models.grpc_servers.models import ClientConfig
+from digitalkin.grpc_servers.exceptions import PermissionDeniedError, ServerError
+from digitalkin.grpc_servers.utils.grpc_client_wrapper import GrpcClientWrapper
+from digitalkin.models.settings.client.client import get_client_settings
 from digitalkin.services.user_profile.exceptions import UserProfileServiceError
 from digitalkin.services.user_profile.grpc_user_profile import GrpcUserProfile
 
-# Set timeout for all tests in this file (20 seconds)
-pytestmark = pytest.mark.timeout(20)
-
-# --- Test Constants ---
-MISSION_ID = "missions:test_mission_123"
-USER_ID = "users:test_user_123"
-ORGANIZATION_ID = "organizations:test_org_456"
-
-# Module-level variables required by grpc_test_server fixture
-service_instance = MockUserProfileServicer()
-service_name = user_profile_service_pb2.DESCRIPTOR.services_by_name["UserProfileService"]
-
-test_logger = logging.getLogger(__name__)
-
-
-async def _test_exec_grpc_query(self, query_endpoint, request) -> Any:
-    response = getattr(self.stub, query_endpoint)(request)
-    return await response if asyncio.iscoroutine(response) else response
-
-
-def _profile_response(
-        profile: user_profile_messages_pb2.UserProfile, mission_cost: float = 0.0
-) -> user_profile_dto_pb2.GetUserProfileResponse:
-    return user_profile_dto_pb2.GetUserProfileResponse(
-        result=user_profile_messages_pb2.UserProfileResult(identifier=profile.user_id, profile=profile),
-        mission_cost=mission_cost,
-    )
-
-
-# --- Fixtures ---
-
-
-@pytest.fixture
-def thread_pool():
-    """Create thread pool and ensure cleanup.
-
-    Yields:
-        ThreadPoolExecutor instance
-    """
-    test_logger.info("Creating thread pool...")
-    pool = futures.ThreadPoolExecutor(max_workers=10)
-    yield pool
-    test_logger.info("Shutting down thread pool...")
-    pool.shutdown(wait=True, cancel_futures=True)
-    test_logger.info("Thread pool shut down")
-
-
-@pytest.fixture
-def test_channel() -> grpc_testing.Channel:
-    """Create a test gRPC channel.
-
-    Returns:
-        A testing channel for intercepting gRPC calls
-    """
-    test_logger.info("Creating test channel...")
-    test_clock = grpc_testing.strict_real_time()
-    channel = grpc_testing.channel([service_name], test_clock)
-    test_logger.info("Test channel created")
-    return channel
-
-
-@pytest.fixture
-def mock_servicer() -> MockUserProfileServicer:
-    """Create a mock user profile servicer.
-
-    Returns:
-        Mock servicer instance
-    """
-    test_logger.info("Creating mock servicer...")
-    servicer = MockUserProfileServicer()
-    test_logger.info("Mock servicer created")
-    return servicer
-
-
-@pytest.fixture
-def dummy_client_config() -> ClientConfig:
-    """Create a dummy ClientConfig for testing.
-
-    Returns:
-        ClientConfig instance with test values
-    """
-    from digitalkin.models.settings.utils.channel import ControlFlow, SecurityMode
-
-    return ClientConfig(
-        host="[::]",
-        port=50051,
-        mode=ControlFlow.ASYNC,
-        security=SecurityMode.INSECURE,
-        credentials=None,
-    )
-
-
-@pytest.fixture
-def client(
-    test_channel: grpc_testing.Channel,
-    dummy_client_config: ClientConfig,
-) -> GrpcUserProfile:
-    """Create a GrpcUserProfile client with test channel.
-
-    Args:
-        test_channel: Test gRPC channel
-        dummy_client_config: Dummy client configuration
-
-    Returns:
-        GrpcUserProfile client configured for testing
-    """
-    test_logger.info("Creating client...")
-    # Initialize with mission_id, setup_id, setup_version_id, client_config
-    # Using USER_ID as mission_id for backward compatibility with tests
-    client = GrpcUserProfile(
-        mission_id=MISSION_ID,
-        setup_id="setups:test_setup",
-        setup_version_id="setup_versions:test_version",
-        client_config=dummy_client_config,
-    )
-    # Override the channel and stub to use our test channel
-    client.stub = user_profile_service_pb2_grpc.UserProfileServiceStub(test_channel)
-    client.exec_grpc_query = types.MethodType(_test_exec_grpc_query, client)
-    test_logger.info("Client created")
-    return client
-
-
-@pytest.fixture
-def sample_user_profile_response() -> user_profile_dto_pb2.GetUserProfileResponse:
-    """Create a sample user profile response proto for testing.
-
-    Returns:
-        GetUserProfileResponse proto
-    """
-    user_profile = user_profile_messages_pb2.UserProfile(
-        user_id=USER_ID,
-        organization_id=ORGANIZATION_ID,
-        email="test.user@example.com",
-        first_name="Test",
-        last_name="User",
-        locale="en_US",
-        subscription=user_profile_messages_pb2.Subscription(
-            tier="premium",
-            status="active",
-        ),
-        credits=[
-            user_profile_messages_pb2.CreditLot(
-                source="subscription",
-                total=1000,
-                remaining=750.0,
-            )
-        ],
-        metadata={"security_key": "test_security_key_123"},
-        created_at={"seconds": 1_700_000_000},
-        updated_at={"seconds": 1_700_000_100},
-    )
-    return _profile_response(user_profile)
-
-
-# ============================================================================
-# get_user_profile() Tests
-# ============================================================================
-
-
-class TestGetUserProfileSuccess:
-    """Tests for successful user profile retrieval with various data structures."""
-
-    @pytest.mark.grpc
-    @pytest.mark.integration
-    @pytest.mark.smoke
-    def test_get_user_profile_success(
-        self,
-        client: GrpcUserProfile,
-        test_channel: grpc_testing.Channel,
-        mock_servicer: MockUserProfileServicer,
-            sample_user_profile_response: user_profile_dto_pb2.GetUserProfileResponse,
-        thread_pool: futures.ThreadPoolExecutor,
-    ) -> None:
-        """Test successfully retrieving a user profile."""
-        mock_servicer.add_user_profile(MISSION_ID, sample_user_profile_response)
-
-        method_desc = user_profile_service_pb2.DESCRIPTOR.services_by_name["UserProfileService"].methods_by_name[
-            "GetUserProfile"
-        ]
-
-        future = thread_pool.submit(asyncio.run, client.get_user_profile())
-        _, request, rpc = test_channel.take_unary_unary(method_desc)
-
-        assert request.mission_id == MISSION_ID
-
-        context = FakeContext()
-        response = mock_servicer.GetUserProfile(request, context)
-        rpc.terminate(response, (), grpc.StatusCode.OK, "")
-
-        result = future.result(timeout=5.0)
-
-        assert result is not None
-        assert result["user_id"] == USER_ID
-        assert result["organization_id"] == ORGANIZATION_ID
-        assert result["email"] == "test.user@example.com"
-        assert result["first_name"] == "Test"
-        assert result["last_name"] == "User"
-        assert result["locale"] == "en_US"
-        assert result["created_at"] == "2023-11-14T22:13:20Z"
-        assert result["updated_at"] == "2023-11-14T22:15:00Z"
-
-    @pytest.mark.grpc
-    @pytest.mark.integration
-    @pytest.mark.smoke
-    def test_get_user_profile_with_subscription(
-        self,
-        client: GrpcUserProfile,
-        test_channel: grpc_testing.Channel,
-        mock_servicer: MockUserProfileServicer,
-            sample_user_profile_response: user_profile_dto_pb2.GetUserProfileResponse,
-        thread_pool: futures.ThreadPoolExecutor,
-    ) -> None:
-        """Test retrieving a user profile with subscription data."""
-        mock_servicer.add_user_profile(MISSION_ID, sample_user_profile_response)
-
-        method_desc = user_profile_service_pb2.DESCRIPTOR.services_by_name["UserProfileService"].methods_by_name[
-            "GetUserProfile"
-        ]
-
-        future = thread_pool.submit(asyncio.run, client.get_user_profile())
-        _, request, rpc = test_channel.take_unary_unary(method_desc)
-
-        context = FakeContext()
-        response = mock_servicer.GetUserProfile(request, context)
-        rpc.send_initial_metadata(())
-        rpc.terminate(response, (), grpc.StatusCode.OK, "")
-
-        result = future.result(timeout=5.0)
-
-        assert "subscription" in result
-        subscription = result["subscription"]
-        assert subscription["tier"] == "premium"
-        assert subscription["status"] == "active"
-
-    @pytest.mark.grpc
-    @pytest.mark.integration
-    @pytest.mark.smoke
-    def test_get_user_profile_with_credits(
-        self,
-        client: GrpcUserProfile,
-        test_channel: grpc_testing.Channel,
-        mock_servicer: MockUserProfileServicer,
-            sample_user_profile_response: user_profile_dto_pb2.GetUserProfileResponse,
-        thread_pool: futures.ThreadPoolExecutor,
-    ) -> None:
-        """Test retrieving a user profile with credits data."""
-        mock_servicer.add_user_profile(MISSION_ID, sample_user_profile_response)
-
-        method_desc = user_profile_service_pb2.DESCRIPTOR.services_by_name["UserProfileService"].methods_by_name[
-            "GetUserProfile"
-        ]
-
-        future = thread_pool.submit(asyncio.run, client.get_user_profile())
-        _, request, rpc = test_channel.take_unary_unary(method_desc)
-
-        context = FakeContext()
-        response = mock_servicer.GetUserProfile(request, context)
-        rpc.send_initial_metadata(())
-        rpc.terminate(response, (), grpc.StatusCode.OK, "")
-
-        result = future.result(timeout=5.0)
-
-        assert "credits" in result
-        credit_lots = result["credits"]
-        assert len(credit_lots) > 0
-        assert credit_lots[0]["total"] == "1000"
-        assert credit_lots[0]["remaining"] == pytest.approx(750.0)
-
-    @pytest.mark.grpc
-    @pytest.mark.integration
-    @pytest.mark.smoke
-    def test_get_user_profile_with_metadata(
-        self,
-        client: GrpcUserProfile,
-        test_channel: grpc_testing.Channel,
-        mock_servicer: MockUserProfileServicer,
-            sample_user_profile_response: user_profile_dto_pb2.GetUserProfileResponse,
-        thread_pool: futures.ThreadPoolExecutor,
-    ) -> None:
-        """Test retrieving a user profile with metadata."""
-        mock_servicer.add_user_profile(MISSION_ID, sample_user_profile_response)
-
-        method_desc = user_profile_service_pb2.DESCRIPTOR.services_by_name["UserProfileService"].methods_by_name[
-            "GetUserProfile"
-        ]
-
-        future = thread_pool.submit(asyncio.run, client.get_user_profile())
-        _, request, rpc = test_channel.take_unary_unary(method_desc)
-
-        context = FakeContext()
-        response = mock_servicer.GetUserProfile(request, context)
-        rpc.send_initial_metadata(())
-        rpc.terminate(response, (), grpc.StatusCode.OK, "")
-
-        result = future.result(timeout=5.0)
-
-        assert "metadata" in result
-        metadata = result["metadata"]
-        assert "security_key" in metadata
-        assert metadata["security_key"] == "test_security_key_123"
-
-
-class TestGetUserProfileValidation:
-    """Tests for user profile validation and error handling."""
-
-    @pytest.mark.grpc
-    @pytest.mark.integration
-    @pytest.mark.validation
-    def test_get_user_profile_not_found(
-        self,
-        client: GrpcUserProfile,
-        test_channel: grpc_testing.Channel,
-        mock_servicer: MockUserProfileServicer,
-        thread_pool: futures.ThreadPoolExecutor,
-    ) -> None:
-        """A result holding an OperationError resolves to None, as success=False used to."""
-        method_desc = user_profile_service_pb2.DESCRIPTOR.services_by_name["UserProfileService"].methods_by_name[
-            "GetUserProfile"
-        ]
-
-        future = thread_pool.submit(asyncio.run, client.get_user_profile())
-        _, request, rpc = test_channel.take_unary_unary(method_desc)
-
-        context = FakeContext()
-        response = mock_servicer.GetUserProfile(request, context)
-        rpc.send_initial_metadata(())
-        rpc.terminate(response, (), context._code, context._details)
-
-        assert response.result.error.code == "NOT_FOUND"
-        assert future.result(timeout=5.0) is None
-
-    @pytest.mark.grpc
-    @pytest.mark.integration
-    @pytest.mark.validation
-    def test_get_user_profile_rpc_failure_raises(
-            self,
-            client: GrpcUserProfile,
-            test_channel: grpc_testing.Channel,
-            thread_pool: futures.ThreadPoolExecutor,
-    ) -> None:
-        """A non-OK status surfaces as UserProfileServiceError, not as a missing profile."""
-        method_desc = user_profile_service_pb2.DESCRIPTOR.services_by_name["UserProfileService"].methods_by_name[
-            "GetUserProfile"
-        ]
-
-        future = thread_pool.submit(asyncio.run, client.get_user_profile())
-        _, _request, rpc = test_channel.take_unary_unary(method_desc)
-        rpc.terminate(user_profile_dto_pb2.GetUserProfileResponse(), (), grpc.StatusCode.INTERNAL, "boom")
-
-        with pytest.raises(UserProfileServiceError):
-            future.result(timeout=5.0)
-
-    @pytest.mark.grpc
-    @pytest.mark.integration
-    @pytest.mark.edge_case
-    def test_get_user_profile_with_minimal_data(
-        self,
-        client: GrpcUserProfile,
-        test_channel: grpc_testing.Channel,
-        mock_servicer: MockUserProfileServicer,
-        thread_pool: futures.ThreadPoolExecutor,
-    ) -> None:
-        """Test retrieving a user profile with minimal required fields."""
-        minimal_profile = user_profile_messages_pb2.UserProfile(
-            user_id=USER_ID,
-            organization_id=ORGANIZATION_ID,
-            email="minimal@example.com",
-        )
-        minimal_response = _profile_response(minimal_profile)
-        mock_servicer.add_user_profile(MISSION_ID, minimal_response)
-
-        method_desc = user_profile_service_pb2.DESCRIPTOR.services_by_name["UserProfileService"].methods_by_name[
-            "GetUserProfile"
-        ]
-
-        future = thread_pool.submit(asyncio.run, client.get_user_profile())
-        _, request, rpc = test_channel.take_unary_unary(method_desc)
-
-        context = FakeContext()
-        response = mock_servicer.GetUserProfile(request, context)
-        rpc.send_initial_metadata(())
-        rpc.terminate(response, (), grpc.StatusCode.OK, "")
-
-        result = future.result(timeout=5.0)
-
-        assert result["user_id"] == USER_ID
-        assert result["email"] == "minimal@example.com"
-
-
-class TestGetUserProfileEdgeCases:
-    """Tests for edge cases and special scenarios in user profile handling."""
-
-    @pytest.mark.grpc
-    @pytest.mark.integration
-    @pytest.mark.edge_case
-    def test_get_user_profile_with_special_characters_in_email(
-        self,
-        client: GrpcUserProfile,
-        test_channel: grpc_testing.Channel,
-        mock_servicer: MockUserProfileServicer,
-        thread_pool: futures.ThreadPoolExecutor,
-    ) -> None:
-        """Test retrieving a user profile with special characters in email."""
-        profile = user_profile_messages_pb2.UserProfile(
-            user_id=USER_ID,
-            organization_id=ORGANIZATION_ID,
-            email="test.user+tag@example.co.uk",
-        )
-        response = _profile_response(profile)
-        mock_servicer.add_user_profile(MISSION_ID, response)
-
-        method_desc = user_profile_service_pb2.DESCRIPTOR.services_by_name["UserProfileService"].methods_by_name[
-            "GetUserProfile"
-        ]
-
-        future = thread_pool.submit(asyncio.run, client.get_user_profile())
-        _, request, rpc = test_channel.take_unary_unary(method_desc)
-
-        context = FakeContext()
-        resp = mock_servicer.GetUserProfile(request, context)
-        rpc.terminate(resp, (), grpc.StatusCode.OK, "")
-
-        result = future.result(timeout=5.0)
-        assert result["email"] == "test.user+tag@example.co.uk"
-
-    @pytest.mark.grpc
-    @pytest.mark.integration
-    @pytest.mark.edge_case
-    def test_get_user_profile_with_unicode_names(
-        self,
-        client: GrpcUserProfile,
-        test_channel: grpc_testing.Channel,
-        mock_servicer: MockUserProfileServicer,
-        thread_pool: futures.ThreadPoolExecutor,
-    ) -> None:
-        """Test retrieving a user profile with Unicode characters in names."""
-        profile = user_profile_messages_pb2.UserProfile(
-            user_id=USER_ID,
-            organization_id=ORGANIZATION_ID,
-            email="test@example.com",
-            first_name="José",
-            last_name="François-müller",
-        )
-        response = _profile_response(profile)
-        mock_servicer.add_user_profile(MISSION_ID, response)
-
-        method_desc = user_profile_service_pb2.DESCRIPTOR.services_by_name["UserProfileService"].methods_by_name[
-            "GetUserProfile"
-        ]
-
-        future = thread_pool.submit(asyncio.run, client.get_user_profile())
-        _, request, rpc = test_channel.take_unary_unary(method_desc)
-
-        context = FakeContext()
-        resp = mock_servicer.GetUserProfile(request, context)
-        rpc.terminate(resp, (), grpc.StatusCode.OK, "")
-
-        result = future.result(timeout=5.0)
-        assert result["first_name"] == "José"
-        assert result["last_name"] == "François-müller"
-
-    @pytest.mark.grpc
-    @pytest.mark.integration
-    @pytest.mark.edge_case
-    def test_get_user_profile_with_different_locales(
-        self,
-        test_channel: grpc_testing.Channel,
-        mock_servicer: MockUserProfileServicer,
-        dummy_client_config: ClientConfig,
-        thread_pool: futures.ThreadPoolExecutor,
-    ) -> None:
-        """Test retrieving user profiles with various locale settings."""
-        locales = ["en_US", "fr_FR", "ja_JP", "pt_BR", "zh_CN"]
-
-        method_desc = user_profile_service_pb2.DESCRIPTOR.services_by_name["UserProfileService"].methods_by_name[
-            "GetUserProfile"
-        ]
-
-        for i, locale in enumerate(locales):
-            mission_id = f"missions:mission_{i}"
-            profile = user_profile_messages_pb2.UserProfile(
-                user_id=f"users:user_{i}",
-                organization_id=ORGANIZATION_ID,
-                email=f"user{i}@example.com",
-                locale=locale,
-            )
-            response = _profile_response(profile)
-            mock_servicer.add_user_profile(mission_id, response)
-
-            test_client = GrpcUserProfile(
-                mission_id=mission_id,
-                setup_id="setups:test_setup",
-                setup_version_id="setup_versions:test_version",
-                client_config=dummy_client_config,
-            )
-            test_client.stub = user_profile_service_pb2_grpc.UserProfileServiceStub(test_channel)
-            test_client.exec_grpc_query = types.MethodType(_test_exec_grpc_query, test_client)
-
-            future = thread_pool.submit(asyncio.run, test_client.get_user_profile())
-            _, request, rpc = test_channel.take_unary_unary(method_desc)
-
-            context = FakeContext()
-            resp = mock_servicer.GetUserProfile(request, context)
-            rpc.terminate(resp, (), grpc.StatusCode.OK, "")
-
-            result = future.result(timeout=5.0)
-            assert result["locale"] == locale
-
-    @pytest.mark.grpc
-    @pytest.mark.integration
-    @pytest.mark.validation
-    def test_get_user_profile_with_zero_credits(
-        self,
-        client: GrpcUserProfile,
-        test_channel: grpc_testing.Channel,
-        mock_servicer: MockUserProfileServicer,
-        thread_pool: futures.ThreadPoolExecutor,
-    ) -> None:
-        """Test retrieving a user profile with zero credits."""
-        profile = user_profile_messages_pb2.UserProfile(
-            user_id=USER_ID,
-            organization_id=ORGANIZATION_ID,
-            email="test@example.com",
+if TYPE_CHECKING:
+    from collections.abc import AsyncIterator
+
+pytestmark = [pytest.mark.comp_services, pytest.mark.grpc, pytest.mark.timeout(30)]
+
+
+class People:
+    """Ids and profiles shared by the tests; every id satisfies the protocol's own rules."""
+
+    MISSION = "missions:alpha"
+    OTHER_MISSION = "missions:beta"
+    SETUP = "setups:alpha"
+    VERSION = "setup_versions:alpha-1"
+
+    @staticmethod
+    def ada() -> user_profile_messages_pb2.UserProfile:
+        """A profile with every field set, an int64 beyond double precision and a lot without timestamp."""
+        metadata = struct_pb2.Struct()
+        metadata.update({"theme": "dark", "beta": True, "seats": 3, "tags": ["a", None], "limits": {"ratio": 0.25}})
+        return user_profile_messages_pb2.UserProfile(
+            user_id="users:ada",
+            organization_id="organizations:analytical",
+            email="ada@example.org",
+            first_name="Ada",
+            last_name="Lövelace ✓",
+            locale="en-GB",
+            created_at=timestamp_pb2.Timestamp(seconds=1_700_000_000, nanos=123_000_000),
+            updated_at=timestamp_pb2.Timestamp(seconds=1_700_086_400),
+            metadata=metadata,
+            subscription=user_profile_messages_pb2.Subscription(
+                tier="pro",
+                status="past_due",
+                start=timestamp_pb2.Timestamp(seconds=1_700_000_000),
+                end=timestamp_pb2.Timestamp(seconds=1_702_592_000, nanos=1),
+            ),
             credits=[
                 user_profile_messages_pb2.CreditLot(
-                    source="subscription",
-                    total=0,
-                    remaining=0.0,
-                )
+                    source="plan",
+                    total=2**53 + 1,
+                    remaining=0.1 + 0.2,
+                    timestamp=timestamp_pb2.Timestamp(seconds=1_700_000_000, nanos=500_000),
+                ),
+                user_profile_messages_pb2.CreditLot(source="gift", total=0, remaining=0.0),
+                user_profile_messages_pb2.CreditLot(source="top-up", total=250, remaining=249.5),
             ],
         )
-        response = _profile_response(profile)
-        mock_servicer.add_user_profile(MISSION_ID, response)
 
-        method_desc = user_profile_service_pb2.DESCRIPTOR.services_by_name["UserProfileService"].methods_by_name[
-            "GetUserProfile"
+    @staticmethod
+    def ada_as_dict() -> dict[str, Any]:
+        """``ada()`` in proto3 JSON: int64 as decimal strings, timestamps in RFC 3339, numbers as floats."""
+        return {
+            "user_id": "users:ada",
+            "organization_id": "organizations:analytical",
+            "email": "ada@example.org",
+            "first_name": "Ada",
+            "last_name": "Lövelace ✓",
+            "locale": "en-GB",
+            "created_at": "2023-11-14T22:13:20.123Z",
+            "updated_at": "2023-11-15T22:13:20Z",
+            "metadata": {"theme": "dark", "beta": True, "seats": 3.0, "tags": ["a", None], "limits": {"ratio": 0.25}},
+            "subscription": {
+                "tier": "pro",
+                "status": "past_due",
+                "start": "2023-11-14T22:13:20Z",
+                "end": "2023-12-14T22:13:20.000000001Z",
+            },
+            "credits": [
+                {
+                    "source": "plan",
+                    "total": "9007199254740993",
+                    "remaining": 0.30000000000000004,
+                    "timestamp": "2023-11-14T22:13:20.000500Z",
+                },
+                {"source": "gift", "total": "0", "remaining": 0.0},
+                {"source": "top-up", "total": "250", "remaining": 249.5},
+            ],
+        }
+
+    @staticmethod
+    def bob() -> user_profile_messages_pb2.UserProfile:
+        """A profile holding only what the protocol requires."""
+        return user_profile_messages_pb2.UserProfile(
+            user_id="users:bob", organization_id="organizations:b", email="bob@example.org"
+        )
+
+
+@pytest.fixture(autouse=True)
+async def _fast_retries(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[None]:
+    """Keep the documented retry policy (2 retries) but wait 1 ms between attempts."""
+    monkeypatch.setenv("CLIENT_BACKOFF_BASE_MS", "1")
+    get_client_settings.cache_clear()
+    yield
+    await GrpcClientWrapper.close_all_cached_channels()
+
+
+@pytest.fixture
+async def backend() -> AsyncIterator[UserProfileBackend]:
+    async with UserProfileBackend() as running:
+        yield running
+
+
+@pytest.fixture
+async def profile(backend: UserProfileBackend) -> AsyncIterator[GrpcUserProfile]:
+    client = GrpcUserProfile(People.MISSION, People.SETUP, People.VERSION, backend.config())
+    yield client
+    await client.close()
+
+
+@pytest.mark.wire
+class TestProfileConversion:
+    """The ``UserProfile`` of the mission's owner comes back as one dict, ``mission_cost`` folded in."""
+
+    async def test_a_full_profile_is_converted_field_for_field(
+        self, profile: GrpcUserProfile, backend: UserProfileBackend
+    ) -> None:
+        backend.profiles[People.MISSION] = People.ada()
+        backend.mission_costs[People.MISSION] = 12.345678901234567
+
+        assert await profile.get_user_profile() == {**People.ada_as_dict(), "mission_cost": 12.345678901234567}
+        assert backend.named("GetUserProfile") == [
+            user_profile_dto_pb2.GetUserProfileRequest(mission_id=People.MISSION)
         ]
 
-        future = thread_pool.submit(asyncio.run, client.get_user_profile())
-        _, request, rpc = test_channel.take_unary_unary(method_desc)
-
-        context = FakeContext()
-        resp = mock_servicer.GetUserProfile(request, context)
-        rpc.terminate(resp, (), grpc.StatusCode.OK, "")
-
-        result = future.result(timeout=5.0)
-        credit_lots = result["credits"]
-        assert len(credit_lots) > 0
-        assert credit_lots[0]["total"] == "0"
-        assert credit_lots[0]["remaining"] == pytest.approx(0.0)
-
-    @pytest.mark.grpc
-    @pytest.mark.integration
-    @pytest.mark.edge_case
-    def test_get_user_profile_with_expired_subscription(
-        self,
-        client: GrpcUserProfile,
-        test_channel: grpc_testing.Channel,
-        mock_servicer: MockUserProfileServicer,
-        thread_pool: futures.ThreadPoolExecutor,
+    async def test_a_minimal_profile_keeps_every_scalar_key_and_omits_the_unset_messages(
+        self, profile: GrpcUserProfile, backend: UserProfileBackend
     ) -> None:
-        """Test retrieving a user profile with expired subscription."""
-        profile = user_profile_messages_pb2.UserProfile(
-            user_id=USER_ID,
-            organization_id=ORGANIZATION_ID,
-            email="test@example.com",
-            subscription=user_profile_messages_pb2.Subscription(
-                tier="premium",
-                status="expired",
+        """Unset strings and lists are present with their default; unset sub-messages have no key."""
+        backend.profiles[People.MISSION] = People.bob()
+
+        assert await profile.get_user_profile() == {
+            "user_id": "users:bob",
+            "organization_id": "organizations:b",
+            "email": "bob@example.org",
+            "first_name": "",
+            "last_name": "",
+            "locale": "",
+            "credits": [],
+            "mission_cost": 0.0,
+        }
+
+    async def test_each_mission_reads_the_profile_and_the_cost_of_its_own_owner(
+        self, backend: UserProfileBackend
+    ) -> None:
+        """Two missions of different users, plus a mission whose id only starts like the first."""
+        backend.profiles = {
+            "missions:alph": People.bob(),
+            People.OTHER_MISSION: People.bob(),
+            People.MISSION: People.ada(),
+        }
+        backend.mission_costs = {"missions:alph": 9.0, People.OTHER_MISSION: 7.5, People.MISSION: 0.125}
+        clients = {
+            mission_id: GrpcUserProfile(mission_id, People.SETUP, People.VERSION, backend.config())
+            for mission_id in (People.MISSION, People.OTHER_MISSION)
+        }
+
+        fetched = {mission_id: await client.get_user_profile() for mission_id, client in clients.items()}
+
+        assert {
+            mission_id: (found["user_id"], found["mission_cost"]) for mission_id, found in fetched.items() if found
+        } == {People.MISSION: ("users:ada", 0.125), People.OTHER_MISSION: ("users:bob", 7.5)}
+        assert [request.mission_id for request in backend.named("GetUserProfile")] == [
+            People.MISSION,
+            People.OTHER_MISSION,
+        ]
+        for client in clients.values():
+            await client.close()
+
+    async def test_the_mission_cost_is_read_again_on_every_call(
+        self, profile: GrpcUserProfile, backend: UserProfileBackend
+    ) -> None:
+        """``mission_cost`` is a running total: a cached profile would report a stale one."""
+        backend.profiles[People.MISSION] = People.bob()
+        costs = []
+        for spent in (0.0, 1.5, 1.5000000000000002):
+            backend.mission_costs[People.MISSION] = spent
+            costs.append((await profile.get_user_profile() or {}).get("mission_cost"))
+
+        assert costs == [0.0, 1.5, 1.5000000000000002]
+        assert len(backend.named("GetUserProfile")) == 3
+
+
+@pytest.mark.contract
+class TestProfileOutcome:
+    """``get_user_profile``: "user profile data, or None if not found"; a failed call raises."""
+
+    @pytest.mark.parametrize(
+        ("in_band", "logged"),
+        [
+            (
+                False,
+                (
+                    "[VALIDATE USER-PROFILE-NOT-FOUND-STATUS] No user profile found for mission_id: %s (status %s)",
+                    People.MISSION,
+                    f"No user profile found for mission ID: {People.MISSION}",
+                ),
             ),
-        )
-        response = _profile_response(profile)
-        mock_servicer.add_user_profile(MISSION_ID, response)
+            (
+                True,
+                (
+                    "No user profile found for mission_id: %s (%s %s)",
+                    People.MISSION,
+                    "NOT_FOUND",
+                    f"no user profile for {People.MISSION}",
+                ),
+            ),
+        ],
+        ids=["status", "outcome"],
+    )
+    async def test_a_mission_without_profile_reads_none_while_its_neighbours_hold_one(
+        self, profile: GrpcUserProfile, backend: UserProfileBackend, in_band: bool, logged: tuple[str, ...]
+    ) -> None:
+        """The service answers NOT_FOUND as a status (services provider) or in the result (protocol)."""
+        backend.not_found_in_band = in_band
+        backend.profiles[People.OTHER_MISSION] = People.ada()
+        backend.mission_costs[People.MISSION] = 4.0
 
-        method_desc = user_profile_service_pb2.DESCRIPTOR.services_by_name["UserProfileService"].methods_by_name[
-            "GetUserProfile"
+        with patch("digitalkin.services.user_profile.grpc_user_profile.logger") as log:
+            assert await profile.get_user_profile() is None
+
+        assert [call.args for call in log.warning.call_args_list] == [logged]
+        assert len(backend.named("GetUserProfile")) == 1
+        # An absent profile is an answer: the next call still reaches the service and reads a profile.
+        backend.profiles[People.MISSION] = People.bob()
+        assert (await profile.get_user_profile() or {}).get("user_id") == "users:bob"
+
+    @pytest.mark.parametrize(
+        "status",
+        [
+            grpc.StatusCode.FAILED_PRECONDITION,
+            grpc.StatusCode.UNAUTHENTICATED,
+            grpc.StatusCode.INVALID_ARGUMENT,
+            grpc.StatusCode.ALREADY_EXISTS,
+        ],
+    )
+    async def test_a_status_other_than_not_found_is_raised_not_read_as_no_profile(
+        self, profile: GrpcUserProfile, backend: UserProfileBackend, status: grpc.StatusCode
+    ) -> None:
+        backend.profiles[People.MISSION] = People.ada()
+        backend.faults["GetUserProfile"] = [(status, "profile store refused")]
+
+        with pytest.raises(UserProfileServiceError, match=rf"\[{status.name}\] profile store refused$"):
+            await profile.get_user_profile()
+
+        assert len(backend.named("GetUserProfile")) == 1
+
+    @pytest.mark.parametrize(
+        ("code", "message"),
+        [
+            ("PERMISSION_DENIED", "mission belongs to another organization"),
+            ("INTERNAL", "profile store unreachable"),
+            ("UNAVAILABLE", "profile store restarting"),
+        ],
+    )
+    async def test_an_error_outcome_other_than_not_found_is_raised_not_read_as_no_profile(
+        self, profile: GrpcUserProfile, backend: UserProfileBackend, code: str, message: str
+    ) -> None:
+        """The profile exists: ``None`` would tell the caller the mission has no user."""
+        backend.profiles[People.MISSION] = People.ada()
+        backend.answers["GetUserProfile"] = [
+            user_profile_dto_pb2.GetUserProfileResponse(
+                result=backend.refusal(People.MISSION, code, message), mission_cost=3.0
+            )
         ]
 
-        future = thread_pool.submit(asyncio.run, client.get_user_profile())
-        _, request, rpc = test_channel.take_unary_unary(method_desc)
+        with pytest.raises((UserProfileServiceError, PermissionDeniedError), match=message):
+            await profile.get_user_profile()
 
-        context = FakeContext()
-        resp = mock_servicer.GetUserProfile(request, context)
-        rpc.terminate(resp, (), grpc.StatusCode.OK, "")
-
-        result = future.result(timeout=5.0)
-        subscription = result["subscription"]
-        assert subscription["status"] == "expired"
-
-    @pytest.mark.grpc
-    @pytest.mark.integration
-    @pytest.mark.edge_case
-    def test_multiple_user_profiles_independence(
+    @pytest.mark.parametrize(
+        "result",
+        [
+            None,
+            user_profile_messages_pb2.UserProfileResult(identifier="missions:alpha"),
+            user_profile_messages_pb2.UserProfileResult(identifier="missions:alpha", secret=struct_pb2.Struct()),
+        ],
+        ids=["no-result", "no-outcome", "secret-outcome"],
+    )
+    async def test_an_answer_breaking_the_response_rule_is_not_read_as_a_blank_profile(
         self,
-        test_channel: grpc_testing.Channel,
-        mock_servicer: MockUserProfileServicer,
-        dummy_client_config: ClientConfig,
-        thread_pool: futures.ThreadPoolExecutor,
+        profile: GrpcUserProfile,
+        backend: UserProfileBackend,
+        result: user_profile_messages_pb2.UserProfileResult | None,
     ) -> None:
-        """Test that multiple user profiles are independent."""
-        mission1_id = "missions:mission_1"
-        mission2_id = "missions:mission_2"
-
-        profile1 = user_profile_messages_pb2.UserProfile(
-            user_id="users:user_1",
-            organization_id=ORGANIZATION_ID,
-            email="user1@example.com",
-            first_name="User",
-            last_name="One",
-            credits=[user_profile_messages_pb2.CreditLot(source="subscription", total=100, remaining=100.0)],
-        )
-        response1 = _profile_response(profile1)
-        mock_servicer.add_user_profile(mission1_id, response1)
-
-        profile2 = user_profile_messages_pb2.UserProfile(
-            user_id="users:user_2",
-            organization_id=ORGANIZATION_ID,
-            email="user2@example.com",
-            first_name="User",
-            last_name="Two",
-            credits=[user_profile_messages_pb2.CreditLot(source="subscription", total=200, remaining=200.0)],
-        )
-        response2 = _profile_response(profile2)
-        mock_servicer.add_user_profile(mission2_id, response2)
-
-        method_desc = user_profile_service_pb2.DESCRIPTOR.services_by_name["UserProfileService"].methods_by_name[
-            "GetUserProfile"
-        ]
-
-        # Get user 1 profile
-        client1 = GrpcUserProfile(
-            mission_id=mission1_id,
-            setup_id="setups:test_setup",
-            setup_version_id="setup_versions:test_version",
-            client_config=dummy_client_config,
-        )
-        client1.stub = user_profile_service_pb2_grpc.UserProfileServiceStub(test_channel)
-        client1.exec_grpc_query = types.MethodType(_test_exec_grpc_query, client1)
-
-        future1 = thread_pool.submit(asyncio.run, client1.get_user_profile())
-        _, request1, rpc1 = test_channel.take_unary_unary(method_desc)
-        context1 = FakeContext()
-        resp1 = mock_servicer.GetUserProfile(request1, context1)
-        rpc1.terminate(resp1, (), grpc.StatusCode.OK, "")
-        result1 = future1.result(timeout=5.0)
-
-        # Get user 2 profile
-        client2 = GrpcUserProfile(
-            mission_id=mission2_id,
-            setup_id="setups:test_setup",
-            setup_version_id="setup_versions:test_version",
-            client_config=dummy_client_config,
-        )
-        client2.stub = user_profile_service_pb2_grpc.UserProfileServiceStub(test_channel)
-        client2.exec_grpc_query = types.MethodType(_test_exec_grpc_query, client2)
-
-        future2 = thread_pool.submit(asyncio.run, client2.get_user_profile())
-        _, request2, rpc2 = test_channel.take_unary_unary(method_desc)
-        context2 = FakeContext()
-        resp2 = mock_servicer.GetUserProfile(request2, context2)
-        rpc2.terminate(resp2, (), grpc.StatusCode.OK, "")
-        result2 = future2.result(timeout=5.0)
-
-        # Verify independence
-        assert result1["user_id"] == "users:user_1"
-        assert result2["user_id"] == "users:user_2"
-        assert result1["email"] == "user1@example.com"
-        assert result2["email"] == "user2@example.com"
-        assert result1["credits"][0]["total"] == "100"
-        assert result2["credits"][0]["total"] == "200"
-
-
-class TestCheckResourceAccess:
-    """Tests for check_resource_access (setup access control)."""
-
-    @pytest.mark.grpc
-    @pytest.mark.integration
-    @pytest.mark.smoke
-    def test_check_resource_access_allowed(
-        self,
-        client: GrpcUserProfile,
-        test_channel: grpc_testing.Channel,
-        thread_pool: futures.ThreadPoolExecutor,
-    ) -> None:
-        """An allowed verdict returns True and sets the requested member of the resource oneof."""
-        method_desc = user_profile_service_pb2.DESCRIPTOR.services_by_name["UserProfileService"].methods_by_name[
-            "CheckResourceAccess"
-        ]
-        future = thread_pool.submit(asyncio.run, client.check_resource_access("setup_id", "setups:x"))
-        _, request, rpc = test_channel.take_unary_unary(method_desc)
-
-        assert request.WhichOneof("resource") == "setup_id"
-        assert request.setup_id == "setups:x"
-
-        rpc.terminate(user_profile_dto_pb2.CheckResourceAccessResponse(allowed=True), (), grpc.StatusCode.OK, "")
-        assert future.result(timeout=5.0) is True
-
-    @pytest.mark.grpc
-    @pytest.mark.integration
-    @pytest.mark.edge_case
-    def test_check_resource_access_denied(
-        self,
-        client: GrpcUserProfile,
-        test_channel: grpc_testing.Channel,
-        thread_pool: futures.ThreadPoolExecutor,
-    ) -> None:
-        """A denied verdict returns False."""
-        method_desc = user_profile_service_pb2.DESCRIPTOR.services_by_name["UserProfileService"].methods_by_name[
-            "CheckResourceAccess"
-        ]
-        future = thread_pool.submit(asyncio.run, client.check_resource_access("setup_id", "setups:x"))
-        _, _request, rpc = test_channel.take_unary_unary(method_desc)
-        rpc.terminate(user_profile_dto_pb2.CheckResourceAccessResponse(allowed=False), (), grpc.StatusCode.OK, "")
-        assert future.result(timeout=5.0) is False
-
-    @pytest.mark.grpc
-    @pytest.mark.integration
-    @pytest.mark.edge_case
-    def test_check_resource_access_other_resource_kind(
-            self,
-            client: GrpcUserProfile,
-            test_channel: grpc_testing.Channel,
-            thread_pool: futures.ThreadPoolExecutor,
-    ) -> None:
-        """Each resource kind lands on its own oneof member."""
-        method_desc = user_profile_service_pb2.DESCRIPTOR.services_by_name["UserProfileService"].methods_by_name[
-            "CheckResourceAccess"
-        ]
-        future = thread_pool.submit(asyncio.run, client.check_resource_access("file_id", "files:abc"))
-        _, request, rpc = test_channel.take_unary_unary(method_desc)
-
-        assert request.WhichOneof("resource") == "file_id"
-        assert request.file_id == "files:abc"
-
-        rpc.terminate(user_profile_dto_pb2.CheckResourceAccessResponse(allowed=True), (), grpc.StatusCode.OK, "")
-        assert future.result(timeout=5.0) is True
-
-    @pytest.mark.grpc
-    @pytest.mark.integration
-    @pytest.mark.validation
-    def test_check_resource_access_rpc_failure_raises(
-            self,
-            client: GrpcUserProfile,
-            test_channel: grpc_testing.Channel,
-            thread_pool: futures.ThreadPoolExecutor,
-    ) -> None:
-        """A non-OK status (unknown resource, missing task metadata) raises UserProfileServiceError."""
-        method_desc = user_profile_service_pb2.DESCRIPTOR.services_by_name["UserProfileService"].methods_by_name[
-            "CheckResourceAccess"
-        ]
-        future = thread_pool.submit(asyncio.run, client.check_resource_access("setup_id", "setups:x"))
-        _, _request, rpc = test_channel.take_unary_unary(method_desc)
-        rpc.terminate(
-            user_profile_dto_pb2.CheckResourceAccessResponse(), (), grpc.StatusCode.NOT_FOUND, "unknown setup"
-        )
+        """Protocol rule ``get_user_profile_response.outcome``: "result must hold a UserProfile or an OperationError"."""
+        backend.answers["GetUserProfile"] = [user_profile_dto_pb2.GetUserProfileResponse(result=result)]
 
         with pytest.raises(UserProfileServiceError):
-            future.result(timeout=5.0)
+            await profile.get_user_profile()
 
 
-class TestMissionCost:
-    """mission_cost rides on the response, not the profile, and must survive the merge."""
+@pytest.mark.security
+class TestResourceAccess:
+    """``check_resource_access`` asks about one resource of one kind; only an explicit grant allows."""
 
-    @pytest.mark.grpc
-    @pytest.mark.integration
-    def test_mission_cost_is_folded_into_the_profile_dict(
-        self,
-        client: GrpcUserProfile,
-        test_channel: grpc_testing.Channel,
-        thread_pool: futures.ThreadPoolExecutor,
+    @pytest.mark.parametrize(
+        ("kind", "granted", "near_miss"),
+        [
+            ("setup_id", "setups:alpha", "setups:alpha-2"),
+            ("module_id", "modules:ocr", "modules:oc"),
+            ("mission_id", "missions:alpha", "missions:ALPHA"),
+            ("storage_id", "storage:bucket", "storage:buckets"),
+            ("file_id", "files:report", "files:reports"),
+        ],
+    )
+    async def test_the_verdict_follows_the_grant_for_this_kind_and_this_id(
+        self, profile: GrpcUserProfile, backend: UserProfileBackend, kind: str, granted: str, near_miss: str
     ) -> None:
-        method_desc = user_profile_service_pb2.DESCRIPTOR.services_by_name["UserProfileService"].methods_by_name[
-            "GetUserProfile"
+        """Every other kind holds a grant too, so a request sent under the wrong oneof field reads denied."""
+        backend.grants = {(kind, granted)} | {
+            (other, near_miss) for other in ("setup_id", "module_id", "mission_id", "storage_id", "file_id")
+        } - {(kind, near_miss)}
+
+        verdicts = [
+            await profile.check_resource_access(kind, granted),  # type: ignore[arg-type]
+            await profile.check_resource_access(kind, near_miss),  # type: ignore[arg-type]
         ]
-        future = thread_pool.submit(asyncio.run, client.get_user_profile())
-        _, _request, rpc = test_channel.take_unary_unary(method_desc)
 
-        rpc.terminate(
-            _profile_response(user_profile_messages_pb2.UserProfile(user_id=USER_ID), mission_cost=12.5),
-            (),
-            grpc.StatusCode.OK,
-            "",
-        )
+        assert verdicts == [True, False]
+        assert backend.named("CheckResourceAccess") == [
+            user_profile_dto_pb2.CheckResourceAccessRequest(**{kind: granted}),
+            user_profile_dto_pb2.CheckResourceAccessRequest(**{kind: near_miss}),
+        ]
 
-        result = future.result(timeout=5.0)
-        assert result["mission_cost"] == pytest.approx(12.5)
-        assert result["user_id"] == USER_ID
-
-    @pytest.mark.grpc
-    @pytest.mark.integration
-    def test_an_unset_mission_cost_reads_as_zero(
-        self,
-        client: GrpcUserProfile,
-        test_channel: grpc_testing.Channel,
-        thread_pool: futures.ThreadPoolExecutor,
+    async def test_an_id_granted_as_a_setup_is_refused_when_asked_under_another_kind(
+        self, profile: GrpcUserProfile, backend: UserProfileBackend
     ) -> None:
-        """A backend that predates the field must not make the key disappear."""
-        method_desc = user_profile_service_pb2.DESCRIPTOR.services_by_name["UserProfileService"].methods_by_name[
-            "GetUserProfile"
-        ]
-        future = thread_pool.submit(asyncio.run, client.get_user_profile())
-        _, _request, rpc = test_channel.take_unary_unary(method_desc)
+        backend.grants = {("setup_id", "setups:shared-name")}
 
-        rpc.terminate(
-            user_profile_dto_pb2.GetUserProfileResponse(
-                result=user_profile_messages_pb2.UserProfileResult(
-                    identifier=USER_ID, profile=user_profile_messages_pb2.UserProfile(user_id=USER_ID)
-                )
-            ),
-            (),
-            grpc.StatusCode.OK,
-            "",
-        )
+        assert await profile.check_resource_access("setup_id", "setups:shared-name") is True
+        with pytest.raises((ServerError, UserProfileServiceError), match=r"module_id:string\.prefix"):
+            await profile.check_resource_access("module_id", "setups:shared-name")
 
-        assert future.result(timeout=5.0)["mission_cost"] == pytest.approx(0.0)
-
-    @pytest.mark.grpc
-    @pytest.mark.integration
-    @pytest.mark.edge_case
-    def test_an_error_outcome_drops_the_mission_cost(
-            self,
-            client: GrpcUserProfile,
-            test_channel: grpc_testing.Channel,
-            thread_pool: futures.ThreadPoolExecutor,
+    @pytest.mark.parametrize(
+        ("kind", "resource_id", "violation"),
+        [
+            ("setup_id", "alpha", "setup_id:string.prefix"),
+            ("setup_id", "setups:", "setup_id:string.min_len"),
+            ("mission_id", "", "mission_id:string.min_len"),
+            ("file_id", "file:report", "file_id:string.prefix"),
+        ],
+    )
+    async def test_an_id_the_protocol_refuses_raises_and_is_never_read_as_a_verdict(
+        self, profile: GrpcUserProfile, backend: UserProfileBackend, kind: str, resource_id: str, violation: str
     ) -> None:
-        """An OperationError result yields None even when the response carries a mission_cost."""
-        method_desc = user_profile_service_pb2.DESCRIPTOR.services_by_name["UserProfileService"].methods_by_name[
-            "GetUserProfile"
-        ]
-        future = thread_pool.submit(asyncio.run, client.get_user_profile())
-        _, _request, rpc = test_channel.take_unary_unary(method_desc)
+        backend.grants = {(kind, resource_id)}
 
-        rpc.terminate(
-            user_profile_dto_pb2.GetUserProfileResponse(
-                result=user_profile_messages_pb2.UserProfileResult(
-                    identifier=MISSION_ID,
-                    error=bulk_pb2.OperationError(code="PERMISSION_DENIED", message="mission not owned"),
-                ),
-                mission_cost=3.0,
-            ),
-            (),
-            grpc.StatusCode.OK,
-            "",
+        with pytest.raises((ServerError, UserProfileServiceError)) as refusal:
+            await profile.check_resource_access(kind, resource_id)  # type: ignore[arg-type]
+
+        assert violation in str(refusal.value).split("[INVALID_ARGUMENT] ")[1].split("; ")
+        assert len(backend.named("CheckResourceAccess")) == 1
+
+    async def test_a_kind_outside_the_oneof_is_refused_before_any_rpc(
+        self, profile: GrpcUserProfile, backend: UserProfileBackend
+    ) -> None:
+        backend.grants = {("setup_id", "setups:alpha")}
+
+        with pytest.raises(UserProfileServiceError, match=r"^Unexpected error in CheckResourceAccess: .*\"user_id\""):
+            await profile.check_resource_access("user_id", "setups:alpha")  # type: ignore[arg-type]
+
+        assert backend.calls == []
+
+    async def test_a_permission_denied_status_surfaces_as_permission_denied_error_after_one_call(
+        self, profile: GrpcUserProfile, backend: UserProfileBackend
+    ) -> None:
+        backend.grants = {("setup_id", "setups:alpha")}
+        backend.faults["CheckResourceAccess"] = [(grpc.StatusCode.PERMISSION_DENIED, "caller unknown")]
+
+        with pytest.raises(PermissionDeniedError) as refusal:
+            await profile.check_resource_access("setup_id", "setups:alpha")
+
+        assert str(refusal.value) == (
+            "[/agentic_mesh_protocol.user_profile.v1.UserProfileService/CheckResourceAccess] caller unknown"
         )
+        assert len(backend.named("CheckResourceAccess")) == 1
 
-        assert future.result(timeout=5.0) is None
+    @pytest.mark.parametrize(
+        ("status", "attempts"),
+        [
+            (grpc.StatusCode.UNAVAILABLE, 3),
+            (grpc.StatusCode.INTERNAL, 3),
+            (grpc.StatusCode.DEADLINE_EXCEEDED, 3),
+            (grpc.StatusCode.UNAUTHENTICATED, 1),
+        ],
+    )
+    async def test_a_failed_check_raises_for_a_granted_resource_instead_of_answering(
+        self, profile: GrpcUserProfile, backend: UserProfileBackend, status: grpc.StatusCode, attempts: int
+    ) -> None:
+        """Neither "allowed" nor "denied" may be invented when the backend gave no verdict."""
+        backend.grants = {("setup_id", "setups:alpha")}
+        backend.faults["CheckResourceAccess"] = [(status, "no verdict")] * 3
+
+        with pytest.raises((ServerError, UserProfileServiceError), match=rf"\[{status.name}\] no verdict"):
+            await profile.check_resource_access("setup_id", "setups:alpha")
+
+        assert len(backend.named("CheckResourceAccess")) == attempts
+
+
+@pytest.mark.chaos
+class TestTransportFailure:
+    """A failed ``GetUserProfile`` is retried when transient, raised otherwise, never read as "no profile"."""
+
+    async def test_a_transient_outage_is_retried_until_the_profile_is_read(
+        self, profile: GrpcUserProfile, backend: UserProfileBackend
+    ) -> None:
+        backend.profiles[People.MISSION] = People.bob()
+        backend.mission_costs[People.MISSION] = 2.5
+        backend.faults["GetUserProfile"] = [
+            (grpc.StatusCode.INTERNAL, "restarting"),
+            (grpc.StatusCode.UNAVAILABLE, "restarting"),
+        ]
+
+        fetched = await profile.get_user_profile()
+
+        assert fetched is not None
+        assert (fetched["user_id"], fetched["mission_cost"]) == ("users:bob", 2.5)
+        assert len(backend.named("GetUserProfile")) == 3
+
+    async def test_an_outage_outlasting_the_retries_raises_after_three_attempts(
+        self, profile: GrpcUserProfile, backend: UserProfileBackend
+    ) -> None:
+        backend.profiles[People.MISSION] = People.bob()
+        backend.faults["GetUserProfile"] = [(grpc.StatusCode.UNAVAILABLE, "restarting")] * 3
+
+        with pytest.raises((ServerError, UserProfileServiceError)) as failure:
+            await profile.get_user_profile()
+
+        assert str(failure.value).endswith(
+            "[gRPC-client:UserProfileService.GetUserProfile] [UNAVAILABLE] restarting (after 3 attempts)"
+        )
+        assert len(backend.named("GetUserProfile")) == 3
+
+    async def test_a_failed_rpc_raises_the_error_class_the_contract_names(
+        self, profile: GrpcUserProfile, backend: UserProfileBackend
+    ) -> None:
+        """``get_user_profile`` docstring: "Raises: UserProfileServiceError: If the gRPC operation fails."."""
+        backend.faults["GetUserProfile"] = [(grpc.StatusCode.FAILED_PRECONDITION, "store sealed")]
+
+        with pytest.raises(UserProfileServiceError):
+            await profile.get_user_profile()
+
+    @pytest.mark.security
+    async def test_a_permission_denied_status_surfaces_as_permission_denied_error_after_one_call(
+        self, profile: GrpcUserProfile, backend: UserProfileBackend
+    ) -> None:
+        backend.profiles[People.MISSION] = People.ada()
+        backend.faults["GetUserProfile"] = [(grpc.StatusCode.PERMISSION_DENIED, "mission not owned")]
+
+        with pytest.raises(PermissionDeniedError) as refusal:
+            await profile.get_user_profile()
+
+        assert str(refusal.value) == (
+            "[/agentic_mesh_protocol.user_profile.v1.UserProfileService/GetUserProfile] mission not owned"
+        )
+        assert len(backend.named("GetUserProfile")) == 1
+
+    @pytest.mark.validation
+    async def test_a_mission_id_outside_the_protocol_namespace_is_refused_once(
+        self, backend: UserProfileBackend
+    ) -> None:
+        """``DefaultUserProfile`` takes any mission id; the service wants ``missions:``."""
+        backend.profiles["m1"] = People.ada()
+        client = GrpcUserProfile("m1", People.SETUP, People.VERSION, backend.config())
+
+        with pytest.raises((ServerError, UserProfileServiceError)) as refusal:
+            await client.get_user_profile()
+
+        assert "mission_id:string.prefix" in str(refusal.value).split("[INVALID_ARGUMENT] ")[1].split("; ")
+        assert len(backend.named("GetUserProfile")) == 1
+        await client.close()

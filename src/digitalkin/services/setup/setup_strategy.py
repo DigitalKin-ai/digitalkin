@@ -4,7 +4,16 @@ import datetime as dt
 from abc import ABC, abstractmethod
 from typing import Any
 
-from pydantic import AliasChoices, BaseModel, Field, field_validator
+from pydantic import (
+    AliasChoices,
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    ValidationInfo,
+    ValidatorFunctionWrapHandler,
+    field_validator,
+)
 
 from digitalkin.logger import logger
 from digitalkin.models.services.registry import RegistrySetupStatus
@@ -24,7 +33,11 @@ class SetupVersionData(BaseModel):
     that carries it.
 
     ``creation_date`` also validates from the wire name ``created_at``.
+
+    A validation error never repeats its input: the content may hold a secret, and the error is logged.
     """
+
+    model_config = ConfigDict(hide_input_in_errors=True)
 
     id: str
     setup_id: str
@@ -40,8 +53,9 @@ class SetupVersionData(BaseModel):
         """Read a whole number of the content back as int, in place.
 
         The wire carries the content as a protobuf Struct, which holds every number as a double: a
-        stored ``1`` arrives as ``1.0``. A whole number within 2**53, where a double still holds every
-        integer exactly, is turned back into an int; any other number stays a float.
+        stored ``1`` arrives as ``1.0``. A whole number below 2**53 in magnitude, which no other integer
+        is stored as, is turned back into an int; any other number (±2**53 too, which ±(2**53 + 1) is
+        stored as) stays a float.
 
         Returns:
             The content, its whole numbers as int.
@@ -50,7 +64,7 @@ class SetupVersionData(BaseModel):
         while stack:
             node = stack.pop()
             for key, value in node.items() if isinstance(node, dict) else enumerate(node):
-                if isinstance(value, float) and value.is_integer() and abs(value) <= 2**53:
+                if isinstance(value, float) and value.is_integer() and abs(value) < 2**53:
                     node[key] = int(value)  # type: ignore[index]
                 elif isinstance(value, dict | list):
                     stack.append(value)
@@ -78,7 +92,11 @@ class SetupData(BaseModel):
     ``current_setup_version.documentation``.
 
     ``organisation_id`` also validates from the wire name ``organization_id``.
+
+    A validation error never repeats its input: the content of its version may hold a secret.
     """
+
+    model_config = ConfigDict(hide_input_in_errors=True)
 
     id: str
     name: str
@@ -88,6 +106,27 @@ class SetupData(BaseModel):
     current_setup_version: SetupVersionData
     status: RegistrySetupStatus = RegistrySetupStatus.UNSPECIFIED
     visibility: Visibility = Visibility.UNSPECIFIED
+
+    @field_validator("visibility", mode="wrap")
+    @classmethod
+    def _unmirrored_visibility_is_unspecified(
+        cls, value: object, handler: ValidatorFunctionWrapHandler, info: ValidationInfo
+    ) -> Visibility:
+        """Read a visibility this SDK does not mirror (a newer backend's name or number) as UNSPECIFIED.
+
+        Returns:
+            The matching member, or ``UNSPECIFIED`` instead of failing the whole read.
+        """
+        try:
+            return handler(value)
+        except ValidationError:
+            # TODO(validate): SETUP-VISIBILITY-UNMIRRORED a setup with an unmirrored visibility loads as UNSPECIFIED
+            logger.warning(
+                "[VALIDATE SETUP-VISIBILITY-UNMIRRORED] unmirrored visibility %r read as UNSPECIFIED",
+                value,
+                extra={"setup_id": info.data.get("id")},
+            )
+            return Visibility.UNSPECIFIED
 
 
 class SetupPage(BaseModel):
@@ -109,6 +148,30 @@ class SetupStrategy(ABC):
 
     def __post_init__(self, *args: Any, **kwargs: Any) -> None:
         """Lifecycle hook for post-initialization. Subclasses override with specific params."""
+
+    @staticmethod
+    def page_limit(limit: Any) -> int:
+        """Resolve a requested page size the AIP-158 way, before any call.
+
+        Args:
+            limit: The requested size; None or 0 asks for the default.
+
+        Returns:
+            20 for None or 0, the size itself up to 100, 100 above it.
+
+        Raises:
+            ValueError: The size is negative.
+        """
+        size = int(limit or 20)
+        if size < 0:
+            # TODO(validate): SETUP-PAGE-LIMIT no caller lists with a negative limit, both backends refuse it
+            logger.info("[VALIDATE SETUP-PAGE-LIMIT] negative limit %d refused", size)
+            msg = f"limit is {size}; a page holds 1 to 100 items, 0 asks for the default 20"
+            raise ValueError(msg)
+        if size > 100:  # The backend's maximum page # ruff: ignore[magic-value-comparison]
+            logger.info("[VALIDATE SETUP-PAGE-LIMIT] limit %d lowered to the maximum page of 100", size)
+            return 100
+        return size
 
     @abstractmethod
     async def get_setup(self, setup_dict: dict[str, Any]) -> SetupData:
@@ -159,8 +222,8 @@ class SetupStrategy(ABC):
         Args:
             setup_dict: Dictionary with optional 'organization_id', 'owner_id' and
                 'module_id' filters, optional 'statuses' (``RegistrySetupStatus`` members or
-                their names; UNSPECIFIED is refused) and optional 'limit' (clamped to
-                1..100, default 20) / 'offset'.
+                their names; UNSPECIFIED is refused) and optional 'limit' / 'offset' (see
+                :meth:`page_limit`).
 
         Returns:
             The requested page and the total count of matching setups.
@@ -196,13 +259,14 @@ class SetupStrategy(ABC):
 
     @abstractmethod
     async def delete_setup(self, setup_dict: dict[str, Any]) -> bool:
-        """Delete a setup by its unique identifier.
+        """Delete a setup by its unique identifier: the backend archives it, and an archived setup reads as not found.
 
         Args:
             setup_dict: Dictionary with the 'setup_id'.
 
         Returns:
-            bool: True once deleted, False when the setup could not be deleted (e.g. not found).
+            bool: True once archived, again for an archived setup; False when the setup could not be
+                deleted (e.g. not found).
         """
 
     @abstractmethod
@@ -270,7 +334,8 @@ class SetupStrategy(ABC):
         """List a setup's versions, most recent first.
 
         Args:
-            setup_dict: Dictionary with 'setup_id' and optional 'limit' / 'offset'.
+            setup_dict: Dictionary with 'setup_id' and optional 'limit' / 'offset' (see
+                :meth:`page_limit`).
 
         Returns:
             The requested page, its total count and the currently active version id.

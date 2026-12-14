@@ -20,7 +20,7 @@ from digitalkin.community.agno.toolkits.registry.base import BaseAction, BaseAct
 from digitalkin.grpc_servers.exceptions import PermissionDeniedError, ServerError
 from digitalkin.logger import logger
 from digitalkin.models.services.registry import RegistryModuleType
-from digitalkin.services.registry.exceptions import RegistryServiceError
+from digitalkin.services.registry.exceptions import RegistryModuleNotFoundError, RegistryServiceError
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -141,7 +141,7 @@ class LoadToolAction(LoadAction):
         Idempotent per ``setup_id``; never raises. The setup's family is read first so a
         service/kin setup gets a distinct "not a tool" message instead of the generic resolution
         error shared with a never-existed id. Every failure returns a distinct message the model
-        can tell apart (bad family, already loaded, not found, …).
+        can tell apart (bad family, already loaded, not found, registry failure, …).
 
         Returns:
             A :class:`LoadOutcome`: on success it names the now-callable functions so the load is
@@ -164,13 +164,25 @@ class LoadToolAction(LoadAction):
                 module = await registry.discover_by_id(setup.module_id)
         except PermissionDeniedError:
             return LoadOutcome(ok=False, message=f"permission denied: cannot load setup {self.setup_id}")
-        except (RegistryServiceError, ServerError) as error:
-            # get_setup/discover_by_id RAISE (not return None) on an unknown id (NOT_FOUND) or any
-            # registry read failure — RegistryModuleNotFoundError subclasses RegistryServiceError, so
-            # this one handler covers them all. Never let it escape: an uncaught error here crashes
-            # the whole module through the HITL runner.
-            logger.warning("LoadToolAction: cannot resolve setup %s: %s", self.setup_id, error)
+        except RegistryModuleNotFoundError as error:
+            # discover_by_id raises this on NOT_FOUND (get_setup returns None instead): the setup
+            # points at a module the registry no longer knows, which reads as an absent id.
+            logger.warning("LoadToolAction: setup %s points at an unknown module: %s", self.setup_id, error)
             return LoadOutcome(ok=False, message=f"could not load setup {self.setup_id}: no setup with that id exists")
+        except (RegistryServiceError, ServerError) as error:
+            # Any other registry read failure (UNAVAILABLE, INTERNAL, ...) says nothing about the id:
+            # answer it apart so the model retries instead of dropping a valid tool. Never let it
+            # escape: an uncaught error here crashes the whole module through the HITL runner.
+            # TODO(validate): LOAD-REGISTRY-OUTAGE a registry read failure during a tool load answers
+            # "the registry failed to answer", not "no setup with that id exists"
+            logger.warning(
+                "[VALIDATE LOAD-REGISTRY-OUTAGE] LoadToolAction: registry read failed for setup %s: %s",
+                self.setup_id,
+                error,
+            )
+            return LoadOutcome(
+                ok=False, message=f"could not load setup {self.setup_id}: the registry failed to answer; retry the load"
+            )
         if setup is None or not setup.module_id or module is None:
             return LoadOutcome(ok=False, message=f"could not load setup {self.setup_id}: no setup with that id exists")
         if module.module_type != RegistryModuleType.TOOL_MODULE:

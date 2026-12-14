@@ -1,273 +1,164 @@
-"""Test factory pattern implementations for resource creation.
+"""ModuleFactory and QueueFactory: the two creation points every job goes through.
 
-This module tests the factory patterns used throughout the codebase
-to ensure proper resource creation, error handling, and memory management.
+``ModuleFactory`` is judged on a real ``BaseModule`` subclass: what reaches the module context, not what a
+mock constructor was called with. ``QueueFactory`` is judged on where its size comes from.
 """
 
+from __future__ import annotations
+
 import asyncio
-import datetime
-from typing import Any, ClassVar
-from unittest.mock import AsyncMock, patch
+from typing import ClassVar
 
 import pytest
 
 from digitalkin.core.common import ModuleFactory, QueueFactory
-from digitalkin.models.module.module_types import DataModel, DataTrigger, SetupModel
-from digitalkin.modules._base_module import BaseModule
-from digitalkin.services.services_config import ServicesConfig
-from digitalkin.models.services.services import ServicesMode
-from digitalkin.services.services_models import ServicesStrategy
+from digitalkin.models.module.tool_cache import ToolCache
+from tests.core.task_manager_harness import ProbeModule
+
+pytestmark = [pytest.mark.timeout(30), pytest.mark.comp_core]
 
 
-# Create mock model classes
-class MockDataTrigger(DataTrigger):
-    """Mock data trigger."""
+class CountingModule(ProbeModule):
+    """Counts constructions: a refused call must not build a module at all."""
 
-    protocol: str = "mock"
-    value: str = "test"
+    built: ClassVar[int] = 0
 
-
-class MockInputModel(DataModel[MockDataTrigger]):
-    """Mock input model."""
+    def __init__(self, *args: object, **kwargs: object) -> None:
+        type(self).built += 1
+        super().__init__(*args, **kwargs)  # type: ignore[arg-type]
 
 
-class MockOutputModel(DataModel[MockDataTrigger]):
-    """Mock output model."""
+class RefusingModule(ProbeModule):
+    """A module whose own constructor fails."""
+
+    def __init__(self, *args: object, **kwargs: object) -> None:
+        msg = "licence check failed for setups:beta"
+        raise PermissionError(msg)
 
 
-class MockSetupModel(SetupModel):
-    """Mock setup model."""
-
-    config_value: str = "default"
-
-
-class MockModule(BaseModule[MockInputModel, MockOutputModel, MockSetupModel, None]):
-    """Mock module for testing ModuleFactory."""
-
-    services_config_strategies: ClassVar[dict[str, ServicesStrategy | None]] = {}
-    services_config_params: ClassVar[dict[str, dict[str, str | None] | None]] = {}
-    services_config: ClassVar[ServicesConfig] = ServicesConfig(
-        services_config_strategies={}, services_config_params={}, mode=ServicesMode.LOCAL
-    )
-
-    def __init__(
-        self,
-        job_id: str,
-        mission_id: str,
-        setup_id: str,
-        setup_version_id: str,
-        request_metadata: dict[str, str] | None = None,
-        tool_cache=None,
-    ) -> None:
-        super().__init__(job_id, mission_id, setup_id, setup_version_id, request_metadata=request_metadata, tool_cache=tool_cache)
-        self.job_id = job_id
-        self.mission_id = mission_id
-        self.setup_id = setup_id
-        self.setup_version_id = setup_version_id
-        self.initialized = False
-
-    def _init_strategies(self, mission_id: str, setup_id: str, setup_version_id: str) -> dict[str, Any]:
-        """Override to skip service initialization in tests."""
-        return {
-            "communication": None,
-            "cost": None,
-            "filesystem": None,
-            "identity": None,
-            "registry": None,
-            "secret": None,
-            "storage": None,
-            "user_profile": None,
-        }
-
-    async def initialize(self, context: Any, setup_data: Any) -> None:
-        """Initialize the module."""
-        self.initialized = True
-
-    async def run(self) -> None:
-        """Run the module."""
-
-    async def cleanup(self) -> None:
-        """Clean up the module."""
-
-
+@pytest.mark.contract
 class TestModuleFactory:
-    """Test ModuleFactory for module instance creation."""
+    """``create_module_instance`` forwards its six arguments, each to its own place."""
 
-    def test_create_module_instance_basic(self):
-        """Test basic module instance creation."""
-        job_id = "test-job-123"
-        mission_id = "mission-456"
-        setup_id = "setup-789"
-        setup_version_id = "version-001"
+    async def test_every_argument_reaches_the_module_it_was_given_for(self) -> None:
+        cache = ToolCache()
+        headers = {"authorization": "Bearer tok-b", "x-task-id": "job-b", "grpc-timeout": "5S"}
 
-        module = ModuleFactory.create_module_instance(MockModule, job_id, mission_id, setup_id, setup_version_id)
+        first = ModuleFactory.create_module_instance(ProbeModule, "job-a", "missions:a", "setups:a", "sv:a-1")
+        second = ModuleFactory.create_module_instance(
+            ProbeModule,
+            "job-b",
+            "missions:b",
+            "setups:b",
+            "sv:b-2",
+            request_metadata=headers,
+            tool_cache=cache,
+        )
 
-        assert isinstance(module, MockModule)
-        assert module.job_id == job_id
-        assert module.mission_id == mission_id
-        assert module.setup_id == setup_id
-        assert module.setup_version_id == setup_version_id
+        assert type(second) is ProbeModule
+        assert second is not first
+        assert second.context is not first.context
+        assert second.context.session.current_ids() == {
+            "job_id": "job-b",
+            "mission_id": "missions:b",
+            "setup_id": "setups:b",
+            "setup_version_id": "sv:b-2",
+        }
+        assert first.context.session.current_ids() == {
+            "job_id": "job-a",
+            "mission_id": "missions:a",
+            "setup_id": "setups:a",
+            "setup_version_id": "sv:a-1",
+        }
+        assert second.context.request_metadata.bearer_token == "tok-b"
+        assert second.context.request_metadata.get("x-task-id") == "job-b"
+        assert second.context.request_metadata.get("grpc-timeout") is None
+        assert first.context.request_metadata.authorization is None
+        assert second._prebuilt_tool_cache is cache
+        assert first._prebuilt_tool_cache is None
 
-    def test_create_module_instance_invalid_class(self):
-        """Test creation with invalid module class."""
-
-        class NotAModule:
-            """Not a valid module class."""
-
-        with pytest.raises(TypeError):
-            ModuleFactory.create_module_instance(
-                NotAModule,  # type: ignore
-                "job-id",
-                "mission-id",
-                "setup-id",
-                "version-id",
-            )
-
-    def test_create_module_instance_memory_reference(self):
-        """Test that factory creates new instances, not references."""
-        job_id = "test-job"
-        mission_id = "test-mission"
-        setup_id = "test-setup"
-        version_id = "test-version"
-
-        module1 = ModuleFactory.create_module_instance(MockModule, job_id, mission_id, setup_id, version_id)
-        module2 = ModuleFactory.create_module_instance(MockModule, job_id, mission_id, setup_id, version_id)
-
-        # Should be different instances
-        assert module1 is not module2
-        assert id(module1) != id(module2)
-
-    def test_create_module_instance_constructor_error(self):
-        """Test handling of module constructor errors."""
-
-        class FailingModule(BaseModule):
-            def __init__(self, job_id: str, mission_id: str, setup_id: str, setup_version_id: str, request_metadata=None, tool_cache=None) -> None:
-                msg = "Constructor failed"
-                raise ValueError(msg)
-
-        with pytest.raises(TypeError, match="Can't instantiate abstract"):
-            ModuleFactory.create_module_instance(FailingModule, "job-id", "mission-id", "setup-id", "version-id")
-
-    def test_create_module_instance_parameter_validation(self):
-        """Test validation of string parameters."""
-        # Test empty strings
-        with pytest.raises(ValueError, match="job_id cannot be empty"):
-            ModuleFactory.create_module_instance(MockModule, "", "mission", "setup", "version")
-
-        with pytest.raises(ValueError, match="mission_id cannot be empty"):
-            ModuleFactory.create_module_instance(MockModule, "job", "", "setup", "version")
+    async def test_a_module_constructor_error_reaches_the_caller_unchanged(self) -> None:
+        with pytest.raises(PermissionError, match=r"^licence check failed for setups:beta$"):
+            ModuleFactory.create_module_instance(RefusingModule, "job", "missions:a", "setups:beta", "sv:1")
 
 
+@pytest.mark.validation
+class TestModuleFactoryValidation:
+    """Only ``job_id`` and ``mission_id`` are required; the check comes before any construction."""
+
+    @pytest.mark.parametrize(
+        ("job_id", "mission_id", "message"),
+        [
+            ("", "missions:a", "job_id cannot be empty"),
+            ("job", "", "mission_id cannot be empty"),
+            ("", "", "job_id cannot be empty"),
+        ],
+    )
+    async def test_an_empty_job_or_mission_id_is_refused_before_the_module_is_built(
+        self, job_id: str, mission_id: str, message: str
+    ) -> None:
+        CountingModule.built = 0
+
+        with pytest.raises(ValueError, match=rf"^{message}$"):
+            ModuleFactory.create_module_instance(CountingModule, job_id, mission_id, "setups:a", "sv:1")
+
+        assert CountingModule.built == 0
+
+    async def test_an_empty_setup_id_is_left_to_the_module_context_to_refuse(self) -> None:
+        """The factory checks two ids only; the session model owns the rest and its error is not masked."""
+        CountingModule.built = 0
+
+        with pytest.raises(ValueError, match=r"^setup_id is mandatory$"):
+            ModuleFactory.create_module_instance(CountingModule, "job", "missions:a", "", "sv:1")
+
+        assert CountingModule.built == 1
+
+
+@pytest.mark.unit
 class TestQueueFactory:
-    """Test QueueFactory for asyncio.Queue creation."""
+    """``create_bounded_queue``: ``None`` reads ``QueueSettings.max_size``, 0 is unlimited, below 0 is refused."""
 
-    def test_create_bounded_queue_default_size(self):
-        """Test creating queue with default max size."""
-        queue = QueueFactory.create_bounded_queue()
+    @pytest.mark.parametrize(
+        ("env", "asked", "expected"),
+        [
+            (None, None, 1000),
+            ("7", None, 7),
+            ("0", None, 0),
+            ("7", 3, 3),
+            ("7", 0, 0),
+            (None, 500, 500),
+        ],
+    )
+    def test_an_explicit_size_wins_over_the_setting_and_zero_is_a_size(
+        self, monkeypatch: pytest.MonkeyPatch, env: str | None, asked: int | None, expected: int
+    ) -> None:
+        if env is not None:
+            monkeypatch.setenv("DIGITALKIN_QUEUE_MAX_SIZE", env)
 
-        assert isinstance(queue, asyncio.Queue)
-        assert queue.maxsize == 1000
+        queue = QueueFactory.create_bounded_queue() if asked is None else QueueFactory.create_bounded_queue(asked)
+
+        assert type(queue) is asyncio.Queue
+        assert queue.maxsize == expected
         assert queue.empty()
+        assert queue is not QueueFactory.create_bounded_queue(asked)
 
-    def test_create_bounded_queue_custom_size(self):
-        """Test creating queue with custom max size."""
-        custom_size = 500
-        queue = QueueFactory.create_bounded_queue(maxsize=custom_size)
+    @pytest.mark.parametrize(("env", "asked"), [(None, -1), ("7", -500), ("-1", None)])
+    def test_a_negative_size_is_refused_whether_asked_or_configured(
+        self, monkeypatch: pytest.MonkeyPatch, env: str | None, asked: int | None
+    ) -> None:
+        if env is not None:
+            monkeypatch.setenv("DIGITALKIN_QUEUE_MAX_SIZE", env)
 
-        assert isinstance(queue, asyncio.Queue)
-        assert queue.maxsize == custom_size
-        assert queue.empty()
+        with pytest.raises(ValueError, match=r"^maxsize must be >= 0$"):
+            QueueFactory.create_bounded_queue(asked)
 
-    def test_create_bounded_queue_zero_size(self):
-        """Test creating queue with zero size (unlimited)."""
-        queue = QueueFactory.create_bounded_queue(maxsize=0)
+    async def test_the_bound_is_the_one_asked_for(self) -> None:
+        """The size is passed as ``maxsize``: the queue is full at exactly that many items."""
+        queue = QueueFactory.create_bounded_queue(maxsize=2)
 
-        assert isinstance(queue, asyncio.Queue)
-        assert queue.maxsize == 0  # 0 means unlimited
-        assert queue.empty()
-
-    def test_create_bounded_queue_negative_size(self):
-        """Test that negative size raises error."""
-        with pytest.raises(ValueError, match="maxsize must be >= 0"):
-            QueueFactory.create_bounded_queue(maxsize=-1)
-
-    @pytest.mark.asyncio
-    async def test_create_bounded_queue_capacity_enforcement(self):
-        """Test that queue enforces capacity limits."""
-        maxsize = 3
-        queue = QueueFactory.create_bounded_queue(maxsize=maxsize)
-
-        # Fill the queue
-        for i in range(maxsize):
-            await queue.put(f"item-{i}")
-
+        queue.put_nowait("a")
+        assert not queue.full()
+        queue.put_nowait("b")
         assert queue.full()
-
-        # Try to add one more item with timeout
-        with pytest.raises(asyncio.TimeoutError):
-            await asyncio.wait_for(queue.put("overflow"), timeout=0.1)
-
-    @pytest.mark.asyncio
-    async def test_create_bounded_queue_memory_behavior(self):
-        """Test queue memory behavior with many items."""
-        queue = QueueFactory.create_bounded_queue(maxsize=100)
-
-        # Add many items
-        items = [f"large-item-{i}" * 100 for i in range(50)]  # Large strings
-        for item in items:
-            await queue.put(item)
-
-        # Verify memory is held
-        assert queue.qsize() == 50
-
-        # Clear queue and verify memory can be released
-        while not queue.empty():
-            await queue.get()
-
-        assert queue.empty()
-        assert queue.qsize() == 0
-
-    def test_create_bounded_queue_independence(self):
-        """Test that factory creates independent queue instances."""
-        queue1 = QueueFactory.create_bounded_queue(maxsize=10)
-        queue2 = QueueFactory.create_bounded_queue(maxsize=10)
-
-        # Should be different instances
-        assert queue1 is not queue2
-        assert id(queue1) != id(queue2)
-
-        # Operations on one shouldn't affect the other
-        queue1.put_nowait("item1")
-        assert not queue1.empty()
-        assert queue2.empty()
-
-    @pytest.mark.asyncio
-    async def test_create_bounded_queue_concurrent_access(self):
-        """Test queue behavior under concurrent access."""
-        queue = QueueFactory.create_bounded_queue(maxsize=10)
-
-        async def producer(n: int) -> None:
-            for i in range(5):
-                await queue.put(f"producer-{n}-item-{i}")
-                await asyncio.sleep(0.01)
-
-        async def consumer(n: int):
-            items = []
-            for _ in range(5):
-                item = await queue.get()
-                items.append(item)
-                await asyncio.sleep(0.01)
-            return items
-
-        # Run multiple producers and consumers concurrently
-        producers = [producer(i) for i in range(2)]
-        consumers = [consumer(i) for i in range(2)]
-
-        results = await asyncio.gather(*producers, *consumers, return_exceptions=True)
-
-        # Verify no exceptions occurred
-        for result in results:
-            assert not isinstance(result, Exception)
-
-        # Queue should be empty after balanced produce/consume
-        assert queue.empty()
+        with pytest.raises(asyncio.QueueFull):
+            queue.put_nowait("c")

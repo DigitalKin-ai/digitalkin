@@ -1,462 +1,350 @@
-"""Comprehensive test suite for TaskSession class.
+"""TaskSession: the cancel cause, the first-cancel-wins rule, and cleanup order and retry.
 
-Tests lifecycle management including initialization, signal handling,
-cancellation logic, and cleanup. Uses TaskManagerStrategy (signal_service).
+The session wraps a real ``BaseModule`` subclass with a real ``ModuleContext``: ``cleanup()`` is judged by
+what the module and the context services actually went through, not by calls on a mock.
 """
 
+from __future__ import annotations
+
 import asyncio
-from unittest.mock import AsyncMock, Mock
+from typing import TYPE_CHECKING
 
 import pytest
 import pytest_asyncio
+from hypothesis import given
+from hypothesis import strategies as st
 
 from digitalkin.core.task_manager.task_session import TaskSession
+from digitalkin.mixins.agui_mixin import AgUiRunState
 from digitalkin.models.core.task_monitor import CancellationReason
-from digitalkin.modules._base_module import BaseModule
-from digitalkin.services.task_manager.task_manager_strategy import TaskManagerStrategy
+from digitalkin.models.module.module import ModuleStatus
+from tests.core.task_manager_harness import ProbeModule, Rig
 
-# Set timeout for all tests in this file (60 seconds)
-pytestmark = pytest.mark.timeout(60)
+if TYPE_CHECKING:
+    from collections.abc import AsyncIterator
 
-
-# ============================================================================
-# Fixtures
-# ============================================================================
+pytestmark = [pytest.mark.timeout(60), pytest.mark.comp_core]
 
 
 @pytest_asyncio.fixture
-async def mock_signal_service() -> Mock:  # noqa: RUF029
-    """Mock TaskManagerStrategy with all required async methods."""
-    svc = Mock(spec=TaskManagerStrategy)
-    svc.send_signal = AsyncMock(return_value={})
-    svc.close = AsyncMock()
-    return svc
+async def rig(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[Rig]:
+    async with Rig(monkeypatch) as rig:
+        yield rig
 
 
-@pytest_asyncio.fixture
-async def mock_module(mock_signal_service: Mock) -> Mock:  # noqa: RUF029
-    """Mock BaseModule with signal service in context."""
-    module = Mock(spec=BaseModule)
-    module.stop = AsyncMock()
-    module.context = Mock()
-    module.context.session = Mock()
-    module.context.session.setup_id = "setup:test"
-    module.context.session.setup_version_id = "setup_version:test"
-    module.context.session.current_ids = Mock(
-        return_value={
-            "mission_id": "missions:test",
-            "task_id": "test",
-            "setup_id": "setup:test",
-            "setup_version_id": "setup_version:test",
-        }
-    )
-    module.context.task_manager = mock_signal_service
-    module.context.cleanup = AsyncMock()
-    return module
+class OwnedService:
+    """A per-task service on the module context: ``ModuleContext.cleanup`` closes it."""
+
+    def __init__(self, journal: list[str], error: Exception | None = None) -> None:
+        self.journal = journal
+        self.error = error
+
+    async def close(self) -> None:
+        self.journal.append("storage.close")
+        if self.error is not None:
+            raise self.error
 
 
-@pytest_asyncio.fixture
-async def task_session(mock_module: Mock) -> TaskSession:  # noqa: RUF029
-    """Create a standard TaskSession for testing."""
-    return TaskSession(
-        task_id="task_test_001",
-        mission_id="missions:test",
-        module=mock_module,
-    )
+class TornRun(AgUiRunState):
+    """An AG-UI run still open at cleanup whose closing fails: ``ModuleContext.cleanup`` raises on it."""
+
+    def close(self) -> None:
+        msg = "usage flush failed"
+        raise OSError(msg)
 
 
-# ============================================================================
-# Test: Initialization
-# ============================================================================
+class Journal:
+    """Builds a module whose cleanup hook and owned storage service write to one ordered journal."""
+
+    @staticmethod
+    def wire(module: ProbeModule, close_error: Exception | None = None) -> list[str]:
+        journal: list[str] = []
+
+        async def hook() -> None:
+            await asyncio.sleep(0)
+            journal.append("module.cleanup")
+
+        module.cleanup_body = hook
+        module.context.storage = OwnedService(journal, close_error)  # type: ignore[assignment]
+        return journal
 
 
-class TestInitialization:
-    """Tests for TaskSession initialization."""
+@pytest.mark.unit
+class TestIdentity:
+    """What a session takes from its module at construction."""
 
-    def test_initial_state(self, task_session: TaskSession) -> None:
-        """Test default state after initialization."""
-        assert task_session.task_id == "task_test_001"
-        assert task_session.mission_id == "missions:test"
-        assert task_session.status == "pending"
-        assert task_session.started_at is None
-        assert task_session.completed_at is None
-        assert not task_session.cancelled
-        assert not task_session.stream_closed
-        assert task_session._cleanup_done is False
+    async def test_ids_and_signal_service_come_from_the_module_it_wraps(self, rig: Rig) -> None:
+        other = rig.module("other", setup_id="setups:other", setup_version_id="setup_versions:other-1")
+        module = rig.module(
+            "task-7", mission_id="missions:beta", setup_id="setups:beta", setup_version_id="setup_versions:beta-9"
+        )
+        TaskSession("other", "missions:alpha", other)
 
-    def test_signal_service_from_module_context(
-        self,
-        task_session: TaskSession,
-        mock_signal_service: Mock,
-    ) -> None:
-        """Test that signal_service is derived from module.context.task_manager."""
-        assert task_session.signal_service is mock_signal_service
+        session = TaskSession("task-7", "missions:beta", module, queue_maxsize=3)
 
-    def test_cancellation_reason_defaults_unknown(self, task_session: TaskSession) -> None:
-        """Test default cancellation reason is UNKNOWN."""
-        assert task_session.cancellation_reason == CancellationReason.UNKNOWN
+        assert module.task_session is session
+        assert other.task_session is not session
+        assert session.signal_service is rig.bus.service
+        assert (session.setup_id, session.setup_version_id) == ("setups:beta", "setup_versions:beta-9")
+        assert session.session_ids == module.context.session.current_ids()
+        assert session.session_ids["mission_id"] == "missions:beta"
+        assert session.session_ids["setup_version_id"] == "setup_versions:beta-9"
+        assert session.queue.maxsize == 3
+        assert (session.status, session.cancelled, session.stream_closed) == ("pending", False, False)
+        assert session.cancellation_reason == CancellationReason.UNKNOWN
 
-    def test_setup_id_property(self, task_session: TaskSession) -> None:
-        """Test setup_id property returns from module context."""
-        assert task_session.setup_id == "setup:test"
+    async def test_a_config_setup_module_gives_a_session_without_signals(self, rig: Rig) -> None:
+        """Regression: an assert on ``context.task_manager`` once broke every config-setup call."""
+        module = rig.module("config", signals=False)
 
-    def test_setup_version_id_property(self, task_session: TaskSession) -> None:
-        """Test setup_version_id property returns from module context."""
-        assert task_session.setup_version_id == "setup_version:test"
+        session = TaskSession("config", "missions:alpha", module)
+        await session._handle_cancel(CancellationReason.SIGNAL_SERVICE_CANCEL)
 
-    def test_session_ids_property(self, task_session: TaskSession) -> None:
-        """Test session_ids property returns structured IDs."""
-        ids = task_session.session_ids
-        assert "mission_id" in ids
-        assert "setup_id" in ids
-
-    def test_custom_queue_maxsize(self, mock_module: Mock) -> None:
-        """Test custom queue_maxsize."""
-        session = TaskSession("t1", "m1", mock_module, queue_maxsize=10)
-        assert session.queue.maxsize == 10
+        assert session.signal_service is None
+        assert session.cancellation_reason == CancellationReason.SIGNAL_SERVICE_CANCEL
+        assert rig.signals() == []
 
 
-# ============================================================================
-# Test: Cancellation
-# ============================================================================
-
-
-class TestCancellation:
-    """Tests for cancellation logic."""
-
-    @pytest.mark.asyncio
-    async def test_handle_cancel_sets_state(self, task_session: TaskSession) -> None:
-        """Test _handle_cancel sets status and event."""
-        await task_session._handle_cancel(CancellationReason.SIGNAL_SERVICE_CANCEL)
-
-        assert task_session.cancelled
-        assert task_session.status == "cancelled"
-        assert task_session.cancellation_reason == CancellationReason.SIGNAL_SERVICE_CANCEL
-
-    @pytest.mark.asyncio
-    async def test_handle_cancel_idempotent(self, task_session: TaskSession) -> None:
-        """Test _handle_cancel is idempotent (second call is no-op)."""
-        await task_session._handle_cancel(CancellationReason.SIGNAL_SERVICE_CANCEL)
-        await task_session._handle_cancel(CancellationReason.TIMEOUT)
-
-        # First reason should stick
-        assert task_session.cancellation_reason == CancellationReason.SIGNAL_SERVICE_CANCEL
-
-    @pytest.mark.asyncio
-    async def test_handle_cancel_publishes_nothing(
-        self,
-        task_session: TaskSession,
-        mock_signal_service: Mock,
-    ) -> None:
-        """No ack is published: nothing consumed ack_cancel/ack_stop."""
-        await task_session._handle_cancel(CancellationReason.SIGNAL_SERVICE_CANCEL)
-
-        mock_signal_service.send_signal.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_stop_is_a_hard_cancel_with_stop_reason(self, task_session: TaskSession) -> None:
-        """``stop`` goes through ``_handle_cancel``; only the reason differs."""
-        await task_session._handle_cancel(CancellationReason.SIGNAL_SERVICE_STOP)
-
-        assert task_session.cancelled
-        assert task_session.status == "cancelled"
-        assert task_session.cancellation_reason == CancellationReason.SIGNAL_SERVICE_STOP
-
-    @pytest.mark.asyncio
-    async def test_cancel_cleanup_vs_signal_logging(self, task_session: TaskSession) -> None:
-        """Test that cleanup reasons use debug level (via coverage)."""
-        await task_session._handle_cancel(CancellationReason.SUCCESS_CLEANUP)
-        assert task_session.cancellation_reason == CancellationReason.SUCCESS_CLEANUP
+@pytest.mark.contract
+class TestCancelCause:
+    """``cancel_cause``: a stop signal, then a reason the manager set, then a cancel signal, else UNKNOWN."""
 
     @pytest.mark.parametrize(
         ("action", "reason", "expected"),
         [
+            ("stop", CancellationReason.UNKNOWN, CancellationReason.SIGNAL_SERVICE_STOP),
             ("stop", CancellationReason.SHUTDOWN, CancellationReason.SIGNAL_SERVICE_STOP),
+            ("stop", CancellationReason.COMPLETED, CancellationReason.SIGNAL_SERVICE_STOP),
             ("cancel", CancellationReason.SHUTDOWN, CancellationReason.SHUTDOWN),
             ("cancel", CancellationReason.TIMEOUT, CancellationReason.TIMEOUT),
+            ("cancel", CancellationReason.GRPC_SERVICE_ERROR, CancellationReason.GRPC_SERVICE_ERROR),
             ("cancel", CancellationReason.UNKNOWN, CancellationReason.SIGNAL_SERVICE_CANCEL),
+            ("cancel", CancellationReason.COMPLETED, CancellationReason.SIGNAL_SERVICE_CANCEL),
+            ("", CancellationReason.SHUTDOWN, CancellationReason.SHUTDOWN),
             ("", CancellationReason.COMPLETED, CancellationReason.UNKNOWN),
             ("", CancellationReason.UNKNOWN, CancellationReason.UNKNOWN),
+            ("start", CancellationReason.UNKNOWN, CancellationReason.UNKNOWN),
+            ("STOP", CancellationReason.UNKNOWN, CancellationReason.UNKNOWN),
         ],
     )
-    def test_cancel_cause_while_the_task_unwinds(
-        self,
-        task_session: TaskSession,
-        action: str,
-        reason: CancellationReason,
-        expected: CancellationReason,
+    async def test_the_cause_follows_the_documented_order(
+        self, rig: Rig, action: str, reason: CancellationReason, expected: CancellationReason
     ) -> None:
-        """The module stops before the executor records the reason: the cause reads the same inputs."""
-        task_session.pending_signal_action = action
-        task_session.cancellation_reason = reason
+        session = TaskSession("t", "missions:alpha", rig.module("t"))
+        session.pending_signal_action = action
+        session.cancellation_reason = reason
 
-        assert task_session.cancel_cause() == expected
-
-    def test_session_registers_itself_on_its_module(self, task_session: TaskSession, mock_module: Mock) -> None:
-        assert mock_module.task_session is task_session
-
-
-# ============================================================================
-# Test: Stream Control
-# ============================================================================
+        assert session.cancel_cause() == expected
+        # Reading the cause consumes nothing.
+        assert (session.pending_signal_action, session.cancellation_reason) == (action, reason)
 
 
-class TestStreamControl:
-    """Tests for stream_closed and close_stream."""
+@pytest.mark.property
+class TestCancelCauseProperty:
+    """The same rule over every action and every reason."""
 
-    def test_stream_closed_initially_false(self, task_session: TaskSession) -> None:
-        """Test stream_closed is False initially."""
-        assert not task_session.stream_closed
+    @given(
+        action=st.sampled_from(["", "cancel", "stop", "start", "pause"]),
+        reason=st.sampled_from(list(CancellationReason)),
+    )
+    def test_no_combination_reports_completed_and_a_set_reason_is_never_downgraded(
+        self, action: str, reason: CancellationReason
+    ) -> None:
+        session = TaskSession("t", "missions:alpha", ProbeModule.build("t"))
+        session.pending_signal_action = action
+        session.cancellation_reason = reason
+        idle = {CancellationReason.UNKNOWN, CancellationReason.COMPLETED}
 
-    def test_close_stream_sets_event(self, task_session: TaskSession) -> None:
-        """Test close_stream sets the stream_closed event."""
-        task_session.close_stream()
-        assert task_session.stream_closed
+        cause = session.cancel_cause()
 
-    def test_cancelled_property(self, task_session: TaskSession) -> None:
-        """Test cancelled property reflects is_cancelled event."""
-        assert not task_session.cancelled
-        task_session.is_cancelled.set()
-        assert task_session.cancelled
-
-
-# ============================================================================
-# Test: Exception Recording
-# ============================================================================
-
-
-class TestExceptionRecording:
-    """Tests for record_exception."""
-
-    def test_record_exception(self, task_session: TaskSession) -> None:
-        """Test exception recording."""
-        try:
-            msg = "test error"
-            raise ValueError(msg)  # noqa: TRY301
-        except ValueError as e:
-            task_session.record_exception(e)
-
-        assert task_session._last_exception == "test error"
-        assert task_session._last_traceback is not None
-        assert "ValueError" in task_session._last_traceback
-
-    def test_record_exception_none_by_default(self, task_session: TaskSession) -> None:
-        """Test exception fields are None by default."""
-        assert task_session._last_exception is None
-        assert task_session._last_traceback is None
+        assert cause != CancellationReason.COMPLETED
+        if action == "stop":
+            assert cause == CancellationReason.SIGNAL_SERVICE_STOP
+        elif reason not in idle:
+            assert cause == reason
+        else:
+            assert (cause == CancellationReason.SIGNAL_SERVICE_CANCEL) == (action == "cancel")
+            assert (cause == CancellationReason.UNKNOWN) == (action != "cancel")
 
 
-# ============================================================================
-# Test: Cleanup
-# ============================================================================
+@pytest.mark.idempotency
+class TestHandleCancel:
+    """``_handle_cancel``: the first reason is final."""
+
+    async def test_the_first_reason_sticks_and_the_signal_stamp_is_consumed_once(self, rig: Rig) -> None:
+        session = TaskSession("t", "missions:alpha", rig.module("t"))
+        session.last_signal_published_ns = 1_765_000_000_000_000_000
+
+        await session._handle_cancel(CancellationReason.SIGNAL_SERVICE_STOP)
+        assert (session.status, session.cancelled) == ("cancelled", True)
+        assert session.cancellation_reason == CancellationReason.SIGNAL_SERVICE_STOP
+        assert session.last_signal_published_ns == 0
+
+        session.last_signal_published_ns = 42
+        await session._handle_cancel(CancellationReason.TIMEOUT)
+        await session._handle_cancel()
+
+        assert session.cancellation_reason == CancellationReason.SIGNAL_SERVICE_STOP
+        assert session.status == "cancelled"
+        assert session.last_signal_published_ns == 42
+        # Cancelling acknowledges nothing on the signal channel, and does not close the stream by itself.
+        assert rig.signals() == []
+        assert not session.stream_closed
 
 
+@pytest.mark.lifecycle
 class TestCleanup:
-    """Tests for cleanup()."""
+    """``cleanup``: drain the queue, stop the module, then release the context; done only once complete."""
 
-    @pytest.mark.asyncio
-    async def test_cleanup_idempotent(self, task_session: TaskSession) -> None:
-        """Test cleanup() is idempotent."""
-        await task_session.cleanup()
-        assert task_session._cleanup_done
+    async def test_the_module_stops_before_its_services_close_and_the_queue_is_drained(self, rig: Rig) -> None:
+        module = rig.module("t")
+        await module.preload()
+        journal = Journal.wire(module)
+        session = TaskSession("t", "missions:alpha", module)
+        for item in ({"n": 1}, {"n": 2}, {"n": 3}):
+            session.queue.put_nowait(item)
 
-        # Second call should be a no-op
-        await task_session.cleanup()
+        await session.cleanup()
 
-    @pytest.mark.asyncio
-    async def test_cleanup_clears_queue(self, task_session: TaskSession) -> None:
-        """Test cleanup clears the queue."""
-        task_session.queue.put_nowait({"data": "test"})
-        assert not task_session.queue.empty()
+        assert journal == ["module.cleanup", "storage.close"]
+        assert module.frames == [("stream.end",)]
+        assert module.status == ModuleStatus.STOPPED
+        assert session.queue.empty()
+        await asyncio.wait_for(session.queue.join(), timeout=0.5)
+        assert session.module is None
+        assert session._cleanup_done
 
-        await task_session.cleanup()
-        assert task_session.queue.empty()
+        # A second cleanup touches nothing: no second stop, no second close, no second stream.end.
+        await session.cleanup()
+        assert journal == ["module.cleanup", "storage.close"]
+        assert module.frames == [("stream.end",)]
 
-    @pytest.mark.asyncio
-    async def test_cleanup_calls_module_context_cleanup(
-        self,
-        task_session: TaskSession,
-        mock_module: Mock,
+    @pytest.mark.parametrize(
+        ("reason", "frames"),
+        [
+            (CancellationReason.SHUTDOWN, [("stream.cancelled", "shutdown"), ("stream.end",)]),
+            (CancellationReason.SIGNAL_SERVICE_STOP, [("stream.cancelled", "signal_service_stop"), ("stream.end",)]),
+            (None, [("stream.end",)]),
+        ],
+    )
+    async def test_a_cancelled_session_stops_its_module_with_the_recorded_reason(
+        self, rig: Rig, reason: CancellationReason | None, frames: list[tuple[str, ...]]
     ) -> None:
-        """Test cleanup calls module.context.cleanup()."""
-        await task_session.cleanup()
-        mock_module.context.cleanup.assert_called_once()
+        module = rig.module("t")
+        await module.preload()
+        session = TaskSession("t", "missions:alpha", module)
+        if reason is None:
+            # A reason alone does not make a session cancelled: only ``_handle_cancel`` does.
+            session.cancellation_reason = CancellationReason.TIMEOUT
+        else:
+            await session._handle_cancel(reason)
 
-    @pytest.mark.asyncio
-    async def test_cleanup_stops_module(
-        self,
-        task_session: TaskSession,
-        mock_module: Mock,
-    ) -> None:
-        """Test cleanup stops the module."""
-        await task_session.cleanup()
-        mock_module.stop.assert_called_once()
+        await session.cleanup()
 
-    @pytest.mark.asyncio
-    async def test_cleanup_nullifies_module_reference(
-        self,
-        task_session: TaskSession,
-    ) -> None:
-        """Test cleanup sets module to None for GC."""
-        await task_session.cleanup()
-        assert task_session.module is None
+        assert module.frames == frames
 
-    @pytest.mark.asyncio
-    async def test_cleanup_handles_context_cleanup_failure(
-        self,
-        task_session: TaskSession,
-        mock_module: Mock,
-    ) -> None:
-        """Test cleanup continues even if context cleanup fails."""
-        mock_module.context.cleanup = AsyncMock(side_effect=RuntimeError("cleanup boom"))
+    async def test_the_shared_signal_service_is_borrowed_and_never_closed(self, rig: Rig) -> None:
+        """Closing it per task would drop the process-wide listener under every other running task."""
+        module = rig.module("t")
+        session = TaskSession("t", "missions:alpha", module)
+        listener = rig.bus.listener
 
-        await task_session.cleanup()
+        await session.cleanup()
 
-        # Should still stop module and nullify
-        mock_module.stop.assert_called_once()
-        assert task_session.module is None
+        assert listener._listen_task is not None
+        assert not listener._listen_task.done()
+        assert listener._refcount == 1
+        assert rig.bus.redis.channel.patterns == ["signal_ch:*"]
 
-    @pytest.mark.asyncio
-    async def test_cleanup_handles_module_stop_failure(
-        self,
-        task_session: TaskSession,
-        mock_module: Mock,
-    ) -> None:
-        """Test cleanup continues even if module.stop() fails."""
-        mock_module.stop = AsyncMock(side_effect=RuntimeError("stop boom"))
+    async def test_a_module_whose_stop_raises_still_has_its_services_released(self, rig: Rig) -> None:
+        module = rig.module("t")
+        journal = Journal.wire(module)
 
-        await task_session.cleanup()
+        async def stop_crashes(cancel_reason: str | None = None) -> None:
+            await asyncio.sleep(0)
+            journal.append(f"module.stop({cancel_reason})")
+            msg = "stop boom"
+            raise RuntimeError(msg)
 
-        assert task_session.module is None
-        assert task_session._cleanup_done
+        module.stop = stop_crashes  # type: ignore[method-assign]
+        session = TaskSession("t", "missions:alpha", module)
+        await session._handle_cancel(CancellationReason.TIMEOUT)
 
-    @pytest.mark.asyncio
-    async def test_cleanup_stops_module_before_context_cleanup(
-        self,
-        task_session: TaskSession,
-        mock_module: Mock,
-    ) -> None:
-        """module.stop() (which emits stream.end) runs while the context services are still open."""
-        order: list[str] = []
-        mock_module.stop = AsyncMock(side_effect=lambda *_: order.append("stop"))
-        mock_module.context.cleanup = AsyncMock(side_effect=lambda: order.append("context"))
+        await session.cleanup()
 
-        await task_session.cleanup()
+        assert journal == ["module.stop(timeout)", "storage.close"]
+        assert session.module is None
+        assert session._cleanup_done
 
-        assert order == ["stop", "context"]
+    async def test_a_service_that_fails_to_close_does_not_block_the_cleanup(self, rig: Rig) -> None:
+        module = rig.module("t")
+        journal = Journal.wire(module, close_error=ConnectionError("channel already closed"))
+        session = TaskSession("t", "missions:alpha", module)
 
-    @pytest.mark.asyncio
-    async def test_cleanup_passes_cancel_reason_when_cancelled(
-        self,
-        task_session: TaskSession,
-        mock_module: Mock,
-    ) -> None:
-        """A cancelled session stops its module with the reason so stream.cancelled is emitted."""
-        await task_session._handle_cancel(CancellationReason.SHUTDOWN)
-        await task_session.cleanup()
+        await session.cleanup()
 
-        mock_module.stop.assert_awaited_once_with("shutdown")
+        assert journal == ["module.cleanup", "storage.close"]
+        assert session.module is None
+        assert session._cleanup_done
 
-    @pytest.mark.asyncio
-    async def test_cleanup_passes_no_reason_when_not_cancelled(
-        self,
-        task_session: TaskSession,
-        mock_module: Mock,
-    ) -> None:
-        await task_session.cleanup()
+    async def test_a_context_cleanup_that_raises_does_not_block_the_cleanup(self, rig: Rig) -> None:
+        """The context itself fails (not one of its services): the module is stopped and the session released."""
+        module = rig.module("t")
+        await module.preload()
+        journal = Journal.wire(module)
+        module.context.agui_run = TornRun()
+        session = TaskSession("t", "missions:alpha", module)
 
-        mock_module.stop.assert_awaited_once_with(None)
+        await session.cleanup()
 
-    @pytest.mark.asyncio
-    async def test_cleanup_interrupted_by_cancel_can_rerun(
-        self,
-        task_session: TaskSession,
-        mock_module: Mock,
-    ) -> None:
-        """A cancel landing mid-cleanup leaves _cleanup_done unset so a retry completes it."""
+        # The context raised before it reached its services: only the module hook ran, and the stream ended.
+        assert journal == ["module.cleanup"]
+        assert module.frames == [("stream.end",)]
+        assert session.module is None
+        assert session._cleanup_done
+
+    async def test_a_cleanup_cut_by_a_cancel_is_not_marked_done_and_a_retry_finishes_it(self, rig: Rig) -> None:
+        module = rig.module("t")
+        journal = Journal.wire(module)
         gate = asyncio.Event()
 
-        async def _slow_stop(*_: object) -> None:
+        async def slow_hook() -> None:
+            journal.append("module.cleanup")
             await gate.wait()
 
-        mock_module.stop = AsyncMock(side_effect=_slow_stop)
-        run = asyncio.create_task(task_session.cleanup())
-        await asyncio.sleep(0)
-        run.cancel()
+        module.cleanup_body = slow_hook
+        session = TaskSession("t", "missions:alpha", module)
+
+        first = asyncio.create_task(session.cleanup())
+        await module.cleaning.wait()
+        first.cancel()
         with pytest.raises(asyncio.CancelledError):
-            await run
-        assert not task_session._cleanup_done
-        assert task_session.module is mock_module
+            await first
+
+        assert journal == ["module.cleanup"]
+        assert not session._cleanup_done
+        assert session.module is module
 
         gate.set()
-        await task_session.cleanup()
-        assert task_session._cleanup_done
-        mock_module.context.cleanup.assert_awaited_once()
+        await session.cleanup()
 
+        assert journal == ["module.cleanup", "storage.close"]
+        assert session._cleanup_done
+        assert session.module is None
 
-# ============================================================================
-# Regression: config-setup TaskSession with no task_manager (the dev13 bug)
-# ============================================================================
+    async def test_the_retry_after_a_cut_cleanup_still_terminates_the_stream(self, rig: Rig) -> None:
+        module = rig.module("t")
+        await module.preload()
+        module.cleanup_body = module.gate.wait
+        session = TaskSession("t", "missions:alpha", module)
+        await session._handle_cancel(CancellationReason.SHUTDOWN)
 
+        first = asyncio.create_task(session.cleanup())
+        await module.cleaning.wait()
+        first.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+        module.gate.set()
+        await session.cleanup()
 
-@pytest_asyncio.fixture
-async def mock_module_no_task_manager() -> Mock:  # noqa: RUF029
-    """Mock BaseModule mirroring the config-setup path: ``context.task_manager`` is ``None``.
-
-    ``SingleJobManager.create_config_setup_instance_job`` constructs a TaskSession before
-    any task_manager is wired (config jobs don't need signals); this fixture reproduces that.
-    """
-    module = Mock(spec=BaseModule)
-    module.stop = AsyncMock()
-    module.context = Mock()
-    module.context.session = Mock()
-    module.context.session.setup_id = "setup:cfg"
-    module.context.session.setup_version_id = "setup_version:cfg"
-    module.context.session.current_ids = Mock(
-        return_value={
-            "mission_id": "missions:test",
-            "task_id": "cfg_task",
-            "setup_id": "setup:cfg",
-            "setup_version_id": "setup_version:cfg",
-        }
-    )
-    module.context.task_manager = None
-    module.context.cleanup = AsyncMock()
-    return module
-
-
-class TestTaskSessionNoTaskManager:
-    """A config-setup TaskSession must construct without an assert and degrade gracefully."""
-
-    async def test_constructs_without_assertion_error(self, mock_module_no_task_manager: Mock) -> None:
-        # Regression: a stray ``assert module.context.task_manager is not None`` previously broke
-        # ``SingleJobManager.create_config_setup_instance_job`` for every config call.
-        session = TaskSession(
-            task_id="cfg_task",
-            mission_id="missions:test",
-            module=mock_module_no_task_manager,
-        )
-        assert session.signal_service is None
-
-    async def test_handle_cancel_skips_send_signal(self, mock_module_no_task_manager: Mock) -> None:
-        session = TaskSession(
-            task_id="cfg_task",
-            mission_id="missions:test",
-            module=mock_module_no_task_manager,
-        )
-        # Must complete without raising AND without emitting the noisy "best-effort failed" WARNING.
-        await session._handle_cancel(CancellationReason.SIGNAL_SERVICE_CANCEL)
-
-    async def test_base_task_manager_send_signal_returns_false(self, mock_module_no_task_manager: Mock) -> None:
-        from digitalkin.core.task_manager.local_task_manager import LocalTaskManager
-
-        mgr = LocalTaskManager()
-        session = TaskSession(
-            task_id="cfg_task",
-            mission_id="missions:test",
-            module=mock_module_no_task_manager,
-        )
-        mgr.tasks_sessions["cfg_task"] = session
-        # No signal_service -> graceful False, mirroring the "task not found" branch.
-        result = await mgr.send_signal("cfg_task", "missions:test", "STOP", {})
-        assert result is False
+        assert module.frames == [("stream.cancelled", "shutdown"), ("stream.end",)]

@@ -1,5 +1,6 @@
 """Default cost."""
 
+import math
 from typing import Literal
 
 from digitalkin.logger import logger
@@ -31,10 +32,13 @@ class DefaultCost(CostStrategy):
         self._accumulated: dict[str, float] = {}
 
     async def set_limits(self, limits: list[QuantityLimit | AmountLimit]) -> None:
-        """Set cost limits for this session.
+        """Set the limits ``check_limit`` reads for this session.
+
+        Nothing in the SDK calls ``check_limit``: no admission refuses work past a limit. A module that wants a limit
+        enforced calls it before spending.
 
         Args:
-            limits: List of CostLimit objects to enforce.
+            limits: The limits, one per cost config name; ``add`` never drops a cost past one.
         """
         self._limits = {limit.name: limit for limit in limits}
         self._accumulated = {}
@@ -81,6 +85,12 @@ class DefaultCost(CostStrategy):
         Raises:
             CostServiceError: If the cost data is invalid or if the cost already exists
         """
+        # The CostService refuses a quantity that is negative or not finite (CreateCostRequest rules).
+        if not math.isfinite(quantity) or quantity < 0:
+            msg = f"Cost {name} refused: quantity {quantity} is not a finite number >= 0"
+            # TODO(validate): COST-LOCAL-RULES DefaultCost refuses what the CostService refuses
+            logger.error("[VALIDATE COST-LOCAL-RULES] %s", msg)
+            raise CostServiceError(msg)
         cost_config = self.config.get(cost_config_name)
         if cost_config is None:
             msg = f"Cost config {cost_config_name} not found in the configuration."
@@ -103,6 +113,29 @@ class DefaultCost(CostStrategy):
             logger.error(msg)
             raise CostServiceError(msg)
         self.db[cost_data.mission_id].append(cost_data)
+        # Recorded usage counts against the limits check_limit reads.
+        self._accumulated[f"{cost_config_name}_quantity"] = (
+            self._accumulated.get(f"{cost_config_name}_quantity", 0) + quantity
+        )
+        self._accumulated[f"{cost_config_name}_amount"] = (
+            self._accumulated.get(f"{cost_config_name}_amount", 0) + cost_data.cost
+        )
+        # TODO(validate): COST-USAGE-ACCUMULATED a recorded cost consumes the limit of its config
+        logger.debug("[VALIDATE COST-USAGE-ACCUMULATED] %s usage: %s", cost_config_name, self._accumulated)
+        limit = self._limits.get(cost_config_name)
+        if limit is not None and self._accumulated[f"{cost_config_name}_{limit.limit_type}"] > limit.max_value:
+            # A cost already spent is recorded whatever its limit: dropping it would under-bill. The SDK enforces
+            # no limit: a module that wants one calls check_limit before spending.
+            # TODO(validate): COST-LIMIT-PASSED a cost past its limit is recorded and reported, never dropped
+            logger.warning(
+                "[VALIDATE COST-LIMIT-PASSED] cost %s recorded past the %s limit of %s: %s > %s",
+                cost_data.name,
+                limit.limit_type,
+                cost_config_name,
+                self._accumulated[f"{cost_config_name}_{limit.limit_type}"],
+                limit.max_value,
+                extra={"mission_id": self.mission_id},
+            )
 
     async def get(self, name: str) -> list[CostData]:
         """Get the costs of the mission with this name.
@@ -160,7 +193,16 @@ class DefaultCost(CostStrategy):
 
         Returns:
             True if successfully stored.
+
+        Raises:
+            CostServiceError: The configuration breaks a CostService rule (duplicated name, rate not finite > 0).
         """
+        names = [config.cost_name for config in configs]
+        if len(set(names)) != len(names) or not all(math.isfinite(c.rate) and c.rate > 0 for c in configs):
+            msg = f"Cost configuration refused: names must be unique and rates finite > 0: {configs}"
+            # TODO(validate): COST-LOCAL-RULES DefaultCost refuses what the CostService refuses
+            logger.error("[VALIDATE COST-LOCAL-RULES] %s", msg)
+            raise CostServiceError(msg)
         self.config = {config.cost_name: config for config in configs}
         logger.debug("Cost configs stored in memory: %s", self.config)
         return True

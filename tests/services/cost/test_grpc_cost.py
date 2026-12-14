@@ -1,1506 +1,1338 @@
-"""Comprehensive tests for the GrpcCost service.
+"""GrpcCost against a CostService that speaks the published protocol over a real channel.
 
-Tests all Cost service methods with success cases, validation errors,
-edge cases, and various cost types.
+The backend (``cost_backend.CostBackend``) validates every request with its ``buf.validate`` rules
+and stores protobuf messages; it shares no code with the SDK. Each test states what the protocol
+or the strategy docstring promises, then feeds the input that tells a correct client from a
+plausible wrong one: awkward doubles, pages holding dropped rows, a backend that leaves
+``total_count`` empty, repeats a page or loses an answer.
 """
 
+from __future__ import annotations
+
 import asyncio
+import json
 import logging
-import secrets
-from collections.abc import Callable
-from concurrent import futures
-from typing import Any
+import math
+import re
+from typing import TYPE_CHECKING, Any
 from unittest.mock import patch
 
 import grpc
-import grpc_testing
 import pytest
-from agentic_mesh_protocol.cost.v1 import (
-    cost_dto_pb2,
-    cost_enums_pb2,
-    cost_messages_pb2,
-    cost_service_pb2,
-    cost_service_pb2_grpc,
-)
-from agentic_mesh_protocol.pagination.v1 import bulk_pb2, pagination_pb2
+from agentic_mesh_protocol.cost.v1 import cost_dto_pb2, cost_enums_pb2, cost_messages_pb2
+from agentic_mesh_protocol.pagination.v1 import bulk_pb2
+from tests.core.redis.redis_harness import RedisHarness
+from tests.services.cost.cost_backend import CostBackend
 
-from digitalkin.grpc_servers.exceptions import ServerError
-from digitalkin.logger import logger
-from digitalkin.models.grpc_servers.models import ClientConfig
-from digitalkin.models.services.cost import CostType
-from digitalkin.models.settings.utils.channel import ControlFlow, SecurityMode
+from digitalkin.core.task_manager.redis.redis_outbox import RedisOutbox
+from digitalkin.grpc_servers.exceptions import PermissionDeniedError, ServerError
+from digitalkin.grpc_servers.interceptors.request_ids import RequestContext
+from digitalkin.grpc_servers.utils.circuit_breaker import CircuitBreaker
+from digitalkin.grpc_servers.utils.grpc_client_wrapper import GrpcClientWrapper
+from digitalkin.models.services.cost import CostType, CostTypeEnum, QuantityLimit
+from digitalkin.models.settings.client.client import get_client_settings
 from digitalkin.services.cost.cost_strategy import CostConfig, CostData
 from digitalkin.services.cost.exceptions import CostServiceError
 from digitalkin.services.cost.grpc_cost import GrpcCost
-from mock_cost_servicer import MockCostServicer
-from tests.fixtures.grpc_fixtures import AsyncStubWrapper, FakeContext
 
-service_instance = MockCostServicer()
-service_name = cost_service_pb2.DESCRIPTOR.services_by_name["CostService"]
-
-test_logger = logging.getLogger(__name__)
-
-
-@pytest.fixture(scope="module")
-def thread_pool():
-    """Create thread pool and ensure cleanup.
-
-    Yields:
-        ThreadPoolExecutor instance
-    """
-    test_logger.info("Creating thread pool...")
-    pool = futures.ThreadPoolExecutor(max_workers=10)
-    yield pool
-    test_logger.info("Shutting down thread pool...")
-    pool.shutdown(wait=True, cancel_futures=True)
-    test_logger.info("Thread pool shut down")
-
-
-@pytest.fixture
-def test_channel() -> grpc_testing.Channel:
-    """Mock a gRPC channel.
-
-    Returns:
-        Mock gRPC Channel
-    """
-    test_logger.info("Creating test channel...")
-    test_clock = grpc_testing.strict_real_time()
-    channel = grpc_testing.channel([service_name], test_clock)
-    test_logger.info("Test channel created")
-    return channel
-
-
-@pytest.fixture
-def mock_servicer() -> MockCostServicer:
-    """Return an instance of the mock servicer.
-
-    Returns:
-        Mock Cost Servicer
-    """
-    test_logger.info("Creating mock servicer...")
-    servicer = MockCostServicer()
-    test_logger.info("Mock servicer created")
-    return servicer
-
-
-@pytest.fixture
-def cost_config() -> dict[str, CostConfig]:
-    """Create sample cost configuration.
-
-    Returns:
-        dict: Cost configuration mapping
-    """
-    return {
-        "gpt4_input": CostConfig(
-            cost_name="gpt4_input",
-            cost_type="TOKEN_INPUT",
-            description="GPT-4 input tokens",
-            unit="tokens",
-            rate=0.00003,  # $0.03 per 1k tokens
-        ),
-        "gpt4_output": CostConfig(
-            cost_name="gpt4_output",
-            cost_type="TOKEN_OUTPUT",
-            description="GPT-4 output tokens",
-            unit="tokens",
-            rate=0.00006,  # $0.06 per 1k tokens
-        ),
-        "api_call": CostConfig(
-            cost_name="api_call",
-            cost_type="API_CALL",
-            description="API call",
-            unit="calls",
-            rate=0.001,  # $0.001 per call
-        ),
-        "storage": CostConfig(
-            cost_name="storage",
-            cost_type="STORAGE",
-            description="Storage",
-            unit="GB",
-            rate=0.02,  # $0.02 per GB
-        ),
-        "compute_time": CostConfig(
-            cost_name="compute_time",
-            cost_type="TIME",
-            description="Compute time",
-            unit="hours",
-            rate=0.05,  # $0.05 per hour
-        ),
-        "other_cost": CostConfig(
-            cost_name="other_cost",
-            cost_type="OTHER",
-            description="Other costs",
-            unit="units",
-            rate=0.01,
-        ),
-    }
-
-
-@pytest.fixture
-def client(test_channel: grpc_testing.Channel, cost_config: dict[str, CostConfig]) -> GrpcCost:
-    """Instantiate a GrpcCost client that uses the test channel.
-
-    Returns:
-        gRPC client as GrpcCost
-    """
-    test_logger.info("Creating client...")
-    dummy_config = ClientConfig(
-        host="[::]",
-        port=50051,
-        mode=ControlFlow.ASYNC,
-        security=SecurityMode.INSECURE,
-        credentials=None,
-    )
-
-    mission_id = "missions:test"
-    setup_id = "setups:1"
-    setup_version_id = "setup_versions:1"
-    client = GrpcCost(mission_id, setup_id, setup_version_id, cost_config, dummy_config)
-
-    # Override the channel and stub to use our test channel
-    client.stub = AsyncStubWrapper(cost_service_pb2_grpc.CostServiceStub(test_channel))
-    test_logger.info("Client created")
-    return client
-
-
-@pytest.fixture
-def serve(test_channel: grpc_testing.Channel) -> Callable[[str, Callable[[Any], Any]], Any]:
-    """Answer the next pending call of an RPC with the response built by a handler.
-
-    Returns:
-        Callable taking the RPC name and a request-to-response handler, returning the request.
-    """
-
-    def _serve(rpc_name: str, handler: Callable[[Any], Any]) -> Any:
-        method_desc = cost_service_pb2.DESCRIPTOR.services_by_name["CostService"].methods_by_name[rpc_name]
-        _, request, rpc = test_channel.take_unary_unary(method_desc)
-        rpc.send_initial_metadata(())
-        rpc.terminate(handler(request), (), grpc.StatusCode.OK, "")
-        return request
-
-    return _serve
-
-
-# ============================================================================
-# Test: add() Method
-# ============================================================================
-
-
-class TestAddCost:
-    """Tests for the add() method of GrpcCost service.
-
-    Covers success cases, validation errors, various cost types,
-    cost calculations, and edge cases for quantity values.
-    """
-
-    @pytest.mark.grpc
-    @pytest.mark.integration
-    @pytest.mark.smoke
-    def test_add_cost_success(
-        self,
-        client: GrpcCost,
-        test_channel: grpc_testing.Channel,
-        mock_servicer: MockCostServicer,
-        thread_pool: futures.ThreadPoolExecutor,
-    ) -> None:
-        """Test successful cost addition with valid configuration.
-
-        Args:
-            client: GrpcCost client for testing
-            test_channel: Mock gRPC channel
-            mock_servicer: Mock cost servicer
-        """
-        # Add a cost
-        name = f"test_cost_{secrets.token_hex(4)}"
-        quantity = 1000.0
-
-        # Start the client call in a separate thread
-        future = thread_pool.submit(asyncio.run, client.add(name, "gpt4_input", quantity))
-
-        # Get the method descriptor
-        service_desc = cost_service_pb2.DESCRIPTOR.services_by_name["CostService"]
-        method_desc = service_desc.methods_by_name["CreateCost"]
-
-        # Intercept the pending unary-unary call
-        _invocation_metadata, request, rpc = test_channel.take_unary_unary(method_desc)
-
-        # Process with mock servicer
-        context = FakeContext()
-        response = mock_servicer.CreateCost(request, context)
-
-        # Send response back to client
-        rpc.send_initial_metadata(())
-        rpc.terminate(response, (), grpc.StatusCode.OK, "")
-
-        # Verify the client call completes without error
-        result = future.result(timeout=5.0)
-        assert result is None  # add() returns None on success
-
-        # Verify the cost was stored
-        assert client.mission_id in mock_servicer.costs
-        stored_costs = mock_servicer.costs[client.mission_id]
-        assert len(stored_costs) == 1
-        assert stored_costs[0]["name"] == name
-        assert stored_costs[0]["quantity"] == quantity
-        assert stored_costs[0]["cost"] == pytest.approx(0.00003 * quantity)  # rate * quantity
-
-    @pytest.mark.grpc
-    @pytest.mark.integration
-    @pytest.mark.validation
-    async def test_add_cost_invalid_config_name(
-        self,
-        client: GrpcCost,
-        test_channel: grpc_testing.Channel,
-        thread_pool: futures.ThreadPoolExecutor,
-    ) -> None:
-        """Test add with non-existent cost configuration name.
-
-        Args:
-            client: GrpcCost client for testing
-            test_channel: Mock gRPC channel
-        """
-        name = f"test_cost_{secrets.token_hex(4)}"
-        quantity = 100.0
-
-        # Try to add cost with invalid config name
-        with pytest.raises(CostServiceError, match=r"Cost config .* not found"):
-            await client.add(name, "nonexistent_config", quantity)
-
-    @pytest.mark.grpc
-    @pytest.mark.integration
-    @pytest.mark.smoke
-    def test_add_cost_various_types(
-        self,
-        client: GrpcCost,
-        test_channel: grpc_testing.Channel,
-        mock_servicer: MockCostServicer,
-        thread_pool: futures.ThreadPoolExecutor,
-    ) -> None:
-        """Test adding costs with various cost types.
-
-        Args:
-            client: GrpcCost client for testing
-            test_channel: Mock gRPC channel
-            mock_servicer: Mock cost servicer
-        """
-        configs = [
-            ("gpt4_input", "TOKEN_INPUT", 1000.0),
-            ("gpt4_output", "TOKEN_OUTPUT", 500.0),
-            ("api_call", "API_CALL", 10.0),
-            ("storage", "STORAGE", 5.0),
-            ("compute_time", "TIME", 2.0),
-            ("other_cost", "OTHER", 7.0),
-        ]
-
-        for config_name, expected_type, quantity in configs:
-            name = f"test_{config_name}_{secrets.token_hex(4)}"
-
-            # Start client call
-            future = thread_pool.submit(asyncio.run, client.add(name, config_name, quantity))
-
-            # Intercept and process
-            service_desc = cost_service_pb2.DESCRIPTOR.services_by_name["CostService"]
-            method_desc = service_desc.methods_by_name["CreateCost"]
-            _, request, rpc = test_channel.take_unary_unary(method_desc)
-
-            context = FakeContext()
-            response = mock_servicer.CreateCost(request, context)
-
-            rpc.send_initial_metadata(())
-            rpc.terminate(response, (), grpc.StatusCode.OK, "")
-
-            result = future.result(timeout=5.0)
-            assert result is None
-
-        # Verify all costs were stored
-        stored_costs = mock_servicer.costs[client.mission_id]
-        assert len(stored_costs) == len(configs)
-
-        # Verify cost types
-        cost_types = [cost["cost_type"].name for cost in stored_costs]
-        expected_types = [ct for _, ct, _ in configs]
-        assert sorted(cost_types) == sorted(expected_types)
-
-    @pytest.mark.grpc
-    @pytest.mark.integration
-    @pytest.mark.smoke
-    def test_add_cost_calculation(
-        self,
-        client: GrpcCost,
-        test_channel: grpc_testing.Channel,
-        mock_servicer: MockCostServicer,
-        thread_pool: futures.ThreadPoolExecutor,
-    ) -> None:
-        """Test that cost calculation (rate * quantity) is correct.
-
-        Args:
-            client: GrpcCost client for testing
-            test_channel: Mock gRPC channel
-            mock_servicer: Mock cost servicer
-        """
-        test_cases = [
-            ("gpt4_input", 1000.0, 0.00003 * 1000),  # $0.03
-            ("gpt4_output", 500.0, 0.00006 * 500),  # $0.03
-            ("api_call", 25.0, 0.001 * 25),  # $0.025
-            ("storage", 100.0, 0.02 * 100),  # $2.00
-        ]
-
-        for config_name, quantity, expected_cost in test_cases:
-            name = f"test_{config_name}_{secrets.token_hex(4)}"
-
-            future = thread_pool.submit(asyncio.run, client.add(name, config_name, quantity))
-
-            service_desc = cost_service_pb2.DESCRIPTOR.services_by_name["CostService"]
-            method_desc = service_desc.methods_by_name["CreateCost"]
-            _, request, rpc = test_channel.take_unary_unary(method_desc)
-
-            context = FakeContext()
-            response = mock_servicer.CreateCost(request, context)
-
-            rpc.send_initial_metadata(())
-            rpc.terminate(response, (), grpc.StatusCode.OK, "")
-
-            future.result(timeout=5.0)
-
-        # Verify calculations
-        stored_costs = mock_servicer.costs[client.mission_id]
-        for i, (_, _, expected_cost) in enumerate(test_cases):
-            assert abs(stored_costs[i]["cost"] - expected_cost) < 0.0001
-
-    @pytest.mark.grpc
-    @pytest.mark.integration
-    @pytest.mark.validation
-    def test_add_cost_zero_quantity(
-        self,
-        client: GrpcCost,
-        test_channel: grpc_testing.Channel,
-        mock_servicer: MockCostServicer,
-        thread_pool: futures.ThreadPoolExecutor,
-    ) -> None:
-        """Test adding cost with zero quantity: a free usage is valid in the protocol.
-
-        Args:
-            client: GrpcCost client for testing
-            test_channel: Mock gRPC channel
-            mock_servicer: Mock cost servicer
-        """
-        name = f"test_zero_{secrets.token_hex(4)}"
-
-        future = thread_pool.submit(asyncio.run, client.add(name, "gpt4_input", 0.0))
-
-        service_desc = cost_service_pb2.DESCRIPTOR.services_by_name["CostService"]
-        method_desc = service_desc.methods_by_name["CreateCost"]
-        _, request, rpc = test_channel.take_unary_unary(method_desc)
-
-        context = FakeContext()
-        response = mock_servicer.CreateCost(request, context)
-
-        rpc.send_initial_metadata(())
-        rpc.terminate(response, (), context._code, context._details)
-
-        assert future.result(timeout=5.0) is None
-        assert context._code == grpc.StatusCode.OK
-        stored = mock_servicer.costs[client.mission_id]
-        assert stored[0]["quantity"] == pytest.approx(0.0)
-        assert stored[0]["cost"] == pytest.approx(0.0)
-
-    @pytest.mark.grpc
-    @pytest.mark.integration
-    @pytest.mark.validation
-    def test_add_cost_negative_quantity(
-        self,
-        client: GrpcCost,
-        test_channel: grpc_testing.Channel,
-        mock_servicer: MockCostServicer,
-        thread_pool: futures.ThreadPoolExecutor,
-    ) -> None:
-        """Test adding cost with negative quantity (invalid).
-
-        Args:
-            client: GrpcCost client for testing
-            test_channel: Mock gRPC channel
-            mock_servicer: Mock cost servicer
-        """
-        name = f"test_negative_{secrets.token_hex(4)}"
-
-        future = thread_pool.submit(asyncio.run, client.add(name, "gpt4_input", -100.0))
-
-        service_desc = cost_service_pb2.DESCRIPTOR.services_by_name["CostService"]
-        method_desc = service_desc.methods_by_name["CreateCost"]
-        _, request, rpc = test_channel.take_unary_unary(method_desc)
-
-        context = FakeContext()
-        response = mock_servicer.CreateCost(request, context)
-
-        rpc.send_initial_metadata(())
-        rpc.terminate(response, (), context._code, context._details)
-
-        # Should fail with validation error - negative quantity not allowed
-        assert context._code == grpc.StatusCode.INVALID_ARGUMENT
-        with pytest.raises(ServerError, match="INVALID_ARGUMENT"):
-            future.result(timeout=5.0)
-        assert client.mission_id not in mock_servicer.costs
-
-    @pytest.mark.grpc
-    @pytest.mark.integration
-    @pytest.mark.edge_case
-    def test_cost_with_special_characters_in_name(
-        self,
-        client: GrpcCost,
-        test_channel: grpc_testing.Channel,
-        mock_servicer: MockCostServicer,
-        thread_pool: futures.ThreadPoolExecutor,
-    ) -> None:
-        """Test cost with special characters in name.
-
-        Args:
-            client: GrpcCost client for testing
-            test_channel: Mock gRPC channel
-            mock_servicer: Mock cost servicer
-        """
-        name = "test-cost_123.special@chars"
-
-        future = thread_pool.submit(asyncio.run, client.add(name, "gpt4_input", 100.0))
-
-        service_desc = cost_service_pb2.DESCRIPTOR.services_by_name["CostService"]
-        method_desc = service_desc.methods_by_name["CreateCost"]
-        _, request, rpc = test_channel.take_unary_unary(method_desc)
-
-        context = FakeContext()
-        response = mock_servicer.CreateCost(request, context)
-
-        rpc.send_initial_metadata(())
-        rpc.terminate(response, (), grpc.StatusCode.OK, "")
-
-        result = future.result(timeout=5.0)
-        assert result is None
-
-        # Verify stored
-        stored_costs = mock_servicer.costs[client.mission_id]
-        assert any(c["name"] == name for c in stored_costs)
-
-
-# ============================================================================
-# Test: get() Method
-# ============================================================================
-
-
-class TestGetCost:
-    """Tests for the get() method of GrpcCost service.
-
-    Covers retrieving costs by name, handling non-existent costs,
-    and retrieving multiple costs with the same name.
-    """
-
-    @pytest.mark.grpc
-    @pytest.mark.integration
-    @pytest.mark.smoke
-    def test_get_cost_success(
-        self,
-        client: GrpcCost,
-        test_channel: grpc_testing.Channel,
-        mock_servicer: MockCostServicer,
-        thread_pool: futures.ThreadPoolExecutor,
-    ) -> None:
-        """Test successful retrieval of costs by name.
-
-        Args:
-            client: GrpcCost client for testing
-            test_channel: Mock gRPC channel
-            mock_servicer: Mock cost servicer
-        """
-        # First, add a cost
-        name = f"test_get_{secrets.token_hex(4)}"
-        quantity = 1000.0
-
-        # Add cost
-        future_add = thread_pool.submit(asyncio.run, client.add(name, "gpt4_input", quantity))
-        service_desc = cost_service_pb2.DESCRIPTOR.services_by_name["CostService"]
-        method_desc = service_desc.methods_by_name["CreateCost"]
-        _, request, rpc = test_channel.take_unary_unary(method_desc)
-        context = FakeContext()
-        response = mock_servicer.CreateCost(request, context)
-        rpc.send_initial_metadata(())
-        rpc.terminate(response, (), grpc.StatusCode.OK, "")
-        future_add.result(timeout=5.0)
-
-        # Now get the cost
-        future_get = thread_pool.submit(asyncio.run, client.get(name))
-
-        method_desc = service_desc.methods_by_name["ListCosts"]
-        _, request, rpc = test_channel.take_unary_unary(method_desc)
-        assert request.mission_id == client.mission_id
-        assert list(request.filter.names) == [name]
-        assert request.pagination.limit == 100
-        assert request.pagination.offset == 0
-
-        context = FakeContext()
-        response = mock_servicer.ListCosts(request, context)
-
-        rpc.send_initial_metadata(())
-        rpc.terminate(response, (), grpc.StatusCode.OK, "")
-
-        result = future_get.result(timeout=5.0)
-        assert isinstance(result, list)
-        assert len(result) == 1
-        assert isinstance(result[0], CostData)
-        assert result[0].name == name
-        assert result[0].quantity == quantity
-
-    @pytest.mark.grpc
-    @pytest.mark.integration
-    @pytest.mark.smoke
-    def test_get_cost_not_found(
-        self,
-        client: GrpcCost,
-        test_channel: grpc_testing.Channel,
-        mock_servicer: MockCostServicer,
-        thread_pool: futures.ThreadPoolExecutor,
-    ) -> None:
-        """Test getting a cost that doesn't exist.
-
-        Args:
-            client: GrpcCost client for testing
-            test_channel: Mock gRPC channel
-            mock_servicer: Mock cost servicer
-        """
-        name = f"nonexistent_{secrets.token_hex(4)}"
-
-        future = thread_pool.submit(asyncio.run, client.get(name))
-
-        service_desc = cost_service_pb2.DESCRIPTOR.services_by_name["CostService"]
-        method_desc = service_desc.methods_by_name["ListCosts"]
-        _, request, rpc = test_channel.take_unary_unary(method_desc)
-
-        context = FakeContext()
-        response = mock_servicer.ListCosts(request, context)
-
-        rpc.send_initial_metadata(())
-        rpc.terminate(response, (), grpc.StatusCode.OK, "")
-
-        result = future.result(timeout=5.0)
-        assert isinstance(result, list)
-        assert len(result) == 0
-
-    @pytest.mark.grpc
-    @pytest.mark.integration
-    @pytest.mark.smoke
-    def test_get_cost_multiple_with_same_name(
-        self,
-        client: GrpcCost,
-        test_channel: grpc_testing.Channel,
-        mock_servicer: MockCostServicer,
-        thread_pool: futures.ThreadPoolExecutor,
-    ) -> None:
-        """Test getting multiple costs with the same name.
-
-        Args:
-            client: GrpcCost client for testing
-            test_channel: Mock gRPC channel
-            mock_servicer: Mock cost servicer
-        """
-        name = f"test_multi_{secrets.token_hex(4)}"
-
-        # Add multiple costs with the same name
-        quantities = [100.0, 200.0, 300.0]
-        service_desc = cost_service_pb2.DESCRIPTOR.services_by_name["CostService"]
-
-        for quantity in quantities:
-            future_add = thread_pool.submit(asyncio.run, client.add(name, "gpt4_input", quantity))
-            method_desc = service_desc.methods_by_name["CreateCost"]
-            _, request, rpc = test_channel.take_unary_unary(method_desc)
-            context = FakeContext()
-            response = mock_servicer.CreateCost(request, context)
-            rpc.send_initial_metadata(())
-            rpc.terminate(response, (), grpc.StatusCode.OK, "")
-            future_add.result(timeout=5.0)
-
-        # Get all costs with this name
-        future_get = thread_pool.submit(asyncio.run, client.get(name))
-
-        method_desc = service_desc.methods_by_name["ListCosts"]
-        _, request, rpc = test_channel.take_unary_unary(method_desc)
-
-        context = FakeContext()
-        response = mock_servicer.ListCosts(request, context)
-
-        rpc.send_initial_metadata(())
-        rpc.terminate(response, (), grpc.StatusCode.OK, "")
-
-        result = future_get.result(timeout=5.0)
-        assert isinstance(result, list)
-        assert len(result) == 3
-        assert all(isinstance(c, CostData) for c in result)
-        assert all(c.name == name for c in result)
-
-        # Verify quantities
-        result_quantities = sorted([c.quantity for c in result])
-        assert result_quantities == sorted(quantities)
-
-
-# ============================================================================
-# Test: get_filtered() Method
-# ============================================================================
-
-
-class TestGetFilteredCost:
-    """Tests for the get_filtered() method of GrpcCost service.
-
-    Covers filtering by names, cost types, combinations of both,
-    empty results, and no filters (return all).
-    """
-
-    @pytest.mark.grpc
-    @pytest.mark.integration
-    @pytest.mark.smoke
-    def test_get_filtered_by_names(
-        self,
-        client: GrpcCost,
-        test_channel: grpc_testing.Channel,
-        mock_servicer: MockCostServicer,
-        thread_pool: futures.ThreadPoolExecutor,
-    ) -> None:
-        """Test filtering costs by names.
-
-        Args:
-            client: GrpcCost client for testing
-            test_channel: Mock gRPC channel
-            mock_servicer: Mock cost servicer
-        """
-        # Add multiple costs
-        names = [f"cost_{i}_{secrets.token_hex(4)}" for i in range(5)]
-        service_desc = cost_service_pb2.DESCRIPTOR.services_by_name["CostService"]
-
-        for name in names:
-            future_add = thread_pool.submit(asyncio.run, client.add(name, "gpt4_input", 100.0))
-            method_desc = service_desc.methods_by_name["CreateCost"]
-            _, request, rpc = test_channel.take_unary_unary(method_desc)
-            context = FakeContext()
-            response = mock_servicer.CreateCost(request, context)
-            rpc.send_initial_metadata(())
-            rpc.terminate(response, (), grpc.StatusCode.OK, "")
-            future_add.result(timeout=5.0)
-
-        # Filter by subset of names
-        filter_names = names[:3]
-        future_get = thread_pool.submit(asyncio.run, client.get_filtered(names=filter_names))
-
-        method_desc = service_desc.methods_by_name["ListCosts"]
-        _, request, rpc = test_channel.take_unary_unary(method_desc)
-
-        context = FakeContext()
-        response = mock_servicer.ListCosts(request, context)
-
-        rpc.send_initial_metadata(())
-        rpc.terminate(response, (), grpc.StatusCode.OK, "")
-
-        result = future_get.result(timeout=5.0)
-        assert isinstance(result, list)
-        assert len(result) == 3
-        assert all(c.name in filter_names for c in result)
-
-    @pytest.mark.grpc
-    @pytest.mark.integration
-    @pytest.mark.smoke
-    def test_get_filtered_by_cost_types(
-        self,
-        client: GrpcCost,
-        test_channel: grpc_testing.Channel,
-        mock_servicer: MockCostServicer,
-        thread_pool: futures.ThreadPoolExecutor,
-    ) -> None:
-        """Test filtering costs by cost types.
-
-        Args:
-            client: GrpcCost client for testing
-            test_channel: Mock gRPC channel
-            mock_servicer: Mock cost servicer
-        """
-        # Add costs with different types
-        configs = [
-            ("gpt4_input", "TOKEN_INPUT"),
-            ("gpt4_output", "TOKEN_OUTPUT"),
-            ("api_call", "API_CALL"),
-            ("storage", "STORAGE"),
-        ]
-        service_desc = cost_service_pb2.DESCRIPTOR.services_by_name["CostService"]
-
-        for config_name, _ in configs:
-            name = f"test_{config_name}_{secrets.token_hex(4)}"
-            future_add = thread_pool.submit(asyncio.run, client.add(name, config_name, 100.0))
-            method_desc = service_desc.methods_by_name["CreateCost"]
-            _, request, rpc = test_channel.take_unary_unary(method_desc)
-            context = FakeContext()
-            response = mock_servicer.CreateCost(request, context)
-            rpc.send_initial_metadata(())
-            rpc.terminate(response, (), grpc.StatusCode.OK, "")
-            future_add.result(timeout=5.0)
-
-        # Filter by token types only
-        future_get = thread_pool.submit(asyncio.run, client.get_filtered(cost_types=["TOKEN_INPUT", "TOKEN_OUTPUT"]))
-
-        method_desc = service_desc.methods_by_name["ListCosts"]
-        _, request, rpc = test_channel.take_unary_unary(method_desc)
-        assert list(request.filter.types) == [cost_enums_pb2.TOKEN_INPUT, cost_enums_pb2.TOKEN_OUTPUT]
-
-        context = FakeContext()
-        response = mock_servicer.ListCosts(request, context)
-
-        rpc.send_initial_metadata(())
-        rpc.terminate(response, (), grpc.StatusCode.OK, "")
-
-        result = future_get.result(timeout=5.0)
-        assert isinstance(result, list)
-        assert len(result) == 2
-        assert all(c.cost_type in {CostType.TOKEN_INPUT, CostType.TOKEN_OUTPUT} for c in result)
-
-    @pytest.mark.grpc
-    @pytest.mark.integration
-    @pytest.mark.smoke
-    def test_get_filtered_by_names_and_types(
-        self,
-        client: GrpcCost,
-        test_channel: grpc_testing.Channel,
-        mock_servicer: MockCostServicer,
-        thread_pool: futures.ThreadPoolExecutor,
-    ) -> None:
-        """Test filtering costs by both names and types.
-
-        Args:
-            client: GrpcCost client for testing
-            test_channel: Mock gRPC channel
-            mock_servicer: Mock cost servicer
-        """
-        # Add various costs
-        test_data = [
-            ("cost_a", "gpt4_input", "TOKEN_INPUT"),
-            ("cost_b", "gpt4_output", "TOKEN_OUTPUT"),
-            ("cost_c", "api_call", "API_CALL"),
-            ("cost_d", "gpt4_input", "TOKEN_INPUT"),
-        ]
-        service_desc = cost_service_pb2.DESCRIPTOR.services_by_name["CostService"]
-
-        for name, config, _ in test_data:
-            future_add = thread_pool.submit(asyncio.run, client.add(name, config, 100.0))
-            method_desc = service_desc.methods_by_name["CreateCost"]
-            _, request, rpc = test_channel.take_unary_unary(method_desc)
-            context = FakeContext()
-            response = mock_servicer.CreateCost(request, context)
-            rpc.send_initial_metadata(())
-            rpc.terminate(response, (), grpc.StatusCode.OK, "")
-            future_add.result(timeout=5.0)
-
-        # Filter by names and token input type
-        future_get = thread_pool.submit(
-            asyncio.run, client.get_filtered(names=["cost_a", "cost_d"], cost_types=["TOKEN_INPUT"])
-        )
-
-        method_desc = service_desc.methods_by_name["ListCosts"]
-        _, request, rpc = test_channel.take_unary_unary(method_desc)
-
-        context = FakeContext()
-        response = mock_servicer.ListCosts(request, context)
-
-        rpc.send_initial_metadata(())
-        rpc.terminate(response, (), grpc.StatusCode.OK, "")
-
-        result = future_get.result(timeout=5.0)
-        assert isinstance(result, list)
-        assert len(result) == 2
-        assert all(c.name in {"cost_a", "cost_d"} for c in result)
-        assert all(c.cost_type == CostType.TOKEN_INPUT for c in result)
-
-    @pytest.mark.grpc
-    @pytest.mark.integration
-    @pytest.mark.edge_case
-    def test_get_filtered_empty_results(
-        self,
-        client: GrpcCost,
-        test_channel: grpc_testing.Channel,
-        mock_servicer: MockCostServicer,
-        thread_pool: futures.ThreadPoolExecutor,
-    ) -> None:
-        """Test filtering with no matching results.
-
-        Args:
-            client: GrpcCost client for testing
-            test_channel: Mock gRPC channel
-            mock_servicer: Mock cost servicer
-        """
-        # Filter with non-existent names
-        future = thread_pool.submit(asyncio.run, client.get_filtered(names=["nonexistent"]))
-
-        service_desc = cost_service_pb2.DESCRIPTOR.services_by_name["CostService"]
-        method_desc = service_desc.methods_by_name["ListCosts"]
-        _, request, rpc = test_channel.take_unary_unary(method_desc)
-
-        context = FakeContext()
-        response = mock_servicer.ListCosts(request, context)
-
-        rpc.send_initial_metadata(())
-        rpc.terminate(response, (), grpc.StatusCode.OK, "")
-
-        result = future.result(timeout=5.0)
-        assert isinstance(result, list)
-        assert len(result) == 0
-
-    @pytest.mark.grpc
-    @pytest.mark.integration
-    @pytest.mark.smoke
-    def test_get_filtered_no_filters(
-        self,
-        client: GrpcCost,
-        test_channel: grpc_testing.Channel,
-        mock_servicer: MockCostServicer,
-        thread_pool: futures.ThreadPoolExecutor,
-    ) -> None:
-        """Test get_filtered with no filters (returns all costs).
-
-        Args:
-            client: GrpcCost client for testing
-            test_channel: Mock gRPC channel
-            mock_servicer: Mock cost servicer
-        """
-        # Add some costs
-        service_desc = cost_service_pb2.DESCRIPTOR.services_by_name["CostService"]
-
-        for i in range(3):
-            name = f"cost_{i}"
-            future_add = thread_pool.submit(asyncio.run, client.add(name, "gpt4_input", 100.0))
-            method_desc = service_desc.methods_by_name["CreateCost"]
-            _, request, rpc = test_channel.take_unary_unary(method_desc)
-            context = FakeContext()
-            response = mock_servicer.CreateCost(request, context)
-            rpc.send_initial_metadata(())
-            rpc.terminate(response, (), grpc.StatusCode.OK, "")
-            future_add.result(timeout=5.0)
-
-        # Get all costs (no filter)
-        future_get = thread_pool.submit(asyncio.run, client.get_filtered())
-
-        method_desc = service_desc.methods_by_name["ListCosts"]
-        _, request, rpc = test_channel.take_unary_unary(method_desc)
-
-        context = FakeContext()
-        response = mock_servicer.ListCosts(request, context)
-
-        rpc.send_initial_metadata(())
-        rpc.terminate(response, (), grpc.StatusCode.OK, "")
-
-        result = future_get.result(timeout=5.0)
-        assert isinstance(result, list)
-        assert len(result) == 3
-
-
-# ============================================================================
-# Test: Edge Cases and Error Handling
-# ============================================================================
-
-
-class TestCostEdgeCases:
-    """Tests for edge cases in GrpcCost service.
-
-    Covers very large quantities, fractional quantities,
-    and isolation between different missions.
-    """
-
-    @pytest.mark.grpc
-    @pytest.mark.integration
-    @pytest.mark.edge_case
-    def test_cost_with_very_large_quantity(
-        self,
-        client: GrpcCost,
-        test_channel: grpc_testing.Channel,
-        mock_servicer: MockCostServicer,
-        thread_pool: futures.ThreadPoolExecutor,
-    ) -> None:
-        """Test cost with very large quantity.
-
-        Args:
-            client: GrpcCost client for testing
-            test_channel: Mock gRPC channel
-            mock_servicer: Mock cost servicer
-        """
-        name = "large_quantity_test"
-        quantity = 1_000_000_000.0  # 1 billion
-
-        future = thread_pool.submit(asyncio.run, client.add(name, "gpt4_input", quantity))
-
-        service_desc = cost_service_pb2.DESCRIPTOR.services_by_name["CostService"]
-        method_desc = service_desc.methods_by_name["CreateCost"]
-        _, request, rpc = test_channel.take_unary_unary(method_desc)
-
-        context = FakeContext()
-        response = mock_servicer.CreateCost(request, context)
-
-        rpc.send_initial_metadata(())
-        rpc.terminate(response, (), grpc.StatusCode.OK, "")
-
-        result = future.result(timeout=5.0)
-        assert result is None
-
-        # Verify calculation
-        stored_costs = mock_servicer.costs[client.mission_id]
-        assert stored_costs[0]["quantity"] == quantity
-        assert stored_costs[0]["cost"] == pytest.approx(0.00003 * quantity)
-
-    @pytest.mark.grpc
-    @pytest.mark.integration
-    @pytest.mark.edge_case
-    def test_cost_with_fractional_quantity(
-        self,
-        client: GrpcCost,
-        test_channel: grpc_testing.Channel,
-        mock_servicer: MockCostServicer,
-        thread_pool: futures.ThreadPoolExecutor,
-    ) -> None:
-        """Test cost with fractional quantity.
-
-        Args:
-            client: GrpcCost client for testing
-            test_channel: Mock gRPC channel
-            mock_servicer: Mock cost servicer
-        """
-        name = "fractional_test"
-        quantity = 123.456
-
-        future = thread_pool.submit(asyncio.run, client.add(name, "gpt4_input", quantity))
-
-        service_desc = cost_service_pb2.DESCRIPTOR.services_by_name["CostService"]
-        method_desc = service_desc.methods_by_name["CreateCost"]
-        _, request, rpc = test_channel.take_unary_unary(method_desc)
-
-        context = FakeContext()
-        response = mock_servicer.CreateCost(request, context)
-
-        rpc.send_initial_metadata(())
-        rpc.terminate(response, (), grpc.StatusCode.OK, "")
-
-        result = future.result(timeout=5.0)
-        assert result is None
-
-        # Verify stored correctly
-        stored_costs = mock_servicer.costs[client.mission_id]
-        assert abs(stored_costs[0]["quantity"] - quantity) < 0.0001
-
-    @pytest.mark.grpc
-    @pytest.mark.integration
-    @pytest.mark.edge_case
-    def test_multiple_missions_isolation(
-        self,
-        client: GrpcCost,
-        test_channel: grpc_testing.Channel,
-        mock_servicer: MockCostServicer,
-        thread_pool: futures.ThreadPoolExecutor,
-    ) -> None:
-        """Test that costs for different missions are isolated.
-
-        Args:
-            client: GrpcCost client for testing
-            test_channel: Mock gRPC channel
-            mock_servicer: Mock cost servicer
-        """
-        # Add costs for the test client's mission
-        name1 = "mission1_cost"
-        future = thread_pool.submit(asyncio.run, client.add(name1, "gpt4_input", 100.0))
-
-        service_desc = cost_service_pb2.DESCRIPTOR.services_by_name["CostService"]
-        method_desc = service_desc.methods_by_name["CreateCost"]
-        _, request, rpc = test_channel.take_unary_unary(method_desc)
-
-        context = FakeContext()
-        response = mock_servicer.CreateCost(request, context)
-
-        rpc.send_initial_metadata(())
-        rpc.terminate(response, (), grpc.StatusCode.OK, "")
-        future.result(timeout=5.0)
-
-        # Manually add cost for a different mission
-        different_mission_cost = {
-            "cost": 50.0,
-            "name": "mission2_cost",
-            "unit": "tokens",
-            "cost_type": CostType.TOKEN_INPUT,
-            "mission_id": "missions:different",
-            "rate": 0.00003,
-            "quantity": 1000.0,
-            "setup_version_id": "setup_versions:2",
+if TYPE_CHECKING:
+    from collections.abc import AsyncIterator
+
+pytestmark = [pytest.mark.comp_services, pytest.mark.grpc, pytest.mark.timeout(30)]
+
+
+class World:
+    """Ids and configurations shared by the tests; every id satisfies the protocol's own rules."""
+
+    MISSION = "missions:alpha"
+    OTHER_MISSION = "missions:beta"
+    SETUP = "setups:alpha"
+    VERSION = "setup_versions:alpha-2"
+    OLDER_VERSION = "setup_versions:alpha-1"
+
+    @staticmethod
+    def configs() -> dict[str, CostConfig]:
+        """One configuration per cost type, with rates that do not multiply to round numbers."""
+        return {
+            "llm_in": CostConfig(cost_name="llm_in", cost_type="TOKEN_INPUT", unit="tokens", rate=0.000003),
+            "llm_out": CostConfig(cost_name="llm_out", cost_type="TOKEN_OUTPUT", unit="tokens", rate=0.000015),
+            "search": CostConfig(cost_name="search", cost_type="API_CALL", unit="calls", rate=0.005),
+            "blob": CostConfig(cost_name="blob", cost_type="STORAGE", unit="GB", rate=0.023),
+            "gpu": CostConfig(cost_name="gpu", cost_type="TIME", unit="hours", rate=1.75),
+            "misc": CostConfig(cost_name="misc", cost_type="OTHER", unit="units", rate=0.1),
         }
-        mock_servicer._validate_and_store_cost(different_mission_cost)
 
-        # Get costs for original mission
-        future_get = thread_pool.submit(asyncio.run, client.get_filtered())
+    @staticmethod
+    def seed_run(backend: CostBackend, mission_id: str, count: int, prefix: str = "c") -> list[str]:
+        """Store ``count`` costs named ``<prefix>000…`` whose quantity is their rank.
 
-        method_desc = service_desc.methods_by_name["ListCosts"]
-        _, request, rpc = test_channel.take_unary_unary(method_desc)
+        Returns:
+            The names, in insertion order.
+        """
+        names = [f"{prefix}{rank:03d}" for rank in range(count)]
+        for rank, name in enumerate(names):
+            backend.seed(
+                mission_id,
+                setup_version_id=World.VERSION,
+                name=name,
+                cost=0.5 * rank,
+                quantity=float(rank),
+                rate=0.5,
+                unit="calls",
+                type=cost_enums_pb2.API_CALL,
+            )
+        return names
 
-        context = FakeContext()
-        response = mock_servicer.ListCosts(request, context)
-
-        rpc.send_initial_metadata(())
-        rpc.terminate(response, (), grpc.StatusCode.OK, "")
-
-        result = future_get.result(timeout=5.0)
-
-        # Should only see costs from original mission
-        assert len(result) == 1
-        assert result[0].name == name1
-        assert result[0].mission_id == client.mission_id
+    @staticmethod
+    def windows(backend: CostBackend, rpc: str) -> list[tuple[int, int]]:
+        """``(limit, offset)`` of every listing request the backend received."""
+        return [(request.pagination.limit, request.pagination.offset) for request in backend.named(rpc)]
 
 
-# ============================================================================
-# Test: OperationError outcomes and pagination
-# ============================================================================
+@pytest.fixture(autouse=True)
+async def _fast_retries(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[None]:
+    """Keep the documented retry policy (2 retries) but wait 1 ms between attempts."""
+    monkeypatch.setenv("CLIENT_BACKOFF_BASE_MS", "1")
+    get_client_settings.cache_clear()
+    yield
+    await GrpcClientWrapper.close_all_cached_channels()
 
 
-class TestResultOutcomes:
-    """Tests for ``CostResult`` outcomes holding an ``OperationError`` and for listing pagination."""
+@pytest.fixture
+async def backend() -> AsyncIterator[CostBackend]:
+    async with CostBackend() as running:
+        yield running
 
-    @pytest.mark.grpc
-    @pytest.mark.validation
-    def test_add_cost_operation_error_raises(
-            self,
-            client: GrpcCost,
-            serve: Callable[[str, Callable[[Any], Any]], Any],
-            thread_pool: futures.ThreadPoolExecutor,
+
+@pytest.fixture
+async def cost(backend: CostBackend) -> AsyncIterator[GrpcCost]:
+    client = GrpcCost(World.MISSION, World.SETUP, World.VERSION, World.configs(), backend.config())
+    yield client
+    await client.close()
+
+
+@pytest.mark.contract
+class TestWriteContract:
+    """``add`` records ``rate * quantity`` under the ids of the strategy; ``set_cost_config`` replaces the config."""
+
+    @pytest.mark.parametrize(
+        ("name", "config_name", "quantity", "type_number"),
+        [
+            ("prompt", "llm_in", 1234.0, cost_enums_pb2.TOKEN_INPUT),
+            ("answer", "llm_out", 0.5, cost_enums_pb2.TOKEN_OUTPUT),
+            ("tâche/été ✓ #1", "search", 3.0, cost_enums_pb2.API_CALL),
+            ("upload", "blob", 7.25, cost_enums_pb2.STORAGE),
+            ("train", "gpu", 1 / 3, cost_enums_pb2.TIME),
+            ("x" * 255, "misc", 0.3, cost_enums_pb2.OTHER),
+        ],
+    )
+    async def test_the_request_is_the_cost_computed_from_the_named_config(
+        self, cost: GrpcCost, backend: CostBackend, name: str, config_name: str, quantity: float, type_number: int
     ) -> None:
-        """A CreateCost result holding an OperationError raises CostServiceError."""
-        future = thread_pool.submit(asyncio.run, client.add("dup_cost", "gpt4_input", 10.0))
+        config = World.configs()[config_name]
 
-        serve(
-            "CreateCost",
-            lambda request: cost_dto_pb2.CreateCostResponse(
+        assert await cost.add(name, config_name, quantity) is None
+
+        assert backend.named("CreateCost") == [
+            cost_dto_pb2.CreateCostRequest(
+                mission_id=World.MISSION,
+                setup_version_id=World.VERSION,
+                name=name,
+                cost=config.rate * quantity,
+                quantity=quantity,
+                rate=config.rate,
+                unit=config.unit,
+                type=type_number,
+            )
+        ]
+        assert [(recorded.name, recorded.cost, recorded.type) for recorded in backend.costs(World.MISSION)] == [
+            (name, config.rate * quantity, type_number)
+        ]
+
+    @pytest.mark.parametrize("config_name", ["llm", "LLM_IN", "llm_in ", "", "ghost"])
+    async def test_a_config_name_that_is_not_an_exact_key_is_refused_before_any_rpc(
+        self, cost: GrpcCost, backend: CostBackend, config_name: str
+    ) -> None:
+        with pytest.raises(CostServiceError) as refusal:
+            await cost.add("prompt", config_name, 10.0)
+
+        assert str(refusal.value) == (
+            f"CostServiceError in CreateCost: Cost config {config_name} not found in the configuration."
+        )
+        assert backend.calls == []
+
+    async def test_an_operation_error_outcome_raises_with_identifier_code_and_message(
+        self, cost: GrpcCost, backend: CostBackend
+    ) -> None:
+        backend.answers["CreateCost"] = [
+            cost_dto_pb2.CreateCostResponse(
                 result=cost_messages_pb2.CostResult(
-                    identifier=request.name,
+                    identifier="costs:17",
                     error=bulk_pb2.OperationError(code="ALREADY_EXISTS", message="cost already recorded"),
                 )
-            ),
-        )
-
-        with pytest.raises(CostServiceError, match="dup_cost: ALREADY_EXISTS cost already recorded"):
-            future.result(timeout=5.0)
-
-    @pytest.mark.grpc
-    @pytest.mark.edge_case
-    def test_get_filtered_drops_error_results(
-            self,
-            client: GrpcCost,
-            serve: Callable[[str, Callable[[Any], Any]], Any],
-            thread_pool: futures.ThreadPoolExecutor,
-    ) -> None:
-        """A ListCosts result holding an OperationError is dropped and logged, the others are kept."""
-        kept = cost_messages_pb2.Cost(
-            mission_id=client.mission_id,
-            setup_version_id=client.setup_version_id,
-            name="kept",
-            cost=0.3,
-            quantity=10.0,
-            rate=0.03,
-            unit="tokens",
-            type=cost_enums_pb2.TOKEN_INPUT,
-        )
-        response = cost_dto_pb2.ListCostsResponse(
-            results=[
-                cost_messages_pb2.CostResult(identifier="kept", cost=kept),
-                cost_messages_pb2.CostResult(
-                    identifier="broken",
-                    error=bulk_pb2.OperationError(code="INTERNAL", message="corrupted row"),
-                ),
-            ],
-            bulk=bulk_pb2.BulkResponse(
-                total_processed=2,
-                total_failed=1,
-                pagination=pagination_pb2.PaginationResponse(total_count=2),
-            ),
-            total_cost=0.3,
-        )
-
-        with patch.object(logger, "warning") as warning:
-            future = thread_pool.submit(asyncio.run, client.get_filtered())
-            serve("ListCosts", lambda _request: response)
-            result = future.result(timeout=5.0)
-
-        assert [cost.name for cost in result] == ["kept"]
-        assert result[0].cost_type == CostType.TOKEN_INPUT
-        assert result[0].quantity == pytest.approx(10.0)
-        assert any("broken" in call.args and "corrupted row" in call.args for call in warning.call_args_list)
-
-    @pytest.mark.grpc
-    @pytest.mark.edge_case
-    def test_get_filtered_reads_every_page(
-            self,
-            client: GrpcCost,
-            serve: Callable[[str, Callable[[Any], Any]], Any],
-            mock_servicer: MockCostServicer,
-            thread_pool: futures.ThreadPoolExecutor,
-    ) -> None:
-        """Listings over 100 items are read page by page until total_count is reached."""
-        for i in range(150):
-            mock_servicer._validate_and_store_cost({
-                "cost": 0.03,
-                "name": f"page_cost_{i}",
-                "unit": "tokens",
-                "cost_type": CostType.TOKEN_INPUT,
-                "mission_id": client.mission_id,
-                "rate": 0.00003,
-                "quantity": 1000.0,
-                "setup_version_id": client.setup_version_id,
-            })
-
-        pages: list[tuple[int, int]] = []
-
-        def list_page(request: cost_dto_pb2.ListCostsRequest) -> cost_dto_pb2.ListCostsResponse:
-            pages.append((request.pagination.limit, request.pagination.offset))
-            return mock_servicer.ListCosts(request, FakeContext())
-
-        future = thread_pool.submit(asyncio.run, client.get_filtered())
-        serve("ListCosts", list_page)
-        serve("ListCosts", list_page)
-        result = future.result(timeout=5.0)
-
-        assert pages == [(100, 0), (100, 100)]
-        assert [cost.name for cost in result] == [f"page_cost_{i}" for i in range(150)]
-
-    @pytest.mark.grpc
-    @pytest.mark.validation
-    def test_get_empty_name_rejected(
-            self,
-            client: GrpcCost,
-            test_channel: grpc_testing.Channel,
-            mock_servicer: MockCostServicer,
-            thread_pool: futures.ThreadPoolExecutor,
-    ) -> None:
-        """An empty name breaks the CostFilter rules and surfaces INVALID_ARGUMENT."""
-        future = thread_pool.submit(asyncio.run, client.get(""))
-
-        method_desc = cost_service_pb2.DESCRIPTOR.services_by_name["CostService"].methods_by_name["ListCosts"]
-        _, request, rpc = test_channel.take_unary_unary(method_desc)
-        context = FakeContext()
-        response = mock_servicer.ListCosts(request, context)
-        rpc.send_initial_metadata(())
-        rpc.terminate(response, (), context._code, context._details)
-
-        assert context._code == grpc.StatusCode.INVALID_ARGUMENT
-        with pytest.raises(ServerError, match="INVALID_ARGUMENT"):
-            future.result(timeout=5.0)
-
-
-# ============================================================================
-# Test: get_cost_config() / set_cost_config() Methods
-# ============================================================================
-
-
-class TestCostConfig:
-    """Tests for ListCostConfigs and SetCostConfig through GrpcCost."""
-
-    @pytest.mark.grpc
-    @pytest.mark.smoke
-    def test_set_cost_config_success(
-            self,
-            client: GrpcCost,
-            cost_config: dict[str, CostConfig],
-            serve: Callable[[str, Callable[[Any], Any]], Any],
-            mock_servicer: MockCostServicer,
-            thread_pool: futures.ThreadPoolExecutor,
-    ) -> None:
-        """Every configuration stored returns True and sends the types by name."""
-        future = thread_pool.submit(asyncio.run, client.set_cost_config(list(cost_config.values())))
-        request = serve("SetCostConfig", lambda request: mock_servicer.SetCostConfig(request, FakeContext()))
-
-        assert future.result(timeout=5.0) is True
-        assert request.setup_version_id == client.setup_version_id
-        assert [(config.name, cost_enums_pb2.CostType.Name(config.type)) for config in request.configs] == [
-            (config.cost_name, config.cost_type) for config in cost_config.values()
+            )
         ]
-        assert len(mock_servicer.configs[client.setup_version_id]) == len(cost_config)
 
-    @pytest.mark.grpc
-    @pytest.mark.edge_case
-    def test_set_cost_config_failed_item_returns_false(
-            self,
-            client: GrpcCost,
-            cost_config: dict[str, CostConfig],
-            serve: Callable[[str, Callable[[Any], Any]], Any],
-            thread_pool: futures.ThreadPoolExecutor,
+        with pytest.raises(CostServiceError) as refusal:
+            await cost.add("prompt", "llm_in", 10.0)
+
+        assert str(refusal.value) == "CostServiceError in CreateCost: costs:17: ALREADY_EXISTS cost already recorded"
+
+    async def test_a_result_without_outcome_is_not_reported_as_recorded(
+        self, cost: GrpcCost, backend: CostBackend
     ) -> None:
-        """A configuration ending in an OperationError makes set_cost_config return False."""
-        response = cost_dto_pb2.SetCostConfigResponse(
-            results=[
-                cost_messages_pb2.CostResult(
-                    identifier="gpt4_input",
-                    config=cost_messages_pb2.CostConfig(
-                        name="gpt4_input", type=cost_enums_pb2.TOKEN_INPUT, unit="tokens", rate=0.00003
-                    ),
-                ),
-                cost_messages_pb2.CostResult(
-                    identifier="gpt4_output",
-                    error=bulk_pb2.OperationError(code="FAILED_PRECONDITION", message="rate locked"),
-                ),
-            ],
-            bulk=bulk_pb2.BulkResponse(total_processed=2, total_failed=1),
-        )
-        configs = [cost_config["gpt4_input"], cost_config["gpt4_output"]]
+        """The protocol requires ``has(result.cost) || has(result.error)``; nothing says the cost exists."""
+        backend.answers["CreateCost"] = [cost_dto_pb2.CreateCostResponse()]
 
-        with patch.object(logger, "warning") as warning:
-            future = thread_pool.submit(asyncio.run, client.set_cost_config(configs))
-            serve("SetCostConfig", lambda _request: response)
-            stored = future.result(timeout=5.0)
+        with pytest.raises(CostServiceError):
+            await cost.add("prompt", "llm_in", 10.0)
+
+    async def test_the_configuration_is_sent_whole_and_read_back_as_models(
+        self, cost: GrpcCost, backend: CostBackend
+    ) -> None:
+        configs = [
+            CostConfig(cost_name="gpu", cost_type="TIME", description="GPU hours", unit="hours", rate=1.75),
+            CostConfig(cost_name="llm_in", cost_type="TOKEN_INPUT", description="Prompt", unit="tokens", rate=3e-6),
+            CostConfig(cost_name="misc", cost_type="OTHER", description="Anything else", unit="units", rate=0.1),
+        ]
+        backend.configs[World.OLDER_VERSION] = [
+            cost_messages_pb2.CostResult(
+                identifier="retired",
+                config=cost_messages_pb2.CostConfig(name="retired", type=cost_enums_pb2.STORAGE, unit="GB", rate=9.0),
+            )
+        ]
+
+        assert await cost.set_cost_config(configs) is True
+
+        assert backend.named("SetCostConfig") == [
+            cost_dto_pb2.SetCostConfigRequest(
+                setup_version_id=World.VERSION,
+                configs=[
+                    cost_messages_pb2.CostConfig(
+                        name="gpu", type=cost_enums_pb2.TIME, description="GPU hours", unit="hours", rate=1.75
+                    ),
+                    cost_messages_pb2.CostConfig(
+                        name="llm_in", type=cost_enums_pb2.TOKEN_INPUT, description="Prompt", unit="tokens", rate=3e-6
+                    ),
+                    cost_messages_pb2.CostConfig(
+                        name="misc", type=cost_enums_pb2.OTHER, description="Anything else", unit="units", rate=0.1
+                    ),
+                ],
+            )
+        ]
+        assert await cost.get_cost_config() == configs
+        assert [request.setup_version_id for request in backend.named("ListCostConfigs")] == [World.VERSION]
+
+    async def test_a_second_call_replaces_the_first_configuration(self, cost: GrpcCost, backend: CostBackend) -> None:
+        first = [CostConfig(cost_name="gpu", cost_type="TIME", description="GPU", unit="hours", rate=1.75)]
+        second = [CostConfig(cost_name="blob", cost_type="STORAGE", description="Blob", unit="GB", rate=0.023)]
+
+        await cost.set_cost_config(first)
+        await cost.set_cost_config(second)
+
+        assert await cost.get_cost_config() == second
+
+    async def test_a_configuration_that_failed_to_store_makes_the_call_false(
+        self, cost: GrpcCost, backend: CostBackend
+    ) -> None:
+        backend.answers["SetCostConfig"] = [
+            cost_dto_pb2.SetCostConfigResponse(
+                results=[
+                    cost_messages_pb2.CostResult(
+                        identifier="gpu",
+                        config=cost_messages_pb2.CostConfig(name="gpu", type=cost_enums_pb2.TIME, unit="h", rate=1.75),
+                    ),
+                    cost_messages_pb2.CostResult(
+                        identifier="blob", error=bulk_pb2.OperationError(code="FAILED_PRECONDITION", message="locked")
+                    ),
+                ],
+                bulk=bulk_pb2.BulkResponse(total_processed=2, total_failed=1),
+            )
+        ]
+
+        with patch("digitalkin.grpc_servers.utils.grpc_error_handler.logger") as log:
+            stored = await cost.set_cost_config(list(World.configs().values())[:2])
 
         assert stored is False
-        assert any("gpt4_output" in call.args and "rate locked" in call.args for call in warning.call_args_list)
+        assert [call.args for call in log.warning.call_args_list] == [
+            ("%s dropped result %s: %s %s", "SetCostConfig", "blob", "FAILED_PRECONDITION", "locked")
+        ]
 
-    @pytest.mark.grpc
-    @pytest.mark.smoke
-    def test_get_cost_config_success(
-            self,
-            client: GrpcCost,
-            serve: Callable[[str, Callable[[Any], Any]], Any],
-            mock_servicer: MockCostServicer,
-            thread_pool: futures.ThreadPoolExecutor,
+    async def test_an_error_result_makes_the_call_false_even_when_the_bulk_summary_counts_none(
+        self, cost: GrpcCost, backend: CostBackend
     ) -> None:
-        """Stored configurations come back as SDK CostConfig models."""
-        mock_servicer.configs[client.setup_version_id] = [
-            cost_messages_pb2.CostConfig(
-                name="gpt4_input",
-                type=cost_enums_pb2.TOKEN_INPUT,
-                description="GPT-4 input tokens",
-                unit="tokens",
-                rate=0.00003,
+        """Contract: "True when no configuration failed to store".
+
+        The backend reports the failure in ``results`` (the SDK logs it as dropped) while its summary says 0 failed.
+        """
+        backend.answers["SetCostConfig"] = [
+            cost_dto_pb2.SetCostConfigResponse(
+                results=[
+                    cost_messages_pb2.CostResult(
+                        identifier="gpu", error=bulk_pb2.OperationError(code="FAILED_PRECONDITION", message="locked")
+                    )
+                ],
+                bulk=bulk_pb2.BulkResponse(total_processed=1, total_failed=0),
             )
         ]
 
-        future = thread_pool.submit(asyncio.run, client.get_cost_config())
-        request = serve("ListCostConfigs", lambda request: mock_servicer.ListCostConfigs(request, FakeContext()))
+        assert await cost.set_cost_config([World.configs()["gpu"]]) is False
 
-        assert request.setup_version_id == client.setup_version_id
-        assert (request.pagination.limit, request.pagination.offset) == (100, 0)
-        assert future.result(timeout=5.0) == [
-            CostConfig(
-                cost_name="gpt4_input",
-                cost_type="TOKEN_INPUT",
-                description="GPT-4 input tokens",
-                unit="tokens",
-                rate=0.00003,
-            )
+
+@pytest.mark.contract
+class TestHorizonCostConfig:
+    """Horizon answers ``ListCostConfigs`` and ``SetCostConfig`` with UNIMPLEMENTED (``cost/index.ts:128-142``)."""
+
+    async def test_reading_or_storing_a_configuration_raises_and_add_keeps_the_declared_prices(
+        self, cost: GrpcCost, backend: CostBackend
+    ) -> None:
+        backend.faults["ListCostConfigs"] = [(grpc.StatusCode.UNIMPLEMENTED, "ListCostConfigs not implemented", False)]
+        backend.faults["SetCostConfig"] = [(grpc.StatusCode.UNIMPLEMENTED, "SetCostConfig not implemented", False)]
+        repriced = CostConfig(cost_name="llm_in", cost_type="TOKEN_INPUT", unit="tokens", rate=1.0)
+
+        with pytest.raises(ServerError, match=r"\[UNIMPLEMENTED\] ListCostConfigs not implemented"):
+            await cost.get_cost_config()
+        with pytest.raises(ServerError, match=r"\[UNIMPLEMENTED\] SetCostConfig not implemented"):
+            await cost.set_cost_config([repriced])
+        await cost.add("prompt", "llm_in", 10.0)
+
+        assert [recorded.rate for recorded in backend.costs(World.MISSION)] == [World.configs()["llm_in"].rate]
+
+
+@pytest.mark.validation
+class TestRefusals:
+    """What the CostService rules refuse surfaces as an error, once, and changes nothing."""
+
+    @pytest.mark.parametrize(
+        ("name", "quantity", "violations"),
+        [
+            ("refund", -0.5, {"cost:double.gte", "quantity:double.gte"}),
+            ("not-a-number", math.nan, {"cost:double.finite", "quantity:double.finite"}),
+            ("unbounded", math.inf, {"cost:double.finite", "quantity:double.finite"}),
+            ("", 1.0, {"name:required"}),
+            ("x" * 256, 1.0, {"name:string.max_len"}),
+        ],
+    )
+    async def test_an_invalid_cost_is_refused_once_and_nothing_is_recorded(
+        self, cost: GrpcCost, backend: CostBackend, name: str, quantity: float, violations: set[str]
+    ) -> None:
+        with pytest.raises(ServerError) as refusal:
+            await cost.add(name, "search", quantity)
+
+        assert type(refusal.value) is ServerError
+        prefix = "gRPC CreateCost failed: [gRPC-client:CostService.CreateCost] [INVALID_ARGUMENT] "
+        assert str(refusal.value).startswith(prefix)
+        assert violations <= set(str(refusal.value).removeprefix(prefix).split("; "))
+        assert len(backend.named("CreateCost")) == 1
+        assert backend.costs(World.MISSION) == []
+
+    async def test_a_zero_quantity_is_a_valid_free_usage(self, cost: GrpcCost, backend: CostBackend) -> None:
+        await cost.add("warmup", "gpu", 0.0)
+
+        assert [(recorded.name, recorded.quantity, recorded.cost) for recorded in backend.costs(World.MISSION)] == [
+            ("warmup", 0.0, 0.0)
         ]
 
-    @pytest.mark.grpc
-    @pytest.mark.edge_case
-    def test_get_cost_config_drops_error_results(
-            self,
-            client: GrpcCost,
-            serve: Callable[[str, Callable[[Any], Any]], Any],
-            thread_pool: futures.ThreadPoolExecutor,
+    async def test_ids_outside_the_protocol_namespaces_are_refused(self, backend: CostBackend) -> None:
+        """A mission id without the ``missions:`` prefix works on ``DefaultCost`` and is refused here."""
+        client = GrpcCost("m1", World.SETUP, "v1", World.configs(), backend.config())
+
+        with pytest.raises(ServerError) as refusal:
+            await client.add("prompt", "llm_in", 1.0)
+
+        details = str(refusal.value).split("[INVALID_ARGUMENT] ")[1].split("; ")
+        assert {"mission_id:string.prefix", "setup_version_id:string.prefix"} <= set(details)
+        assert backend.rows == {}
+        await client.close()
+
+    @pytest.mark.parametrize(
+        ("configs", "violation"),
+        [
+            ([CostConfig(cost_name="free", cost_type="OTHER", unit="u", rate=0.0)], "configs.rate:double.gt"),
+            ([CostConfig(cost_name="a", cost_type="TIME", unit="", rate=1.0)], "configs.unit:required"),
+            (
+                [
+                    CostConfig(cost_name="twin", cost_type="TIME", unit="h", rate=1.0),
+                    CostConfig(cost_name="twin", cost_type="OTHER", unit="u", rate=2.0),
+                ],
+                ":set_cost_config_request.unique_names",
+            ),
+            (
+                [CostConfig(cost_name=f"c{rank}", cost_type="TIME", unit="h", rate=1.0) for rank in range(101)],
+                "configs:repeated.max_items",
+            ),
+        ],
+    )
+    async def test_a_refused_configuration_leaves_the_stored_one_untouched(
+        self, cost: GrpcCost, backend: CostBackend, configs: list[CostConfig], violation: str
     ) -> None:
-        """A ListCostConfigs result holding an OperationError is dropped."""
-        response = cost_dto_pb2.ListCostConfigsResponse(
-            results=[
-                cost_messages_pb2.CostResult(
-                    identifier="api_call",
-                    config=cost_messages_pb2.CostConfig(
-                        name="api_call", type=cost_enums_pb2.API_CALL, unit="calls", rate=0.001
+        kept = [CostConfig(cost_name="gpu", cost_type="TIME", description="GPU", unit="hours", rate=1.75)]
+        await cost.set_cost_config(kept)
+
+        with pytest.raises(ServerError) as refusal:
+            await cost.set_cost_config(configs)
+
+        assert "[INVALID_ARGUMENT]" in str(refusal.value)
+        assert violation in str(refusal.value).split("[INVALID_ARGUMENT] ")[1].split("; ")
+        assert len(backend.named("SetCostConfig")) == 2
+        assert await cost.get_cost_config() == kept
+
+    @pytest.mark.parametrize(
+        ("names", "cost_types", "violation"),
+        [
+            ([""], None, "filter.names:string.min_len"),
+            (["lookup", ""], None, "filter.names:string.min_len"),
+            ([f"n{rank}" for rank in range(101)], None, "filter.names:repeated.max_items"),
+            (None, ["TIME"] * 17, "filter.types:repeated.max_items"),
+            (None, ["COST_TYPE_UNSPECIFIED"], "filter.types:enum.not_in"),
+        ],
+        ids=["empty-name", "one-empty-name", "101-names", "17-types", "unspecified-type"],
+    )
+    async def test_a_listing_filter_outside_the_protocol_bounds_raises_instead_of_reading_empty(
+        self,
+        cost: GrpcCost,
+        backend: CostBackend,
+        names: list[str] | None,
+        cost_types: list[Any] | None,
+        violation: str,
+    ) -> None:
+        """An empty list would tell the caller the mission spent nothing."""
+        World.seed_run(backend, World.MISSION, 2)
+
+        with pytest.raises(ServerError) as refusal:
+            await cost.get_filtered(names=names, cost_types=cost_types)
+
+        assert str(refusal.value) == (
+            f"gRPC ListCosts failed: [gRPC-client:CostService.ListCosts] [INVALID_ARGUMENT] {violation}"
+        )
+        assert len(backend.named("ListCosts")) == 1
+
+    async def test_get_with_an_empty_name_is_refused_like_any_empty_name_filter(
+        self, cost: GrpcCost, backend: CostBackend
+    ) -> None:
+        World.seed_run(backend, World.MISSION, 2)
+
+        with pytest.raises(ServerError, match=r"\[INVALID_ARGUMENT\] filter\.names:string\.min_len$"):
+            await cost.get("")
+
+    async def test_filters_at_the_protocol_bounds_are_accepted(self, cost: GrpcCost, backend: CostBackend) -> None:
+        """100 names and 16 types are the largest filters ``CostFilter`` takes."""
+        names = World.seed_run(backend, World.MISSION, 120)
+
+        costs = await cost.get_filtered(names=names[10:110], cost_types=["API_CALL", "TIME"] * 8)
+
+        assert [found.name for found in costs] == names[10:110]
+        (request,) = backend.named("ListCosts")
+        assert (len(request.filter.names), len(request.filter.types)) == (100, 16)
+
+    @pytest.mark.parametrize("label", ["GPU_SECONDS", "time", "Time", ""])
+    async def test_a_cost_type_label_the_protocol_does_not_define_is_refused_before_any_rpc(
+        self, cost: GrpcCost, backend: CostBackend, label: str
+    ) -> None:
+        with pytest.raises(CostServiceError) as refusal:
+            await cost.get_filtered(cost_types=[label])  # type: ignore[list-item]
+
+        assert str(refusal.value) == f'Unexpected error in ListCosts: unknown enum label "{label}"'
+        assert backend.calls == []
+
+
+@pytest.mark.idempotency
+class TestCreateCostIdempotency:
+    """One ``add`` is one cost: one ``x-idempotency-key`` per cost, on every attempt and every resend.
+
+    ``exec_grpc_query`` sends a CreateCost up to 3 times on UNAVAILABLE, INTERNAL and DEADLINE_EXCEEDED.
+    ``CostBackend`` answers a replayed key with the cost it first recorded, scoped to the mission, as the
+    backend does since horizon-back #463. A cost no answer confirms is parked, not raised, and resent under
+    its key after the next confirmed cost and at ``close``.
+    """
+
+    @staticmethod
+    def keys(backend: CostBackend) -> list[str]:
+        """``x-idempotency-key`` of every CreateCost, in arrival order."""
+        return [
+            headers.get("x-idempotency-key", "")
+            for (rpc, _), headers in zip(backend.calls, backend.headers, strict=True)
+            if rpc == "CreateCost"
+        ]
+
+    async def test_an_outage_before_the_write_is_retried_into_exactly_one_cost_under_one_key(
+        self, cost: GrpcCost, backend: CostBackend
+    ) -> None:
+        backend.faults["CreateCost"] = [(grpc.StatusCode.UNAVAILABLE, "restarting", False)] * 2
+
+        await cost.add("prompt", "llm_in", 10.0)
+
+        keys = self.keys(backend)
+        assert len(keys) == 3
+        assert len(set(keys)) == 1
+        assert re.fullmatch(r"[0-9a-f]{32}", keys[0])
+        assert [recorded.name for recorded in backend.costs(World.MISSION)] == ["prompt"]
+
+    async def test_an_answer_lost_after_the_write_does_not_record_the_cost_twice(
+        self, cost: GrpcCost, backend: CostBackend
+    ) -> None:
+        """The backend stores the cost, then the answer is lost: the retry carries the key and is answered the cost."""
+        backend.faults["CreateCost"] = [(grpc.StatusCode.INTERNAL, "answer lost", True)]
+
+        await cost.add("prompt", "llm_in", 10.0)
+
+        assert [recorded.name for recorded in backend.costs(World.MISSION)] == ["prompt"]
+        keys = self.keys(backend)
+        assert len(keys) == 2
+        assert keys[0] == keys[1]
+
+    async def test_two_identical_costs_are_two_costs_under_two_keys(self, cost: GrpcCost, backend: CostBackend) -> None:
+        """The key is minted per cost, not derived from its content: two equal LLM calls are billed twice."""
+        await cost.add("prompt", "llm_in", 10.0)
+        await cost.add("prompt", "llm_in", 10.0)
+
+        assert [(recorded.name, recorded.quantity) for recorded in backend.costs(World.MISSION)] == [
+            ("prompt", 10.0),
+            ("prompt", 10.0),
+        ]
+        keys = self.keys(backend)
+        assert len(keys) == 2
+        assert keys[0] != keys[1]
+
+    async def test_an_outage_outlasting_the_retries_parks_the_cost_and_the_next_confirmed_cost_resends_it(
+        self, cost: GrpcCost, backend: CostBackend
+    ) -> None:
+        backend.faults["CreateCost"] = [(grpc.StatusCode.UNAVAILABLE, "restarting", False)] * 3
+
+        await cost.add("prompt", "llm_in", 10.0)
+
+        assert backend.costs(World.MISSION) == []
+
+        await cost.add("answer", "llm_out", 4.0)
+
+        assert [recorded.name for recorded in backend.costs(World.MISSION)] == ["answer", "prompt"]
+        names = [request.name for request in backend.named("CreateCost")]
+        keys = self.keys(backend)
+        prompt_keys = {key for name, key in zip(names, keys, strict=True) if name == "prompt"}
+        assert names == ["prompt"] * 3 + ["answer", "prompt"]
+        assert len(prompt_keys) == 1
+
+    async def test_a_resend_whose_answer_is_lost_still_records_the_cost_once(
+        self, cost: GrpcCost, backend: CostBackend
+    ) -> None:
+        backend.faults["CreateCost"] = [
+            *[(grpc.StatusCode.UNAVAILABLE, "restarting", False)] * 3,
+            None,
+            (grpc.StatusCode.INTERNAL, "answer lost", True),
+        ]
+
+        await cost.add("prompt", "llm_in", 10.0)
+        await cost.add("answer", "llm_out", 4.0)
+
+        assert [recorded.name for recorded in backend.costs(World.MISSION)] == ["answer", "prompt"]
+        assert [request.name for request in backend.named("CreateCost")] == ["prompt"] * 3 + ["answer"] + ["prompt"] * 2
+
+    async def test_parked_costs_are_resent_in_order_at_close(self, cost: GrpcCost, backend: CostBackend) -> None:
+        backend.faults["CreateCost"] = [(grpc.StatusCode.DEADLINE_EXCEEDED, "slow", False)] * 6
+
+        await cost.add("prompt", "llm_in", 10.0)
+        await cost.add("answer", "llm_out", 4.0)
+        await cost.close()
+
+        assert [recorded.name for recorded in backend.costs(World.MISSION)] == ["prompt", "answer"]
+
+    async def test_a_cost_still_unconfirmed_at_close_is_logged_with_its_key_and_content(
+        self, cost: GrpcCost, backend: CostBackend, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        backend.faults["CreateCost"] = [(grpc.StatusCode.UNAVAILABLE, "restarting", False)] * 6
+
+        await cost.add("prompt", "llm_in", 10.0)
+        with caplog.at_level(logging.ERROR, logger="digitalkin"):
+            await cost.close()
+
+        lost = [record.getMessage() for record in caplog.records if "[VALIDATE COST-LOST]" in record.getMessage()]
+        assert len(lost) == 1
+        assert f"key={self.keys(backend)[0]}:" in lost[0]
+        assert "'name': 'prompt'" in lost[0]
+        assert "'quantity': 10.0" in lost[0]
+        assert "'mission_id': 'missions:alpha'" in lost[0]
+        assert backend.costs(World.MISSION) == []
+
+    async def test_flush_resends_the_parked_costs_while_the_run_is_live(
+        self, cost: GrpcCost, backend: CostBackend
+    ) -> None:
+        """``BaseModule.stop`` flushes before ``stream.end``: after it the backend refuses the task's costs."""
+        backend.faults["CreateCost"] = [(grpc.StatusCode.UNAVAILABLE, "restarting", False)] * 3
+        await cost.add("prompt", "llm_in", 10.0)
+
+        await cost.flush()
+
+        assert [recorded.name for recorded in backend.costs(World.MISSION)] == ["prompt"]
+        keys = self.keys(backend)
+        assert len(set(keys)) == 1
+
+    async def test_a_flush_without_parked_costs_sends_nothing(self, cost: GrpcCost, backend: CostBackend) -> None:
+        await cost.flush()
+
+        assert backend.calls == []
+
+    async def test_a_flush_stops_at_its_budget_and_close_resends_under_the_same_key(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        cost: GrpcCost,
+        backend: CostBackend,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """A hanging cost service holds ``stream.end`` back by the budget at most; the cost stays parked."""
+        monkeypatch.setenv("CLIENT_COST_FLUSH_TIMEOUT", "0.2")
+        get_client_settings.cache_clear()
+        backend.faults["CreateCost"] = [(grpc.StatusCode.UNAVAILABLE, "restarting", False)] * 3
+        await cost.add("prompt", "llm_in", 10.0)
+        backend.gate = asyncio.Event()
+        loop = asyncio.get_running_loop()
+
+        with caplog.at_level(logging.WARNING, logger="digitalkin"):
+            started = loop.time()
+            await cost.flush()
+            elapsed = loop.time() - started
+
+        assert elapsed < 1.0
+        assert [
+            record.getMessage() for record in caplog.records if "[VALIDATE COST-FLUSH-BUDGET]" in record.getMessage()
+        ] == ["[VALIDATE COST-FLUSH-BUDGET] flush budget spent, 1 costs still parked"]
+        backend.gate.set()
+        await cost.close()
+
+        assert [recorded.name for recorded in backend.costs(World.MISSION)] == ["prompt"]
+        assert len(set(self.keys(backend))) == 1
+
+    async def test_close_stops_at_the_budget_and_logs_what_is_still_parked(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        cost: GrpcCost,
+        backend: CostBackend,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """A hanging cost service cannot hold the task's cleanup: the cost is logged with its content instead."""
+        monkeypatch.setenv("CLIENT_COST_FLUSH_TIMEOUT", "0.2")
+        get_client_settings.cache_clear()
+        backend.faults["CreateCost"] = [(grpc.StatusCode.UNAVAILABLE, "restarting", False)] * 3
+        await cost.add("prompt", "llm_in", 10.0)
+        backend.gate = asyncio.Event()
+        loop = asyncio.get_running_loop()
+
+        with caplog.at_level(logging.ERROR, logger="digitalkin"):
+            started = loop.time()
+            await cost.close()
+            elapsed = loop.time() - started
+        backend.gate.set()
+
+        assert elapsed < 1.0
+        lost = [record.getMessage() for record in caplog.records if "[VALIDATE COST-LOST]" in record.getMessage()]
+        assert len(lost) == 1
+        assert self.keys(backend)[0] in lost[0]
+        assert "'name': 'prompt'" in lost[0]
+
+    async def test_a_resend_where_no_task_is_bound_names_the_task_of_the_first_send(
+        self, cost: GrpcCost, backend: CostBackend
+    ) -> None:
+        """A shutdown cleans sessions up outside their task: without its ids the backend refuses the cost."""
+        backend.faults["CreateCost"] = [(grpc.StatusCode.UNAVAILABLE, "restarting", False)] * 3
+        token = RequestContext.bind(task_id="tasks:t-1", setup_id="setups:s-1", mission_id=World.MISSION)
+        try:
+            await cost.add("prompt", "llm_in", 10.0)
+        finally:
+            RequestContext.reset(token)
+
+        await cost.close()
+
+        assert [recorded.name for recorded in backend.costs(World.MISSION)] == ["prompt"]
+        sent = [
+            (headers.get("x-idempotency-key"), headers.get("x-task-id"), headers.get("x-setup-id"))
+            for (rpc, _), headers in zip(backend.calls, backend.headers, strict=True)
+            if rpc == "CreateCost"
+        ]
+        assert len(sent) == 4
+        assert len(set(sent)) == 1
+        assert sent[0][1:] == ("tasks:t-1", "setups:s-1")
+
+    async def test_a_final_refusal_raises_and_is_never_resent(self, cost: GrpcCost, backend: CostBackend) -> None:
+        backend.faults["CreateCost"] = [(grpc.StatusCode.FAILED_PRECONDITION, "mission closed", False)]
+
+        with pytest.raises(ServerError, match=r"\[FAILED_PRECONDITION\] mission closed"):
+            await cost.add("prompt", "llm_in", 10.0)
+        await cost.add("answer", "llm_out", 4.0)
+        await cost.close()
+
+        assert [request.name for request in backend.named("CreateCost")] == ["prompt", "answer"]
+        assert [recorded.name for recorded in backend.costs(World.MISSION)] == ["answer"]
+
+    async def test_an_answer_for_another_cost_is_refused_and_not_counted(
+        self, cost: GrpcCost, backend: CostBackend
+    ) -> None:
+        backend.answers["CreateCost"] = [
+            cost_dto_pb2.CreateCostResponse(
+                result=cost_messages_pb2.CostResult(
+                    identifier="other",
+                    cost=cost_messages_pb2.Cost(
+                        mission_id=World.MISSION,
+                        setup_version_id=World.VERSION,
+                        name="other",
+                        quantity=10.0,
+                        unit="tokens",
+                        type=cost_enums_pb2.TOKEN_INPUT,
                     ),
-                ),
-                cost_messages_pb2.CostResult(
-                    identifier="legacy",
-                    error=bulk_pb2.OperationError(code="DATA_LOSS", message="unreadable config"),
-                ),
-            ],
-            bulk=bulk_pb2.BulkResponse(
-                total_processed=2,
-                total_failed=1,
-                pagination=pagination_pb2.PaginationResponse(total_count=2),
+                )
+            )
+        ]
+        await cost.set_limits([QuantityLimit(name="llm_in", type=CostTypeEnum.TOKEN_INPUT, max_value=10.0)])
+
+        with pytest.raises(CostServiceError, match=r"answered cost 'other' x10\.0, not 'prompt' x10\.0"):
+            await cost.add("prompt", "llm_in", 10.0)
+
+        assert await cost.check_limit("llm_in", 10.0)
+
+    async def test_an_open_circuit_parks_the_cost_without_reaching_the_backend(
+        self, monkeypatch: pytest.MonkeyPatch, backend: CostBackend
+    ) -> None:
+        monkeypatch.setenv("CLIENT_CIRCUIT_BREAKER_FAIL_MAX", "1")
+        get_client_settings.cache_clear()
+        CircuitBreaker.clear_all()
+        client = GrpcCost(World.MISSION, World.SETUP, World.VERSION, World.configs(), backend.config())
+        backend.faults["CreateCost"] = [(grpc.StatusCode.UNAVAILABLE, "restarting", False)] * 3
+        try:
+            await client.add("prompt", "llm_in", 10.0)
+            await client.add("answer", "llm_out", 4.0)
+
+            assert len(backend.named("CreateCost")) == 3
+            assert backend.costs(World.MISSION) == []
+        finally:
+            await client.close()
+
+
+@pytest.mark.wire
+class TestListings:
+    """What a backend answers to ``ListCosts`` and ``ListCostConfigs``, and how it reaches the caller."""
+
+    async def test_every_field_of_a_backend_cost_reaches_cost_data_exactly(
+        self, cost: GrpcCost, backend: CostBackend
+    ) -> None:
+        rows = [
+            (World.VERSION, "prompt", 0.1 + 0.2, 1e-9, 3e8, "tokens", "TOKEN_INPUT"),
+            (World.OLDER_VERSION, "answer", 123456789.12345679, 2.0**53, 1.37174211e-8, "tokens", "TOKEN_OUTPUT"),
+            (World.VERSION, "lookup", 0.0, 0.0, 0.005, "calls", "API_CALL"),
+            (World.VERSION, "upload", 5e-324, 1.7976931348623157e308, 0.0, "GB", "STORAGE"),
+            (World.OLDER_VERSION, "train", 2.25, 1 / 3, 6.75, "hours", "TIME"),
+            (World.VERSION, "misc item #7", 1.0, 1.0, 1.0, "units", "OTHER"),
+        ]
+        for version, name, amount, quantity, rate, unit, type_name in rows:
+            backend.seed(
+                World.MISSION,
+                setup_version_id=version,
+                name=name,
+                cost=amount,
+                quantity=quantity,
+                rate=rate,
+                unit=unit,
+                type=type_name,
+            )
+
+        assert await cost.get_filtered() == [
+            CostData(
+                cost=amount,
+                mission_id=World.MISSION,
+                name=name,
+                cost_type=CostType[type_name],
+                unit=unit,
+                rate=rate,
+                setup_version_id=version,
+                quantity=quantity,
+            )
+            for version, name, amount, quantity, rate, unit, type_name in rows
+        ]
+
+    @pytest.mark.parametrize(
+        ("names", "cost_types", "sent_names", "sent_types", "returned"),
+        [
+            (None, None, [], [], ["a", "b", "c", "b", "d"]),
+            ([], [], [], [], ["a", "b", "c", "b", "d"]),
+            (["b", "zz"], None, ["b", "zz"], [], ["b", "b"]),
+            (None, ["TIME", "API_CALL"], [], [cost_enums_pb2.TIME, cost_enums_pb2.API_CALL], ["b", "c", "b"]),
+            (["d", "b", "a"], ["API_CALL", "OTHER"], ["d", "b", "a"], [3, 6], ["b", "d"]),
+            (["a"], ["TOKEN_OUTPUT"], ["a"], [cost_enums_pb2.TOKEN_OUTPUT], []),
+        ],
+    )
+    async def test_filters_travel_as_names_and_enum_numbers_and_combine_with_and(
+        self,
+        cost: GrpcCost,
+        backend: CostBackend,
+        names: list[str] | None,
+        cost_types: list[Any] | None,
+        sent_names: list[str],
+        sent_types: list[int],
+        returned: list[str],
+    ) -> None:
+        for name, type_name in [("a", "TOKEN_INPUT"), ("b", "API_CALL"), ("c", "TIME"), ("b", "TIME"), ("d", "OTHER")]:
+            backend.seed(
+                World.MISSION,
+                setup_version_id=World.VERSION,
+                name=name,
+                cost=1.0,
+                quantity=1.0,
+                rate=1.0,
+                unit="u",
+                type=type_name,
+            )
+
+        costs = await cost.get_filtered(names=names, cost_types=cost_types)
+
+        (request,) = backend.named("ListCosts")
+        assert request.mission_id == World.MISSION
+        assert (list(request.filter.names), list(request.filter.types)) == (sent_names, sent_types)
+        assert list(request.filter.setup_version_ids) == []
+        assert [found.name for found in costs] == returned
+
+    async def test_get_returns_every_cost_carrying_the_name_in_backend_order(
+        self, cost: GrpcCost, backend: CostBackend
+    ) -> None:
+        for name, quantity in [("other", 1.0), ("call", 7.0), ("other", 2.0), ("call", 3.0), ("caller", 9.0)]:
+            backend.seed(
+                World.MISSION,
+                setup_version_id=World.VERSION,
+                name=name,
+                cost=quantity,
+                quantity=quantity,
+                rate=1.0,
+                unit="u",
+                type="API_CALL",
+            )
+
+        costs = await cost.get("call")
+
+        assert [list(request.filter.names) for request in backend.named("ListCosts")] == [["call"]]
+        assert [(found.name, found.quantity) for found in costs] == [("call", 7.0), ("call", 3.0)]
+
+    async def test_only_the_mission_of_the_strategy_is_listed(self, cost: GrpcCost, backend: CostBackend) -> None:
+        """Another mission holds costs of the same names: none of them is read."""
+        for mission_id, quantity in [(World.OTHER_MISSION, 5.0), (World.MISSION, 1.0), (World.OTHER_MISSION, 6.0)]:
+            backend.seed(
+                mission_id,
+                setup_version_id=World.VERSION,
+                name="prompt",
+                cost=quantity,
+                quantity=quantity,
+                rate=1.0,
+                unit="u",
+                type="TOKEN_INPUT",
+            )
+
+        costs = await cost.get("prompt")
+
+        assert [(found.mission_id, found.quantity) for found in costs] == [(World.MISSION, 1.0)]
+        assert [request.mission_id for request in backend.named("ListCosts")] == [World.MISSION]
+
+    async def test_error_rows_are_dropped_with_their_content_logged_and_the_others_kept_in_order(
+        self, cost: GrpcCost, backend: CostBackend
+    ) -> None:
+        World.seed_run(backend, World.MISSION, 3)
+        backend.rows[World.MISSION].insert(
+            1,
+            cost_messages_pb2.CostResult(
+                identifier="costs:broken", error=bulk_pb2.OperationError(code="DATA_LOSS", message="corrupted row")
             ),
         )
 
-        future = thread_pool.submit(asyncio.run, client.get_cost_config())
-        serve("ListCostConfigs", lambda _request: response)
-        result = future.result(timeout=5.0)
+        with patch("digitalkin.grpc_servers.utils.grpc_error_handler.logger") as log:
+            costs = await cost.get_filtered()
 
-        assert [(config.cost_name, config.cost_type, config.rate) for config in result] == [
-            ("api_call", "API_CALL", 0.001)
+        assert [found.name for found in costs] == ["c000", "c001", "c002"]
+        assert [call.args for call in log.warning.call_args_list] == [
+            ("%s dropped result %s: %s %s", "ListCosts", "costs:broken", "DATA_LOSS", "corrupted row")
         ]
 
-
-class TestListAll:
-    """``_list_all``: unspecified cost types are dropped, and a zero total_count pages until a short page."""
-
-    @pytest.mark.grpc
-    @pytest.mark.edge_case
-    def test_get_filtered_drops_unspecified_cost_type(
-            self,
-            client: GrpcCost,
-            serve: Callable[[str, Callable[[Any], Any]], Any],
-            thread_pool: futures.ThreadPoolExecutor,
+    async def test_rows_without_a_cost_type_are_dropped_with_their_content_logged(
+        self, cost: GrpcCost, backend: CostBackend
     ) -> None:
-        """A ListCosts cost with COST_TYPE_UNSPECIFIED is dropped and logged with its content, not raised."""
-        response = cost_dto_pb2.ListCostsResponse(
-            results=[
-                cost_messages_pb2.CostResult(
-                    identifier="kept",
-                    cost=cost_messages_pb2.Cost(
-                        mission_id=client.mission_id, name="kept", cost=0.3, type=cost_enums_pb2.TOKEN_INPUT
-                    ),
-                ),
-                cost_messages_pb2.CostResult(
-                    identifier="untyped",
-                    cost=cost_messages_pb2.Cost(
-                        mission_id=client.mission_id, name="untyped_cost", type=cost_enums_pb2.COST_TYPE_UNSPECIFIED
-                    ),
-                ),
-            ],
-            bulk=bulk_pb2.BulkResponse(total_processed=2, pagination=pagination_pb2.PaginationResponse(total_count=2)),
+        """``COST_TYPE_UNSPECIFIED`` and a result with no outcome at all have no SDK ``CostType``."""
+        World.seed_run(backend, World.MISSION, 2)
+        untyped = cost_messages_pb2.CostResult(
+            identifier="costs:untyped",
+            cost=cost_messages_pb2.Cost(mission_id=World.MISSION, name="legacy", cost=4.0, quantity=4.0),
+        )
+        empty = cost_messages_pb2.CostResult(identifier="costs:empty")
+        backend.rows[World.MISSION][1:1] = [untyped, empty]
+
+        with patch("digitalkin.services.cost.grpc_cost.logger") as log:
+            costs = await cost.get_filtered()
+
+        assert [found.name for found in costs] == ["c000", "c001"]
+        assert [call.args for call in log.warning.call_args_list] == [
+            ("%s dropped result with an unspecified cost type: %s", "ListCosts", untyped),
+            ("%s dropped result with an unspecified cost type: %s", "ListCosts", empty),
+        ]
+
+    async def test_a_cost_type_added_by_a_newer_backend_does_not_fail_the_listing(
+        self, cost: GrpcCost, backend: CostBackend
+    ) -> None:
+        """Proto3 enums are open: number 7 arrives intact. Like UNSPECIFIED it has no SDK ``CostType``."""
+        World.seed_run(backend, World.MISSION, 2)
+        backend.seed(
+            World.MISSION,
+            setup_version_id=World.VERSION,
+            name="carbon",
+            cost=1.0,
+            quantity=1.0,
+            rate=1.0,
+            unit="g",
+            type=7,
         )
 
-        with patch("digitalkin.services.cost.grpc_cost.logger") as log:
-            future = thread_pool.submit(asyncio.run, client.get_filtered())
-            serve("ListCosts", lambda _request: response)
-            result = future.result(timeout=5.0)
+        costs = await cost.get_filtered()
 
-        assert [cost.name for cost in result] == ["kept"]
-        dropped = [
-            call.args
-            for call in log.warning.call_args_list
-            if call.args[0] == "%s dropped result with an unspecified cost type: %s"
-        ]
-        assert [(args[1], args[2].identifier, args[2].cost.name) for args in dropped] == [
-            ("ListCosts", "untyped", "untyped_cost")
-        ]
+        assert [found.name for found in costs] == ["c000", "c001"]
 
-    @pytest.mark.grpc
-    @pytest.mark.edge_case
-    def test_get_cost_config_drops_unspecified_cost_type(
-            self,
-            client: GrpcCost,
-            serve: Callable[[str, Callable[[Any], Any]], Any],
-            thread_pool: futures.ThreadPoolExecutor,
+    async def test_unreadable_and_untyped_configurations_are_dropped_from_the_listing(
+        self, cost: GrpcCost, backend: CostBackend
     ) -> None:
-        """A ListCostConfigs config with COST_TYPE_UNSPECIFIED is dropped and logged with its content."""
-        response = cost_dto_pb2.ListCostConfigsResponse(
-            results=[
-                cost_messages_pb2.CostResult(
-                    identifier="untyped",
-                    config=cost_messages_pb2.CostConfig(
-                        name="untyped_config", type=cost_enums_pb2.COST_TYPE_UNSPECIFIED, unit="u", rate=1.0
-                    ),
-                ),
-                cost_messages_pb2.CostResult(
-                    identifier="api_call",
-                    config=cost_messages_pb2.CostConfig(
-                        name="api_call", type=cost_enums_pb2.API_CALL, unit="calls", rate=0.001
-                    ),
-                ),
-            ],
-            bulk=bulk_pb2.BulkResponse(total_processed=2, pagination=pagination_pb2.PaginationResponse(total_count=2)),
+        untyped = cost_messages_pb2.CostResult(
+            identifier="untyped", config=cost_messages_pb2.CostConfig(name="untyped", unit="u", rate=1.0)
         )
-
-        with patch("digitalkin.services.cost.grpc_cost.logger") as log:
-            future = thread_pool.submit(asyncio.run, client.get_cost_config())
-            serve("ListCostConfigs", lambda _request: response)
-            result = future.result(timeout=5.0)
-
-        assert [(config.cost_name, config.cost_type) for config in result] == [("api_call", "API_CALL")]
-        dropped = [
-            call.args
-            for call in log.warning.call_args_list
-            if call.args[0] == "%s dropped result with an unspecified cost type: %s"
+        backend.configs[World.VERSION] = [
+            untyped,
+            cost_messages_pb2.CostResult(
+                identifier="legacy", error=bulk_pb2.OperationError(code="DATA_LOSS", message="unreadable config")
+            ),
+            cost_messages_pb2.CostResult(
+                identifier="search",
+                config=cost_messages_pb2.CostConfig(
+                    name="search", type=cost_enums_pb2.API_CALL, unit="calls", rate=5e-3
+                ),
+            ),
         ]
-        assert [(args[1], args[2].config.name) for args in dropped] == [("ListCostConfigs", "untyped_config")]
-
-    @pytest.mark.grpc
-    @pytest.mark.edge_case
-    def test_get_filtered_zero_total_count_reads_until_short_page(
-            self,
-            client: GrpcCost,
-            serve: Callable[[str, Callable[[Any], Any]], Any],
-            mock_servicer: MockCostServicer,
-            thread_pool: futures.ThreadPoolExecutor,
-    ) -> None:
-        """A backend leaving total_count at 0 is paged by full pages of 100 until the first short page."""
-        for i in range(150):
-            mock_servicer._validate_and_store_cost({
-                "cost": 0.03,
-                "name": f"untotalled_{i}",
-                "unit": "tokens",
-                "cost_type": CostType.TOKEN_INPUT,
-                "mission_id": client.mission_id,
-                "rate": 0.00003,
-                "quantity": 1000.0,
-                "setup_version_id": client.setup_version_id,
-            })
-
-        pages: list[tuple[int, int]] = []
-
-        def list_page(request: cost_dto_pb2.ListCostsRequest) -> cost_dto_pb2.ListCostsResponse:
-            pages.append((request.pagination.limit, request.pagination.offset))
-            response = mock_servicer.ListCosts(request, FakeContext())
-            response.bulk.pagination.total_count = 0
-            return response
-
-        future = thread_pool.submit(asyncio.run, client.get_filtered())
-        serve("ListCosts", list_page)
-        serve("ListCosts", list_page)
-        result = future.result(timeout=5.0)
-
-        assert pages == [(100, 0), (100, 100)]
-        assert [cost.name for cost in result] == [f"untotalled_{i}" for i in range(150)]
-
-    @pytest.mark.grpc
-    @pytest.mark.edge_case
-    def test_get_filtered_stops_when_backend_ignores_offset(
-            self,
-            client: GrpcCost,
-            serve: Callable[[str, Callable[[Any], Any]], Any],
-            mock_servicer: MockCostServicer,
-            thread_pool: futures.ThreadPoolExecutor,
-    ) -> None:
-        """A backend repeating the first page with total_count 0 is read once more, then the listing stops."""
-        for i in range(100):
-            mock_servicer._validate_and_store_cost({
-                "cost": 0.03,
-                "name": f"stuck_{i}",
-                "unit": "tokens",
-                "cost_type": CostType.TOKEN_INPUT,
-                "mission_id": client.mission_id,
-                "rate": 0.00003,
-                "quantity": 1000.0,
-                "setup_version_id": client.setup_version_id,
-            })
-
-        def same_page(request: cost_dto_pb2.ListCostsRequest) -> cost_dto_pb2.ListCostsResponse:
-            request.pagination.offset = 0
-            response = mock_servicer.ListCosts(request, FakeContext())
-            response.bulk.pagination.total_count = 0
-            return response
 
         with patch("digitalkin.services.cost.grpc_cost.logger") as log:
-            future = thread_pool.submit(asyncio.run, client.get_filtered())
-            serve("ListCosts", same_page)
-            serve("ListCosts", same_page)
-            result = future.result(timeout=5.0)
+            configs = await cost.get_cost_config()
 
-        assert [cost.name for cost in result] == [f"stuck_{i}" for i in range(100)]
-        log.warning.assert_called_once()
-        assert log.warning.call_args.args[1:] == ("ListCosts", 100)
+        # No description on the wire reads as None, as DefaultCost gives it back (the field has no presence).
+        assert configs == [
+            CostConfig(cost_name="search", cost_type="API_CALL", description=None, unit="calls", rate=5e-3)
+        ]
+        assert [call.args for call in log.warning.call_args_list] == [
+            ("%s dropped result with an unspecified cost type: %s", "ListCostConfigs", untyped)
+        ]
 
 
-# ============================================================================
-# Regression Tests
-# ============================================================================
-# This section contains tests for previously identified bugs and edge cases
-# that were fixed. Each test should document the issue/PR that it addresses.
-#
-# Format:
-# @pytest.mark.grpc
-# @pytest.mark.integration
-# @pytest.mark.regression
-# def test_regression_issue_123(...):
-#     """Test for regression of issue #123.
-#
-#     Issue: [Brief description of the bug]
-#     Fixed in: PR #456 / commit abc123
-#
-#     Verifies: [What this test checks to prevent regression]
-#     """
-#
-# Add regression tests below as bugs are discovered and fixed.
+@pytest.mark.edge_case
+class TestPagination:
+    """Pages of 100 until ``total_count`` items were seen, or until a short page when the total is 0."""
+
+    @pytest.mark.parametrize(
+        ("stored", "report_total", "offsets"),
+        [
+            (0, True, [0]),
+            (0, False, [0]),
+            (99, True, [0]),
+            (99, False, [0]),
+            (100, True, [0]),
+            (100, False, [0, 100]),
+            (101, True, [0, 100]),
+            (101, False, [0, 100]),
+            (200, True, [0, 100]),
+            (200, False, [0, 100, 200]),
+            (250, True, [0, 100, 200]),
+            (250, False, [0, 100, 200]),
+        ],
+    )
+    async def test_the_listing_is_complete_and_asks_for_no_page_it_does_not_need(
+        self, cost: GrpcCost, backend: CostBackend, stored: int, report_total: bool, offsets: list[int]
+    ) -> None:
+        names = World.seed_run(backend, World.MISSION, stored)
+        backend.report_total = report_total
+
+        costs = await cost.get_filtered()
+
+        assert [found.name for found in costs] == names
+        assert World.windows(backend, "ListCosts") == [(100, offset) for offset in offsets]
+
+    @pytest.mark.parametrize("report_total", [True, False])
+    async def test_a_full_page_holding_dropped_rows_is_not_the_last_one(
+        self, cost: GrpcCost, backend: CostBackend, report_total: bool
+    ) -> None:
+        """The offset advances by the rows the backend sent, not by the rows the client kept."""
+        names = World.seed_run(backend, World.MISSION, 150)
+        rows = backend.rows[World.MISSION]
+        for rank in (10, 55):
+            rows[rank] = cost_messages_pb2.CostResult(
+                identifier=f"costs:{rank}", error=bulk_pb2.OperationError(code="DATA_LOSS", message="corrupted row")
+            )
+        rows[99].cost.type = cost_enums_pb2.COST_TYPE_UNSPECIFIED
+        backend.report_total = report_total
+
+        costs = await cost.get_filtered()
+
+        assert [found.name for found in costs] == [name for rank, name in enumerate(names) if rank not in {10, 55, 99}]
+        assert World.windows(backend, "ListCosts") == [(100, 0), (100, 100)]
+
+    async def test_a_page_shorter_than_asked_is_not_the_last_while_the_total_says_more(
+        self, cost: GrpcCost, backend: CostBackend
+    ) -> None:
+        """A backend serving at most 60 rows a page: with a total, the total says where the listing ends."""
+        names = World.seed_run(backend, World.MISSION, 150)
+        backend.page_cap = 60
+
+        costs = await cost.get_filtered()
+
+        assert [found.name for found in costs] == names
+        assert World.windows(backend, "ListCosts") == [(100, 0), (100, 60), (100, 120)]
+
+    async def test_a_total_counting_rows_deleted_since_ends_on_the_first_empty_page(
+        self, cost: GrpcCost, backend: CostBackend
+    ) -> None:
+        """The total counted 120 rows, 20 were deleted before the second page: the 100 left are the answer."""
+        names = World.seed_run(backend, World.MISSION, 100)
+        backend.phantom_rows = 20
+
+        costs = await cost.get_filtered()
+
+        assert [found.name for found in costs] == names
+        assert World.windows(backend, "ListCosts") == [(100, 0), (100, 100)]
+
+    @pytest.mark.parametrize(("stored", "report_total"), [(100, False), (250, True), (250, False)])
+    async def test_a_backend_repeating_the_same_page_ends_the_listing_without_duplicates(
+        self, cost: GrpcCost, backend: CostBackend, stored: int, report_total: bool
+    ) -> None:
+        """Without the guard the listing never ends; ``asyncio.timeout`` turns that into a failure.
+
+        pytest-timeout cannot: its SIGALRM exception lands in an event-loop callback and is swallowed.
+        """
+        names = World.seed_run(backend, World.MISSION, stored)
+        backend.report_total = report_total
+        backend.honour_offset = False
+
+        with patch("digitalkin.services.cost.grpc_cost.logger") as log:
+            costs = await asyncio.wait_for(cost.get_filtered(), 10)
+
+        assert [found.name for found in costs] == names[:100]
+        assert World.windows(backend, "ListCosts") == [(100, 0), (100, 100)]
+        assert [call.args for call in log.warning.call_args_list] == [
+            ("%s ignored offset %d (page repeated), listing stopped", "ListCosts", 100)
+        ]
+
+    async def test_costs_sharing_one_name_are_all_read_across_pages(self, cost: GrpcCost, backend: CostBackend) -> None:
+        """A module records every model call under one name.
+
+        Premise, not documented by the protocol: the backend keeps several costs of one name (``get`` returns a
+        list) and, ``Cost`` having no id of its own, sends the name as the result identifier.
+        """
+        for rank in range(150):
+            backend.seed(
+                World.MISSION,
+                setup_version_id=World.VERSION,
+                name="model_call",
+                cost=0.5 * rank,
+                quantity=float(rank),
+                rate=0.5,
+                unit="calls",
+                type="API_CALL",
+            )
+
+        costs = await cost.get("model_call")
+
+        assert [found.quantity for found in costs] == [float(rank) for rank in range(150)]
+
+    async def test_configurations_are_paged_like_costs(self, cost: GrpcCost, backend: CostBackend) -> None:
+        backend.configs[World.VERSION] = [
+            cost_messages_pb2.CostResult(
+                identifier=f"cfg{rank:03d}",
+                config=cost_messages_pb2.CostConfig(
+                    name=f"cfg{rank:03d}", type=cost_enums_pb2.TIME, unit="s", rate=rank + 0.5
+                ),
+            )
+            for rank in range(130)
+        ]
+
+        configs = await cost.get_cost_config()
+
+        assert [(config.cost_name, config.rate) for config in configs] == [
+            (f"cfg{rank:03d}", rank + 0.5) for rank in range(130)
+        ]
+        assert World.windows(backend, "ListCostConfigs") == [(100, 0), (100, 100)]
+
+
+@pytest.mark.security
+class TestPermissionDenied:
+    """A PERMISSION_DENIED status is never masked as a cost error, an empty listing or a retryable failure."""
+
+    @pytest.mark.parametrize(
+        ("rpc", "operation"),
+        [
+            ("CreateCost", "add"),
+            ("ListCosts", "get_filtered"),
+            ("ListCosts", "get"),
+            ("ListCostConfigs", "get_cost_config"),
+            ("SetCostConfig", "set_cost_config"),
+        ],
+    )
+    async def test_the_refusal_surfaces_as_permission_denied_error_after_one_call(
+        self, cost: GrpcCost, backend: CostBackend, rpc: str, operation: str
+    ) -> None:
+        World.seed_run(backend, World.MISSION, 2)
+        backend.faults[rpc] = [(grpc.StatusCode.PERMISSION_DENIED, "mission not owned", False)]
+        calls = {
+            "add": lambda: cost.add("prompt", "llm_in", 1.0),
+            "get_filtered": cost.get_filtered,
+            "get": lambda: cost.get("c000"),
+            "get_cost_config": cost.get_cost_config,
+            "set_cost_config": lambda: cost.set_cost_config([World.configs()["gpu"]]),
+        }
+
+        with pytest.raises(PermissionDeniedError) as refusal:
+            await calls[operation]()
+
+        assert str(refusal.value) == f"[/agentic_mesh_protocol.cost.v1.CostService/{rpc}] mission not owned"
+        assert len(backend.named(rpc)) == 1
+        assert [recorded.name for recorded in backend.costs(World.MISSION)] == ["c000", "c001"]
+
+
+@pytest.mark.chaos
+class TestBackendOutage:
+    """A listing that cannot be completed raises: a partial or empty list is never returned as the answer."""
+
+    async def test_a_refusal_on_the_second_page_fails_the_whole_listing(
+        self, cost: GrpcCost, backend: CostBackend
+    ) -> None:
+        World.seed_run(backend, World.MISSION, 150)
+        backend.faults["ListCosts"] = [None, (grpc.StatusCode.FAILED_PRECONDITION, "index rebuilding", False)]
+
+        with pytest.raises(ServerError) as failure:
+            await cost.get_filtered()
+
+        assert str(failure.value) == (
+            "gRPC ListCosts failed: [gRPC-client:CostService.ListCosts] [FAILED_PRECONDITION] index rebuilding"
+        )
+        assert World.windows(backend, "ListCosts") == [(100, 0), (100, 100)]
+
+    async def test_a_transient_failure_on_the_second_page_is_retried_at_the_same_offset(
+        self, cost: GrpcCost, backend: CostBackend
+    ) -> None:
+        names = World.seed_run(backend, World.MISSION, 150)
+        backend.faults["ListCosts"] = [None, (grpc.StatusCode.UNAVAILABLE, "restarting", False)]
+
+        costs = await cost.get_filtered()
+
+        assert [found.name for found in costs] == names
+        assert World.windows(backend, "ListCosts") == [(100, 0), (100, 100), (100, 100)]
+
+    async def test_a_stopped_backend_is_retried_then_raises(self, cost: GrpcCost, backend: CostBackend) -> None:
+        World.seed_run(backend, World.MISSION, 2)
+        assert len(await cost.get_filtered()) == 2
+        await backend.stop()
+
+        with pytest.raises(
+            ServerError, match=r"(?s)^gRPC ListCosts failed: .*\[UNAVAILABLE\] .* \(after 3 attempts\)$"
+        ):
+            await cost.get_filtered()
+
+
+@pytest.mark.lifecycle
+class TestChannelLifecycle:
+    """``close`` releases this instance's ref on the pooled channel; the channel closes with its last holder."""
+
+    async def test_closing_one_strategy_twice_leaves_the_other_holder_working(self, backend: CostBackend) -> None:
+        World.seed_run(backend, World.OTHER_MISSION, 3)
+        first = GrpcCost(World.MISSION, World.SETUP, World.VERSION, World.configs(), backend.config())
+        second = GrpcCost(World.OTHER_MISSION, World.SETUP, World.VERSION, World.configs(), backend.config())
+        key = GrpcClientWrapper.channel_cache_key(backend.config())
+        assert first._channel is second._channel
+
+        await first.close()
+        await first.close()
+
+        assert [found.name for found in await second.get_filtered()] == ["c000", "c001", "c002"]
+        assert key in GrpcClientWrapper._channel_cache
+
+        await second.close()
+
+        assert key not in GrpcClientWrapper._channel_cache
+        assert key not in GrpcClientWrapper._ref_counts
+
+
+@pytest.mark.idempotency
+class TestCostOutbox:
+    """A parked cost has a durable copy in Redis: a crashed process's costs are resent by the next start.
+
+    Two ``GrpcCost`` on one outbox stand for two processes: the first parks and stops without closing
+    (a crash), the second runs ``recover`` as ``SingleJobManager.start`` does.
+    """
+
+    @pytest.fixture
+    async def outbox(self) -> AsyncIterator[RedisOutbox]:
+        client = RedisHarness.client()
+        yield RedisOutbox(client)
+        await client.close()
+
+    @staticmethod
+    def process(backend: CostBackend, outbox: RedisOutbox) -> GrpcCost:
+        client = GrpcCost(World.MISSION, World.SETUP, World.VERSION, World.configs(), backend.config())
+        client.outbox = outbox
+        return client
+
+    @staticmethod
+    def sent(backend: CostBackend) -> list[tuple[str | None, str | None]]:
+        return [
+            (headers.get("x-idempotency-key"), headers.get("x-task-id"))
+            for (rpc, _), headers in zip(backend.calls, backend.headers, strict=True)
+            if rpc == "CreateCost"
+        ]
+
+    async def test_a_parked_cost_is_kept_until_a_resend_confirms_it(
+        self, backend: CostBackend, outbox: RedisOutbox
+    ) -> None:
+        cost = self.process(backend, outbox)
+        backend.faults["CreateCost"] = [(grpc.StatusCode.UNAVAILABLE, "restarting", False)] * 3
+        await cost.add("prompt", "llm_in", 10.0)
+        kept = await outbox.entries("cost")
+
+        await cost.add("answer", "llm_out", 5.0)
+
+        assert list(kept) == [self.sent(backend)[0][0]]
+        assert await outbox.entries("cost") == {}
+        await cost.close()
+
+    async def test_a_crashed_process_s_cost_is_resent_by_the_next_start_under_its_key_and_task(
+        self, backend: CostBackend, outbox: RedisOutbox
+    ) -> None:
+        backend.faults["CreateCost"] = [(grpc.StatusCode.UNAVAILABLE, "restarting", False)] * 3
+        token = RequestContext.bind(task_id="tasks:t-1", setup_id=World.SETUP, mission_id=World.MISSION)
+        try:
+            await self.process(backend, outbox).add("prompt", "llm_in", 10.0)
+        finally:
+            RequestContext.reset(token)
+
+        restarted = self.process(backend, outbox)
+        await restarted.recover()
+        await restarted.close()
+
+        assert [(recorded.name, recorded.quantity) for recorded in backend.costs(World.MISSION)] == [("prompt", 10.0)]
+        sent = self.sent(backend)
+        assert len(sent) == 4
+        assert len(set(sent)) == 1
+        assert sent[0][1] == "tasks:t-1"
+        assert await outbox.entries("cost") == {}
+
+    async def test_a_cost_applied_before_the_crash_is_recorded_once_by_the_recovery(
+        self, backend: CostBackend, outbox: RedisOutbox
+    ) -> None:
+        """The backend applied the first send and its answer was lost: the recovery gets the recorded cost back."""
+        backend.faults["CreateCost"] = [
+            (grpc.StatusCode.UNAVAILABLE, "answer lost", True),
+            (grpc.StatusCode.UNAVAILABLE, "restarting", False),
+            (grpc.StatusCode.UNAVAILABLE, "restarting", False),
+        ]
+        await self.process(backend, outbox).add("prompt", "llm_in", 10.0)
+
+        restarted = self.process(backend, outbox)
+        await restarted.recover()
+        await restarted.close()
+
+        assert [recorded.name for recorded in backend.costs(World.MISSION)] == ["prompt"]
+        assert await outbox.entries("cost") == {}
+
+    async def test_a_cost_refused_at_recovery_moves_to_the_dead_letters_with_the_refusal(
+        self, backend: CostBackend, outbox: RedisOutbox
+    ) -> None:
+        """The run ended with the crash: the backend refuses its task, the cost is kept for reconciliation."""
+        backend.faults["CreateCost"] = [(grpc.StatusCode.UNAVAILABLE, "restarting", False)] * 3
+        await self.process(backend, outbox).add("prompt", "llm_in", 10.0)
+        backend.faults["CreateCost"] = [(grpc.StatusCode.UNAUTHENTICATED, "Invalid or inactive task", False)]
+
+        restarted = self.process(backend, outbox)
+        await restarted.recover()
+        await restarted.close()
+
+        assert backend.costs(World.MISSION) == []
+        assert await outbox.entries("cost") == {}
+        dead = await outbox._redis.hgetall("outbox:dead:cost")
+        letter = json.loads(next(iter(dead.values())))
+        assert "Invalid or inactive task" in letter["reason"]
+        assert json.loads(letter["entry"])["request"]["name"] == "prompt"
+
+    async def test_a_crashed_process_s_cost_is_billed_while_its_task_is_still_live(
+        self, backend: CostBackend, outbox: RedisOutbox
+    ) -> None:
+        """Horizon keeps a crashed module's run ``streaming`` until its 10-minute inactivity sweep."""
+        backend.live_tasks = {"tasks:t-1"}
+        backend.faults["CreateCost"] = [(grpc.StatusCode.UNAVAILABLE, "restarting", False)] * 3
+        token = RequestContext.bind(task_id="tasks:t-1", setup_id=World.SETUP, mission_id=World.MISSION)
+        try:
+            await self.process(backend, outbox).add("prompt", "llm_in", 10.0)
+        finally:
+            RequestContext.reset(token)
+
+        restarted = self.process(backend, outbox)
+        await restarted.recover()
+        await restarted.close()
+
+        assert [(recorded.name, recorded.quantity) for recorded in backend.costs(World.MISSION)] == [("prompt", 10.0)]
+        assert await outbox.entries("cost") == {}
+        assert await outbox._redis.hgetall("outbox:dead:cost") == {}
+
+    async def test_a_cost_replayed_after_its_task_ended_is_logged_unbillable_and_kept_for_manual_billing(
+        self, backend: CostBackend, outbox: RedisOutbox, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Horizon authenticates ``CreateCost`` by a task whose run is ``streaming``: an ended task is refused."""
+        backend.live_tasks = {"tasks:t-1"}
+        backend.faults["CreateCost"] = [(grpc.StatusCode.UNAVAILABLE, "restarting", False)] * 3
+        token = RequestContext.bind(task_id="tasks:t-1", setup_id=World.SETUP, mission_id=World.MISSION)
+        try:
+            await self.process(backend, outbox).add("prompt", "llm_in", 10.0)
+        finally:
+            RequestContext.reset(token)
+        backend.live_tasks.clear()
+
+        restarted = self.process(backend, outbox)
+        with caplog.at_level(logging.WARNING, logger="digitalkin"):
+            await restarted.recover()
+        await restarted.close()
+
+        assert backend.costs(World.MISSION) == []
+        assert await outbox.entries("cost") == {}
+        dead = await outbox._redis.hgetall("outbox:dead:cost")
+        letter = json.loads(next(iter(dead.values())))
+        assert letter["reason"].startswith("task not live, unbillable: ")
+        assert "[UNAUTHENTICATED] Invalid or inactive task" in letter["reason"]
+        entry = json.loads(letter["entry"])
+        assert (entry["request"]["name"], entry["request"]["quantity"]) == ("prompt", 10.0)
+        assert ["x-task-id", "tasks:t-1"] in entry["metadata"]
+        assert await outbox._redis._client.ttl("outbox:dead:cost") > 0
+        (unbillable,) = [record for record in caplog.records if "[VALIDATE COST-UNBILLABLE]" in record.getMessage()]
+        assert unbillable.getMessage().startswith(
+            "[VALIDATE COST-UNBILLABLE] cost prompt x10.0 refused on resend, its task is no longer live: unbillable"
+        )
+        assert (unbillable.task_id, unbillable.mission_id) == ("tasks:t-1", World.MISSION)  # type: ignore[attr-defined]
+        assert not [record for record in caplog.records if "[VALIDATE COST-LOST]" in record.getMessage()]
+
+    async def test_an_unreadable_entry_moves_to_the_dead_letters_and_the_others_are_resent(
+        self, backend: CostBackend, outbox: RedisOutbox
+    ) -> None:
+        backend.faults["CreateCost"] = [(grpc.StatusCode.UNAVAILABLE, "restarting", False)] * 3
+        await self.process(backend, outbox).add("prompt", "llm_in", 10.0)
+        await outbox.keep("cost", "garbled", "{not json")
+
+        restarted = self.process(backend, outbox)
+        await restarted.recover()
+        await restarted.close()
+
+        assert [recorded.name for recorded in backend.costs(World.MISSION)] == ["prompt"]
+        assert await outbox.entries("cost") == {}
+        assert list(await outbox._redis.hgetall("outbox:dead:cost")) == [b"garbled"]
+
+    async def test_a_cost_unconfirmed_at_close_is_handed_off_not_lost(
+        self, backend: CostBackend, outbox: RedisOutbox, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        cost = self.process(backend, outbox)
+        backend.faults["CreateCost"] = [(grpc.StatusCode.UNAVAILABLE, "restarting", False)] * 6
+        await cost.add("prompt", "llm_in", 10.0)
+
+        with caplog.at_level(logging.WARNING, logger="digitalkin"):
+            await cost.close()
+
+        messages = [record.getMessage() for record in caplog.records]
+        assert any("[VALIDATE COST-HANDED-OFF]" in message and "'name': 'prompt'" in message for message in messages)
+        assert not any("[VALIDATE COST-LOST]" in message for message in messages)
+        assert len(await outbox.entries("cost")) == 1

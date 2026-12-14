@@ -10,10 +10,22 @@ undeclared key gets a correctable error *before* the write instead of breaking t
 
 from __future__ import annotations
 
+import math
 import re
-from typing import Annotated, Any, ClassVar, Literal
+from functools import partial
+from typing import Annotated, Any, ClassVar, Literal, Union, cast
 
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field, ValidationError, create_model
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    BeforeValidator,
+    ConfigDict,
+    Field,
+    ValidationError,
+    create_model,
+    model_validator,
+)
+from pydantic_core import PydanticCustomError, SchemaError, SchemaValidator, core_schema
 
 from digitalkin.logger import logger
 
@@ -22,12 +34,14 @@ class SetupContentValidator:
     """Compile a Pydantic model from a config-setup JSON schema and validate content against it.
 
     Mirrors the schema's own strictness rather than a loose superset: objects reject non-objects,
-    arrays type their elements, ``enum``/``const`` become closed ``Literal`` choices, a field is
-    nullable only when the schema says so, undeclared keys are forbidden unless
-    ``additionalProperties`` is ``true``, scalars are validated in strict mode (no ``"2"``→number or
-    ``true``→number coercion), strings reject control characters, and numeric/array/string
-    constraints are enforced. An empty schema is a no-op; the module's own ``ConfigSetupModule``
-    stays the authoritative check.
+    arrays type their elements, ``enum``/``const`` become closed ``Literal`` choices (a boolean and a
+    number never stand for each other), every ``anyOf``/``oneOf`` branch and every listed type is
+    accepted, a field is nullable only when the schema says so, undeclared keys are forbidden unless
+    ``additionalProperties`` is ``true`` or a schema they must match, scalars are validated in strict
+    mode (no ``"2"``→number or ``true``→number coercion), strings reject control characters, and
+    numeric/array/string constraints are enforced on the type they apply to, wherever the schema
+    declares them (property, union branch, ``items``, ``$ref`` target, ``additionalProperties``). An
+    empty schema is a no-op; the module's own ``ConfigSetupModule`` stays the authoritative check.
     """
 
     _JSON_TO_PY: ClassVar[dict[str, Any]] = {
@@ -35,8 +49,6 @@ class SetupContentValidator:
         "integer": int,
         "number": float,
         "boolean": bool,
-        "array": list,
-        "object": dict,
         "null": type(None),
     }
     _STRICT_SCALARS: ClassVar[tuple[type, ...]] = (int, float, bool)
@@ -45,24 +57,13 @@ class SetupContentValidator:
     _OUTPUT_FORMAT_SPEC_KEY: ClassVar[str] = "output_format_spec"
     _OUTPUT_FORMAT_SPEC_MAX: ClassVar[int] = 4096  # at or past this the written setup is unusable.
     _DOCUMENTATION_MAX: ClassVar[int] = 300  # the protocol's max_len on setup documentation.
-    _NUMERIC_CONSTRAINTS: ClassVar[dict[str, str]] = {
-        "minimum": "ge",
-        "maximum": "le",
-        "exclusiveMinimum": "gt",
-        "exclusiveMaximum": "lt",
-    }
-    _STRING_CONSTRAINTS: ClassVar[dict[str, str]] = {
-        "minLength": "min_length",
-        "maxLength": "max_length",
-        "pattern": "pattern",
-    }
-    _ARRAY_CONSTRAINTS: ClassVar[dict[str, str]] = {
-        "minItems": "min_length",
-        "maxItems": "max_length",
-    }
-    _OBJECT_CONSTRAINTS: ClassVar[dict[str, str]] = {
-        "minProperties": "min_length",
-        "maxProperties": "max_length",
+    # The JSON-schema keywords each JSON type enforces, as pydantic ``Field`` keywords.
+    _CONSTRAINTS: ClassVar[dict[str, dict[str, str]]] = {
+        "integer": {"minimum": "ge", "maximum": "le", "exclusiveMinimum": "gt", "exclusiveMaximum": "lt"},
+        "number": {"minimum": "ge", "maximum": "le", "exclusiveMinimum": "gt", "exclusiveMaximum": "lt"},
+        "string": {"minLength": "min_length", "maxLength": "max_length", "pattern": "pattern"},
+        "array": {"minItems": "min_length", "maxItems": "max_length"},
+        "object": {"minProperties": "min_length", "maxProperties": "max_length"},
     }
 
     @classmethod
@@ -106,9 +107,10 @@ class SetupContentValidator:
             if isinstance(node, dict):
                 for key, value in node.items():
                     where = f"{path}.{key}" if path else key
-                    if any(
-                        ord(ch) > cls._LAST_BMP or (ord(ch) < cls._FIRST_PRINTABLE and ch not in "\t\n\r") for ch in key
-                    ):
+                    # Tab, LF and CR are refused too: the value rule's exemption does not hold for a key.
+                    if any(ord(ch) > cls._LAST_BMP or ord(ch) < cls._FIRST_PRINTABLE for ch in key):
+                        # TODO(validate): UNSAFE-KEY-REFUSED a key holding a tab, LF or CR is refused, not stored
+                        logger.warning("[VALIDATE UNSAFE-KEY-REFUSED] Unsafe content key refused: %r", where)
                         msg = (
                             f"content key {where!r} must not contain control or non-BMP characters "
                             "(e.g. emoji): they are silently dropped on write"
@@ -152,7 +154,7 @@ class SetupContentValidator:
                 and (re.search(r"\\u[0-9a-fA-F]{4}", node) or node.count("\\n") > 1)
             ):
                 # TODO(validate): ESCAPED-TEXT-REFUSED a model that escaped a text twice resends it as plain text
-                logger.warning("[VALIDATE ESCAPED-TEXT-REFUSED] Escaped text refused at %r: %s", path, node[:200])
+                logger.warning("[VALIDATE ESCAPED-TEXT-REFUSED] Escaped text refused at %r (%d chars)", path, len(node))
                 msg = (
                     f"the text at {path!r} holds escape sequences written out as characters (\\n, \\u00e9) "
                     "instead of real line breaks and accents: send the text itself, not an escaped copy of it; if the "
@@ -164,6 +166,37 @@ class SetupContentValidator:
                 )
                 raise ValueError(msg)
         return value
+
+    @classmethod
+    def reject_non_finite_numbers(cls, content: dict[str, Any]) -> dict[str, Any]:
+        """Refuse a NaN or infinite number, which JSON cannot hold.
+
+        A protobuf Struct carries one, so the backend stores the write, but the answer cannot be
+        read back (``MessageToDict`` refuses it): the caller is told a stored write failed, and a
+        retry stores it twice. Recurses through nested objects and arrays.
+
+        Args:
+            content: The setup ``content`` about to be written.
+
+        Returns:
+            The content unchanged when every number is finite.
+
+        Raises:
+            ValueError: A number is NaN or infinite; the message names its path.
+        """
+        stack: list[tuple[str, Any]] = [("", content)]
+        while stack:
+            path, node = stack.pop()
+            if isinstance(node, dict):
+                stack.extend((f"{path}.{key}" if path else str(key), item) for key, item in node.items())
+            elif isinstance(node, (list, tuple)):
+                stack.extend((f"{path}[{index}]", item) for index, item in enumerate(node))
+            elif isinstance(node, float) and not math.isfinite(node):
+                # TODO(validate): SETUP-NON-FINITE-REFUSED a NaN/infinite content number is refused before the write
+                logger.warning("[VALIDATE SETUP-NON-FINITE-REFUSED] Non-finite number refused at %r: %s", path, node)
+                msg = f"content value {path!r} is {node}: JSON has no NaN or infinite number"
+                raise ValueError(msg)
+        return content
 
     @classmethod
     def reject_oversized_output_format_spec(cls, content: dict[str, Any]) -> dict[str, Any]:
@@ -237,117 +270,237 @@ class SetupContentValidator:
         """
         raw_defs = schema.get("$defs")
         defs: dict[str, Any] = raw_defs if isinstance(raw_defs, dict) else {}
-        model = cls._build_model(schema, defs, frozenset())
+        model = cls._build_model(schema, defs, frozenset(), "")
         if model is None:
             return
         try:
             model.model_validate(content)
         except ValidationError as error:
-            detail = "; ".join(f"{'.'.join(str(p) for p in e['loc'])}: {e['msg']}" for e in error.errors())
+            detail = "; ".join(
+                f"{'.'.join(str(p) for p in e['loc'])}: {e['msg']}" if e["loc"] else e["msg"] for e in error.errors()
+            )
             msg = f"invalid content for this setup's schema: {detail}"
             raise ValueError(msg) from error
 
     @classmethod
-    def _build_model(
-        cls, obj_schema: dict[str, Any], defs: dict[str, Any], seen: frozenset[str]
+    def _build_model(  # ruff: ignore[complex-structure]
+        cls, obj_schema: dict[str, Any], defs: dict[str, Any], seen: frozenset[str], field: str
     ) -> type[BaseModel] | None:
         """Build a Pydantic model from an object schema's ``properties`` (``None`` if it has none).
 
+        Each property is a field read by its JSON key (an alias), so a key that is no identifier or
+        that pydantic reserves (``api-key``, ``model_config``, ``_internal``) is declared like any
+        other. An optional field defaults to ``None``: absence is tolerated, an explicit null only
+        where the schema allows it. Undeclared keys are refused unless ``additionalProperties`` is
+        ``true`` or a schema, which then types them.
+
+        Args:
+            obj_schema: The object schema.
+            defs: The schema's ``$defs``.
+            seen: The ``$defs`` names being resolved, to break reference cycles.
+            field: Dotted path of the object in the content (``""`` for the root), named in logs.
+
         Returns:
-            The compiled model, or ``None`` when the schema declares no usable properties.
+            The compiled model, or ``None`` when the schema declares no properties.
         """
         properties = obj_schema.get("properties")
         if not isinstance(properties, dict) or not properties:
             return None
         required = set(obj_schema.get("required", []))
-        fields: dict[str, Any] = {}
-        for name, prop in properties.items():
-            if not name.isidentifier():  # create_model needs valid identifiers; skip exotic keys.
+        # Conditional fields live under allOf[].then (ConditionalSchemaMixin): declared as optional typed fields, the
+        # first definition winning, like the back does. An SDK-shaped clause also checks its ``then.required``.
+        checks: list[tuple[str, list[Any], list[str]]] = []
+        unchecked: list[Any] = []
+        shown: dict[str, Any] = {}
+        for clause in obj_schema.get("allOf") or ():
+            if not isinstance(clause, dict) or not {"if", "then", "else"} & clause.keys():
                 continue
-            fields[name] = cls._field(prop if isinstance(prop, dict) else {}, defs, seen, required=name in required)
-        if not fields:
+            sdk = cls._sdk_condition(clause)
+            if sdk is not None:
+                checks.append((sdk[0], sdk[1], sdk[2].get("required", [])))
+            else:
+                unchecked.append(clause)
+            for branch in (clause.get("then"), clause.get("else")) if sdk is None else (clause["then"],):
+                branch_props = branch.get("properties") if isinstance(branch, dict) else None
+                if isinstance(branch_props, dict):
+                    shown |= {n: p for n, p in branch_props.items() if n not in properties and n not in shown}
+        if unchecked:
+            # TODO(validate): SETUP-SCHEMA-CONDITIONAL-FALLBACK a hand-written if/then/else: fields optional
+            logger.info(
+                "[VALIDATE SETUP-SCHEMA-CONDITIONAL-FALLBACK] %s: conditional clause not checked, its fields accepted "
+                "as optional: %s",
+                field or "root",
+                unchecked,
+            )
+        if checks:
+            # TODO(validate): SETUP-SCHEMA-CONDITIONAL-EXACT a then.required field is refused when missing
+            logger.debug("[VALIDATE SETUP-SCHEMA-CONDITIONAL-EXACT] %s: conditions %s", field or "root", checks)
+        properties = {**properties, **shown}
+        fields: dict[str, Any] = {
+            f"f{index}": (
+                cls._py_type(prop if isinstance(prop, dict) else {}, defs, seen, f"{field}.{name}" if field else name),
+                Field(... if name in required else None, alias=name),
+            )
+            for index, (name, prop) in enumerate(properties.items())
+        }
+        # TODO(validate): SETUP-SCHEMA-UNION-KEYS a declared key of any spelling (api-key, model_config) is accepted
+        logger.debug("[VALIDATE SETUP-SCHEMA-UNION-KEYS] object compiled with keys %s", list(properties))
+        additional = obj_schema.get("additionalProperties")
+        mapping = cls._mapping_type(obj_schema, defs, seen, field)
+        if mapping is not dict:
+            # TODO(validate): SETUP-SCHEMA-TYPED-EXTRAS an undeclared key its additionalProperties types is accepted
+            logger.debug("[VALIDATE SETUP-SCHEMA-TYPED-EXTRAS] undeclared keys typed by %s", additional)
+            fields["__pydantic_extra__"] = (mapping, Field(init=False))
+        extra: Literal["allow", "ignore", "forbid"] = (
+            "allow"
+            if mapping is not dict
+            else "ignore"
+            if additional is True or isinstance(additional, dict)
+            else "forbid"
+        )
+
+        def _require_when_shown(_cls: Any, data: Any) -> Any:
+            """Refuse a content missing a field its trigger value makes required.
+
+            Returns:
+                The content, unchanged.
+
+            Raises:
+                PydanticCustomError: A ``then.required`` field is absent.
+            """
+            if not isinstance(data, dict):
+                return data
+            missing = [
+                f"'{name}' is required when '{trigger}' is {data[trigger]!r}"
+                for trigger, values, names in checks
+                if trigger in data and any(type(data[trigger]) is type(v) and data[trigger] == v for v in values)
+                for name in names
+                if name not in data
+            ]
+            if missing:
+                code = "conditional_required"
+                raise PydanticCustomError(code, "{detail}", {"detail": "; ".join(missing)})
+            return data
+
+        validators: Any = (
+            {"conditional": model_validator(mode="before")(cast("Any", classmethod(_require_when_shown)))}
+            if checks
+            else None
+        )
+        return create_model(
+            "SetupContent",
+            __config__=ConfigDict(extra=extra),
+            __validators__=validators,
+            **fields,
+        )
+
+    @classmethod
+    def _sdk_condition(cls, clause: dict[str, Any]) -> tuple[str, list[Any], dict[str, Any]] | None:
+        """Read an ``allOf`` clause in the exact shape ``ConditionalSchemaMixin`` emits.
+
+        Args:
+            clause: An ``allOf`` member.
+
+        Returns:
+            ``(trigger, matching values, then)``, or ``None`` for any other shape (an ``else``, several triggers,
+            nested conditions, ``$ref``).
+        """
+        cond, then = clause.get("if"), clause.get("then")
+        if clause.keys() != {"if", "then"} or not isinstance(cond, dict) or not isinstance(then, dict):
             return None
-        # Undeclared keys are refused unless the schema explicitly opts in with additionalProperties.
-        extra: Literal["forbid", "ignore"] = "ignore" if obj_schema.get("additionalProperties") is True else "forbid"
-        return create_model("SetupContent", __config__=ConfigDict(extra=extra), **fields)
+        props = cond.get("properties")
+        if cond.keys() != {"properties", "required"} or not isinstance(props, dict) or len(props) != 1:
+            return None
+        trigger, test = next(iter(props.items()))
+        if cond["required"] != [trigger] or not isinstance(test, dict) or len(test) != 1:
+            return None
+        if "const" in test:
+            values = [test["const"]]
+        elif isinstance(test.get("enum"), list):
+            values = test["enum"]
+        else:
+            return None
+        then_required = then.get("required", [])
+        if (
+            not {"properties", "required"} >= then.keys()
+            or not isinstance(then.get("properties"), dict)
+            or not isinstance(then_required, list)
+            or not set(then_required) <= then["properties"].keys()
+        ):
+            return None
+        return trigger, values, then
 
     @classmethod
-    def _field(cls, prop: dict[str, Any], defs: dict[str, Any], seen: frozenset[str], *, required: bool) -> Any:
-        """Build one ``create_model`` field spec (annotation + default/constraints) from a property.
+    def _py_type(  # ruff: ignore[complex-structure, too-many-return-statements, too-many-branches]
+        cls, prop: dict[str, Any], defs: dict[str, Any], seen: frozenset[str], field: str
+    ) -> Any:
+        """Map a JSON-schema property to the type that validates it, constraints included.
+
+        Resolves ``$ref`` and a one-member ``allOf``, closes ``enum``/``const`` to a ``Literal``, turns
+        ``anyOf``/``oneOf`` and a type list into a ``Union`` of every branch (each with the property's
+        own keywords), types array elements and nests objects. Scalars are strict, strings refuse
+        control characters, and a constraint applies only to the JSON type it belongs to.
+
+        Args:
+            prop: The property schema.
+            defs: The schema's ``$defs``.
+            seen: The ``$defs`` names being resolved, to break reference cycles.
+            field: Dotted path of the property in the content, named in logs.
 
         Returns:
-            A ``(annotation, default)`` or ``(annotation, FieldInfo)`` tuple for ``create_model``.
-        """
-        py, nullable = cls._py_type(prop, defs, seen)
-        annotation = cls._decorate(py)
-        # Only accept an explicit null when the schema declares the field nullable; an optional
-        # field keeps default None (absence tolerated) but rejects a null value on a typed field.
-        if nullable and py is not Any:
-            annotation |= None
-        default: Any = ... if required else None
-        constraints = cls._constraints(prop)
-        if constraints:
-            return (annotation, Field(default, **constraints))
-        return (annotation, default)
-
-    @classmethod
-    def _decorate(cls, py: Any) -> Any:
-        """Wrap a leaf type with strict validation and control-char rejection for strings.
-
-        Returns:
-            ``Annotated`` strict scalars (str additionally control-char checked); other types verbatim.
-        """
-        if py is str:
-            return Annotated[str, Field(strict=True), AfterValidator(cls.reject_control_chars)]
-        if py in cls._STRICT_SCALARS:
-            return Annotated[py, Field(strict=True)]
-        return py
-
-    @classmethod
-    def _py_type(cls, prop: dict[str, Any], defs: dict[str, Any], seen: frozenset[str]) -> tuple[Any, bool]:
-        """Map a JSON-schema property to a ``(python_type, nullable)`` pair.
-
-        Resolves ``$ref``, closes ``enum``/``const`` to a ``Literal``, types array elements and
-        nests objects; ``nullable`` is true only when the schema explicitly allows null.
-
-        Returns:
-            The mapped type and whether null is an accepted value.
+            The type, admitting null only where the schema does; ``Any`` when the schema types nothing.
         """
         ref = prop.get("$ref")
         if isinstance(ref, str):
             name = ref.rsplit("/", maxsplit=1)[-1]
             if name in seen:  # break reference cycles — enforce the container type only.
-                return dict, False
+                return dict
             target = defs.get(name)
-            return cls._py_type(target, defs, seen | {name}) if isinstance(target, dict) else (Any, False)
+            return cls._py_type(target, defs, seen | {name}, field) if isinstance(target, dict) else Any
+        all_of = prop.get("allOf")
+        if isinstance(all_of, list) and len(all_of) == 1 and isinstance(all_of[0], dict):
+            # TODO(validate): SETUP-SCHEMA-ALLOF-REF a property written allOf: [{$ref}] is held to the referenced one
+            logger.debug("[VALIDATE SETUP-SCHEMA-ALLOF-REF] allOf member %s compiled", all_of[0])
+            return cls._py_type({**prop, "allOf": None, **all_of[0]}, defs, seen, field)
         literal = cls._literal_type(prop)  # enum/const → closed choice.
         if literal is not None:
             return literal
         for combinator in ("anyOf", "oneOf"):
             branches = prop.get(combinator)
             if isinstance(branches, list):
-                nullable = any(isinstance(b, dict) and b.get("type") == "null" for b in branches)
-                branch = next((b for b in branches if isinstance(b, dict) and b.get("type") != "null"), None)
-                if branch is None:
-                    return Any, nullable
-                inner, inner_null = cls._py_type(branch, defs, seen)
-                return inner, nullable or inner_null
+                members = tuple(
+                    cls._py_type({**prop, combinator: None, **branch}, defs, seen, field)
+                    for branch in branches
+                    if isinstance(branch, dict)
+                )
+                # TODO(validate): SETUP-SCHEMA-UNION-KEYS a value of a later anyOf/oneOf branch or type is accepted
+                logger.debug("[VALIDATE SETUP-SCHEMA-UNION-KEYS] %s of %d branches compiled", combinator, len(members))
+                return Any if not members or Any in members else Union[members]  # ruff: ignore[non-pep604-annotation-union]
         json_type = prop.get("type")
-        nullable = False
-        if isinstance(json_type, list):
-            nullable = "null" in json_type
-            json_type = next((candidate for candidate in json_type if candidate != "null"), None)
+        if isinstance(json_type, list):  # a type list is the union of its types.
+            branches = [{"type": listed} for listed in json_type]
+            return cls._py_type({**prop, "type": None, "anyOf": branches}, defs, seen, field)
+        if not isinstance(json_type, str):
+            return Any
         if json_type == "object":
-            base: Any = cls._build_model(prop, defs, seen) or cls._mapping_type(prop, defs, seen)
+            model = cls._build_model(prop, defs, seen, field)
+            if model is not None:
+                return model
+            base: Any = cls._mapping_type(prop, defs, seen, field)
         elif json_type == "array":
-            base = cls._list_type(prop, defs, seen)
+            base = cls._list_type(prop, defs, seen, field)
         else:
-            base = cls._JSON_TO_PY.get(json_type, Any) if isinstance(json_type, str) else Any
-        return base, nullable
+            base = cls._JSON_TO_PY.get(json_type, Any)
+        constraints = cls._constraints(prop, json_type, field)
+        if base is str:
+            return Annotated[str, Field(strict=True, **constraints), AfterValidator(cls.reject_control_chars)]
+        if base in cls._STRICT_SCALARS:
+            return Annotated[base, Field(strict=True, **constraints)]
+        return Annotated[base, Field(**constraints)] if constraints else base
 
     @classmethod
-    def _mapping_type(cls, prop: dict[str, Any], defs: dict[str, Any], seen: frozenset[str]) -> Any:
-        """Type a property-less object by its ``additionalProperties`` value schema; else ``dict``.
+    def _mapping_type(cls, prop: dict[str, Any], defs: dict[str, Any], seen: frozenset[str], field: str) -> Any:
+        """Type an object's values by its ``additionalProperties`` value schema; else ``dict``.
 
         A ``{"type": "object", "additionalProperties": {"type": "boolean"}}`` (e.g. tool ``triggers``)
         becomes ``dict[str, bool]`` so a string value is refused, instead of a bare ``dict`` that lets
@@ -359,34 +512,63 @@ class SetupContentValidator:
         additional = prop.get("additionalProperties")
         if not isinstance(additional, dict) or not additional:
             return dict
-        value, value_nullable = cls._py_type(additional, defs, seen)
-        if value is Any:
-            return dict
-        value = cls._decorate(value)
-        if value_nullable:
-            value |= None
-        return dict[str, value]  # type: ignore[valid-type]
+        value = cls._py_type(additional, defs, seen, field)
+        return dict if value is Any else dict[str, value]  # type: ignore[valid-type]
 
     @classmethod
-    def _literal_type(cls, prop: dict[str, Any]) -> tuple[Any, bool] | None:
-        """Turn an ``enum``/``const`` property into a ``(Literal[...], nullable)`` pair.
+    def _literal_type(cls, prop: dict[str, Any]) -> Any:
+        """Turn an ``enum``/``const`` property into a closed ``Literal`` choice.
+
+        A whole float (a Struct carries ``1`` as ``1.0``) is read back as an int, a fractional one
+        is kept, and null is a member when listed. Python holds ``True == 1``, so a guard keeps a
+        boolean from matching a number member and a number from matching a boolean one.
 
         Returns:
-            The ``Literal`` of the hashable non-null values and whether null is allowed, or ``None``
-            when the property is not an enumeration (or carries no usable literal values).
+            The guarded ``Literal`` of the scalar members, or ``None`` when the property is not an
+            enumeration (or carries no scalar member).
         """
         enum = prop.get("enum")
         values = enum if isinstance(enum, list) else ([prop["const"]] if "const" in prop else None)
         if not values:
             return None
-        nullable = None in values
-        usable = [v for v in values if isinstance(v, (str, int)) and v is not None]  # bool ⊂ int; all hashable.
+        usable = tuple(
+            int(v) if isinstance(v, float) and v.is_integer() else v
+            for v in values
+            if v is None or isinstance(v, (str, int, float))  # all hashable.
+        )
         if not usable:
             return None
-        return Literal[tuple(usable)], nullable
+        # TODO(validate): SETUP-SCHEMA-NUMBER-ENUM a numeric enum stays closed past a Struct, fractional members kept
+        logger.debug("[VALIDATE SETUP-SCHEMA-NUMBER-ENUM] closed choice %r compiled", usable)
+        return Annotated[Literal[usable], BeforeValidator(partial(cls._same_json_type, usable))]
 
     @classmethod
-    def _list_type(cls, prop: dict[str, Any], defs: dict[str, Any], seen: frozenset[str]) -> Any:
+    def _same_json_type(cls, members: tuple[Any, ...], value: Any) -> Any:
+        """Refuse a boolean equal only to a number member, or a number equal only to a boolean one.
+
+        Args:
+            members: The closed choice's members.
+            value: The value being validated.
+
+        Returns:
+            The value unchanged; the ``Literal`` then checks membership.
+
+        Raises:
+            ValueError: The value equals a member of the other JSON type only (``true`` for ``1``).
+        """
+        if (
+            isinstance(value, (int, float))
+            and value in members
+            and not any(member == value and isinstance(member, bool) is isinstance(value, bool) for member in members)
+        ):
+            # TODO(validate): SETUP-ENUM-BOOL-NUMBER a closed choice refuses true for 1 and 1 for true
+            logger.info("[VALIDATE SETUP-ENUM-BOOL-NUMBER] %r refused for the choice %r", value, members)
+            msg = f"Input should be one of {list(members)!r}, not {value!r}"
+            raise ValueError(msg)
+        return value
+
+    @classmethod
+    def _list_type(cls, prop: dict[str, Any], defs: dict[str, Any], seen: frozenset[str], field: str) -> Any:
         """Parameterise an array by its declared element type; bare ``list`` when unknown.
 
         Returns:
@@ -395,32 +577,66 @@ class SetupContentValidator:
         items = prop.get("items")
         if not isinstance(items, dict) or not items:
             return list
-        element, element_nullable = cls._py_type(items, defs, seen)
-        if element is Any:
-            return list
-        element = cls._decorate(element)  # array elements are strict and control-char checked too.
-        return list[element | None] if element_nullable else list[element]  # type: ignore[valid-type]
+        element = cls._py_type(items, defs, seen, field)
+        return list if element is Any else list[element]  # type: ignore[valid-type]
 
     @classmethod
-    def _constraints(cls, prop: dict[str, Any]) -> dict[str, Any]:
-        """Extract enforceable numeric/string/array constraints declared on a property.
+    def _constraints(cls, prop: dict[str, Any], json_type: str, field: str) -> dict[str, Any]:
+        """Extract the constraints a property declares for its JSON type.
 
-        Covers numeric bounds (once a ``maximum`` is declared), array/object cardinality (once
-        ``minItems``/``minProperties`` is declared) and string length/pattern (once a
-        ``pattern`` is declared).
+        A bound that is no number (a boolean, a string, null) bounds nothing. A count bound
+        (length, items, properties) is a whole number; a Struct carries it as a float (``8.0``),
+        which is read back as an int. A ``pattern`` the Rust regex engine cannot compile (lookaround,
+        backreference) is applied with Python's ``re``; one neither engine compiles is not enforced
+        here, and the module's own check still applies it.
+
+        Args:
+            prop: The property schema.
+            json_type: The JSON type the property resolved to.
+            field: Dotted path of the property in the content, named in logs.
 
         Returns:
             ``Field`` keyword arguments for the constraints the schema declares (empty if none).
         """
         constraints: dict[str, Any] = {}
-        for schema_key, field_key in cls._NUMERIC_CONSTRAINTS.items():
+        for schema_key, field_key in cls._CONSTRAINTS.get(json_type, {}).items():
             value = prop.get(schema_key)
-            if isinstance(value, (int, float)) and not isinstance(value, bool):
+            if field_key == "pattern":
+                if not isinstance(value, str):
+                    continue
+                try:
+                    SchemaValidator(core_schema.str_schema(pattern=value))
+                except SchemaError as error:
+                    try:
+                        # A compiled pattern makes pydantic match with Python's re (search, as JSON Schema).
+                        value = re.compile(value)
+                    except re.error:
+                        # TODO(validate): SETUP-SCHEMA-RUST-PATTERN a pattern Rust regex refuses no longer fails updates
+                        logger.info(
+                            "[VALIDATE SETUP-SCHEMA-RUST-PATTERN] pattern %r of field %s not enforced: %s",
+                            value,
+                            field,
+                            str(error).splitlines()[-1].strip(),
+                        )
+                        continue
+                    # TODO(validate): SETUP-SCHEMA-PY-PATTERN a lookahead or backreference pattern is enforced
+                    logger.info(
+                        "[VALIDATE SETUP-SCHEMA-PY-PATTERN] pattern %r of field %s enforced with Python re",
+                        value.pattern,
+                        field,
+                    )
                 constraints[field_key] = value
-        length_constraints = {**cls._STRING_CONSTRAINTS, **cls._ARRAY_CONSTRAINTS, **cls._OBJECT_CONSTRAINTS}
-        for schema_key, field_key in length_constraints.items():
-            value = prop.get(schema_key)
-            expected = str if field_key == "pattern" else int
-            if isinstance(value, expected) and not isinstance(value, bool):
+            elif not isinstance(value, (int, float)) or isinstance(value, bool):
+                continue
+            elif not field_key.endswith("_length") or isinstance(value, int):
                 constraints[field_key] = value
+            elif value.is_integer():
+                # TODO(validate): SETUP-SCHEMA-STRUCT-BOUNDS a length/item bound carried by a Struct (8.0) is enforced
+                logger.debug("[VALIDATE SETUP-SCHEMA-STRUCT-BOUNDS] %s %s enforced as %d", schema_key, value, value)
+                constraints[field_key] = int(value)
+        if constraints:
+            # TODO(validate): SETUP-SCHEMA-NESTED-CONSTRAINTS a bound in anyOf/items/$ref/additionalProperties holds
+            logger.debug(
+                "[VALIDATE SETUP-SCHEMA-NESTED-CONSTRAINTS] %s constraints %s enforced", json_type, constraints
+            )
         return constraints

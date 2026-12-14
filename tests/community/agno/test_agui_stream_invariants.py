@@ -1,57 +1,35 @@
 """AG-UI 1.0 stream invariants over real adapter → mixin → Struct streams (what the gateway relays).
 
-Each scenario drives fake agno events through ``AgnoStreamAdapter`` and ``AgUiMixin``, round-trips
-every output through ``google.protobuf.Struct`` exactly like ``ModuleRunner``/gateway, and checks the
-resulting event list against the 1.0 lifecycle, pairing and attribution rules. When
-``DIGITALKIN_AGUI_FIXTURES_OUT`` is set, each stream is also written there as JSON for the
-reference-client replay (``@ag-ui/client``).
+Each scenario feeds agno's own event objects through ``AgnoStreamAdapter`` and ``AgUiMixin`` into a
+real ``ModuleContext``, round-trips every output through ``google.protobuf.Struct`` exactly like
+``ModuleRunner``/gateway, and checks the resulting event list against the 1.0 lifecycle, pairing
+and attribution rules. When ``DIGITALKIN_AGUI_FIXTURES_OUT`` is set, each stream is also written
+there as JSON for the reference-client replay (``@ag-ui/client``).
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import pathlib
-import types
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from google.protobuf import json_format, struct_pb2
+from agno.exceptions import ModelProviderError
+from hypothesis import given, settings
+from hypothesis import strategies as st
 
 from digitalkin.community.agno.agno_adapter import AgnoStreamAdapter
 from digitalkin.community.agno.hitl import HitlEvents
 from digitalkin.mixins.agui_mixin import AgUiMixin
-from tests.community.agno.test_agno_adapter import (
-    _FakeRunEvent,
-    _FakeTeamRunEvent,
-    _make_event,
-    _make_tool,
-    _make_tool_execution,
-    fake_agno_modules,
-)
+from tests.community.agno.agno_adapter_events import Speaker, Wire
 
-pytestmark = pytest.mark.unit
+pytestmark = [pytest.mark.comp_community]
 
 
 class _Host(AgUiMixin):
     """Concrete mixin host."""
-
-
-class _Wire:
-    """Context stand-in that records every output as the client receives it (after the Struct hop)."""
-
-    def __init__(self) -> None:
-        self.events: list[dict[str, Any]] = []
-        self.callbacks = types.SimpleNamespace(send_message=self.send_message, logger=MagicMock())
-        self.session = types.SimpleNamespace(current_ids=dict, job_id="task-invariants")
-        self.storage = types.SimpleNamespace(read=AsyncMock(return_value=None))
-        self.agui_run: Any = None
-
-    async def send_message(self, output: Any) -> None:
-        s = struct_pb2.Struct()
-        s.update(output.model_dump(mode="json"))
-        self.events.append(json_format.MessageToDict(s)["root"]["event"])
 
 
 class StreamValidator:
@@ -73,8 +51,8 @@ class StreamValidator:
         terminal: str | None = None
 
         def attr_ok(i: int, ev: dict[str, Any], opened: Any) -> None:
-            if "subagentRunId" in ev and ev["subagentRunId"] != opened:
-                out.append(f"#{i} {ev['type']}: attribution {ev['subagentRunId']} != opener {opened}")
+            if ev.get("subagentRunId") != opened:
+                out.append(f"#{i} {ev['type']}: attribution {ev.get('subagentRunId')} != opener {opened}")
 
         for i, ev in enumerate(events):
             kind = ev["type"]
@@ -185,85 +163,145 @@ class StreamValidator:
         return out
 
 
-_RESUME = object()
-"""Stands in the event list for the runner resolving a pause itself and continuing."""
+class Recorder:
+    """Runs agno events through the adapter and the mixin and returns what the client receives."""
+
+    @staticmethod
+    async def stream(name: str, agno_events: list[Any], *, pause_ids: list[str] | None = None) -> list[dict[str, Any]]:
+        """Record one stream, closed the way the HITL runner closes it.
+
+        Args:
+            name: Fixture name of the stream.
+            agno_events: agno events in order; ``AgnoStreamAdapter.resume`` in the list stands for
+                the runner resolving a pause itself and continuing.
+            pause_ids: When given, the stream ends on the interrupt for these pending tool calls.
+
+        Returns:
+            The AG-UI events, as JSON objects.
+        """
+        adapter, host, wire = AgnoStreamAdapter(), _Host(), Wire()
+        for agno_event in agno_events:
+            if agno_event is AgnoStreamAdapter.resume:
+                adapter.resume()
+                continue
+            for dk_event in adapter.to_digitalkin_events(agno_event):
+                await host.send_message(wire.context, dk_event)
+        for dk_event in adapter.flush():
+            await host.send_message(wire.context, dk_event)
+        if pause_ids is not None:
+            await HitlEvents.emit_awaiting_tool_result(
+                wire.context, thread_id="s1", run_id="r1", pending_tool_call_ids=pause_ids
+            )
+        out = os.environ.get("DIGITALKIN_AGUI_FIXTURES_OUT")
+        if out:
+            pathlib.Path(out).mkdir(parents=True, exist_ok=True)  # ruff: ignore[blocking-path-method-in-async-function] - opt-in fixture dump
+            (pathlib.Path(out) / f"{name}.json").write_text(json.dumps(wire.events, indent=1), encoding="utf-8")
+        return wire.events
+
+    @staticmethod
+    def tool(speaker: Speaker, call_id: str) -> list[Any]:
+        """A server tool call of ``speaker``, started and completed.
+
+        Returns:
+            The two agno events.
+        """
+        return [
+            speaker.tool_started(Speaker.tool(call_id, tool_args={"q": "x"})),
+            speaker.tool_completed(Speaker.tool(call_id, tool_args={"q": "x"}, result="ok"), "search(q=x) completed"),
+        ]
+
+    @staticmethod
+    def source(speaker: Speaker, url: str) -> Any:
+        """A ``source_citation`` custom event of ``speaker``.
+
+        Returns:
+            The agno event.
+        """
+        return speaker.custom(name="source_citation", value={"url": url, "title": "T"})
+
+    @staticmethod
+    def of(events: list[dict[str, Any]], *kinds: str) -> list[dict[str, Any]]:
+        """The events of the given AG-UI types, in order.
+
+        Returns:
+            The matching events.
+        """
+        return [event for event in events if event["type"] in kinds]
 
 
-async def _stream(name: str, agno_events: list[Any], *, pause_ids: list[str] | None = None) -> list[dict[str, Any]]:
-    adapter, host, wire = AgnoStreamAdapter(), _Host(), _Wire()
-    for agno_event in agno_events:
-        if agno_event is _RESUME:
-            adapter.resume()
-            continue
-        for dk_event in adapter.to_digitalkin_events(agno_event):
-            await host.send_message(wire, dk_event)  # type: ignore[arg-type]
-    for dk_event in adapter.flush():
-        await host.send_message(wire, dk_event)  # type: ignore[arg-type]
-    if pause_ids is not None:
-        await HitlEvents.emit_awaiting_tool_result(wire, thread_id="s1", run_id="r1", pending_tool_call_ids=pause_ids)  # type: ignore[arg-type]
-    _dump(name, wire.events)
-    return wire.events
-
-
-def _dump(name: str, events: list[dict[str, Any]]) -> None:
-    """Write a recorded stream to ``DIGITALKIN_AGUI_FIXTURES_OUT`` for the reference-client replay."""
-    out = os.environ.get("DIGITALKIN_AGUI_FIXTURES_OUT")
-    if out:
-        pathlib.Path(out).mkdir(parents=True, exist_ok=True)
-        (pathlib.Path(out) / f"{name}.json").write_text(json.dumps(events, indent=1), encoding="utf-8")
-
-
-def _tool(call_id: str, run_id: str = "r1") -> list[Any]:
-    tool = _make_tool(tool_call_id=call_id, tool_name="search", tool_args={"q": "x"}, result="ok")
-    return [
-        _make_event(_FakeRunEvent.tool_call_started, run_id=run_id, tool=tool),
-        _make_event(_FakeRunEvent.tool_call_completed, run_id=run_id, tool=tool),
-    ]
-
-
-def _source(url: str, run_id: str = "r1") -> Any:
-    return _make_event(
-        _FakeRunEvent.custom_event, run_id=run_id, name="source_citation", value={"url": url, "title": "T"}
-    )
-
-
-def _start(run_id: str = "r1") -> Any:
-    return _make_event(_FakeTeamRunEvent.run_started, run_id=run_id, session_id="s1")
-
-
-def _member(run_id: str, name: str = "Alice", parent: str = "r1") -> Any:
-    return _make_event(_FakeRunEvent.run_started, run_id=run_id, parent_run_id=parent, agent_name=name)
-
-
-def _content(text: str, run_id: str = "r1", **kw: Any) -> Any:
-    return _make_event(_FakeRunEvent.run_content, run_id=run_id, content=text, **kw)
-
-
+@pytest.mark.lifecycle
 class TestStreamInvariants:
+    """Whole streams: every scenario must conform, and shows the one thing it is about."""
+
+    @staticmethod
+    def _cast() -> tuple[Speaker, Speaker, Speaker]:
+        """A team leader and two of its members.
+
+        Returns:
+            ``(team, alice, bob)``.
+        """
+        return (
+            Speaker("r1", name="Crew", ident="crew", team=True),
+            Speaker("m1", name="Alice", ident="alice", parent="r1"),
+            Speaker("m2", name="Bob", ident="bob", parent="r1"),
+        )
+
+    def _member_pause_under_delegation(self) -> list[Any]:
+        """A delegation whose member pauses: agno closes the call with its pause marker.
+
+        Returns:
+            The agno events up to the team's own pause.
+        """
+        team, alice, _ = self._cast()
+        marker = "Member 'Alice' requires human input before continuing."
+        return [
+            team.started(),
+            team.tool_started(Speaker.tool("d1", "delegate_task_to_member", tool_args={})),
+            alice.started(),
+            alice.paused(),
+            team.tool_completed(Speaker.tool("d1", "delegate_task_to_member", tool_args={}, result=marker), marker),
+            team.paused(),
+        ]
+
     async def test_nominal_run(self) -> None:
-        events = await _stream(
+        team, alice, _ = self._cast()
+        events = await Recorder.stream(
             "nominal",
             [
-                _start(),
-                _content(None, reasoning_content="thinking"),
-                _content("Hello"),
-                *_tool("c1"),
-                *_tool("c2"),
-                *_tool("c3"),
-                _source("https://a.io/x"),
-                _member("m1"),
-                _content("member says", run_id="m1"),
-                _source("https://b.io/", run_id="m1"),
-                _make_event(_FakeRunEvent.run_completed, run_id="m1", parent_run_id="r1", content="done"),
-                _source("https://a.io/x#again"),
-                _content(" world"),
-                _make_event(_FakeTeamRunEvent.run_completed, run_id="r1", content="final"),
+                team.started(),
+                team.content(reasoning_content="thinking"),
+                team.content("Hello"),
+                *Recorder.tool(team, "c1"),
+                *Recorder.tool(team, "c2"),
+                *Recorder.tool(team, "c3"),
+                Recorder.source(team, "https://a.io/x"),
+                alice.started(),
+                alice.content("member says"),
+                Recorder.source(alice, "https://b.io/"),
+                alice.completed("done"),
+                Recorder.source(team, "https://a.io/x#again"),
+                team.content(" world"),
+                team.completed("final"),
             ],
         )
+
         assert StreamValidator.violations(events) == []
-        kinds = [e["type"] for e in events]
-        assert kinds[0] == "RUN_STARTED"
-        assert kinds[-1] == "RUN_FINISHED"
+        assert (events[0]["type"], events[-1]["type"]) == ("RUN_STARTED", "RUN_FINISHED")
+        assert [(e["type"], e.get("subagentRunId")) for e in Recorder.of(events, "TEXT_MESSAGE_START")] == [
+            ("TEXT_MESSAGE_START", None),
+            ("TEXT_MESSAGE_START", "m1"),
+            ("TEXT_MESSAGE_START", None),
+        ]
+        assert [(e["delta"], e.get("subagentRunId")) for e in Recorder.of(events, "TEXT_MESSAGE_CONTENT")] == [
+            ("Hello", None),
+            ("member says", "m1"),
+            (" world", None),
+        ]
+        assert [(e["toolCallId"], e["content"]) for e in Recorder.of(events, "TOOL_CALL_RESULT")] == [
+            ("c1", "ok"),
+            ("c2", "ok"),
+            ("c3", "ok"),
+        ]
         # A1: the client merges metadata onto messages and sends it back in RunAgentInput, so only
         # identity keys and tool-call labels may ever be written there (no prompt, token or secret).
         written = {key for e in events for key in e.get("metadata", {}).get("digitalkin", {})}
@@ -274,266 +312,660 @@ class TestStreamInvariants:
             <= ({"digitalkin"} | labels if e["type"] == "TOOL_CALL_START" else {"digitalkin"})
             for e in events
         )
-        activities = [e for e in events if e["type"] == "ACTIVITY_SNAPSHOT"]
-        assert [(a.get("subagentRunId"), len(a["content"]["sources"])) for a in activities] == [(None, 1), ("m1", 1)]
+        # the fragment-only repeat of a known source adds nothing: one snapshot per owner
+        assert [
+            (a.get("subagentRunId"), [source["url"] for source in a["content"]["sources"]])
+            for a in Recorder.of(events, "ACTIVITY_SNAPSHOT")
+        ] == [(None, ["https://a.io/x"]), ("m1", ["https://b.io/"])]
 
     async def test_hitl_pause_suspends_open_subagent_and_closes_open_tool_call(self) -> None:
-        external = _make_tool_execution(
-            tool_call_id="ext1", tool_name="ask_user", tool_args={}, external_execution_required=True
-        )
-        events = await _stream(
+        team, alice, _ = self._cast()
+        external = Speaker.tool("ext1", "ask_user", tool_args={}, external_execution_required=True)
+        events = await Recorder.stream(
             "hitl_pause",
             [
-                _start(),
-                _member("m1"),
-                _content("checking", run_id="m1"),
-                _make_event(
-                    _FakeRunEvent.tool_call_started, run_id="m1", tool=_make_tool(tool_call_id="c9", tool_name="slow")
-                ),
-                _make_event(_FakeTeamRunEvent.run_paused, run_id="r1", tools=[external], requirements=[]),
+                team.started(),
+                alice.started(),
+                alice.content("checking"),
+                alice.tool_started(Speaker.tool("c9", "slow")),
+                team.paused([external]),
             ],
             pause_ids=["ext1"],
         )
+
         assert StreamValidator.violations(events) == []
-        finished = next(e for e in events if e["type"] == "SUBAGENT_FINISHED")
-        assert finished["outcome"] == {"type": "suspended"}
-        closed = [e for e in events if e["type"] == "TOOL_CALL_END" and e["toolCallId"] == "c9"]
-        assert closed
-        assert closed[0]["subagentRunId"] == "m1"
+        assert [
+            (e["type"], e.get("outcome")) for e in Recorder.of(events, "SUBAGENT_STARTED", "SUBAGENT_FINISHED")
+        ] == [
+            ("SUBAGENT_STARTED", None),
+            ("SUBAGENT_FINISHED", {"type": "suspended"}),
+        ]
+        assert [
+            (e["type"], e["toolCallId"], e.get("subagentRunId"))
+            for e in Recorder.of(events, "TOOL_CALL_START", "TOOL_CALL_END")
+        ] == [
+            ("TOOL_CALL_START", "c9", "m1"),
+            ("TOOL_CALL_START", "ext1", None),
+            ("TOOL_CALL_END", "ext1", None),
+            ("TOOL_CALL_END", "c9", "m1"),
+        ]
+        assert [(e["toolCallId"], json.loads(e["content"])) for e in Recorder.of(events, "TOOL_CALL_RESULT")] == [
+            ("c9", {"error": "tool call did not complete before its run ended"})
+        ]
         assert events[-1]["type"] == "RUN_FINISHED"
-        assert events[-1]["outcome"]["type"] == "interrupt"
+        assert events[-1]["outcome"] == {
+            "type": "interrupt",
+            "interrupts": [
+                {
+                    "id": "ext1",
+                    "reason": "tool_call",
+                    "toolCallId": "ext1",
+                    "message": "Waiting for the result of ask_user",
+                }
+            ],
+        }
 
     async def test_member_pause_leaves_its_sibling_streaming(self) -> None:
-        events = await _stream(
+        team, alice, bob = self._cast()
+        events = await Recorder.stream(
             "member_pause_sibling",
             [
-                _start(),
-                _member("m1"),
-                _member("m2", name="Bob"),
-                _content("still going", run_id="m2"),
-                _make_event(_FakeRunEvent.run_paused, run_id="m1", parent_run_id="r1", tools=[], requirements=[]),
-                _content(" and on", run_id="m2"),
-                _make_event(_FakeTeamRunEvent.run_paused, run_id="r1", tools=[], requirements=[]),
+                team.started(),
+                alice.started(),
+                bob.started(),
+                bob.content("still going"),
+                alice.paused(),
+                bob.content(" and on"),
+                team.paused(),
             ],
             pause_ids=[],
         )
-        assert StreamValidator.violations(events) == []
-        text_starts = [e for e in events if e["type"] == "TEXT_MESSAGE_START"]
-        assert len(text_starts) == 1
 
-    @staticmethod
-    def _member_pause_under_delegation() -> list[Any]:
-        """A delegation whose member pauses: Agno closes the call with its pause marker."""
-        call = _make_tool(tool_call_id="d1", tool_name="delegate_task_to_member", tool_args={})
-        marker = _make_tool(
-            tool_call_id="d1",
-            tool_name="delegate_task_to_member",
-            tool_args={},
-            result="Member 'Alice' requires human input before continuing.",
-        )
-        return [
-            _start(),
-            _make_event(_FakeTeamRunEvent.tool_call_started, run_id="r1", tool=call),
-            _member("m1"),
-            _make_event(_FakeRunEvent.run_paused, run_id="m1", parent_run_id="r1", tools=[], requirements=[]),
-            _make_event(_FakeTeamRunEvent.tool_call_completed, run_id="r1", tool=marker, content=marker.result),
-            _make_event(_FakeTeamRunEvent.run_paused, run_id="r1", tools=[], requirements=[]),
+        assert StreamValidator.violations(events) == []
+        (opened,) = Recorder.of(events, "TEXT_MESSAGE_START")
+        assert [
+            (e["type"], e.get("delta"), e["messageId"] == opened["messageId"], e.get("subagentRunId"))
+            for e in Recorder.of(events, "TEXT_MESSAGE_CONTENT", "TEXT_MESSAGE_END")
+        ] == [
+            ("TEXT_MESSAGE_CONTENT", "still going", True, "m2"),
+            ("TEXT_MESSAGE_CONTENT", " and on", True, "m2"),
+            ("TEXT_MESSAGE_END", None, True, "m2"),
+        ]
+        assert sorted((e["subagentRunId"], e["outcome"]["type"]) for e in Recorder.of(events, "SUBAGENT_FINISHED")) == [
+            ("m1", "suspended"),
+            ("m2", "suspended"),
         ]
 
     @staticmethod
     def _delegation_results(events: list[dict[str, Any]]) -> list[str]:
-        return [e["content"] for e in events if e["type"] == "TOOL_CALL_RESULT" and e["toolCallId"] == "d1"]
+        return [e["content"] for e in Recorder.of(events, "TOOL_CALL_RESULT") if e["toolCallId"] == "d1"]
 
     async def test_a_pause_that_reaches_the_front_keeps_the_marker(self) -> None:
-        events = await _stream("member_pause_front", self._member_pause_under_delegation(), pause_ids=[])
+        events = await Recorder.stream("member_pause_front", self._member_pause_under_delegation(), pause_ids=[])
 
         assert StreamValidator.violations(events) == []
         assert self._delegation_results(events) == ["Member 'Alice' requires human input before continuing."]
 
+    async def test_a_member_answering_after_the_resume_replaces_the_marker_with_its_answer(self) -> None:
+        team, alice, _ = self._cast()
+        events = await Recorder.stream(
+            "member_resume_answer",
+            [
+                *self._member_pause_under_delegation(),
+                AgnoStreamAdapter.resume,
+                alice.continued(),
+                alice.content("sunny"),
+                alice.completed("sunny"),
+                team.completed("done"),
+            ],
+        )
+
+        assert StreamValidator.violations(events) == []
+        assert self._delegation_results(events) == ["sunny"]
+        assert [
+            (e["type"], e.get("outcome", {}).get("type"))
+            for e in Recorder.of(events, "SUBAGENT_STARTED", "SUBAGENT_FINISHED")
+        ] == [("SUBAGENT_STARTED", None), ("SUBAGENT_FINISHED", None)]
+
     async def test_a_member_failing_after_the_resume_closes_its_delegation(self) -> None:
-        events = await _stream(
+        team, alice, _ = self._cast()
+        events = await Recorder.stream(
             "member_resume_error",
             [
                 *self._member_pause_under_delegation(),
-                _RESUME,
-                _make_event(_FakeRunEvent.run_error, run_id="m1", parent_run_id="r1", content="boom"),
-                _make_event(_FakeTeamRunEvent.run_completed, run_id="r1", content="done"),
+                AgnoStreamAdapter.resume,
+                alice.failed(ModelProviderError("Internal server error", status_code=500)),
+                team.completed("done"),
             ],
         )
 
         assert StreamValidator.violations(events) == []
         assert self._delegation_results(events) == []
-        assert [e["toolCallId"] for e in events if e["type"] == "TOOL_CALL_END"] == ["d1"]
+        assert [e["toolCallId"] for e in Recorder.of(events, "TOOL_CALL_END")] == ["d1"]
+        assert [(e["subagentRunId"], e["code"]) for e in Recorder.of(events, "SUBAGENT_ERROR")] == [
+            ("m1", "MODEL_UNAVAILABLE")
+        ]
 
     async def test_a_run_ending_with_the_member_never_finished_closes_the_delegation(self) -> None:
-        events = await _stream(
+        team, _, _ = self._cast()
+        events = await Recorder.stream(
             "member_resume_no_finish",
-            [
-                *self._member_pause_under_delegation(),
-                _RESUME,
-                _make_event(_FakeTeamRunEvent.run_completed, run_id="r1", content="done"),
-            ],
+            [*self._member_pause_under_delegation(), AgnoStreamAdapter.resume, team.completed("done")],
         )
 
         assert StreamValidator.violations(events) == []
-        assert [e["toolCallId"] for e in events if e["type"] == "TOOL_CALL_END"] == ["d1"]
+        assert [e["toolCallId"] for e in Recorder.of(events, "TOOL_CALL_END")] == ["d1"]
+        assert [e["type"] for e in events if e.get("subagentRunId") == "m1"] == [
+            "SUBAGENT_STARTED",
+            "SUBAGENT_FINISHED",
+        ]
 
     async def test_a_tool_merely_quoting_the_marker_is_not_held(self) -> None:
+        team, _, _ = self._cast()
         result = "The doc says: requires human input."
-        tool = _make_tool(tool_call_id="c1", tool_name="search", tool_args={}, result=result)
-        events = await _stream(
+        events = await Recorder.stream(
             "marker_outside_pause",
             [
-                _start(),
-                _make_event(_FakeRunEvent.tool_call_started, run_id="r1", tool=tool),
-                _make_event(_FakeRunEvent.tool_call_completed, run_id="r1", tool=tool, content=result),
-                _make_event(_FakeTeamRunEvent.run_completed, run_id="r1", content="done"),
+                team.started(),
+                team.tool_started(Speaker.tool("c1", tool_args={})),
+                team.tool_completed(Speaker.tool("c1", tool_args={}, result=result), result),
+                team.content("so"),
+                team.completed("done"),
             ],
         )
 
         assert StreamValidator.violations(events) == []
-        assert [e["content"] for e in events if e["type"] == "TOOL_CALL_RESULT"] == [result]
+        kinds = [e["type"] for e in events]
+        assert [e["content"] for e in Recorder.of(events, "TOOL_CALL_RESULT")] == [result]
+        assert kinds.index("TOOL_CALL_RESULT") < kinds.index("TEXT_MESSAGE_START")
 
     async def test_subagent_error_then_parent_completes(self) -> None:
-        events = await _stream(
+        team, alice, _ = self._cast()
+        events = await Recorder.stream(
             "subagent_error",
             [
-                _start(),
-                _member("m1"),
-                _content("partial", run_id="m1"),
-                _make_event(
-                    _FakeRunEvent.tool_call_started, run_id="m1", tool=_make_tool(tool_call_id="c1", tool_name="t")
-                ),
-                _make_event(_FakeRunEvent.run_error, run_id="m1", content="model refused", error_type="ModelError"),
-                _content("recovered"),
-                _make_event(_FakeTeamRunEvent.run_completed, run_id="r1"),
+                team.started(),
+                alice.started(),
+                alice.content("partial"),
+                alice.tool_started(Speaker.tool("c1", "t")),
+                alice.failed(RuntimeError("model refused")),
+                team.content("recovered"),
+                team.completed(),
             ],
         )
+
         assert StreamValidator.violations(events) == []
-        assert [e["type"] for e in events if e["type"].startswith("SUBAGENT_")] == [
-            "SUBAGENT_STARTED",
-            "SUBAGENT_ERROR",
+        assert [(e["type"], e.get("code"), e.get("message")) for e in events if e["type"].startswith("SUBAGENT_")] == [
+            ("SUBAGENT_STARTED", None, None),
+            ("SUBAGENT_ERROR", "UNKNOWN", "model refused"),
         ]
-        assert [e["code"] for e in events if e["type"] == "SUBAGENT_ERROR"] == ["UNKNOWN"]
+        assert [(e["type"], e.get("subagentRunId")) for e in events if e.get("toolCallId") == "c1"][:2] == [
+            ("TOOL_CALL_START", "m1"),
+            ("TOOL_CALL_END", "m1"),
+        ]
+        assert events[-1]["type"] == "RUN_FINISHED"
 
     async def test_parallel_members_interleave_without_cross_closing(self) -> None:
-        events = await _stream(
+        team, alice, bob = self._cast()
+        events = await Recorder.stream(
             "parallel",
             [
-                _start(),
-                _member("m1", "Alice"),
-                _member("m2", "Bob"),
-                _content("a1", run_id="m1"),
-                _content("b1", run_id="m2"),
-                _content("a2", run_id="m1"),
-                _make_event(_FakeRunEvent.run_completed, run_id="m1", parent_run_id="r1"),
-                _content("b2", run_id="m2"),
-                _make_event(_FakeRunEvent.run_completed, run_id="m2", parent_run_id="r1"),
-                _make_event(_FakeTeamRunEvent.run_completed, run_id="r1"),
+                team.started(),
+                alice.started(),
+                bob.started(),
+                alice.content("a1"),
+                bob.content("b1"),
+                alice.content("a2"),
+                alice.completed(),
+                bob.content("b2"),
+                bob.completed(),
+                team.completed(),
             ],
         )
+
         assert StreamValidator.violations(events) == []
-        b_contents = [
-            e["delta"] for e in events if e["type"] == "TEXT_MESSAGE_CONTENT" and e.get("subagentRunId") == "m2"
+        messages = {e["subagentRunId"]: e["messageId"] for e in Recorder.of(events, "TEXT_MESSAGE_START")}
+        assert sorted(messages) == ["m1", "m2"]
+        assert [
+            (e["subagentRunId"], e.get("delta"), e["messageId"] == messages[e["subagentRunId"]])
+            for e in Recorder.of(events, "TEXT_MESSAGE_CONTENT", "TEXT_MESSAGE_END")
+        ] == [
+            ("m1", "a1", True),
+            ("m2", "b1", True),
+            ("m1", "a2", True),
+            ("m1", None, True),
+            ("m2", "b2", True),
+            ("m2", None, True),
         ]
-        assert b_contents == ["b1", "b2"]
 
     async def test_top_level_error_abandons_open_invocations(self) -> None:
-        events = await _stream(
+        team, alice, _ = self._cast()
+        events = await Recorder.stream(
             "run_error",
             [
-                _start(),
-                _member("m1"),
-                _make_event(
-                    _FakeRunEvent.tool_call_started, run_id="m1", tool=_make_tool(tool_call_id="c1", tool_name="t")
-                ),
-                _make_event(_FakeTeamRunEvent.run_error, run_id="r1", content="provider down"),
+                team.started(),
+                alice.started(),
+                alice.tool_started(Speaker.tool("c1", "t")),
+                alice.content("partial"),
+                team.failed(ModelProviderError("Connection error.")),
             ],
         )
+
         assert StreamValidator.violations(events) == []
-        assert events[-1]["type"] == "RUN_ERROR"
-        assert not [e for e in events if e["type"] in {"SUBAGENT_FINISHED", "TOOL_CALL_END"}]
+        assert (events[-1]["type"], events[-1]["code"], events[-1]["message"]) == (
+            "RUN_ERROR",
+            "MODEL_UNAVAILABLE",
+            "Connection error.",
+        )
+        assert Recorder.of(events, "SUBAGENT_FINISHED", "SUBAGENT_ERROR", "TOOL_CALL_END", "TOOL_CALL_RESULT") == []
+        assert [e["type"] for e in events if e["type"].startswith("TEXT_MESSAGE")] == [
+            "TEXT_MESSAGE_START",
+            "TEXT_MESSAGE_CONTENT",
+            "TEXT_MESSAGE_END",
+        ]
 
     async def test_open_tool_call_and_orphan_reasoning_are_closed_before_run_finished(self) -> None:
-        events = await _stream(
+        team, _, _ = self._cast()
+        events = await Recorder.stream(
             "closures",
             [
-                _start(),
-                _make_event(_FakeRunEvent.reasoning_content_delta, run_id="r1", reasoning_content="orphan"),
-                _make_event(
-                    _FakeRunEvent.tool_call_started, run_id="r1", tool=_make_tool(tool_call_id="c1", tool_name="t")
-                ),
-                _make_event(_FakeTeamRunEvent.run_completed, run_id="r1"),
+                team.started(),
+                team.reasoning_delta("orphan"),
+                team.tool_started(Speaker.tool("c1", "t")),
+                team.completed(),
             ],
         )
+
         assert StreamValidator.violations(events) == []
-        result = next(e for e in events if e["type"] == "TOOL_CALL_RESULT")
+        (result,) = Recorder.of(events, "TOOL_CALL_RESULT")
         assert json.loads(result["content"]) == {"error": "tool call did not complete before its run ended"}
+        kinds = [e["type"] for e in events]
+        assert kinds.index("REASONING_END") < kinds.index("TOOL_CALL_START") < kinds.index("TOOL_CALL_END")
+        assert kinds[-1] == "RUN_FINISHED"
 
 
+@pytest.mark.idempotency
 class TestToolCallTracking:
+    """A tool call is opened once and closed once, by whoever opened it."""
+
     async def test_external_tool_started_before_pause_is_closed_once_not_reopened(self) -> None:
         """If agno streams an external tool's start before pausing, the pause closes it, never re-opens it."""
-        external = _make_tool_execution(
-            tool_call_id="ext1", tool_name="ask_user", tool_args={}, external_execution_required=True
-        )
-        events = await _stream(
+        team = Speaker("r1", name="Crew", ident="crew", team=True)
+        external = Speaker.tool("ext1", "ask_user", tool_args={}, external_execution_required=True)
+        events = await Recorder.stream(
             "hitl_external_started",
-            [
-                _start(),
-                _make_event(
-                    _FakeRunEvent.tool_call_started,
-                    run_id="r1",
-                    tool=_make_tool(tool_call_id="ext1", tool_name="ask_user"),
-                ),
-                _make_event(_FakeTeamRunEvent.run_paused, run_id="r1", tools=[external], requirements=[]),
-            ],
+            [team.started(), team.tool_started(Speaker.tool("ext1", "ask_user")), team.paused([external])],
             pause_ids=["ext1"],
         )
+
         assert StreamValidator.violations(events) == []
-        ext = [e["type"] for e in events if e.get("toolCallId") == "ext1"]
-        assert ext == ["TOOL_CALL_START", "TOOL_CALL_END"]
+        assert [e["type"] for e in events if e.get("toolCallId") == "ext1"] == ["TOOL_CALL_START", "TOOL_CALL_END"]
 
-    def test_completed_call_leaves_tracking_and_member_close_spares_the_parent(self) -> None:
-        adapter = AgnoStreamAdapter()
-        adapter.to_digitalkin_events(_start())
-        done = _make_tool(tool_call_id="c-done", tool_name="t", result="ok")
-        adapter.to_digitalkin_events(_make_event(_FakeRunEvent.tool_call_started, run_id="r1", tool=done))
-        adapter.to_digitalkin_events(_make_event(_FakeRunEvent.tool_call_completed, run_id="r1", tool=done))
-        adapter.to_digitalkin_events(
-            _make_event(
-                _FakeRunEvent.tool_call_started, run_id="r1", tool=_make_tool(tool_call_id="c-parent", tool_name="t")
-            )
+    async def test_completed_call_leaves_tracking_and_member_close_spares_the_parent(self) -> None:
+        """A member finishing fails its own unfinished call; the leader's is failed by the run's end only."""
+        team = Speaker("r1", name="Crew", ident="crew", team=True)
+        alice = Speaker("m1", name="Alice", ident="alice", parent="r1")
+        events = await Recorder.stream(
+            "tool_tracking",
+            [
+                team.started(),
+                *Recorder.tool(team, "c-done"),
+                team.tool_started(Speaker.tool("c-parent", "t")),
+                alice.started(),
+                alice.tool_started(Speaker.tool("c-member", "t")),
+                alice.completed(),
+                team.content("between"),
+                team.completed(),
+            ],
         )
-        adapter.to_digitalkin_events(_member("m1"))
-        adapter.to_digitalkin_events(
-            _make_event(
-                _FakeRunEvent.tool_call_started, run_id="m1", tool=_make_tool(tool_call_id="c-member", tool_name="t")
+
+        assert StreamValidator.violations(events) == []
+        assert [
+            (e["type"], e.get("toolCallId"), e.get("subagentRunId"))
+            for e in Recorder.of(events, "TOOL_CALL_END", "SUBAGENT_FINISHED", "TEXT_MESSAGE_START")
+        ] == [
+            ("TOOL_CALL_END", "c-done", None),
+            ("TOOL_CALL_END", "c-member", "m1"),
+            ("SUBAGENT_FINISHED", None, "m1"),
+            ("TEXT_MESSAGE_START", None, None),
+            ("TOOL_CALL_END", "c-parent", None),
+        ]
+        assert [(e["toolCallId"], e["content"]) for e in Recorder.of(events, "TOOL_CALL_RESULT")] == [
+            ("c-done", "ok"),
+            ("c-member", json.dumps({"error": "tool call did not complete before its run ended"})),
+            ("c-parent", json.dumps({"error": "tool call did not complete before its run ended"})),
+        ]
+
+
+@pytest.mark.property
+class TestAnyStreamConforms:
+    """Whatever agno interleaves and however the run ends, the stream the client gets is well formed."""
+
+    @settings(max_examples=100, deadline=None)
+    @given(data=st.data())
+    def test_random_runs_end_as_conforming_streams(self, data: st.DataObject) -> None:
+        team = Speaker("r1", name="Crew", ident="crew", team=True)
+        speakers = {
+            "r1": team,
+            "a": Speaker("a", name="A", ident="a-id", parent="r1"),
+            "b": Speaker("b", name="B", ident="b-id", parent="r1"),
+            "w": Speaker("w", name="W", ident="w-id", parent="a"),
+        }
+        parents = {"a": "r1", "b": "r1", "w": "a"}
+        running, done, thinking = {"r1"}, set(), set()
+        open_tools: dict[str, list[str]] = {run_id: [] for run_id in speakers}
+        agno_events: list[Any] = [team.started()]
+        for index in range(data.draw(st.integers(min_value=0, max_value=30))):
+            actions = [
+                ("start", run_id)
+                for run_id, parent in parents.items()
+                if run_id not in running | done and parent in running
+            ]
+            for run_id in sorted(running):
+                actions.extend((kind, run_id) for kind in ("text", "think", "step", "empty", "cite", "tool"))
+                if run_id not in thinking:
+                    # agno opens a run's reasoning itself only when none is in progress
+                    actions.append(("native", run_id))
+                if open_tools[run_id]:
+                    actions.extend((("tool-ok", run_id), ("tool-ko", run_id)))
+                if run_id != "r1" and not any(parents[child] == run_id for child in running - {"r1"}):
+                    actions.extend((("finish", run_id), ("fail", run_id)))
+            kind, run_id = data.draw(st.sampled_from(actions))
+            speaker = speakers[run_id]
+            if kind in {"think", "step", "native"}:
+                thinking.add(run_id)
+            elif kind not in {"empty", "cite", "tool-ok", "tool-ko"}:
+                thinking.discard(run_id)
+            match kind:
+                case "start":
+                    running.add(run_id)
+                    agno_events.append(speaker.started())
+                case "text":
+                    agno_events.append(speaker.content(f"t{index}"))
+                case "think":
+                    agno_events.append(speaker.content(reasoning_content=f"r{index}"))
+                case "step":
+                    agno_events.append(speaker.reasoning_step(f"s{index}"))
+                case "native":
+                    agno_events.extend((speaker.reasoning_started(), speaker.reasoning_delta(f"n{index}")))
+                case "empty":
+                    agno_events.append(speaker.content(""))
+                case "cite":
+                    agno_events.append(Recorder.source(speaker, f"https://s.io/{index % 3}"))
+                case "tool":
+                    open_tools[run_id].append(f"{run_id}-t{index}")
+                    agno_events.append(speaker.tool_started(Speaker.tool(f"{run_id}-t{index}")))
+                case "tool-ok":
+                    call = open_tools[run_id].pop(0)
+                    agno_events.append(speaker.tool_completed(Speaker.tool(call, result="ok"), "done"))
+                case "tool-ko":
+                    call = open_tools[run_id].pop()
+                    failed = Speaker.tool(call, result="kaboom", tool_call_error=True)
+                    agno_events.extend((speaker.tool_completed(failed, "done"), speaker.tool_failed(failed, "kaboom")))
+                case "finish":
+                    running.discard(run_id)
+                    done.add(run_id)
+                    agno_events.append(speaker.completed(f"{run_id} done"))
+                case _:
+                    running.discard(run_id)
+                    done.add(run_id)
+                    agno_events.append(speaker.failed(ModelProviderError("Overloaded")))
+        ending = data.draw(st.sampled_from(["completed", "failed", "paused"]))
+        pause_ids = None
+        if ending == "completed":
+            agno_events.append(team.completed("final"))
+        elif ending == "failed":
+            agno_events.append(team.failed(ModelProviderError("Overloaded")))
+        else:
+            pause_ids = ["ask-1", *open_tools["r1"][:1]]
+            agno_events.append(
+                team.paused([Speaker.tool(call, "ask_user", external_execution_required=True) for call in pause_ids])
             )
-        )
 
-        closed = adapter.to_digitalkin_events(_make_event(_FakeRunEvent.run_completed, run_id="m1", parent_run_id="r1"))
+        events = asyncio.run(Recorder.stream("property", agno_events, pause_ids=pause_ids))
 
-        closed_ids = [e.tool.tool_call_id for e in closed if e.event == "tool_call_error"]
-        assert closed_ids == ["c-member"]
-        assert list(adapter._open_tool_calls) == ["c-parent"]
+        assert StreamValidator.violations(events) == []
+        assert events[-1]["type"] == ("RUN_ERROR" if ending == "failed" else "RUN_FINISHED")
 
 
+@pytest.mark.validation
 class TestValidatorIsNotVacuous:
-    """The validator must flag the defects the SDK used to produce."""
+    """The instrument itself: one defect at a time in a conforming stream, each caught by its own rule."""
 
-    def test_flags_the_pre_migration_defects(self) -> None:
-        events = [
-            {"type": "RUN_STARTED", "threadId": "t", "runId": "r"},
+    @staticmethod
+    def _stream(edits: list[tuple[Any, ...]]) -> list[dict[str, Any]]:
+        """A conforming stream using every event family once, then edited.
+
+        Args:
+            edits: ``("set", index, fields)``, ``("unset", index, key)``, ``("drop", index)`` or
+                ``("insert", index, event)``, applied in order.
+
+        Returns:
+            The edited stream.
+        """
+        events: list[dict[str, Any]] = [
+            {"type": "RUN_STARTED", "threadId": "t", "runId": "r", "protocolVersion": "1.0"},
             {"type": "SUBAGENT_STARTED", "subagentRunId": "m1", "name": "a"},
+            {"type": "TEXT_MESSAGE_START", "messageId": "x1", "subagentRunId": "m1"},
+            {"type": "TEXT_MESSAGE_CONTENT", "messageId": "x1", "delta": "hi", "subagentRunId": "m1"},
+            {"type": "TEXT_MESSAGE_END", "messageId": "x1", "subagentRunId": "m1"},
             {"type": "TOOL_CALL_START", "toolCallId": "c1", "toolCallName": "t", "subagentRunId": "m1"},
-            {"type": "REASONING_MESSAGE_CONTENT", "messageId": "", "delta": "x"},
-            {"type": "TOOL_CALL_END", "toolCallId": "other-uuid"},
+            {"type": "TOOL_CALL_END", "toolCallId": "c1", "subagentRunId": "m1"},
+            {"type": "TOOL_CALL_RESULT", "toolCallId": "c1", "content": "ok", "subagentRunId": "m1"},
+            {"type": "REASONING_START", "messageId": "g1"},
+            {"type": "REASONING_MESSAGE_START", "messageId": "g1"},
+            {"type": "REASONING_MESSAGE_CONTENT", "messageId": "g1", "delta": "x"},
+            {"type": "REASONING_MESSAGE_END", "messageId": "g1"},
+            {"type": "REASONING_END", "messageId": "g1"},
+            {"type": "ACTIVITY_SNAPSHOT", "messageId": "sources-1", "content": {"sources": []}, "replace": True},
             {"type": "SUBAGENT_FINISHED", "subagentRunId": "m1"},
             {"type": "RUN_FINISHED", "threadId": "t", "runId": "r"},
         ]
-        found = StreamValidator.violations(events)
-        assert any("protocolVersion" in v for v in found)
-        assert any("unopened reasoning message" in v for v in found)
-        assert any("unopened tool call other-uuid" in v for v in found)
-        assert any("RUN_FINISHED with open tool" in v for v in found)
+        for operation, index, *payload in edits:
+            if operation == "set":
+                events[index] = {**events[index], **payload[0]}
+            elif operation == "unset":
+                events[index] = {key: value for key, value in events[index].items() if key != payload[0]}
+            elif operation == "drop":
+                del events[index]
+            else:
+                events.insert(index, payload[0])
+        return events
+
+    @pytest.mark.parametrize(
+        ("edits", "expected"),
+        [
+            pytest.param([], [], id="conforming"),
+            pytest.param(
+                [("insert", 16, {"type": "RUN_ERROR", "message": "late", "code": "UNKNOWN"})],
+                [],
+                id="error-after-finish-is-allowed",
+            ),
+            pytest.param(
+                [
+                    ("insert", 16, {"type": "RUN_STARTED", "threadId": "t", "runId": "r2", "protocolVersion": "1.0"}),
+                    ("insert", 17, {"type": "RUN_FINISHED", "threadId": "t", "runId": "r2"}),
+                ],
+                [],
+                id="a-next-run-is-allowed",
+            ),
+            pytest.param(
+                [
+                    ("drop", 15),
+                    ("drop", 14),
+                    ("drop", 12),
+                    ("drop", 11),
+                    ("drop", 7),
+                    ("drop", 6),
+                    ("drop", 4),
+                    ("insert", 9, {"type": "RUN_ERROR", "message": "x", "code": "UNKNOWN"}),
+                ],
+                [],
+                id="an-error-may-leave-everything-open",
+            ),
+            pytest.param(
+                [("insert", 1, {"type": "THINKING_START"})], ["#1 retired type THINKING_START"], id="retired-type"
+            ),
+            pytest.param([("drop", 0)], ["#0 stream starts with SUBAGENT_STARTED"], id="no-run-started"),
+            pytest.param(
+                [
+                    ("insert", 16, {"type": "TEXT_MESSAGE_START", "messageId": "late"}),
+                    ("insert", 17, {"type": "TEXT_MESSAGE_END", "messageId": "late"}),
+                ],
+                ["#16 TEXT_MESSAGE_START after RUN_FINISHED", "#17 TEXT_MESSAGE_END after RUN_FINISHED"],
+                id="event-after-finish",
+            ),
+            pytest.param([("drop", 15)], ["stream has no terminal event"], id="no-terminal"),
+            pytest.param([("set", 2, {"name": None})], ["#2 TEXT_MESSAGE_START: null field ['name']"], id="null-field"),
+            pytest.param(
+                [("set", 3, {"timestamp": 1.5})],
+                ["#3 TEXT_MESSAGE_CONTENT: non-integer timestamp"],
+                id="fractional-timestamp",
+            ),
+            pytest.param(
+                [("unset", 0, "protocolVersion")], ["#0 RUN_STARTED protocolVersion=None"], id="no-protocol-version"
+            ),
+            pytest.param(
+                [("set", 13, {"subagentRunId": "ghost"})],
+                ["#13 ACTIVITY_SNAPSHOT: attributed to unannounced/closed subagent ghost"],
+                id="unannounced-subagent",
+            ),
+            pytest.param(
+                [
+                    ("drop", 13),
+                    (
+                        "insert",
+                        14,
+                        {
+                            "type": "ACTIVITY_SNAPSHOT",
+                            "messageId": "sources-1",
+                            "content": {"sources": []},
+                            "replace": True,
+                            "subagentRunId": "m1",
+                        },
+                    ),
+                ],
+                ["#14 ACTIVITY_SNAPSHOT: attributed to unannounced/closed subagent m1"],
+                id="closed-subagent",
+            ),
+            pytest.param(
+                [
+                    ("insert", 15, {"type": "SUBAGENT_STARTED", "subagentRunId": "m1", "name": "a"}),
+                    ("insert", 16, {"type": "SUBAGENT_FINISHED", "subagentRunId": "m1"}),
+                ],
+                ["#15 subagent id m1 reused"],
+                id="subagent-id-reused",
+            ),
+            pytest.param(
+                [("set", 1, {"parentSubagentRunId": "p0"})],
+                ["#1 parent p0 cited before announced"],
+                id="parent-not-announced",
+            ),
+            pytest.param(
+                [("insert", 15, {"type": "SUBAGENT_ERROR", "subagentRunId": "m9", "message": "x", "code": "UNKNOWN"})],
+                ["#15 SUBAGENT_ERROR for inactive m9"],
+                id="end-of-inactive-subagent",
+            ),
+            pytest.param(
+                [("set", 14, {"outcome": {"type": "weird"}})],
+                ["#14 unknown subagent outcome {'type': 'weird'}"],
+                id="unknown-outcome",
+            ),
+            pytest.param([("drop", 14)], ["#14 RUN_FINISHED with open subagent: ['m1']"], id="open-subagent"),
+            pytest.param(
+                [
+                    ("insert", 5, {"type": "TEXT_MESSAGE_START", "messageId": "x1", "subagentRunId": "m1"}),
+                    ("insert", 6, {"type": "TEXT_MESSAGE_END", "messageId": "x1", "subagentRunId": "m1"}),
+                ],
+                ["#5 message id x1 reused"],
+                id="message-id-reused",
+            ),
+            pytest.param(
+                [("drop", 2)],
+                ["#2 TEXT_MESSAGE_CONTENT on unopened message x1", "#3 TEXT_MESSAGE_END on unopened message x1"],
+                id="content-on-unopened-message",
+            ),
+            pytest.param(
+                [("unset", 4, "subagentRunId")],
+                ["#4 TEXT_MESSAGE_END: attribution None != opener m1"],
+                id="end-lost-its-attribution",
+            ),
+            pytest.param(
+                [
+                    ("insert", 2, {"type": "SUBAGENT_STARTED", "subagentRunId": "m2", "name": "b"}),
+                    ("set", 5, {"subagentRunId": "m2"}),
+                    ("insert", 16, {"type": "SUBAGENT_FINISHED", "subagentRunId": "m2"}),
+                ],
+                ["#5 TEXT_MESSAGE_END: attribution m2 != opener m1"],
+                id="end-attributed-to-a-sibling",
+            ),
+            pytest.param([("drop", 4)], ["#14 RUN_FINISHED with open text: ['x1']"], id="open-text"),
+            pytest.param(
+                [
+                    ("insert", 8, {"type": "TOOL_CALL_START", "toolCallId": "c1", "subagentRunId": "m1"}),
+                    ("insert", 9, {"type": "TOOL_CALL_END", "toolCallId": "c1", "subagentRunId": "m1"}),
+                ],
+                ["#8 tool call id c1 reused"],
+                id="tool-call-id-reused",
+            ),
+            pytest.param(
+                [("set", 6, {"toolCallId": "other"})],
+                [
+                    "#6 TOOL_CALL_END on unopened tool call other",
+                    "#7 result for a tool call not started and ended: c1",
+                    "#15 RUN_FINISHED with open tool: ['c1']",
+                ],
+                id="end-of-unopened-tool-call",
+            ),
+            pytest.param(
+                [("drop", 6), ("insert", 7, {"type": "TOOL_CALL_END", "toolCallId": "c1", "subagentRunId": "m1"})],
+                ["#6 result for a tool call not started and ended: c1"],
+                id="result-before-end",
+            ),
+            pytest.param(
+                [("set", 7, {"toolCallId": "c9"})],
+                ["#7 result for a tool call not started and ended: c9"],
+                id="result-of-unknown-call",
+            ),
+            pytest.param([("drop", 7), ("drop", 6)], ["#13 RUN_FINISHED with open tool: ['c1']"], id="open-tool-call"),
+            pytest.param([("drop", 8)], ["#11 REASONING_END for unopened span"], id="reasoning-end-without-start"),
+            pytest.param(
+                [("insert", 10, {"type": "REASONING_MESSAGE_START", "messageId": "g1"})],
+                ["#10 reasoning message id reused"],
+                id="reasoning-message-id-reused",
+            ),
+            pytest.param(
+                [("drop", 9)],
+                [
+                    "#9 REASONING_MESSAGE_CONTENT on unopened reasoning message",
+                    "#10 REASONING_MESSAGE_END on unopened reasoning message",
+                ],
+                id="content-on-unopened-reasoning",
+            ),
+            pytest.param(
+                [("drop", 12), ("drop", 11)],
+                [
+                    "#13 RUN_FINISHED with open reasoning message: ['g1']",
+                    "#13 RUN_FINISHED with open reasoning span: ['g1']",
+                ],
+                id="open-reasoning",
+            ),
+            pytest.param(
+                [("set", 13, {"content": "text"})],
+                ["#13 activity content is not an object"],
+                id="activity-not-an-object",
+            ),
+            pytest.param(
+                [("unset", 13, "replace")], ["#13 activity replace not explicit"], id="activity-without-replace"
+            ),
+            pytest.param(
+                [("set", 13, {"messageId": "x1"})],
+                ["#13 activity id collides with a text/reasoning message"],
+                id="activity-id-collision",
+            ),
+        ],
+    )
+    def test_each_rule_catches_its_defect_and_only_that(
+        self, edits: list[tuple[Any, ...]], expected: list[str]
+    ) -> None:
+        assert StreamValidator.violations(self._stream(edits)) == expected

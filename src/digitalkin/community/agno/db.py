@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 import weakref
 from typing import TYPE_CHECKING, Any, ClassVar
@@ -10,6 +11,7 @@ from typing import TYPE_CHECKING, Any, ClassVar
 from agno.db.base import AsyncBaseDb, SessionType
 from agno.db.utils import deserialize_run, deserialize_session, get_run_type
 from agno.run.base import RunStatus
+from agno.session import TeamSession, WorkflowSession
 from pydantic import BaseModel, ConfigDict
 from typing_extensions import override
 
@@ -80,11 +82,20 @@ class StorageDb(AsyncBaseDb):
     - Sessions: one ``<prefix>_sessions`` record each, runs inline. ``upsert_run`` keeps the base
       ``NotImplementedError``, which Agno treats as "persist runs through ``upsert_session``";
       ``get_run`` / ``get_runs`` read them back from the session records. On save, every tool result
-      older than the five most recent is cut to ``tool_result_chars``.
+      older than the five most recent is cut to ``tool_result_chars``, then the oldest runs are
+      dropped until the session fits ``max_session_bytes`` (the storage service refuses a larger
+      record, which would stop every later save). The newest run is never dropped.
+    - Dropped runs: a compacted session sends the model its summary and the runs from the one
+      holding the compaction anchor on, and a session without compaction its last
+      ``num_history_runs`` runs, so the oldest runs are the first the model can do without. A run
+      the model still replays is dropped only when the newer ones alone fill the cap; if that run
+      holds the compaction anchor, the next request sends the history without the summary until
+      the next fold, which carries the summary forward. History tools no longer find dropped runs.
     - History safety: a session that cannot be read raises instead of reading as absent (Agno would
       start an empty session and the next save would overwrite the stored history), and a save merges
-      its runs into the stored ones by ``run_id`` under a process-wide per-session lock, so a stored
-      run is never dropped and a concurrent turn on the same session is not lost.
+      its runs into the stored ones by ``run_id`` under a process-wide per-session lock, so a save
+      lacking a stored run keeps it (only the size cap drops runs) and a concurrent turn on the same
+      session is not lost.
     - Compaction: one ``<prefix>_compactions`` record per session, read and written by
       ``HistoryCompactor``. Async and not named after Agno's sync ``upsert_compaction`` contract on
       purpose: Agno enables its own Agent-only compaction for a db implementing that contract.
@@ -96,6 +107,9 @@ class StorageDb(AsyncBaseDb):
         sessions_collection: Collection holding the sessions.
         compactions_collection: Collection holding the compaction records.
         tool_result_chars: Characters an old tool result keeps when a session is saved.
+        max_session_bytes: Largest session stored, in bytes of compact JSON.
+        continued_requests: Kept requests (``<run_id>:request``) of the runs being continued, left
+            out of the sessions Agno reads: a continued run holds its own request.
     """
 
     # One lock per stored session, shared by every StorageDb of the process: storage strategies (and
@@ -107,6 +121,7 @@ class StorageDb(AsyncBaseDb):
         storage: StorageStrategy,
         collection_prefix: str = "agno",
         tool_result_chars: int = 50_000,
+        max_session_bytes: int = 4 * 1024 * 1024,
         **kwargs: Any,
     ) -> None:
         """Bind the db to a storage strategy.
@@ -115,6 +130,8 @@ class StorageDb(AsyncBaseDb):
             storage: The module's storage strategy.
             collection_prefix: Prefix of the collection names.
             tool_result_chars: Characters an old tool result keeps when a session is saved.
+            max_session_bytes: Largest session stored, in bytes of compact JSON: the storage
+                service's default cap on a record payload (``STORAGE_MAX_DATA_BYTES``, 4 MiB).
             **kwargs: Forwarded to ``AsyncBaseDb``.
         """
         super().__init__(**kwargs)
@@ -122,6 +139,8 @@ class StorageDb(AsyncBaseDb):
         self.sessions_collection = f"{collection_prefix}_sessions"
         self.compactions_collection = f"{collection_prefix}_compactions"
         self.tool_result_chars = tool_result_chars
+        self.max_session_bytes = max_session_bytes
+        self.continued_requests: set[str] = set()
 
     @staticmethod
     def _patch_null_fields(runs: list[dict[str, Any]]) -> None:
@@ -158,30 +177,59 @@ class StorageDb(AsyncBaseDb):
     async def _list_sessions(self) -> list[dict[str, Any]]:
         """Read every stored session, page by page (the service returns at most 100 records a call).
 
+        A record this client cannot read is left out of its page, so neither a short nor an empty
+        page ends the listing: ``list_page`` says where the next page starts, from the page the
+        service cut.
+
         Returns:
             The session dicts.
         """
         sessions: list[dict[str, Any]] = []
-        while True:
-            page = await self.storage.list(self.sessions_collection, limit=100, offset=len(sessions))
+        pages = 0
+        offset: int | None = 0
+        while offset is not None:
+            page, offset = await self.storage.list_page(self.sessions_collection, limit=100, offset=offset)
             sessions.extend(record.data.model_dump() for record in page)
-            if len(page) < 100:  # ruff: ignore[magic-value-comparison]
-                return sessions
+            pages += 1
+        # TODO(validate): SESSION-LISTING-PAST-SHORT-PAGE a session stored after a page of unreadable records is listed
+        logger.info(
+            "[VALIDATE SESSION-LISTING-PAST-SHORT-PAGE] %d session(s) listed from %d page(s)", len(sessions), pages
+        )
+        return sessions
 
     # --- Sessions ---
     @override
     async def delete_session(self, session_id: str, user_id: str | None = None) -> bool:
+        """Delete a session.
+
+        Args:
+            session_id: The session to delete.
+            user_id: When set, a session owned by another user is left in place.
+
+        Returns:
+            True when the session was deleted; False when absent, owned by another user, or refused.
+        """
         try:
-            await self.storage.remove(self.sessions_collection, session_id)
+            if user_id is not None and await self.get_session(session_id, user_id=user_id, deserialize=False) is None:
+                # TODO(validate): SESSION-DELETE-OWNER a delete scoped to a user spares another user's session
+                logger.info(
+                    "[VALIDATE SESSION-DELETE-OWNER] Session %s not deleted: absent or not owned by user %s",
+                    session_id,
+                    user_id,
+                )
+                return False
+            deleted = await self.storage.remove(self.sessions_collection, session_id)
         except Exception:
             logger.exception("Deleting session %s failed", session_id)
             return False
-        return True
+        # TODO(validate): SESSION-DELETE-RESULT a delete the storage service refused reports False
+        logger.info("[VALIDATE SESSION-DELETE-RESULT] Session %s deleted: %s", session_id, deleted)
+        return deleted
 
     @override
     async def delete_sessions(self, session_ids: list[str], user_id: str | None = None) -> None:
         for session_id in session_ids:
-            await self.delete_session(session_id)
+            await self.delete_session(session_id, user_id)
 
     @override
     async def get_session(
@@ -193,6 +241,9 @@ class StorageDb(AsyncBaseDb):
         runs_limit: int | None = None,
     ) -> Session | dict[str, Any] | None:
         """Read a session; ``None`` only when absent or owned by another user.
+
+        A deserialized session leaves out the kept request of a run being continued
+        (:attr:`continued_requests`): Agno reads it as the run's history, and the run holds its own copy.
 
         Args:
             session_id: The session to read.
@@ -216,6 +267,17 @@ class StorageDb(AsyncBaseDb):
         data = record.data.model_dump()
         if user_id is not None and data.get("user_id") != user_id:
             return None
+        if deserialize:
+            for run in [run for run in data.get("runs") or [] if run.get("run_id") in self.continued_requests]:
+                data["runs"].remove(run)
+                # TODO(validate): CONTINUE-READS-REQUEST-ONCE a continued run's model call holds the user's request once
+                logger.info(
+                    "[VALIDATE CONTINUE-READS-REQUEST-ONCE] Session %s: kept request %s (%d messages) left out of"
+                    " its continued run's history",
+                    session_id,
+                    run.get("run_id"),
+                    len(run.get("messages") or []),
+                )
         if runs_limit is not None and runs_limit >= 0:
             data["runs"] = (data.get("runs") or [])[-runs_limit:] if runs_limit else []
         if not deserialize:
@@ -246,7 +308,7 @@ class StorageDb(AsyncBaseDb):
         """List the sessions of one type; ``session_name`` and the timestamps are not filtered on.
 
         Args:
-            session_type: Type of the sessions to list.
+            session_type: Type of the sessions to list; every type when omitted.
             user_id: Keep only this user's sessions.
             component_id: Keep only the sessions of this agent, team or workflow.
             session_name: Ignored.
@@ -254,7 +316,7 @@ class StorageDb(AsyncBaseDb):
             end_timestamp: Ignored.
             limit: Page size.
             page: Page number, from 1.
-            sort_by: Field to sort on.
+            sort_by: Field to sort on; a session without it sorts as 0.
             sort_order: ``"desc"`` for descending.
             deserialize: Return ``Session`` objects rather than ``(dicts, total)``.
             include_runs: Keep the runs in the returned sessions.
@@ -270,7 +332,7 @@ class StorageDb(AsyncBaseDb):
         sessions = []
         for data in await self._list_sessions():
             if (
-                data.get("session_type") != type_value
+                type_value not in {None, data.get("session_type")}
                 or (user_id is not None and data.get("user_id") != user_id)
                 or (component_key is not None and data.get(component_key) != component_id)
             ):
@@ -280,7 +342,9 @@ class StorageDb(AsyncBaseDb):
             sessions.append(data)
         total = len(sessions)
         if sort_by:
-            sessions.sort(key=lambda s: s.get(sort_by, 0), reverse=sort_order == "desc")
+            # TODO(validate): SESSION-SORT-NULL-FIELD a session whose sort field is null no longer fails the listing
+            logger.info("[VALIDATE SESSION-SORT-NULL-FIELD] %d session(s) sorted on %s", total, sort_by)
+            sessions.sort(key=lambda s: s.get(sort_by, 0) or 0, reverse=sort_order == "desc")
         if limit is not None:
             start = (page - 1) * limit if page else 0
             sessions = sessions[start : start + limit]
@@ -297,28 +361,32 @@ class StorageDb(AsyncBaseDb):
         user_id: str | None = None,
         deserialize: bool | None = True,
     ) -> Session | dict[str, Any] | None:
-        """Set a session's name and ``updated_at``.
+        """Set a session's name (``session_data["session_name"]``, where Agno reads it) and ``updated_at``.
 
         Args:
             session_id: The session to rename.
             session_type: Type to deserialize as; detected from the record when omitted.
             session_name: The new name.
-            user_id: Ignored.
+            user_id: Owner; a session of another user is not found, so not renamed.
             deserialize: Return a ``Session`` rather than the stored dict.
 
         Returns:
-            The renamed session, or None when it does not exist.
+            The renamed session, or None when it does not exist or belongs to another user.
         """
-        session = await self.get_session(session_id, session_type, deserialize=False)
+        session = await self.get_session(session_id, session_type, user_id=user_id, deserialize=False)
         if not isinstance(session, dict):
             return None
-        session["session_name"] = session_name
+        session["session_data"] = {**(session.get("session_data") or {}), "session_name": session_name}
         session["updated_at"] = int(time.time())
         await self.storage.update(self.sessions_collection, session_id, session)
+        # TODO(validate): SESSION-RENAME-IN-DATA a renamed session reads back with its name in session_data
+        logger.info("[VALIDATE SESSION-RENAME-IN-DATA] Session %s renamed %r", session_id, session_name)
+        # TODO(validate): SESSION-RENAME-OWNER a rename by another user_id finds no session and changes nothing
+        logger.info("[VALIDATE SESSION-RENAME-OWNER] Session %s renamed for user %s", session_id, user_id)
         return deserialize_session(session_type, session) if deserialize else session
 
     @override
-    async def upsert_session(  # ruff: ignore[complex-structure]
+    async def upsert_session(  # ruff: ignore[complex-structure, too-many-branches, too-many-statements]
         self,
         session: Session,
         deserialize: bool | None = True,
@@ -328,10 +396,11 @@ class StorageDb(AsyncBaseDb):
         An assistant message with no text and no tool call is not stored: a request drops it anyway.
 
         The stored session is read again under a process-wide per-session lock and the runs are
-        merged by ``run_id``: a session Agno rebuilt with fewer runs, or a
-        concurrent turn's save, never drops a stored run. Every tool result older than the five most
-        recent keeps its first ``tool_result_chars`` characters and a note of its original length. A
-        result already cut is left alone.
+        merged by ``run_id``: a session Agno rebuilt with fewer runs, or a concurrent turn's save,
+        never drops a stored run. The merged runs are kept in creation order, so a run the size cap
+        dropped after Agno loaded the session is dropped again first. Every tool result older than
+        the five most recent keeps its first ``tool_result_chars`` characters and a note of its
+        original length. A result already cut is left alone.
 
         Args:
             session: The session to write.
@@ -346,12 +415,21 @@ class StorageDb(AsyncBaseDb):
             logger.error("upsert_session: session_id is required")
             return None
         data["session_id"] = session_id
+        # ``to_dict`` carries no type: without one, the session reads back and is listed as no type.
+        data["session_type"] = (
+            SessionType.TEAM
+            if isinstance(session, TeamSession)
+            else SessionType.WORKFLOW
+            if isinstance(session, WorkflowSession)
+            else SessionType.AGENT
+        ).value
         try:  # ruff: ignore[too-many-statements-in-try-clause]
             async with self._lock(session_id):
                 stored = await self.storage.read(self.sessions_collection, session_id)
                 runs = (stored.data.model_dump().get("runs") or []) if stored is not None else []
                 # Merge by run_id: a stored run the save lacks stays in place, an incoming run replaces
-                # its stored copy (a resumed run keeps its position), a new run is appended.
+                # its stored copy (a resumed run keeps its position), a new run is appended; then the
+                # runs are put in creation order (a stable sort: the merge order holds within a second).
                 positions = {run.get("run_id"): i for i, run in enumerate(runs) if run.get("run_id")}
                 incoming = data.get("runs") or []
                 incoming_ids = {run.get("run_id") for run in incoming}
@@ -364,9 +442,20 @@ class StorageDb(AsyncBaseDb):
                 for run in incoming:
                     position = positions.get(run.get("run_id")) if run.get("run_id") else None
                     if position is None:
+                        if runs and (run.get("created_at") or 0) < (runs[-1].get("created_at") or 0):
+                            # TODO(validate): AGNO-SESSION-RUN-ORDER a run the cap dropped is not replayed out of order
+                            logger.info(
+                                "[VALIDATE AGNO-SESSION-RUN-ORDER] Session %s: run %s is older than the last stored"
+                                " run, put back in creation order",
+                                session_id,
+                                run.get("run_id"),
+                            )
                         runs.append(run)
                     else:
                         runs[position] = run
+                # A run the size cap dropped after Agno loaded the session comes back with this save:
+                # in creation order it takes its own place, and the cap drops it first again.
+                runs.sort(key=lambda run: run.get("created_at") or 0)
                 if kept:
                     logger.warning(
                         "Session %s: save carried %d run(s), kept %d stored run(s) it lacked: %s",
@@ -398,10 +487,10 @@ class StorageDb(AsyncBaseDb):
                 for run, msg in empty:
                     run["messages"].remove(msg)
                     logger.info(
-                        "Session %s: Empty assistant message not stored (run %s): %.100r",
+                        "Session %s: empty assistant message %s of run %s not stored",
                         session_id,
+                        msg.get("id"),
                         run.get("run_id"),
-                        msg,
                     )
                 seen = 0
                 for run in reversed(runs):
@@ -422,21 +511,59 @@ class StorageDb(AsyncBaseDb):
                             f"[... truncated, original tool result was {len(content)} chars]"
                         )
                         logger.info(
-                            "Session %s: old tool result %s (%s) cut from %d to %d"
-                            " chars, dropped (first 100 chars): %.100s",
+                            "Session %s: old tool result %s (%s) cut from %d to %d chars",
                             session_id,
                             msg.get("tool_call_id"),
                             msg.get("tool_name"),
                             len(content),
                             self.tool_result_chars,
-                            content[self.tool_result_chars :],
                         )
-                await self.storage.upsert(self.sessions_collection, session_id, data)
+                size = self._fit(session_id, data)
+                try:
+                    await self.storage.upsert(self.sessions_collection, session_id, data)
+                except Exception:
+                    logger.exception("Writing session %s (%d bytes) failed", session_id, size)
+                    return None
         except Exception:
             logger.exception("Writing session %s failed", session_id)
             return None
-        logger.debug("Session %s saved with %d runs", session_id, len(data["runs"]))
+        # TODO(validate): SESSION-TYPE-STORED a saved session reads back and is listed under its own type
+        logger.info(
+            "[VALIDATE SESSION-TYPE-STORED] Session %s saved as %s with %d runs",
+            session_id,
+            data["session_type"],
+            len(data["runs"]),
+        )
         return session if deserialize else data
+
+    def _fit(self, session_id: str, data: dict[str, Any]) -> int:
+        """Drop the oldest runs of a session until it fits ``max_session_bytes``; never the newest run.
+
+        The size is measured as the storage service measures a payload, UTF-8 bytes of compact
+        JSON. Each dropped run is logged with its id and size.
+
+        Args:
+            session_id: The session about to be written.
+            data: The session dict; its runs are dropped in place.
+
+        Returns:
+            The size of the session to write.
+        """
+        runs = data.get("runs") or []
+        size = len(json.dumps(data, separators=(",", ":"), ensure_ascii=False, default=str).encode())
+        while size > self.max_session_bytes and len(runs) > 1:
+            run = runs.pop(0)
+            run_size = len(json.dumps(run, separators=(",", ":"), ensure_ascii=False, default=str).encode()) + 1
+            size -= run_size
+            # TODO(validate): AGNO-SESSION-CAP a session over the record cap drops its oldest runs and is still saved
+            logger.warning(
+                "[VALIDATE AGNO-SESSION-CAP] Session %s over %d bytes: oldest run %s (%d bytes) dropped",
+                session_id,
+                self.max_session_bytes,
+                run.get("run_id"),
+                run_size,
+            )
+        return size
 
     def _lock(self, session_id: str) -> asyncio.Lock:
         """Return the process-wide lock of one stored session.
@@ -478,6 +605,7 @@ class StorageDb(AsyncBaseDb):
                     logger.info("Session %s: run %s already saved as completed, request not kept", session_id, real)
                     return
                 data["runs"] = [*(data.get("runs") or []), run]
+                self._fit(session_id, data)
                 await self.storage.upsert(self.sessions_collection, session_id, data)
         except Exception:
             logger.exception("Session %s: keeping the request %s failed", session_id, run.get("run_id"))

@@ -1,63 +1,93 @@
-"""A mission's request survives a first run that fails or never saves (DEV-982).
+"""A mission keeps the user's request of a run that never ended normally (DEV-982).
 
-Runs a real agno ``Agent`` through :class:`AgnoHitlRunner` over a ``StorageDb`` backed by an in-memory
-storage: a cut first run left ``outline_chat_history`` with 0 messages on magicbox (2026-11-25).
+A real agno ``Agent`` (or ``Team``) runs through :class:`AgnoHitlRunner` over a ``StorageDb`` whose
+storage is a :class:`WireStorage`: every session is kept as serialized protobuf, so what a later turn
+reads back crossed the ``Struct`` round trip. Only litellm's stream is scripted. A cut first run left
+``outline_chat_history`` with 0 messages on magicbox (2026-11-25).
+
+Contract: ``docs/changelog/1.0.7.md`` (DEV-982, "A turn's first event no longer waits for the kept
+request") and the ``AgnoHitlRunner._keeping_request`` / ``StorageDb.keep_request`` docstrings.
 """
 
 from __future__ import annotations
 
 import asyncio
+import logging
 from typing import TYPE_CHECKING, Any
-from unittest.mock import Mock
 
 import pytest
 from ag_ui.core.types import Tool as AgUiTool
 from agno.agent import Agent
-from agno.models.message import Message
+from agno.team import Team
 from litellm.types.utils import ChatCompletionDeltaToolCall, Delta, Function, ModelResponseStream, StreamingChoices
 
 from digitalkin.community.agno.agui_tools import AguiTools
-from digitalkin.community.agno.db import AgnoSession, StorageDb
-from digitalkin.community.agno.hitl import AgnoHitlRunner
+from digitalkin.community.agno.db import AGNO_STORAGE_CONFIG, StorageDb
+from digitalkin.community.agno.hitl import HITL_STORAGE_CONFIG, AgnoHitlRunner
 from digitalkin.community.agno.safe_litellm import SafeLiteLLM
+from tests.community.agno.agno_adapter_events import WireStorage
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
 
-
-class _Storage:
-    """In-memory storage: one validated record per (collection, id), like the storage service."""
-
-    mission_id = "missions:m1"
-
-    def __init__(self) -> None:
-        self.records: dict[tuple[str, str], Any] = {}
-
-    async def read(self, collection: str, record_id: str) -> Mock | None:
-        data = self.records.get((collection, record_id))
-        return None if data is None else Mock(data=data)
-
-    async def upsert(self, collection: str, record_id: str, data: dict[str, Any]) -> None:
-        self.records[collection, record_id] = (
-            AgnoSession.model_validate(data) if collection == "agno_sessions" else data
-        )
-
-    async def remove(self, collection: str, record_id: str) -> None:
-        self.records.pop((collection, record_id), None)
+pytestmark = [pytest.mark.comp_community]
 
 
-class _Client:
-    """Stands in for litellm: one scripted stream per call, recording the messages it was sent."""
+class Mission:
+    """One mission's host agent, its runner and its storage; litellm answers one scripted stream per call.
 
-    def __init__(self, *finishes: str) -> None:
+    A finish is ``stop`` (answers ``Voici.``), ``content_filter`` (a provider refusal: the run is saved
+    as an error), ``tool_calls`` (a call to the frontend tool ``ask_form``: the run pauses) or ``hang``
+    (one delta, then nothing: the run is cut from outside).
+    """
+
+    FORM: tuple[AgUiTool, ...] = (
+        AgUiTool(name="ask_form", description="Ask the user", parameters={"type": "object", "properties": {}}),
+    )
+
+    def __init__(self, *finishes: str, team: bool = False) -> None:
+        """Build the host and its runner over an empty storage.
+
+        Args:
+            finishes: How each model call ends, in order.
+            team: Host a ``Team`` (leader ``crew``) instead of the agent ``ada``.
+        """
         self.finishes = list(finishes)
         self.requests: list[list[dict[str, Any]]] = []
+        self.held: asyncio.Event | None = None
+        self.storage = WireStorage({**AGNO_STORAGE_CONFIG, **HITL_STORAGE_CONFIG})
+        self.db = StorageDb(storage=self.storage)
+        host: dict[str, Any] = {
+            "model": SafeLiteLLM(id="claude-opus-5", client=self),
+            "db": self.db,
+            "tools": AguiTools.make_tools_factory([]),
+            "cache_callables": False,
+            "session_id": "missions:m1",
+            "add_history_to_context": True,
+            "telemetry": False,
+        }
+        agent: Agent | Team = (
+            Team(id="crew", name="Crew", members=[Agent(id="analyst", name="analyst", telemetry=False)], **host)
+            if team
+            else Agent(id="ada", **host)
+        )
+        self.runner = AgnoHitlRunner(agent=agent, storage=self.storage)
 
     async def acompletion(self, **kwargs: Any) -> AsyncIterator[ModelResponseStream]:
+        """Record the messages sent and answer the next scripted stream, once ``held`` is set when given.
+
+        Returns:
+            The stream.
+        """
         self.requests.append(kwargs["messages"])
         finish = self.finishes.pop(0)
 
-        async def stream() -> AsyncIterator[ModelResponseStream]:  # ruff: ignore[unused-async] - an async generator
+        async def stream() -> AsyncIterator[ModelResponseStream]:
+            if self.held is not None:
+                await self.held.wait()
+            if finish == "hang":
+                yield ModelResponseStream(choices=[StreamingChoices(index=0, delta=Delta(content="Je"))])
+                await asyncio.Event().wait()
             if finish == "tool_calls":
                 call = ChatCompletionDeltaToolCall(
                     id="call-ask", type="function", index=0, function=Function(name="ask_form", arguments="{}")
@@ -70,132 +100,289 @@ class _Client:
 
         return stream()
 
+    async def turn(self, message: str, *, send: Any = None, form: bool = False) -> Any:
+        """Run one fresh turn on the mission's thread.
 
-def _runner(client: _Client, storage: _Storage) -> AgnoHitlRunner:
-    agent = Agent(
-        id="ada",
-        model=SafeLiteLLM(id="claude-opus-5", client=client),
-        db=StorageDb(storage=storage),  # type: ignore[arg-type]
-        tools=AguiTools.make_tools_factory([]),  # type: ignore[arg-type]
-        cache_callables=False,
-        session_id="missions:m1",
-        add_history_to_context=True,
-        telemetry=False,
-    )
-    return AgnoHitlRunner(agent=agent, storage=storage)  # type: ignore[arg-type]
+        Returns:
+            The runner's answer.
+        """
 
+        async def quiet(_event: Any) -> None:  # ruff: ignore[unused-async] - the runner awaits its callback
+            return None
 
-async def _send(_event: Any) -> None:  # ruff: ignore[unused-async] - the runner awaits its send callback
-    return None
+        return await self.runner.run(
+            message, send=send or quiet, thread_id="t1", agui_tools=list(Mission.FORM) if form else None
+        )
 
+    def sent(self, call: int) -> list[tuple[str, Any]]:
+        """What one model call was given, system prompt aside.
 
-def _runs(storage: _Storage) -> list[dict[str, Any]]:
-    return storage.records["agno_sessions", "missions:m1"].model_dump()["runs"]
+        Returns:
+            ``(role, content)`` of each message.
+        """
+        return [
+            (message["role"], message.get("content")) for message in self.requests[call] if message["role"] != "system"
+        ]
 
+    def stored(self) -> dict[str, tuple[str, list[tuple[str, Any]], str | None]]:
+        """The session's runs as the backend holds them, keyed ``R1``, ``R1:request``, ``R2`` by turn.
 
-@pytest.mark.regression
-async def test_a_failed_first_run_leaves_its_request_for_the_retry() -> None:
-    storage, client = _Storage(), _Client("content_filter", "stop")
-    runner = _runner(client, storage)
+        The request run is written beside the stream, so its position among the runs is not asserted.
 
-    await runner.run("ORNITHORYNQUE-47 : écris le poème", send=_send, thread_id="t1")
-    await runner.run("Tu as eu une erreur, réessaie.", send=_send, thread_id="t1")
-
-    retry = " ".join(str(message.get("content")) for message in client.requests[1])
-    assert "ORNITHORYNQUE-47" in retry, "the retry sees the request of the failed run"
-    session = await runner._agent.db.get_session("missions:m1")  # type: ignore[union-attr]
-    texts = [str(message.content) for message in session.get_messages()]  # type: ignore[union-attr]
-    assert any("ORNITHORYNQUE-47" in text for text in texts), "chat history shows the request"
-
-
-async def test_a_completed_run_releases_its_request() -> None:
-    storage, client = _Storage(), _Client("stop")
-
-    await _runner(client, storage).run("Bonjour", send=_send, thread_id="t1")
-
-    runs = _runs(storage)
-    assert not [run for run in runs if str(run["run_id"]).endswith(":request")]
-    contents = [message["content"] for run in runs for message in run.get("messages") or []]
-    assert contents.count("Bonjour") == 1, "the request is stored once, in its own run"
-
-
-async def test_the_first_run_does_not_see_its_request_twice() -> None:
-    storage, client = _Storage(), _Client("stop")
-
-    await _runner(client, storage).run("Bonjour", send=_send, thread_id="t1")
-
-    sent = [message for message in client.requests[0] if message.get("role") == "user"]
-    assert len(sent) == 1
-
-
-async def test_a_run_cut_before_its_end_keeps_its_request() -> None:
-    """A crash or a cancel: the stream stops, the run is never saved."""
-    storage, client = _Storage(), _Client("stop")
-    runner = _runner(client, storage)
-    original = runner._drive
-
-    async def cut(**kwargs: Any) -> None:
-        async for _ in kwargs["stream"]:
-            msg = "process killed"
-            raise RuntimeError(msg)
-
-    runner._drive = cut  # type: ignore[method-assign]
-    with pytest.raises(RuntimeError):
-        await runner.run("ORNITHORYNQUE-47", send=_send, thread_id="t1")
-    runner._drive = original  # type: ignore[method-assign]
-
-    runs = _runs(storage)
-    assert [run["run_id"].endswith(":request") for run in runs] == [True]
-    assert runs[0]["messages"][0]["content"] == "ORNITHORYNQUE-47"
-    assert Message.model_validate(runs[0]["messages"][0]).role == "user"
-
-
-_ASK_FORM = [AgUiTool(name="ask_form", description="Ask the user", parameters={"type": "object", "properties": {}})]
-
-
-async def test_a_new_message_after_a_pause_sees_the_paused_request() -> None:
-    """Agno leaves a paused run out of the history: the request stays until the run completes."""
-    storage, client = _Storage(), _Client("tool_calls", "stop")
-    runner = _runner(client, storage)
-
-    assert await runner.run("ORNITHORYNQUE-47", send=_send, thread_id="t1", agui_tools=_ASK_FORM) is not None
-    await runner.run("Laisse tomber, autre chose.", send=_send, thread_id="t1", agui_tools=_ASK_FORM)
-
-    assert "ORNITHORYNQUE-47" in " ".join(str(message.get("content")) for message in client.requests[1])
-
-
-async def test_a_continued_run_that_completes_releases_its_request() -> None:
-    storage, client = _Storage(), _Client("tool_calls", "stop")
-    runner = _runner(client, storage)
-    await runner.run("ORNITHORYNQUE-47", send=_send, thread_id="t1", agui_tools=_ASK_FORM)
-
-    await runner.continue_paused_run("t1", {"call-ask": "42"}, send=_send, agui_tools=_ASK_FORM)
-
-    runs = _runs(storage)
-    assert not [run for run in runs if str(run["run_id"]).endswith(":request")]
-    contents = [message.get("content") for run in runs for message in run.get("messages") or []]
-    assert contents.count("ORNITHORYNQUE-47") == 1
+        Returns:
+            Run -> (status, its non-system messages, its owner id).
+        """
+        session = self.storage.stored("agno_sessions", "missions:m1")
+        runs = session.model_dump()["runs"] if session is not None else []
+        turns: dict[str, str] = {}
+        rendered: dict[str, tuple[str, list[tuple[str, Any]], str | None]] = {}
+        for run in runs:
+            base, _, suffix = run["run_id"].partition(":")
+            label = turns.setdefault(base, f"R{len(turns) + 1}") + (f":{suffix}" if suffix else "")
+            messages = [
+                (item["role"], item.get("content")) for item in run.get("messages") or [] if item["role"] != "system"
+            ]
+            rendered[label] = (run["status"], messages, run.get("agent_id") or run.get("team_id"))
+        return rendered
 
 
 @pytest.mark.regression
-async def test_the_first_event_does_not_wait_for_the_kept_request() -> None:
-    """The request is stored beside the stream: a slow storage never delays the first event, and the turn waits."""
-    storage, client = _Storage(), _Client("stop")
-    gate, seen = asyncio.Event(), []
-    upsert = storage.upsert
+class TestARunThatNeverEnds:
+    """DEV-982: a first run that fails, is cut or is cancelled leaves its request to the next turn."""
 
-    async def slow_upsert(collection: str, record_id: str, data: dict[str, Any]) -> None:
-        if any(run["run_id"].endswith(":request") for run in data.get("runs") or []):
-            await gate.wait()
-        await upsert(collection, record_id, data)
+    async def test_a_refused_first_run_leaves_its_request_to_the_retry(self) -> None:
+        mission = Mission("content_filter", "stop")
 
-    async def send(_event: Any) -> None:  # ruff: ignore[unused-async] - the runner awaits its send callback
-        if not seen:
-            seen.append(("agno_sessions", "missions:m1") in storage.records)
-            gate.set()
+        await mission.turn("ORNITHORYNQUE-47 : écris le poème")
+        await mission.turn("Tu as eu une erreur, réessaie.")
 
-    storage.upsert = slow_upsert  # type: ignore[method-assign]
-    await asyncio.wait_for(_runner(client, storage).run("ORNITHORYNQUE-47", send=send, thread_id="t1"), 5)
+        assert mission.sent(1) == [
+            ("user", "ORNITHORYNQUE-47 : écris le poème"),
+            ("user", "Tu as eu une erreur, réessaie."),
+        ]
+        assert mission.stored() == {
+            "R1": ("ERROR", [("user", "ORNITHORYNQUE-47 : écris le poème")], "ada"),
+            "R1:request": ("COMPLETED", [("user", "ORNITHORYNQUE-47 : écris le poème")], "ada"),
+            "R2": ("COMPLETED", [("user", "Tu as eu une erreur, réessaie."), ("assistant", "Voici.")], "ada"),
+        }
 
-    assert seen == [False], "the first event went out before the request was stored"
-    assert [run["run_id"].endswith(":request") for run in _runs(storage)] == [False], "the completed save released it"
+    async def test_a_turn_whose_stream_is_cut_keeps_its_request_for_the_next_one(self) -> None:
+        """The gateway connection drops on the first event: agno never saves the run."""
+        mission = Mission("stop")
+
+        async def gone(_event: Any) -> None:  # ruff: ignore[unused-async] - the runner awaits its callback
+            msg = "gateway connection lost"
+            raise ConnectionError(msg)
+
+        with pytest.raises(ConnectionError, match="gateway connection lost"):
+            await mission.turn("ORNITHORYNQUE-47", send=gone)
+
+        assert mission.stored() == {"R1:request": ("COMPLETED", [("user", "ORNITHORYNQUE-47")], "ada")}
+
+        await mission.turn("réessaie")
+
+        # The cut came with RUN_STARTED, before any model call: the retry is the first one.
+        assert mission.sent(0) == [("user", "ORNITHORYNQUE-47"), ("user", "réessaie")]
+
+    async def test_a_cancelled_turn_ends_only_once_its_request_is_stored(self) -> None:
+        """The request write is still in flight when the cancel lands: the turn waits for it."""
+        mission = Mission("hang")
+        gate, first, at_end = asyncio.Event(), asyncio.Event(), []
+        upsert = mission.storage.upsert
+
+        async def slow_request_write(collection: str, record_id: str, data: Any, *args: Any, **kwargs: Any) -> Any:
+            if any(str(run.get("run_id")).endswith(":request") for run in data.get("runs") or []):
+                await gate.wait()
+            return await upsert(collection, record_id, data, *args, **kwargs)
+
+        async def send(_event: Any) -> None:  # ruff: ignore[unused-async] - the runner awaits its callback
+            first.set()
+
+        mission.storage.upsert = slow_request_write  # type: ignore[method-assign]
+        task = asyncio.create_task(mission.turn("ORNITHORYNQUE-47", send=send))
+        task.add_done_callback(lambda _: at_end.append(mission.stored().get("R1:request")))
+        await asyncio.wait_for(first.wait(), 5)
+        task.cancel()
+        asyncio.get_running_loop().call_later(0.05, gate.set)
+
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 5)
+
+        assert at_end == [("COMPLETED", [("user", "ORNITHORYNQUE-47")], "ada")]
+        assert mission.stored()["R1"][0] == "CANCELLED"
+
+    async def test_the_first_event_does_not_wait_for_the_request(self) -> None:
+        """The request is stored beside the stream: a slow storage never delays the first event."""
+        mission = Mission("stop")
+        gate, seen = asyncio.Event(), []
+        upsert = mission.storage.upsert
+
+        async def slow_request_write(collection: str, record_id: str, data: Any, *args: Any, **kwargs: Any) -> Any:
+            if any(str(run.get("run_id")).endswith(":request") for run in data.get("runs") or []):
+                await gate.wait()
+            return await upsert(collection, record_id, data, *args, **kwargs)
+
+        async def send(_event: Any) -> None:  # ruff: ignore[unused-async] - the runner awaits its callback
+            if not seen:
+                seen.append(mission.stored())
+                gate.set()
+
+        mission.storage.upsert = slow_request_write  # type: ignore[method-assign]
+        await asyncio.wait_for(mission.turn("ORNITHORYNQUE-47", send=send), 5)
+
+        assert seen == [{}]
+        assert mission.stored() == {"R1": ("COMPLETED", [("user", "ORNITHORYNQUE-47"), ("assistant", "Voici.")], "ada")}
+
+
+@pytest.mark.lifecycle
+class TestReleasedOnCompletion:
+    """A run saved as completed holds its own request: the kept copy goes, and no turn reads it twice."""
+
+    async def test_completed_turns_hold_each_request_once(self) -> None:
+        mission = Mission("stop", "stop")
+
+        await mission.turn("Bonjour")
+        await mission.turn("Ça va ?")
+
+        assert mission.sent(0) == [("user", "Bonjour")]
+        assert mission.sent(1) == [("user", "Bonjour"), ("assistant", "Voici."), ("user", "Ça va ?")]
+        assert mission.stored() == {
+            "R1": ("COMPLETED", [("user", "Bonjour"), ("assistant", "Voici.")], "ada"),
+            "R2": ("COMPLETED", [("user", "Ça va ?"), ("assistant", "Voici.")], "ada"),
+        }
+
+    async def test_a_request_written_after_its_run_completed_is_not_kept(self) -> None:
+        """The request task loses the race to the completed save: it must not leave a copy behind."""
+        mission = Mission("stop", "stop")
+        saved = asyncio.Event()
+        keep, upsert = mission.db.keep_request, mission.storage.upsert
+
+        async def late_keep(session: dict[str, Any], run: dict[str, Any]) -> None:
+            await saved.wait()
+            await keep(session, run)
+
+        async def watching_upsert(collection: str, record_id: str, data: Any, *args: Any, **kwargs: Any) -> Any:
+            stored = await upsert(collection, record_id, data, *args, **kwargs)
+            if any(
+                run.get("status") == "COMPLETED" and not str(run.get("run_id")).endswith(":request")
+                for run in data.get("runs") or []
+            ):
+                saved.set()
+            return stored
+
+        mission.db.keep_request = late_keep  # type: ignore[method-assign]
+        mission.storage.upsert = watching_upsert  # type: ignore[method-assign]
+        await asyncio.wait_for(mission.turn("Bonjour"), 5)
+        await mission.turn("Ça va ?")
+
+        assert mission.stored() == {
+            "R1": ("COMPLETED", [("user", "Bonjour"), ("assistant", "Voici.")], "ada"),
+            "R2": ("COMPLETED", [("user", "Ça va ?"), ("assistant", "Voici.")], "ada"),
+        }
+        assert mission.sent(1) == [("user", "Bonjour"), ("assistant", "Voici."), ("user", "Ça va ?")]
+
+
+@pytest.mark.lifecycle
+class TestPausedRuns:
+    """agno leaves a paused run out of the history: the request stays until the run's continue completes."""
+
+    async def test_a_pause_left_for_a_new_message_keeps_its_request(self) -> None:
+        mission = Mission("tool_calls", "stop")
+
+        pause = await mission.turn("ORNITHORYNQUE-47", form=True)
+        await mission.turn("Laisse tomber, autre chose.", form=True)
+
+        assert pause is not None
+        assert pause.pending_tool_call_ids == ["call-ask"]
+        assert mission.sent(1) == [("user", "ORNITHORYNQUE-47"), ("user", "Laisse tomber, autre chose.")]
+        assert mission.stored() == {
+            "R1": ("PAUSED", [("user", "ORNITHORYNQUE-47"), ("assistant", None)], "ada"),
+            "R1:request": ("COMPLETED", [("user", "ORNITHORYNQUE-47")], "ada"),
+            "R2": ("COMPLETED", [("user", "Laisse tomber, autre chose."), ("assistant", "Voici.")], "ada"),
+        }
+
+    async def test_a_continued_run_that_completes_releases_its_request(self) -> None:
+        mission = Mission("tool_calls", "stop")
+        await mission.turn("ORNITHORYNQUE-47", form=True)
+
+        async def quiet(_event: Any) -> None:  # ruff: ignore[unused-async] - the runner awaits its callback
+            return None
+
+        assert (
+            await mission.runner.continue_paused_run(
+                "t1", {"call-ask": "42"}, send=quiet, agui_tools=list(Mission.FORM)
+            )
+            is None
+        )
+
+        assert mission.stored() == {
+            "R1": (
+                "COMPLETED",
+                [("user", "ORNITHORYNQUE-47"), ("assistant", None), ("tool", "42"), ("assistant", "Voici.")],
+                "ada",
+            )
+        }
+        assert mission.storage.stored("paused_runs", "t1") is None
+
+    async def test_a_continued_run_reads_its_request_once(self) -> None:
+        mission = Mission("tool_calls", "stop")
+        await mission.turn("ORNITHORYNQUE-47", form=True)
+
+        async def quiet(_event: Any) -> None:  # ruff: ignore[unused-async] - the runner awaits its callback
+            return None
+
+        await mission.runner.continue_paused_run("t1", {"call-ask": "42"}, send=quiet, agui_tools=list(Mission.FORM))
+
+        assert mission.sent(1) == [("user", "ORNITHORYNQUE-47"), ("assistant", None), ("tool", "42")]
+
+
+@pytest.mark.edge_case
+class TestOwnerAndRefusals:
+    """The request is stored under the host that ran it, and a storage refusal never fails the turn."""
+
+    async def test_a_team_keeps_its_request_under_the_team(self) -> None:
+        mission = Mission("content_filter", "stop", team=True)
+
+        await mission.turn("ORNITHORYNQUE-47")
+        await mission.turn("réessaie")
+
+        assert mission.sent(1) == [("user", "ORNITHORYNQUE-47"), ("user", "réessaie")]
+        stored = mission.stored()
+        assert stored["R1:request"] == ("COMPLETED", [("user", "ORNITHORYNQUE-47")], "crew")
+        session = mission.storage.stored("agno_sessions", "missions:m1").model_dump()
+        assert (session["team_id"], session["agent_id"]) == ("crew", None)
+        assert [run.get("agent_id") for run in session["runs"]] == [None, None, None]
+
+    async def test_a_request_the_storage_refuses_never_fails_the_turn(
+        self, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(logging.getLogger("digitalkin"), "propagate", True)
+        mission = Mission("stop")
+        mission.held = asyncio.Event()
+        upsert, events = mission.storage.upsert, []
+
+        async def refusing(collection: str, record_id: str, data: Any, *args: Any, **kwargs: Any) -> Any:
+            if any(str(run.get("run_id")).endswith(":request") for run in data.get("runs") or []):
+                assert mission.held is not None
+                mission.held.set()
+                msg = "storage service unavailable"
+                raise RuntimeError(msg)
+            return await upsert(collection, record_id, data, *args, **kwargs)
+
+        async def send(event: Any) -> None:  # ruff: ignore[unused-async] - the runner awaits its callback
+            events.append(event.event)
+
+        mission.storage.upsert = refusing  # type: ignore[method-assign]
+        with caplog.at_level(logging.ERROR, logger="digitalkin"):
+            assert await mission.turn("ORNITHORYNQUE-47", send=send) is None
+
+        assert events[-1] == "run_completed"
+        assert mission.stored() == {"R1": ("COMPLETED", [("user", "ORNITHORYNQUE-47"), ("assistant", "Voici.")], "ada")}
+        # A record caught by two handlers counts once.
+        (failure,) = {
+            id(record): record for record in caplog.records if "keeping the request" in record.getMessage()
+        }.values()
+        assert failure.getMessage().startswith("Session missions:m1: keeping the request ")
+        assert failure.getMessage().endswith(":request failed")
+        assert failure.exc_info is not None
+        assert str(failure.exc_info[1]) == "storage service unavailable"

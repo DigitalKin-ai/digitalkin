@@ -5,7 +5,7 @@
 | Command | What it runs |
 |---|---|
 | `task run-tests` | `docker compose run --rm -T tests`: the full suite in the test image against the `tests-redis` container. |
-| `task linter` | `ruff format`, import sort, `ruff check --fix`, `mypy src/digitalkin`. |
+| `task linter` | `ruff format`, import sort, `ruff check --fix`, `mypy src/digitalkin`. Ruff excludes `tests/`: nothing lints the tests, and the suite runs on Python 3.10 in docker, so avoid 3.11+ APIs there (`typing.Self`, `datetime.UTC`, `asyncio.timeout`, `asyncio.Barrier`, `Task.cancelling()`). |
 | `task check` | `linter`, `mypy`, then `run-tests`. |
 | `task env-template-check` | Fails when `.env.exemple` / `.env.minimum` no longer match the settings classes. |
 | `uv run pytest tests/path/test_x.py::test_name` / `-m smoke` | One test or one marker on the host. |
@@ -44,10 +44,32 @@ uv run pytest tests/chaos -m chaos
 
 ## Markers
 
-Declared in `pyproject.toml`. Tag a new test with the narrowest one that applies.
+Declared in `pyproject.toml`; `--strict-markers` refuses an unknown one. Every test carries two kinds of marker, and `tests/conftest.py` refuses at collection a test that misses either:
+
+- **One component marker**, set once per file in `pytestmark`: what the file covers. Select a component with `-m comp_gateway`.
+- **At least one kind marker** on each class (or module-level test): what it proves. Give the classes of a file different kind markers when they prove different things, so `-m "comp_gateway and security"` selects a precise slice.
+
+| Component marker | Covers |
+|---|---|
+| `comp_core` | Task and job managers, module runner, Redis client |
+| `comp_gateway` | Gateway servicer, streams, dial-back, M2M |
+| `comp_grpc_server` | gRPC servers, servicers, interceptors, client wrapper |
+| `comp_modules` | Modules, trigger handlers, tool HTTP client, tool references |
+| `comp_services` | Service strategies (`Default*` and `Grpc*`) |
+| `comp_mixins` | Mixins (AG-UI, file history, filesystem) |
+| `comp_community` | Community adapters (agno, litellm, langfuse) |
+| `comp_utils` | Utilities (schemas, JSON structure, env) |
+| `comp_models` | Models, events, exceptions, protocol docs |
+
+Kind markers, narrowest first:
 
 | Marker | Use |
 |---|---|
+| `security` | Credentials, redaction, SSRF, authorization and cross-tenant guards |
+| `wire` | Frames or responses produced by a peer or a backend, not by this SDK |
+| `parity` | A `Default*` strategy or a fake held to the production (gRPC, Redis) behaviour |
+| `lifecycle` | Start, stop, cancel and cleanup ordering and outcomes |
+| `performance` | Timing or memory budgets |
 | `smoke` | Critical path |
 | `grpc` | gRPC service functionality |
 | `validation` | Input and schema validation |
@@ -96,6 +118,9 @@ Tests mirror the component they cover (`.claude/rules/tests.md`).
 - Servicer RPCs: success path plus each error path, asserting the mapped `grpc.StatusCode`.
 - Streaming: several messages, empty stream, and a mid-stream error or cancellation.
 - Assert cleanup on the failure path.
+- Feed the input that tells the right implementation from a plausible wrong one: several elements with the decisive one not first, a foreign id that exists, `from_seq > 0`, a stream cut mid-way, a page shorter than its limit, numbers through a real protobuf `Struct`, lowercase and list forms of outside input.
+- Use the real object for the decision under test (a `BaseModule` subclass, `TaskSession`, a `Grpc*` client over a backend double that validates the proto rules); fake only the outer boundary.
+- A correct test that the current code fails is a bug: mark it `xfail(strict=True, reason="BUG: ...")`, never weaken it.
 
 ## CI
 

@@ -122,8 +122,8 @@ class ChatHistoryTools(DkToolkit):
         Returns:
             JSON string: {"total", "returned", "offset", "messages": [{"ord", "id", "role",
             "ts", "chars", "preview", ...}]} plus a "note" when the page was capped. "total"
-            is the full count after filtering (null when ``last`` is used, since only the
-            tail is loaded). Without ``first``/``last`` at most 50 messages are returned.
+            is the full count after filtering (null when ``last`` is used). Without
+            ``first``/``last`` at most 50 messages are returned.
         """
         if role is not None and role not in self._LABEL_TO_SKIP:
             msg = f"invalid role '{role}'; use one of: human, ai, tool, system"
@@ -134,7 +134,8 @@ class ChatHistoryTools(DkToolkit):
         page = 50 if requested is None else min(max(requested, 0), 200)
         tail = first is None and last is not None
         skip_roles = self._LABEL_TO_SKIP[role] if role is not None else ["system"]
-        messages = await self._fetch(skip_roles, limit=offset + page if tail else None)
+        # The whole thread is loaded for ``last`` too: Agno's ``limit`` window drops its leading tool messages.
+        messages = await self._fetch(skip_roles)
         if messages is None:
             return self._fail("chat history is not available", tool="outline_chat_history")
         if role == "system":
@@ -144,6 +145,15 @@ class ChatHistoryTools(DkToolkit):
         start = max(total - offset - page, 0) if tail else offset
         end = max(total - offset, 0) if tail else offset + page
         rows = [self._index_row(start + i, m) for i, m in enumerate(messages[start:end])]
+        if tail and rows and rows[0]["role"] == "tool":
+            # TODO(validate): CHAT-HISTORY-LAST-TOOL a 'last' page that starts on a tool message lists it, and
+            # role='tool' with 'last' lists the most recent tool messages (agno's limit window dropped them)
+            logger.info(
+                "[VALIDATE CHAT-HISTORY-LAST-TOOL] session %s: 'last' page starts on tool message %s (%s)",
+                self._session_id,
+                rows[0]["id"],
+                rows[0]["name"],
+            )
         output: dict[str, Any] = {
             "total": None if tail else total,
             "returned": len(rows),
@@ -217,12 +227,11 @@ class ChatHistoryTools(DkToolkit):
             output["note"] = " ".join(notes)
         return self._ok(output, tool="read_chat_messages")
 
-    async def _fetch(self, skip_roles: list[str], limit: int | None = None) -> list[Message] | None:
-        """Load session messages via the bound agent/team, or None if unavailable.
+    async def _fetch(self, skip_roles: list[str]) -> list[Message] | None:
+        """Load every session message via the bound agent/team, or None if unavailable.
 
         Args:
             skip_roles: Roles to exclude (passed to Agno's ``aget_session_messages``).
-            limit: Keep only the latest N messages; None loads them all.
 
         Returns:
             The deduplicated session messages, or None if no host is bound or the call fails.
@@ -233,7 +242,6 @@ class ChatHistoryTools(DkToolkit):
         try:
             return await self.host.aget_session_messages(
                 session_id=self._session_id,
-                limit=limit,
                 skip_roles=skip_roles,
                 skip_history_messages=True,
             )

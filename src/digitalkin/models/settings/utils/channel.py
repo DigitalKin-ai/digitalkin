@@ -9,6 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field, NonNegativeInt, field_validat
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from digitalkin.grpc_servers.exceptions import ConfigurationError, SecurityError
+from digitalkin.logger import logger
 
 
 class ControlFlow(str, Enum):
@@ -176,11 +177,20 @@ class BaseChannelSettings(BaseSettings):
     @field_validator("security", mode="before")
     @classmethod
     def _normalize_security(cls, v: str | SecurityMode) -> SecurityMode:
-        """Normalize security value.
+        """Normalize security value, ignoring case and surrounding spaces.
 
         Returns:
             The normalized SecurityMode.
+
+        Raises:
+            ConfigurationError: When the value is neither ``secure`` nor ``insecure``.
         """
         if isinstance(v, SecurityMode):
             return v
-        return SecurityMode.SECURE if str(v).lower() == "secure" else SecurityMode.INSECURE
+        try:
+            return SecurityMode(str(v).strip().lower())
+        except ValueError:
+            # TODO(validate): SECURITY-FAIL-CLOSED an unknown SECURITY value refuses to start, not plaintext
+            logger.error("[VALIDATE SECURITY-FAIL-CLOSED] unknown security mode %r refused", v)
+            msg = f"Unknown security mode {v!r}: expected 'secure' or 'insecure'"
+            raise ConfigurationError(msg) from None

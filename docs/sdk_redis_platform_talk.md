@@ -204,7 +204,7 @@ Diagram source: [diagrams/talk-request-flow.mmd](diagrams/talk-request-flow.mmd)
 
 - **`ModuleRunner.run()`** — one task end-to-end: setup → input model → `preload_instance`
   → `run_instance`. Maps failures to in-band errors:
-  `ValidationError → INPUT_VALIDATION_ERROR`, `BackpressureTimeoutError → BACKPRESSURE_TIMEOUT`,
+  `ValidationError → INPUT_VALIDATION_ERROR`,
   anything else `→ MODULE_RUNTIME_ERROR` (via `on_fatal`, which writes `stream.error`+`stream.end`).
 - **`TaskExecutor`** — supervisor running two coroutines: the **main** task and the **signal
   listener**. Direct cancellation (no `FIRST_COMPLETED` race).
@@ -252,7 +252,6 @@ What actually ships today:
 | Pattern | Where | Behaviour |
 |---|---|---|
 | **Admission** | `BaseTaskManager` | `_system_gate` + `_task_slot` semaphores + bounded queue |
-| **Backpressure** | `module_runner` write path | throttle at 80% of `maxlen`, 30 s timeout → `BACKPRESSURE_TIMEOUT` |
 | **Circuit breaker** | M2M + `grpc_client_wrapper` | per-target fail-fast, no 30 s hangs on dead peers |
 | **Bulkhead** | `core/resilience/bulkhead.py` | per-service concurrency ceiling |
 
@@ -335,9 +334,8 @@ XREAD {:stream: last_id}  block=50ms  count=50   (dedicated blocking pool)
 ```
 
 - `seq` monotonic from 1 → **gap detection**; the `eos:"true"` marker ends the read loop.
-- **Cursor** (`:cursor`) saved every **100** entries (TTL ~6 min) → a crash re-reads ≤ 100 entries, not the whole stream.
+- **Resume** from the consumer's last seq (`from_seq`, or the cursor its `stream.resume` answers) → a crash re-reads nothing the consumer already holds.
 - **Poison entry** (corrupt `pb`) is dropped and logged *per item* — the stream stays alive.
-- **Backpressure**: the writer throttles at 80 % of `maxlen`, 30 s ceiling → `BACKPRESSURE_TIMEOUT`.
 - `ProtoStreamWriter` (old adaptive single/batch flush) — **removed**; per-`XADD` is fast enough and leaves no buffer to flush or lose on crash.
 
 ---
@@ -345,7 +343,7 @@ XREAD {:stream: last_id}  block=50ms  count=50   (dedicated blocking pool)
 ## State & signals in Redis
 
 **State** — task status lives in memory on the owning `TaskSession`; there is no `task:{id}` hash.
-Redis holds only `idem:{id}` (claim), `cancel:{id}` (tombstone), `:stream` and `:cursor`, all with a TTL.
+Redis holds only `idem:{id}` (claim), `cancel:{id}` (tombstone) and `:stream`, all with a TTL.
 
 **Signals — `SharedRedisListener`**: one `PSUBSCRIBE signal_ch:*` per process; JSON payload
 carries `action`, `published_at_ns` (latency audit), and `origin` (skip self-invalidation).

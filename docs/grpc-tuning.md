@@ -173,6 +173,15 @@ per-target values in code.
 | `CLIENT_MAX_RETRIES`     | 2       | App-level retry count for all gRPC client calls. |
 | `CLIENT_BACKOFF_BASE_MS` | 50      | Base backoff (ms), doubles per attempt.          |
 
+Each call carries one `x-idempotency-key` on all its attempts (minted when the caller sends none).
+
+### Cost Flush
+
+| Env Var                       | Default | Description                                                                  |
+|-------------------------------|---------|------------------------------------------------------------------------------|
+| `CLIENT_COST_FLUSH_TIMEOUT`   | 10      | Budget (seconds) for resending parked costs in `stop()` before `stream.end`, and again at `close()`. |
+| `DIGITALKIN_REDIS_OUTBOX_TTL` | 604800  | TTL (seconds) of `outbox:cost` and `outbox:dead:cost`, from their last write. See [Durable outbox](operations.md#durable-outbox). |
+
 ### Tool Resolution & Config Setup
 
 | Env Var                                       | Default | Description                            |

@@ -6,6 +6,7 @@ import http.cookiejar
 import ipaddress
 import math
 import random
+import re
 import socket
 import time
 from collections.abc import Iterable
@@ -83,8 +84,8 @@ class ToolHttpClient:
 
     A 429, a 502/503/504 and a transport error or timeout are resent with backoff (``Retry-After`` first); 5xx and
     transport errors only for idempotent methods. A body over ``max_bytes`` stops the download. Every failure is a
-    ``ToolError`` naming the method and path, never the query string. Create one per module and ``aclose`` it in
-    ``cleanup``.
+    ``ToolError`` naming the method and path, never the query string nor a token-like run of a path. Create one per
+    module and ``aclose`` it in ``cleanup``.
     """
 
     NEUTRAL_HEADERS: ClassVar[frozenset[str]] = frozenset({
@@ -117,16 +118,19 @@ class ToolHttpClient:
         Args:
             name: The service named in messages and logs (``"PubMed"``).
             base_url: Prefix of relative request URLs.
-            headers: Headers sent on every request to the ``base_url`` origin (credentials belong here, not in the
-                query string); a request to another origin carries only the neutral ones and its own.
+            headers: Headers sent on every request to the ``base_url`` origin, or without a ``base_url`` host to the
+                origin of the URL called (credentials belong here, not in the query string); a hop to another origin
+                carries only the neutral ones and its own.
             timeout_s: Default timeout of one attempt.
             max_bytes: Largest response body read, counted on the wire (``Accept-Encoding: identity`` is asked).
             retries: Resends after the first attempt.
             max_retry_wait_s: Longest wait before a resend; a longer ``Retry-After`` is not waited for.
             ssrf_guard: Refuse hosts that resolve to private, loopback, link-local or reserved addresses, on every
                 redirect hop, and connect to the vetted address. Set it when the URL comes from the user or the model.
-            max_redirects: Redirects followed before the request fails. A hop to another origin keeps only
-                neutral headers; a 307/308 hop resends the body there, as HTTP requires.
+            max_redirects: Redirects followed before the request fails. Every hop is checked against the
+                home origin for ``headers``; a request's own headers keep only the neutral ones from its
+                first change of origin. A 307/308 hop resends the body, as HTTP requires; a hop switched to GET drops
+                the body and every ``Content-*`` header.
             http2: Negotiate HTTP/2 with servers that offer it.
             transport: Transport override, for tests.
         """
@@ -192,8 +196,9 @@ class ToolHttpClient:
         try:
             return response.json()
         except ValueError:
-            msg = f"{self.name} {response.request.method} {response.request.url.path}: answered a non-JSON body"
-            msg_0 = f"{msg} ({response.text[:200]!r})"
+            msg = f"{self._where(response.request.method, response.request.url)}: answered a non-JSON body"
+            # TODO(validate): TOOL-ERROR-REDACT a quoted non-JSON body carries no credential (ToolError.redact logs it)
+            msg_0 = f"{msg} ({ToolError.redact(response.text[:200])!r})"
             raise ToolError(msg_0, retryable=True) from None
 
     async def request(
@@ -242,10 +247,8 @@ class ToolHttpClient:
                 raise failure from None
             elapsed_ms = (time.perf_counter() - started) * 1000
             logger.debug(
-                "%s %s %s -> %d in %.0f ms (attempt %d)",
-                self.name,
-                method,
-                response.request.url.path,
+                "%s -> %d in %.0f ms (attempt %d)",
+                self._where(method, response.request.url),
                 response.status_code,
                 elapsed_ms,
                 attempt + 1,
@@ -264,7 +267,7 @@ class ToolHttpClient:
                     continue
             raise self.status_failure(response)
 
-    async def _send(
+    async def _send(  # One loop per hop # ruff: ignore[complex-structure, too-many-branches, too-many-locals]
         self,
         method: str,
         url: str,
@@ -290,11 +293,40 @@ class ToolHttpClient:
         request.headers["Accept-Encoding"] = "identity"
         origin = (request.url.scheme, request.url.host, request.url.port)
         base = self._client.base_url
-        if base.host and origin != (base.scheme, base.host, base.port):
-            caller = {name.lower() for name in headers or {}}
-            for name in [n for n in self._client.headers if n.lower() not in self.NEUTRAL_HEADERS | caller]:
-                del request.headers[name]
+        # Without a base_url host, the client's headers belong to the origin the caller asked for.
+        home = (base.scheme, base.host, base.port) if base.host else origin
+        bodiless = False
         for _ in range(self.max_redirects + 1):
+            if (request.url.scheme, request.url.host, request.url.port) != home:
+                # Every hop off the home origin, a redirect back to a foreign origin included, loses the client's
+                # credentials: build_request merged them in again.
+                keep = self.NEUTRAL_HEADERS | {name.lower() for name in headers or {}}
+                dropped = [name for name in self._client.headers if name.lower() not in keep]
+                for name in dropped:
+                    del request.headers[name]
+                if dropped:
+                    # TODO(validate): TOOL-HTTP-BASE-ORIGIN no hop off the home origin carries client credentials
+                    logger.info(
+                        "[VALIDATE TOOL-HTTP-BASE-ORIGIN] %s: %s is not the home origin: dropped headers %s",
+                        self.name,
+                        request.url.host,
+                        dropped,
+                        extra=RequestContext.current(),
+                    )
+            if bodiless:
+                # A hop switched to GET sends no body, so no header describing one, the caller's or the client's.
+                described = [name for name in request.headers if name.lower().startswith("content-")]
+                for name in described:
+                    del request.headers[name]
+                if described:
+                    # TODO(validate): TOOL-HTTP-REDIRECT-GET a hop switched to GET carries no Content-* header
+                    logger.info(
+                        "[VALIDATE TOOL-HTTP-REDIRECT-GET] %s: hop to %s switched to GET: dropped headers %s",
+                        self.name,
+                        request.url.host,
+                        described,
+                        extra=RequestContext.current(),
+                    )
             if self.ssrf_guard:
                 PinnedTransport.pinned.set((request.url.raw_host.decode("ascii"), await self._check_host(request.url)))
             response = await self._client.send(request, stream=True)
@@ -305,38 +337,43 @@ class ToolHttpClient:
                     request.url.host,
                     extra=RequestContext.current(),
                 )
-            if not response.is_redirect:
+            if not response.has_redirect_location:
+                if response.is_redirect:
+                    # TODO(validate): TOOL-HTTP-3XX-NO-LOCATION a 3xx that is no redirect is a ToolError, not a KeyError
+                    logger.info(
+                        "[VALIDATE TOOL-HTTP-3XX-NO-LOCATION] %s: HTTP %d from %s is no redirect to follow",
+                        self.name,
+                        response.status_code,
+                        request.url.host,
+                        extra=RequestContext.current(),
+                    )
                 return await self._read(response)
             await response.aclose()
-            status = response.status_code
-            if (status == HTTPStatus.SEE_OTHER and method != "HEAD") or (status in {301, 302} and method == "POST"):
-                method, json, data, files = "GET", None, None, None
+            if (response.status_code == HTTPStatus.SEE_OTHER and method != "HEAD") or (
+                response.status_code in {301, 302} and method == "POST"
+            ):
+                method, json, data, files, bodiless = "GET", None, None, None, True
             target = request.url.join(response.headers["location"])
-            cross_origin = (target.scheme, target.host, target.port) != origin
-            # TODO(validate): TOOL-HTTP-REDIRECT-STRIP cross-origin hops carry no credentials, 307/308 keep the body
+            if headers and (target.scheme, target.host, target.port) != origin:
+                # The caller's headers were meant for the first origin: from the first hop away only the neutral
+                # ones stay, as for the client's.
+                dropped = sorted(name for name in headers if name.lower() not in self.NEUTRAL_HEADERS)
+                if dropped:
+                    # TODO(validate): TOOL-HTTP-REDIRECT-STRIP cross-origin hops keep only the caller's neutral headers
+                    logger.info(
+                        "[VALIDATE TOOL-HTTP-REDIRECT-STRIP] %s: HTTP %d to %s, another origin: dropped headers %s",
+                        self.name,
+                        response.status_code,
+                        target.host,
+                        dropped,
+                        extra=RequestContext.current(),
+                    )
+                    headers = {name: value for name, value in headers.items() if name.lower() in self.NEUTRAL_HEADERS}
             request = self._client.build_request(
-                method,
-                target,
-                json=json,
-                data=data,
-                files=files,
-                headers=None if cross_origin else headers,
-                timeout=timeout,
+                method, target, json=json, data=data, files=files, headers=headers, timeout=timeout
             )
             request.headers["Accept-Encoding"] = "identity"
-            if cross_origin:
-                dropped = sorted(n for n in request.headers if n.lower() not in self.NEUTRAL_HEADERS)
-                for name in dropped:
-                    del request.headers[name]
-                logger.info(
-                    "[VALIDATE TOOL-HTTP-REDIRECT-STRIP] %s: HTTP %d to %s, another origin: dropped headers %s",
-                    self.name,
-                    status,
-                    target.host,
-                    dropped,
-                    extra=RequestContext.current(),
-                )
-        msg = f"{self.name} {method} {request.url.path}: more than {self.max_redirects} redirects"
+        msg = f"{self._where(method, request.url)}: more than {self.max_redirects} redirects"
         raise ToolError(msg, retryable=False)
 
     async def _read(self, response: httpx.Response) -> httpx.Response:
@@ -349,7 +386,7 @@ class ToolHttpClient:
             ToolError: The body is larger than ``max_bytes``, or encoded although identity was asked (not retryable:
                 the same call answers the same body).
         """
-        where = f"{self.name} {response.request.method} {response.request.url.path}"
+        where = self._where(response.request.method, response.request.url)
         if response.request.method == "HEAD" or response.status_code in {204, 304}:
             await response.aclose()
             return httpx.Response(response.status_code, headers=response.headers, request=response.request)
@@ -402,7 +439,8 @@ class ToolHttpClient:
             The first resolved address, which the connection is pinned to.
 
         Raises:
-            ToolError: The scheme is not http(s), the host does not resolve, or it resolves to a non-public address.
+            ToolError: The scheme is not http(s), the host cannot be encoded or does not resolve, or it resolves to a
+            non-public address.
         """
         if url.scheme not in {"http", "https"} or not url.host:
             msg = f"{self.name}: only http and https URLs with a host are fetched"
@@ -411,6 +449,16 @@ class ToolHttpClient:
             infos = await asyncio.get_running_loop().getaddrinfo(url.host, url.port, type=socket.SOCK_STREAM)
         except socket.gaierror:
             msg = f"{self.name}: the host {url.host} does not resolve"
+            raise ToolError(msg, retryable=False) from None
+        except UnicodeError:
+            # TODO(validate): TOOL-HTTP-UNENCODABLE-HOST a host with an empty or over-long label is a ToolError
+            logger.warning(
+                "[VALIDATE TOOL-HTTP-UNENCODABLE-HOST] %s: refused %r, which the resolver cannot encode",
+                self.name,
+                url.host,
+                extra=RequestContext.current(),
+            )
+            msg = f"{self.name}: the host {url.host} cannot be encoded for DNS and is not fetched"
             raise ToolError(msg, retryable=False) from None
         for info in infos:
             address = ipaddress.ip_address(info[4][0])
@@ -437,17 +485,50 @@ class ToolHttpClient:
                 raise ToolError(msg, retryable=False)
         return str(infos[0][4][0])
 
+    def _where(self, method: str, url: httpx.URL) -> str:
+        """Name a request in messages and logs by the service, the method and the path, never the query string.
+
+        A token in a path (a Telegram bot, a Slack or Discord webhook) would otherwise reach the model, the caller
+        and the logs. A run of 20 letters and digits or more, without separator, is masked when it mixes upper and
+        lower case or letters and digits, unless it reads as a camel-case name (``generateKeywordForecastMetrics``).
+        Names cut by ``_``, ``.`` or ``-`` (file names, UUIDs) stay whole.
+
+        Args:
+            method: The HTTP method.
+            url: The request URL.
+
+        Returns:
+            ``<name> <METHOD> <path>``.
+        """
+        path = re.sub(
+            r"(?<![A-Za-z0-9])(?![A-Z]?[a-z]+(?:[A-Z][a-z]+)*\d*(?![A-Za-z0-9]))(?=[A-Za-z0-9]{20})"
+            r"(?:(?=[A-Za-z0-9]*?[a-z])(?=[A-Za-z0-9]*?[A-Z])|(?=[A-Za-z0-9]*?[A-Za-z])(?=[A-Za-z0-9]*?\d))[A-Za-z0-9]+",
+            "<redacted>",
+            url.path,
+        )
+        if path != url.path:
+            # TODO(validate): TOOL-HTTP-PATH-TOKEN a token in a URL path reaches no message, failure or log
+            # TODO(validate): TOOL-HTTP-PATH-TOKEN-SHAPE an all-letter mixed-case token is masked while file names,
+            # UUIDs and camel-case method names stay whole
+            logger.debug(
+                "[VALIDATE TOOL-HTTP-PATH-TOKEN] [VALIDATE TOOL-HTTP-PATH-TOKEN-SHAPE] %s: token-like path run masked",
+                self.name,
+            )
+        return f"{self.name} {method} {path}"
+
     async def _wait(self, attempt: int, retry_after: float | None, reason: str) -> None:
-        """Sleep before a resend: ``Retry-After`` when given, else exponential backoff with jitter."""
-        delay = retry_after if retry_after is not None else min(self.max_retry_wait_s, 0.5 * 2**attempt)
-        delay += random.uniform(0, 0.25)  # ruff: ignore[suspicious-non-cryptographic-random-usage]  # jitter only
+        """Sleep before a resend: ``Retry-After`` or exponential backoff plus jitter, at most ``max_retry_wait_s``."""
+        delay = retry_after if retry_after is not None else 0.5 * 2**attempt
+        delay = min(self.max_retry_wait_s, delay + random.uniform(0, 0.25))  # ruff: ignore[suspicious-non-cryptographic-random-usage]  # jitter only
+        # TODO(validate): TOOL-HTTP-WAIT-CAP no resend waits longer than max_retry_wait_s, jitter included
         logger.warning(
-            "%s: %s, resend %d/%d in %.1f s",
+            "[VALIDATE TOOL-HTTP-WAIT-CAP] %s: %s, resend %d/%d in %.2f s (max_retry_wait_s %.1f)",
             self.name,
             reason,
             attempt,
             self.retries,
             delay,
+            self.max_retry_wait_s,
             extra=RequestContext.current(),
         )
         await asyncio.sleep(delay)
@@ -489,7 +570,7 @@ class ToolHttpClient:
             The error: 408, 425, 429 and 5xx are retryable, every other status is not.
         """
         status = response.status_code
-        where = f"{self.name} {response.request.method} {response.request.url.path}"
+        where = self._where(response.request.method, response.request.url)
         reason = {
             401: "the credentials were refused",
             403: "access is forbidden",
@@ -516,9 +597,9 @@ class ToolHttpClient:
             redirect loop.
         """
         try:
-            path = self._client.build_request(method, url).url.path
+            where = self._where(method, self._client.build_request(method, url).url)
         except httpx.InvalidURL:
-            path = "<invalid URL>"
+            where = f"{self.name} {method} <invalid URL>"
         retryable = not isinstance(
             exc,
             httpx.TooManyRedirects
@@ -529,11 +610,11 @@ class ToolHttpClient:
         )
         if isinstance(exc, httpx.TimeoutException):
             seconds = timeout_s if timeout_s is not None else self._client.timeout.read
-            message = f"{self.name} {method} {path}: no answer within {seconds} s"
+            message = f"{where}: no answer within {seconds} s"
         elif retryable:
-            message = f"{self.name} {method} {path}: connection failed ({type(exc).__name__})"
+            message = f"{where}: connection failed ({type(exc).__name__})"
         else:
-            message = f"{self.name} {method} {path}: the request cannot succeed ({type(exc).__name__})"
+            message = f"{where}: the request cannot succeed ({type(exc).__name__})"
         # TODO(validate): TOOL-HTTP-REQUEST-ERROR-MAP every httpx error is a ToolError, permanent ones not resent
         logger.warning("[VALIDATE TOOL-HTTP-REQUEST-ERROR-MAP] %s", message, extra=RequestContext.current())
         return ToolError(message, retryable=retryable)

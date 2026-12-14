@@ -78,27 +78,26 @@ class ServiceReceipt(BaseModel):
     content_chars: int
 
     @classmethod
-    def of(
-        cls, setup: SetupData, path: str, content: dict[str, Any], version: SetupVersionData | None = None
-    ) -> ServiceReceipt:
+    def of(cls, setup: SetupData, path: str, version: SetupVersionData | None = None) -> ServiceReceipt:
         """Describe a saved write.
+
+        ``content_chars`` counts the version as the setup service answers it, as ``get`` does: a number sent as
+        ``1.0`` is saved and read back as ``1``.
 
         Args:
             setup: The setup the write returned.
             path: The written element's key path; empty for the whole configuration.
-            content: The configuration the write saved.
             version: The version the write cut, when it is not the one the setup serves (a staged write).
 
         Returns:
             The receipt.
         """
         version = version or setup.current_setup_version
+        chars = len(json.dumps(version.content, ensure_ascii=False))
+        # TODO(validate): RECEIPT-SAVED-CHARS a write receipt's content_chars equals get's for the same version
+        logger.info("[VALIDATE RECEIPT-SAVED-CHARS] receipt of %s: %s holds %d characters", setup.id, version.id, chars)
         return cls(
-            setup_id=setup.id,
-            setup_version_id=version.id,
-            version=version.version,
-            path=path,
-            content_chars=len(json.dumps(content, ensure_ascii=False)),
+            setup_id=setup.id, setup_version_id=version.id, version=version.version, path=path, content_chars=chars
         )
 
 
@@ -258,7 +257,7 @@ class CreateServiceAction(RegistryAction, LiteralEscapes, DescribedContent):
             documentation=self.documentation,
             structure=self.structure,
         )
-        return ServiceReceipt.of(setup, "", self.content)
+        return ServiceReceipt.of(setup, "")
 
 
 class StructureServiceAction(RegistryAction):
@@ -303,11 +302,17 @@ class StructureServiceAction(RegistryAction):
         Raises:
             ValueError: An unpaged map (or branch) larger than one page.
         """
-        setup = await ctx.ensure_kind(self.setup_id)
-        branch = self.prefix
+        version = (await ctx.ensure_kind(self.setup_id)).current_setup_version
+        # The map keys a list index in the bracket form: a dotted one (items.1) names that branch too.
+        branch = self.prefix and JsonStructure.canonical(version.content, self.prefix)
+        if branch != self.prefix:
+            # TODO(validate): DOTTED-INDEX-READ load and structure read a dotted list index (items.0) as items[0]
+            logger.info(
+                "[VALIDATE DOTTED-INDEX-READ] structure of %s: prefix %s read as %s", self.setup_id, self.prefix, branch
+            )
         entries = {
             path: text
-            for path, text in (setup.current_setup_version.structure or {}).items()
+            for path, text in (version.structure or {}).items()
             if branch is None or path == branch or path.startswith((f"{branch}.", f"{branch}["))
         }
         budget = get_services_manager_settings().structure_max_chars
@@ -471,10 +476,10 @@ class LoadServiceAction(RegistryAction):
                 )
                 chunk = chunk[:cut]
             end = offset + len(chunk)
-            # A full page moves on by its capacity less the repeated lead; one that ends early on a boundary says
-            # nothing about the next ones, so it never sizes the estimate.
-            more = -(-(len(part) - end) // (capacity - lead))
-            # TODO(validate): PAGE-ESTIMATE the "more pages" of a text page matches the pages read after it
+            # A full page moves on by its capacity less its two JSON quotes and the repeated lead; one that ends early
+            # on a boundary says nothing about the next ones, so it never sizes the estimate.
+            more = -(-(len(part) - end) // (capacity - 2 - lead))
+            # TODO(validate): PAGE-ESTIMATE the "more pages" of a text page matches the pages read after it, limit 1 too
             logger.info("[VALIDATE PAGE-ESTIMATE] text page %d-%d of %d: about %d more", start, end, len(part), more)
             return {
                 "page": part[start:end],
@@ -543,8 +548,8 @@ class UpdateServiceAction(UpdateAction, LiteralEscapes, DescribedContent):
         """
         async with ctx.lock(self.setup_id):
             saved = await super().execute(ctx)
-            version = await ctx.written_version(saved, current=self.set_as_current)
-        return ServiceReceipt.of(saved, "", self.content, version)
+            version = await ctx.written_version(saved, self.content, current=self.set_as_current)
+        return ServiceReceipt.of(saved, "", version)
 
 
 class ServiceRevisionAction(RegistryAction):
@@ -620,8 +625,8 @@ class ServiceRevisionAction(RegistryAction):
                 "documentation": base.documentation,
                 "structure": structure,
             })
-            version = await ctx.written_version(saved, current=self.set_as_current)
-        return ServiceReceipt.of(saved, path, content, version)
+            version = await ctx.written_version(saved, content, current=self.set_as_current)
+        return ServiceReceipt.of(saved, path, version)
 
 
 class ServiceEditAction(ServiceRevisionAction):
@@ -668,14 +673,25 @@ class ServiceWriteAction(ServiceEditAction, LiteralEscapes):
         "trimmed.",
     )
 
-    def _bracket(self, content: dict[str, Any]) -> None:
-        """Rewrite ``path`` and the ``structure`` keys with their list indices in the bracket form.
+    def _bracket_structure(self, content: dict[str, Any]) -> None:
+        """Rewrite the ``structure`` keys with their list indices in the bracket form.
+
+        The keys are read against the configuration after the write, as ``create`` reads them against the content it
+        carries: the write may create the list a key indexes (``tags.1`` under a list ``tags`` it adds).
 
         Args:
-            content: The base version's configuration.
+            content: The configuration after the write.
         """
-        super()._bracket(content)
-        self.structure = {JsonStructure.canonical(content, path): text for path, text in self.structure.items()}
+        structure = {JsonStructure.canonical(content, path): text for path, text in self.structure.items()}
+        if structure != self.structure:
+            # TODO(validate): DOTTED-KEY-AFTER-WRITE a dotted key under a list the write creates is stored bracketed
+            logger.info(
+                "[VALIDATE DOTTED-KEY-AFTER-WRITE] write of %s: structure keys %s read as %s",
+                self.setup_id,
+                list(self.structure),
+                list(structure),
+            )
+        self.structure = structure
 
     @abstractmethod
     def _apply(self, content: dict[str, Any]) -> str:
@@ -702,6 +718,7 @@ class ServiceWriteAction(ServiceEditAction, LiteralEscapes):
             ValueError: A ``structure`` key does not name the written element or a key inside it.
         """
         written = self._apply(content)
+        self._bracket_structure(content)
         misplaced = JsonStructure.misplaced(self.structure, content, written)
         if misplaced:
             msg = (
@@ -815,6 +832,7 @@ class AppendServiceAction(ServiceWriteAction):
         else:
             JsonStructure.append(content, self.path, list(self.items))
             written = f"{self.path}[{len(self.items) - 1}]"
+        self._bracket_structure(content)
         misplaced = JsonStructure.misplaced(self.structure, content, self.path)
         if misplaced:
             msg = f"structure keys {misplaced} do not name {self.path!r} or a key inside it; nothing was written"
@@ -1116,12 +1134,12 @@ class GenerateServiceAction(RegistryAction, LiteralEscapes):
                 reason = f"{type(error).__name__}: {error}"
                 slot = at if at is not None else len(current) if isinstance(current, list) else None
                 logger.warning(
-                    "generate: section %d at %s failed (%s), list slot %s: %s",
+                    "generate: section %d at %s failed (%s), list slot %s, instructions of %d chars",
                     index,
                     section.path,
                     reason,
                     slot,
-                    section.instructions,
+                    len(section.instructions),
                 )
                 failed.append({
                     "section": index,
@@ -1197,7 +1215,7 @@ class GenerateServiceAction(RegistryAction, LiteralEscapes):
                 "structure": JsonStructure.clip(structure),
             })
         return GenerateReceipt(
-            **ServiceReceipt.of(saved, "", content).model_dump(),
+            **ServiceReceipt.of(saved, "").model_dump(),
             sections=written,
             failed=failed,
             hint="The configuration was saved without the failed sections. Call generate again with only those, "
@@ -1232,7 +1250,7 @@ class SetServiceVersionAction(SetVersionAction):
         logger.info(
             "[VALIDATE SET-VERSION-RECEIPT] set_version: %s now serves %s", self.setup_id, self.setup_version_id
         )
-        return ServiceReceipt.of(saved, "", saved.current_setup_version.content)
+        return ServiceReceipt.of(saved, "")
 
 
 ServiceActions = Annotated[

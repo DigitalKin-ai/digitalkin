@@ -1,266 +1,365 @@
-"""Unit tests for StreamRegistry.
-
-Covers: capacity enforcement, register/unregister, heartbeat touch,
-zombie reaper, shutdown cleanup.
-"""
+"""StreamRegistry: process-local capacity, session lookup, supervision of fire-and-forget tasks, shutdown."""
 
 from __future__ import annotations
 
 import asyncio
+import logging
 
 import pytest
 
 from digitalkin.grpc_servers.stream_registry import StreamRegistry
 from digitalkin.grpc_servers.stream_session import StreamSession
-from digitalkin.models.settings.gateway import get_gateway_settings
 
-pytestmark = [pytest.mark.timeout(15)]
-
-
-class TestRegistryCapacity:
-    """Capacity enforcement via max_streams."""
-
-    async def test_register_within_capacity(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setenv("DIGITALKIN_GATEWAY_MAX_STREAMS", "5")
-        get_gateway_settings.cache_clear()
-        reg = StreamRegistry()
-        for i in range(5):
-            await reg.register(StreamSession(task_id=f"t_{i}"))
-        assert reg.active_count == 5
-
-    async def test_register_over_capacity_returns_false(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        # Capacity is now enforced process-locally from len(_local_cache)
-        # against max_streams — no Redis Lua call.
-        monkeypatch.setenv("DIGITALKIN_GATEWAY_MAX_STREAMS", "2")
-        get_gateway_settings.cache_clear()
-        reg = StreamRegistry()
-        assert await reg.register(StreamSession(task_id="t_0")) is True
-        assert await reg.register(StreamSession(task_id="t_1")) is True
-        assert await reg.register(StreamSession(task_id="t_overflow")) is False
-
-    async def test_unregister_frees_slot(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setenv("DIGITALKIN_GATEWAY_MAX_STREAMS", "1")
-        get_gateway_settings.cache_clear()
-        reg = StreamRegistry()
-        await reg.register(StreamSession(task_id="t_a"))
-        await reg.unregister("t_a")
-        await reg.register(StreamSession(task_id="t_b"))
-        assert reg.active_count == 1
+pytestmark = [pytest.mark.comp_gateway, pytest.mark.timeout(15)]
 
 
-class TestRegistryLookup:
-    """Get and unregister operations."""
+class _Park:
+    """Coroutines for monitored tasks."""
 
-    async def test_get_returns_session(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setenv("DIGITALKIN_GATEWAY_MAX_STREAMS", "10")
-        get_gateway_settings.cache_clear()
-        reg = StreamRegistry()
-        s = StreamSession(task_id="t_get")
-        await reg.register(s)
-        assert reg.get("t_get") is s
+    @staticmethod
+    async def forever(started: asyncio.Event) -> None:
+        started.set()
+        await asyncio.Event().wait()
 
-    def test_get_unknown_returns_none(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setenv("DIGITALKIN_GATEWAY_MAX_STREAMS", "10")
-        get_gateway_settings.cache_clear()
-        reg = StreamRegistry()
-        assert reg.get("nonexistent") is None
-
-    async def test_unregister_returns_session(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setenv("DIGITALKIN_GATEWAY_MAX_STREAMS", "10")
-        get_gateway_settings.cache_clear()
-        reg = StreamRegistry()
-        s = StreamSession(task_id="t_unreg")
-        await reg.register(s)
-        removed = await reg.unregister("t_unreg")
-        assert removed is s
-        assert reg.active_count == 0
-
-    async def test_unregister_unknown_returns_none(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setenv("DIGITALKIN_GATEWAY_MAX_STREAMS", "10")
-        get_gateway_settings.cache_clear()
-        reg = StreamRegistry()
-        result = await reg.unregister("nonexistent")
-        assert result is None
-
-
-class TestRegistryCapacity:
-    """H3: registry rejects at max_streams instead of evicting a live session."""
-
-    async def test_rejects_at_capacity_keeps_live_sessions(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setenv("DIGITALKIN_GATEWAY_MAX_STREAMS", "3")
-        get_gateway_settings.cache_clear()
-        reg = StreamRegistry()
-        for i in range(3):
-            assert await reg.register(StreamSession(task_id=f"t_{i}")) is True
-        # 4th registration is rejected; no live session is evicted.
-        assert await reg.register(StreamSession(task_id="t_3")) is False
-        assert reg.get("t_0") is not None
-        assert reg.get("t_3") is None
-        assert reg.active_count == 3
-
-
-class TestRegistryShutdown:
-    """Clean shutdown."""
-
-    async def test_shutdown_tears_down_all_sessions(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setenv("DIGITALKIN_GATEWAY_MAX_STREAMS", "10")
-        get_gateway_settings.cache_clear()
-        reg = StreamRegistry()
-        for i in range(5):
-            await reg.register(StreamSession(task_id=f"t_sd_{i}"))
-
-        await reg.shutdown()
-        assert reg.active_count == 0
-
-
-class TestRegistryTaskMonitoring:
-    """Reaper supervises fire-and-forget asyncio tasks: refs + exception logging."""
-
-    async def test_monitor_holds_strong_reference(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """The reaper keeps a strong ref so a fire-and-forget task can't be GC'd."""
-        monkeypatch.setenv("DIGITALKIN_GATEWAY_MAX_STREAMS", "10")
-        get_gateway_settings.cache_clear()
-        reg = StreamRegistry()
-        started = asyncio.Event()
-        finish = asyncio.Event()
-
-        async def _worker() -> None:
-            started.set()
-            await finish.wait()
-
-        task = asyncio.create_task(_worker(), name="worker_holdref")
-        reg.monitor_task(task)
-        await started.wait()
-        assert task in reg._monitored_tasks
-
-        finish.set()
-        await task
-        # done-callback discards the task on completion
-        assert task not in reg._monitored_tasks
-
-    async def test_monitor_logs_unhandled_exception(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """A monitored task that raises must produce a logged error, not a silent drop."""
-        from digitalkin.grpc_servers import stream_registry as sr_mod
-
-        calls: list[tuple[str, tuple, dict]] = []
-
-        def _capture(msg: str, *args: object, **kwargs: object) -> None:
-            calls.append((msg % args if args else msg, args, kwargs))
-
-        monkeypatch.setattr(sr_mod.logger, "error", _capture)
-
-        monkeypatch.setenv("DIGITALKIN_GATEWAY_MAX_STREAMS", "10")
-        get_gateway_settings.cache_clear()
-        reg = StreamRegistry()
-
-        async def _boom() -> None:
-            raise RuntimeError("kaboom")
-
-        task = asyncio.create_task(_boom(), name="worker_boom")
-        reg.monitor_task(task)
-        await asyncio.gather(task, return_exceptions=True)
+    @staticmethod
+    async def fail(error: BaseException) -> None:
         await asyncio.sleep(0)
+        raise error
 
-        assert any(
-            "worker_boom" in msg and "kaboom" in msg for msg, _args, _kw in calls
-        ), f"expected error log mentioning task name + exception, got: {[m for m, _, _ in calls]}"
-        # done-callback already retrieved the exception → no asyncio warning
-        assert task.exception() is not None
+    @staticmethod
+    async def done(result: str = "done") -> str:
+        await asyncio.sleep(0)
+        return result
 
-    async def test_monitor_silent_on_cancellation(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Cancelled tasks are routine — no error log."""
-        from digitalkin.grpc_servers import stream_registry as sr_mod
+    @staticmethod
+    async def until_reaped(registry: StreamRegistry, task_id: str) -> None:
+        for _ in range(100):
+            if registry.get(task_id) is None:
+                return
+            await asyncio.sleep(0.01)
 
-        calls: list[str] = []
-        monkeypatch.setattr(
-            sr_mod.logger,
-            "error",
-            lambda msg, *args, **_kw: calls.append(msg % args if args else msg),
-        )
 
+@pytest.mark.edge_case
+class TestCapacity:
+    async def test_the_registration_that_would_exceed_max_streams_is_refused_and_evicts_nobody(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """H3: at capacity the newcomer is rejected; the oldest and the least recently read stay."""
+        monkeypatch.setenv("DIGITALKIN_GATEWAY_MAX_STREAMS", "3")
+        registry = StreamRegistry()
+        sessions = [StreamSession(task_id=f"cap-{n}") for n in range(3)]
+
+        admitted = [await registry.register(session) for session in sessions]
+        # Reading two of them leaves cap-1 the least recently used.
+        registry.get("cap-0")
+        registry.get("cap-2")
+        refused = await registry.register(StreamSession(task_id="cap-3"))
+
+        assert admitted == [True, True, True]
+        assert refused is False
+        assert registry.active_count == 3
+        assert [registry.get(f"cap-{n}") for n in range(4)] == [*sessions, None]
+        assert [session._stop_event.is_set() for session in sessions] == [False, False, False]
+
+    async def test_at_capacity_a_second_session_of_a_registered_task_is_refused_and_the_live_one_kept(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """``register`` answers False at capacity, whatever the task: it never swaps out a live session."""
+        monkeypatch.setenv("DIGITALKIN_GATEWAY_MAX_STREAMS", "2")
+        registry = StreamRegistry()
+        live, other = StreamSession(task_id="dup-a"), StreamSession(task_id="dup-b")
+        await registry.register(live)
+        await registry.register(other)
+
+        refused = await registry.register(StreamSession(task_id="dup-a"))
+
+        assert refused is False
+        assert registry.get("dup-a") is live
+        assert registry.active_count == 2
+        assert live._stop_event.is_set() is False
+
+    async def test_unregistering_any_session_frees_exactly_one_slot(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("DIGITALKIN_GATEWAY_MAX_STREAMS", "2")
+        registry = StreamRegistry()
+        first, second = StreamSession(task_id="slot-a"), StreamSession(task_id="slot-b")
+        await registry.register(first)
+        await registry.register(second)
+
+        removed = await registry.unregister("slot-b")
+        missing = await registry.unregister("slot-b")
+        admitted = [await registry.register(StreamSession(task_id=f"slot-{name}")) for name in ("c", "d")]
+
+        assert removed is second
+        assert missing is None
+        assert admitted == [True, False]
+        assert registry.get("slot-a") is first
+        # Unregistering hands the session back untouched: tearing it down is the caller's decision.
+        assert second._stop_event.is_set() is False
+
+
+@pytest.mark.unit
+class TestLookup:
+    async def test_lookup_is_by_exact_task_id(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv("DIGITALKIN_GATEWAY_MAX_STREAMS", "10")
-        get_gateway_settings.cache_clear()
-        reg = StreamRegistry()
+        registry = StreamRegistry()
+        sessions = {task_id: StreamSession(task_id=task_id) for task_id in ("run", "run:1", "run:10", "Run")}
+        for session in sessions.values():
+            await registry.register(session)
 
-        async def _wait_forever() -> None:
-            await asyncio.Event().wait()
+        assert {task_id: registry.get(task_id) for task_id in sessions} == sessions
+        assert registry.get("run:") is None
+        assert registry.get("") is None
+        assert await registry.unregister("run:1") is sessions["run:1"]
+        assert registry.get("run:1") is None
+        assert registry.get("run:10") is sessions["run:10"]
 
-        task = asyncio.create_task(_wait_forever(), name="worker_cancel")
-        reg.monitor_task(task)
+
+@pytest.mark.concurrency
+class TestTaskSupervision:
+    async def test_a_monitored_task_is_held_until_done_then_forgotten(self) -> None:
+        registry = StreamRegistry()
+        started = asyncio.Event()
+        task = asyncio.create_task(_Park.forever(started), name="module_runner_held")
+
+        registry.monitor_task(task)
+        await started.wait()
+        held_while_running = task in registry._monitored_tasks
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
         await asyncio.sleep(0)
 
-        assert not any("worker_cancel" in m for m in calls), (
-            f"cancellation should be silent, got: {calls}"
-        )
+        assert held_while_running is True
+        assert registry._monitored_tasks == set()
 
-    async def test_shutdown_cancels_monitored_tasks(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """shutdown() cancels every still-running monitored task."""
-        monkeypatch.setenv("DIGITALKIN_GATEWAY_MAX_STREAMS", "10")
-        get_gateway_settings.cache_clear()
-        reg = StreamRegistry()
+    async def test_an_unhandled_exception_is_logged_once_with_the_task_name_and_the_error(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        registry = StreamRegistry()
+
+        with caplog.at_level(logging.ERROR, logger="digitalkin"):
+            task = asyncio.create_task(_Park.fail(LookupError("setup vanished")), name="module_runner_boom")
+            registry.monitor_task(task)
+            await asyncio.gather(task, return_exceptions=True)
+            await asyncio.sleep(0)
+
+        records = [r for r in caplog.records if "module_runner_boom" in r.getMessage()]
+        assert len(records) == 1
+        assert records[0].levelno == logging.ERROR
+        assert "setup vanished" in records[0].getMessage()
+
+    async def test_cancellation_and_clean_exit_are_silent(self, caplog: pytest.LogCaptureFixture) -> None:
+        registry = StreamRegistry()
         started = asyncio.Event()
 
-        async def _wait_forever() -> None:
-            started.set()
-            await asyncio.Event().wait()
+        with caplog.at_level(logging.WARNING, logger="digitalkin"):
+            cancelled = asyncio.create_task(_Park.forever(started), name="module_runner_cancelled")
+            finished = asyncio.create_task(_Park.done(), name="module_runner_clean")
+            registry.monitor_task(cancelled)
+            registry.monitor_task(finished)
+            await started.wait()
+            cancelled.cancel()
+            await asyncio.gather(cancelled, finished, return_exceptions=True)
+            await asyncio.sleep(0)
 
-        task = asyncio.create_task(_wait_forever(), name="worker_shutdown")
-        reg.monitor_task(task)
+        assert [r.getMessage() for r in caplog.records] == []
+        assert registry._monitored_tasks == set()
+
+
+@pytest.mark.lifecycle
+class TestZombieReap:
+    """A ``dial_consumer_<task_id>`` task that ends while its session is still registered is reaped."""
+
+    @pytest.mark.parametrize(
+        "task_id",
+        ["zombie", "a_b_dial_consumer_c", "dial_consumer_", "run:2026.12-x"],
+        ids=["plain", "id-contains-the-prefix", "id-is-the-prefix", "id-with-separators"],
+    )
+    async def test_the_session_named_by_the_task_is_unregistered_and_torn_down_and_only_that_one(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, task_id: str
+    ) -> None:
+        monkeypatch.setenv("DIGITALKIN_GATEWAY_MAX_STREAMS", "10")
+        registry = StreamRegistry()
+        zombie, bystander = StreamSession(task_id=task_id), StreamSession(task_id=f"{task_id}-2")
+        await registry.register(zombie)
+        await registry.register(bystander)
+
+        with caplog.at_level(logging.WARNING, logger="digitalkin"):
+            dial = asyncio.create_task(
+                _Park.fail(SystemError("dial-back finally never ran")), name=f"dial_consumer_{task_id}"
+            )
+            registry.monitor_task(dial)
+            await asyncio.gather(dial, return_exceptions=True)
+            await _Park.until_reaped(registry, task_id)
+            await asyncio.sleep(0)
+
+        # The backstop is the only trace of a dial-back that skipped its cleanup: it must reach the warning log.
+        assert [(r.levelno, r.getMessage()) for r in caplog.records if "Reaping" in r.getMessage()] == [
+            (logging.WARNING, f"Reaping local zombie: dial-back finished without unregister, task_id={task_id}")
+        ]
+        assert registry.get(task_id) is None
+        assert zombie._stop_event.is_set() is True
+        assert registry.get(f"{task_id}-2") is bystander
+        assert bystander._stop_event.is_set() is False
+        # The reap task itself is supervised, then forgotten.
+        assert registry._monitored_tasks == set()
+
+    async def test_only_dial_consumer_tasks_reap_a_session(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """The module runner of the same task ends long before the dial-back: it must not drop the session."""
+        monkeypatch.setenv("DIGITALKIN_GATEWAY_MAX_STREAMS", "10")
+        registry = StreamRegistry()
+        session = StreamSession(task_id="alive")
+        await registry.register(session)
+
+        for name in ("module_runner_alive", "peer_upstream_alive", "alive", "reap_alive", "xdial_consumer_alive"):
+            task = asyncio.create_task(_Park.done(), name=name)
+            registry.monitor_task(task)
+            await task
+        await asyncio.sleep(0.05)
+
+        assert registry.get("alive") is session
+        assert session._stop_event.is_set() is False
+
+    async def test_a_dial_back_that_cleaned_up_after_itself_triggers_no_reap(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        monkeypatch.setenv("DIGITALKIN_GATEWAY_MAX_STREAMS", "10")
+        registry = StreamRegistry()
+        await registry.register(StreamSession(task_id="clean"))
+
+        async def _dial_with_cleanup() -> None:
+            await registry.unregister("clean")
+
+        with caplog.at_level(logging.WARNING, logger="digitalkin"):
+            dial = asyncio.create_task(_dial_with_cleanup(), name="dial_consumer_clean")
+            registry.monitor_task(dial)
+            await dial
+            await asyncio.sleep(0.05)
+
+        assert [r.getMessage() for r in caplog.records if "zombie" in r.getMessage()] == []
+        assert registry._monitored_tasks == set()
+
+    @pytest.mark.concurrency
+    async def test_a_session_registered_again_after_the_dial_back_cleaned_up_is_not_reaped(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Docs (StartStream): a failed dial-back "releases the claim, so the same task_id can be started again".
+
+        The retry can register in the loop turn between the old dial-back's ``finally`` and its done-callback.
+        """
+        monkeypatch.setenv("DIGITALKIN_GATEWAY_MAX_STREAMS", "10")
+        registry = StreamRegistry()
+        await registry.register(StreamSession(task_id="retried"))
+        cleaned_up = asyncio.Event()
+        retry = StreamSession(task_id="retried")
+
+        async def _dial_with_cleanup() -> None:
+            removed = await registry.unregister("retried")
+            await removed.teardown()
+            cleaned_up.set()
+
+        async def _retried_start_stream() -> None:
+            await cleaned_up.wait()
+            await registry.register(retry)
+
+        with caplog.at_level(logging.WARNING, logger="digitalkin"):
+            dial = asyncio.create_task(_dial_with_cleanup(), name="dial_consumer_retried")
+            registry.monitor_task(dial)
+            await asyncio.gather(dial, _retried_start_stream())
+            await asyncio.sleep(0.05)
+
+        assert registry.get("retried") is retry
+        assert retry._stop_event.is_set() is False
+        assert [r.getMessage() for r in caplog.records if "zombie" in r.getMessage()] == []
+
+
+@pytest.mark.lifecycle
+class TestShutdown:
+    async def test_tasks_are_cancelled_and_awaited_before_the_remaining_sessions_are_swept(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Order matters: a dial-back's ``finally`` must still find its session, then the sweep takes the rest."""
+        monkeypatch.setenv("DIGITALKIN_GATEWAY_MAX_STREAMS", "10")
+        registry = StreamRegistry()
+        owned, orphan = StreamSession(task_id="owned"), StreamSession(task_id="orphan")
+        await registry.register(owned)
+        await registry.register(orphan)
+        started = asyncio.Event()
+        seen_in_finally: list[tuple[bool, bool]] = []
+
+        async def _dial() -> None:
+            try:
+                await _Park.forever(started)
+            finally:
+                # Slow cleanup: shutdown must wait for it, not just request the cancel.
+                await asyncio.sleep(0.05)
+                seen_in_finally.append((registry.get("owned") is owned, orphan._stop_event.is_set()))
+                await registry.unregister("owned")
+
+        async def _crashes_on_cancel() -> None:
+            try:
+                await asyncio.Event().wait()
+            finally:
+                await _Park.fail(RuntimeError("cleanup failed"))
+
+        dial = asyncio.create_task(_dial(), name="dial_consumer_owned")
+        crashing = asyncio.create_task(_crashes_on_cancel(), name="module_runner_owned")
+        registry.monitor_task(dial)
+        registry.monitor_task(crashing)
         await started.wait()
 
-        await reg.shutdown()
+        await registry.shutdown()
 
-        assert task.done()
-        assert task.cancelled()
-        assert task not in reg._monitored_tasks
+        assert seen_in_finally == [(True, False)]
+        assert dial.cancelled() is True
+        assert crashing.done() is True
+        assert registry.active_count == 0
+        assert orphan._stop_event.is_set() is True
+        assert registry._monitored_tasks == set()
 
-    async def test_dial_done_callback_reaps_local_zombie(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """A dial_consumer task that finishes without unregistering is reaped."""
+    async def test_shutdown_of_an_idle_registry_and_a_second_shutdown_are_no_ops(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         monkeypatch.setenv("DIGITALKIN_GATEWAY_MAX_STREAMS", "10")
-        get_gateway_settings.cache_clear()
-        reg = StreamRegistry()
-        task_id = "zombie_task"
-        session = StreamSession(task_id=task_id)
-        await reg.register(session)
-        assert reg.get(task_id) is session
+        registry = StreamRegistry()
+        await registry.shutdown()
+        session = StreamSession(task_id="late")
+        admitted = await registry.register(session)
 
-        async def _dial_finishes_without_unregister() -> None:
-            return None
+        await registry.shutdown()
+        await registry.shutdown()
 
-        dial_task = asyncio.create_task(
-            _dial_finishes_without_unregister(),
-            name=f"dial_consumer_{task_id}",
-        )
-        reg.monitor_task(dial_task)
-        await dial_task
+        assert admitted is True
+        assert session._stop_event.is_set() is True
+        assert registry.active_count == 0
 
-        # Done-callback schedules _reap_local. Yield to let it run.
-        for _ in range(20):
-            if reg.get(task_id) is None:
-                break
-            await asyncio.sleep(0.01)
-        assert reg.get(task_id) is None, "local zombie was not reaped"
 
-    async def test_dial_done_callback_skips_when_finally_unregistered(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """If the dial-back's finally already unregistered, the callback is a no-op."""
+@pytest.mark.lifecycle
+class TestCompareAndDelete:
+    async def test_unregister_given_a_session_removes_only_that_session(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv("DIGITALKIN_GATEWAY_MAX_STREAMS", "10")
-        get_gateway_settings.cache_clear()
-        reg = StreamRegistry()
-        task_id = "clean_task"
-        session = StreamSession(task_id=task_id)
-        await reg.register(session)
+        registry = StreamRegistry()
+        old, newer = StreamSession(task_id="same"), StreamSession(task_id="same")
+        await registry.register(old)
+        await registry.unregister("same")
+        await registry.register(newer)
 
-        async def _dial_with_unregister() -> None:
-            await reg.unregister(task_id)
+        assert await registry.unregister("same", old) is None
+        assert registry.get("same") is newer
+        assert await registry.unregister("same", newer) is newer
+        assert registry.get("same") is None
 
-        dial_task = asyncio.create_task(
-            _dial_with_unregister(),
-            name=f"dial_consumer_{task_id}",
-        )
-        reg.monitor_task(dial_task)
-        await dial_task
-        await asyncio.sleep(0.01)
-        # _reap_local should have been a no-op (session already gone).
-        assert reg.get(task_id) is None
+    async def test_a_zombie_session_is_still_reaped_when_it_is_the_registered_one(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("DIGITALKIN_GATEWAY_MAX_STREAMS", "10")
+        registry = StreamRegistry()
+        zombie = StreamSession(task_id="zombie")
+        await registry.register(zombie)
+
+        dial = asyncio.create_task(_Park.done(), name="dial_consumer_zombie")
+        registry.monitor_task(dial)
+        await dial
+        await asyncio.sleep(0.05)
+
+        assert registry.get("zombie") is None
+        assert zombie._stop_event.is_set() is True

@@ -6,6 +6,8 @@ from typing import Any
 from pydantic import BaseModel
 from pydantic.json_schema import GenerateJsonSchema, JsonSchemaValue
 
+from digitalkin.logger import logger
+
 
 class CustomOrderSchema(GenerateJsonSchema):
     """Custom schema generator to sort keys in a specific order."""
@@ -13,9 +15,11 @@ class CustomOrderSchema(GenerateJsonSchema):
     def sort(
         self,
         value: JsonSchemaValue,
-        parent_key: str | None = None,  # ruff: ignore[unused-method-argument]
+        parent_key: str | None = None,
     ) -> JsonSchemaValue:  # Overrides Pydantic GenerateJsonSchema.sort signature
         """Sort the keys of the schema in a specific order.
+
+        The field names under ``properties`` keep their declared order.
 
         Args:
             value: The schema value to sort.
@@ -26,6 +30,11 @@ class CustomOrderSchema(GenerateJsonSchema):
         """
         if isinstance(value, dict):
             preferred = ["title", "description", "type", "examples", "properties"]
+            if parent_key == "properties":
+                if not value.keys().isdisjoint(preferred):
+                    # TODO(validate): LLM-SCHEMA-FIELD-ORDER fields named like schema keywords keep their declared order
+                    logger.debug("[VALIDATE LLM-SCHEMA-FIELD-ORDER] llm schema: fields kept in order %s", list(value))
+                return {k: self.sort(v) for k, v in value.items()}
             keys = preferred + [k for k in value if k not in preferred]
             return {k: self.sort(value[k], k) for k in keys if k in value}
         if isinstance(value, list):
@@ -37,8 +46,14 @@ class LlmReadySchema:
     """Generate and inline JSON schemas for LLM consumption."""
 
     @staticmethod
-    def inline_refs(schema: dict) -> dict:
+    def inline_refs(schema: dict) -> dict:  # ruff: ignore[complex-structure]
         """Recursively resolve and inline all $ref in the schema.
+
+        A ``$ref`` is read only where a subschema is expected (``properties`` values, ``items``, ``anyOf``
+        entries, ``$defs``...), never inside ``default``, ``const``, ``enum`` or ``examples``, and never as a
+        property name.
+        The keys beside a ``$ref`` (a field's description, default) are kept over the definition's.
+        A definition met again inside itself is not inlined: only the keys beside that ``$ref`` remain.
 
         Args:
             schema: The JSON schema to inline.
@@ -49,19 +64,71 @@ class LlmReadySchema:
         schema = copy.deepcopy(schema)
         defs = schema.pop("$defs", {})
 
-        def _resolve(obj: Any) -> Any:
-            if isinstance(obj, dict):
-                if "$ref" in obj:
-                    ref = obj["$ref"]
-                    if ref.startswith("#/$defs/"):
-                        key = ref.split("/")[-1]
-                        return _resolve(defs[key])
-                return {k: _resolve(v) for k, v in obj.items()}
-            if isinstance(obj, list):
-                return [_resolve(item) for item in obj]
-            return obj
+        def _resolve(obj: Any, seen: frozenset[str]) -> Any:
+            """Resolve the ``$ref`` of a subschema; data keywords (default, const, examples...) are left alone.
 
-        return _resolve(schema)
+            Returns:
+                The subschema with its references inlined.
+            """
+            if isinstance(obj, list):
+                return [_resolve(item, seen) for item in obj]
+            if not isinstance(obj, dict):
+                return obj
+            ref = obj.get("$ref")
+            ref_key = ref.split("/")[-1] if isinstance(ref, str) and ref.startswith("#/$defs/") else None
+            walked: dict[str, Any] = {}
+            for keyword, value in obj.items():
+                if keyword == "$ref" and ref_key is not None:
+                    continue
+                if keyword in {"properties", "patternProperties", "$defs", "definitions", "dependentSchemas"}:
+                    # Keys are names, never keywords: only the values are subschemas.
+                    walked[keyword] = (
+                        {name: _resolve(sub, seen) for name, sub in value.items()} if isinstance(value, dict) else value
+                    )
+                elif keyword in {
+                    "items",
+                    "prefixItems",
+                    "additionalItems",
+                    "additionalProperties",
+                    "unevaluatedItems",
+                    "unevaluatedProperties",
+                    "contains",
+                    "propertyNames",
+                    "contentSchema",
+                    "not",
+                    "if",
+                    "then",
+                    "else",
+                    "allOf",
+                    "anyOf",
+                    "oneOf",
+                }:
+                    walked[keyword] = _resolve(value, seen)
+                else:
+                    walked[keyword] = value
+            if ref_key is None:
+                return walked
+            if ref_key in seen:
+                # TODO(validate): LLM-SCHEMA-REF-CYCLE a self-referencing model gets a schema
+                logger.info(
+                    "[VALIDATE LLM-SCHEMA-REF-CYCLE] llm schema: %s not inlined inside itself, dropped %s",
+                    ref,
+                    defs[ref_key],
+                )
+                return walked
+            resolved = _resolve(defs[ref_key], seen | {ref_key})
+            if walked:
+                # TODO(validate): LLM-SCHEMA-REF-SIBLINGS a field description/default by its $ref is kept
+                logger.debug(
+                    "[VALIDATE LLM-SCHEMA-REF-SIBLINGS] llm schema: %s inlined with %s, replacing %s",
+                    ref,
+                    walked,
+                    {k: resolved[k] for k in walked if k in resolved},
+                )
+                resolved.update(walked)
+            return resolved
+
+        return _resolve(schema, frozenset())
 
     @staticmethod
     def llm_ready_schema(model: type[BaseModel]) -> dict:

@@ -1,5 +1,6 @@
 """This module implements the default storage strategy."""
 
+import datetime as dt
 from typing import Any
 
 import grpc
@@ -81,9 +82,10 @@ class GrpcStorage(StorageStrategy, GrpcClientWrapper, GrpcErrorHandlerMixin):
 
         Since dev4 the request carries only the kind; the concrete id is resolved
         server-side from the request metadata stamped by ``RequestIdClientInterceptor``.
-        USERS/ORGANIZATIONS are read-only cross-owner scopes — only the kind is sent;
-        the server derives the owning user/organization from the request context (no id
-        is transmitted by the client).
+        USERS is a read-only cross-owner listing scope — only the kind is sent; the
+        server derives the user from the request context (no id is transmitted by the
+        client). ``_resolve_context`` refuses UNSPECIFIED and ORGANIZATIONS, which the
+        service refuses too, so neither reaches the wire.
 
         Args:
             context: The resolved context string from ``_resolve_context``.
@@ -95,10 +97,6 @@ class GrpcStorage(StorageStrategy, GrpcClientWrapper, GrpcErrorHandlerMixin):
             return storage_enums_pb2.SETUP_VERSIONS
         if context.startswith(f"{Context.USERS.value}:"):
             return storage_enums_pb2.USERS
-        if context.startswith(f"{Context.ORGANIZATIONS.value}:"):
-            return storage_enums_pb2.ORGANIZATIONS
-        if context.startswith(f"{Context.UNSPECIFIED.value}:"):
-            return storage_enums_pb2.STORAGE_CONTEXT_UNSPECIFIED
         return storage_enums_pb2.MISSIONS
 
     @staticmethod
@@ -147,9 +145,11 @@ class GrpcStorage(StorageStrategy, GrpcClientWrapper, GrpcErrorHandlerMixin):
         # TODO(validate): STORAGE-INT-ROUNDTRIP whole numbers of a stored payload read back as int, not float
         logger.debug("[VALIDATE STORAGE-INT-ROUNDTRIP] read %s:%s with whole numbers as int", coll, rid)
 
-        # Timestamp conversion
-        creation_date = proto.created_at.ToDatetime() if proto.HasField("created_at") else None
-        update_date = proto.updated_at.ToDatetime() if proto.HasField("updated_at") else None
+        # Timestamps are UTC instants: read them as aware datetimes, like DefaultStorage and the rest of the SDK
+        creation_date = proto.created_at.ToDatetime(tzinfo=dt.timezone.utc) if proto.HasField("created_at") else None
+        update_date = proto.updated_at.ToDatetime(tzinfo=dt.timezone.utc) if proto.HasField("updated_at") else None
+        # TODO(validate): STORAGE-UTC-DATES creation_date/update_date of a gRPC record are UTC-aware, not naive
+        logger.debug("[VALIDATE STORAGE-UTC-DATES] read %s:%s dates as UTC-aware", coll, rid)
 
         validated = self._validate_data(coll, payload)
         return StorageRecord(
@@ -169,7 +169,7 @@ class GrpcStorage(StorageStrategy, GrpcClientWrapper, GrpcErrorHandlerMixin):
         """Convert one ``google.protobuf.Value`` of a record payload to Python.
 
         Struct stores every number as a double, so ``MessageToDict`` turned a stored ``1`` into ``1.0``.
-        A whole number within 2**53 (where a double still holds every integer exactly) reads back as int.
+        A whole number below 2**53 in magnitude reads back as int (see ``_struct_number``).
 
         Args:
             value: The protobuf value.
@@ -179,8 +179,7 @@ class GrpcStorage(StorageStrategy, GrpcClientWrapper, GrpcErrorHandlerMixin):
         """
         match value.WhichOneof("kind"):
             case "number_value":
-                number = value.number_value
-                return int(number) if number.is_integer() and abs(number) <= 2**53 else number
+                return GrpcStorage._struct_number(value.number_value)
             case "string_value":
                 return value.string_value
             case "bool_value":
@@ -221,9 +220,15 @@ class GrpcStorage(StorageStrategy, GrpcClientWrapper, GrpcErrorHandlerMixin):
         """
         try:
             return self._build_record_from_proto(proto)
-        except Exception:
+        except Exception as exc:
+            # By id, size and reason: the record's data (an agno session holds the conversation) never reaches the log.
             logger.warning(
-                "Skipping invalid record %s:%s in ListRecords", proto.collection, proto.record_id, exc_info=True
+                "Skipping invalid record %s:%s in ListRecords (%d bytes): %s: %s",
+                proto.collection,
+                proto.record_id,
+                proto.ByteSize(),
+                type(exc).__name__,
+                exc,
             )
             return None
 
@@ -243,8 +248,12 @@ class GrpcStorage(StorageStrategy, GrpcClientWrapper, GrpcErrorHandlerMixin):
         logger.debug("debug:_store collection=%s id=%s", record.collection, record.record_id)
         data_struct = Struct()
         # TODO(validate): FILE-HISTORY-SAVED a payload holding an enum (FileType) or datetime is stored, not rejected
-        data_struct.update(record.data.model_dump(mode="json"))
+        # TODO(validate): STORAGE-ALIAS-PAYLOAD a model with an aliased field is stored by alias and reads back
+        data_struct.update(record.data.model_dump(mode="json", by_alias=True))
         logger.debug("[VALIDATE FILE-HISTORY-SAVED] %s:%s payload dumped as JSON", record.collection, record.record_id)
+        logger.debug(
+            "[VALIDATE STORAGE-ALIAS-PAYLOAD] %s:%s payload dumped by alias", record.collection, record.record_id
+        )
         req = storage_dto_pb2.CreateRecordRequest(
             data=data_struct,
             context=self._context_enum(record.context),
@@ -334,8 +343,10 @@ class GrpcStorage(StorageStrategy, GrpcClientWrapper, GrpcErrorHandlerMixin):
         logger.debug("debug:_update context=%s collection=%s id=%s", context, collection, record_id)
         struct = Struct()
         # TODO(validate): FILE-HISTORY-SAVED a payload holding an enum (FileType) or datetime is stored, not rejected
-        struct.update(data.model_dump(mode="json"))
+        # TODO(validate): STORAGE-ALIAS-PAYLOAD a model with an aliased field is stored by alias and reads back
+        struct.update(data.model_dump(mode="json", by_alias=True))
         logger.debug("[VALIDATE FILE-HISTORY-SAVED] %s:%s payload dumped as JSON", collection, record_id)
+        logger.debug("[VALIDATE STORAGE-ALIAS-PAYLOAD] %s:%s payload dumped by alias", collection, record_id)
         req = storage_dto_pb2.UpdateRecordRequest(
             data=struct,
             context=self._context_enum(context),
@@ -405,28 +416,43 @@ class GrpcStorage(StorageStrategy, GrpcClientWrapper, GrpcErrorHandlerMixin):
         limit: int = 0,
         offset: int = 0,
     ) -> list[StorageRecord]:
-        """List all documents in a collection via gRPC scoped to a specific context.
-
-        Results holding an OperationError, or a record failing validation, are logged and skipped.
+        """List the records read from one page of a collection via gRPC.
 
         Returns:
-            list[StorageRecord]: The records found.
+            list[StorageRecord]: The records read, as ``_list_page`` returns them.
+        """
+        return (await self._list_page(collection, context, visibilities, record_id, limit, offset))[0]
+
+    async def _list_page(
+        self,
+        collection: str,
+        context: str,
+        visibilities: list[Visibility] | None,
+        record_id: str,
+        limit: int,
+        offset: int,
+    ) -> tuple[list[StorageRecord], int | None]:
+        """List one page of a collection via gRPC, its end decided from the page the service cut.
+
+        A result holding an OperationError, or a record failing validation, is logged with its
+        content and left out; it still counts in the page, so a page this client could not read
+        at all does not end the listing. The listing ends at the total the service counts, or,
+        when the service leaves that total at 0, at the first page shorter than the limit.
+
+        Returns:
+            The records read, and the offset of the next page (None when the service has no more).
 
         Raises:
             PermissionDeniedError: If the service rejects the call with PERMISSION_DENIED.
             StorageServiceError: If the call failed (timeout, open circuit, ...).
         """
         logger.debug("debug:_list context=%s collection=%s", context, collection)
-        if limit > 100:  # ruff: ignore[magic-value-comparison]
-            logger.warning("ListRecords limit %d on %s capped to 100 (proto maximum)", limit, collection)
         req = storage_dto_pb2.ListRecordsRequest(
             context=self._context_enum(context),
             collection=collection,
             visibilities=[self._visibility_enum(v) for v in visibilities or ()],
             record_id=record_id or None,
-            pagination=pagination_pb2.PaginationRequest(limit=min(limit or 20, 100), offset=offset)
-            if limit or offset
-            else None,
+            pagination=pagination_pb2.PaginationRequest(limit=limit or 20, offset=offset) if limit or offset else None,
         )
         try:
             resp = await self.exec_grpc_query("ListRecords", req)
@@ -441,11 +467,31 @@ class GrpcStorage(StorageStrategy, GrpcClientWrapper, GrpcErrorHandlerMixin):
             msg = f"ListRecords failed for {collection}: {e}"
             raise StorageServiceError(msg) from e
 
-        return [
+        records = [
             record
             for r in self.successful_results("ListRecords", resp.results)
             if (record := self._build_record_or_skip(r.record)) is not None
         ]
+        end = offset + len(resp.results)
+        total = resp.bulk.pagination.total_count
+        # TODO(validate): STORAGE-LIST-PAGE-END a page whose records were all left out does not end the listing
+        logger.debug(
+            "[VALIDATE STORAGE-LIST-PAGE-END] ListRecords %s: %d of %d result(s) read at offset %d, %d in total",
+            collection,
+            len(records),
+            len(resp.results),
+            offset,
+            total,
+        )
+        # An empty page ends the listing whatever the total says: the next offset would be this one again.
+        if resp.results and not total:
+            # TODO(validate): STORAGE-LIST-NO-TOTAL a listing without total_count reads on while pages are full
+            logger.debug(
+                "[VALIDATE STORAGE-LIST-NO-TOTAL] ListRecords %s at offset %d has no total", collection, offset
+            )
+        return records, (
+            end if resp.results and (end < total or (not total and len(resp.results) == (limit or 20))) else None
+        )
 
     async def _remove_collection(self, collection: str, context: str) -> bool:
         """Delete an entire collection via gRPC scoped to a specific context.

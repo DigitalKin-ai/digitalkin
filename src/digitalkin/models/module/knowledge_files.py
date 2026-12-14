@@ -20,10 +20,11 @@ from typing import Annotated, Any
 
 from pydantic import AfterValidator, Field
 
+from digitalkin.exceptions import DigitalKinError
 from digitalkin.models.services.filesystem import FileMetadata, FileType
 
 
-class KnowledgeFileFormatError(ValueError):
+class KnowledgeFileFormatError(DigitalKinError, ValueError):
     """A submitted file is not in a format the module accepts."""
 
 

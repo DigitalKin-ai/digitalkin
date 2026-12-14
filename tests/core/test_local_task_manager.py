@@ -1,542 +1,333 @@
-"""Comprehensive tests for LocalTaskManager.
+"""LocalTaskManager: what is specific to running the task in-process through TaskExecutor.
 
-Tests for local task execution including:
-- Task creation and registration
-- Integration with TaskExecutor
-- Task limits and validation
-- Cancellation (single, multiple, graceful shutdown)
-- Signal operations
-- Cleanup and shutdown
-- Concurrency stress tests
-- Edge cases
+The shared admission, cleanup, signal and cancel behaviour is in ``test_base_task_manager.py``. Here:
+the run pipeline from ``create_task`` to the released slot, the failure path of ``create_task`` itself,
+and the pipeline under load.
 """
 
+from __future__ import annotations
+
 import asyncio
-import random
-import time
-from unittest.mock import AsyncMock, Mock
+import inspect
+from typing import TYPE_CHECKING, Any
 
 import pytest
 import pytest_asyncio
 
 from digitalkin.core.task_manager.local_task_manager import LocalTaskManager
-from digitalkin.core.task_manager.task_session import TaskSession
+from digitalkin.core.task_manager.redis.redis_signal import SharedRedisListener
 from digitalkin.models.core.task_monitor import CancellationReason
-from digitalkin.models.settings.task_manager import get_task_manager_settings
-from digitalkin.modules._base_module import BaseModule
-from digitalkin.services.task_manager.task_manager_strategy import TaskManagerStrategy
+from digitalkin.models.events import RunErrorCode
+from digitalkin.models.module.module import ModuleStatus
+from digitalkin.modules import ToolError
+from tests.core.task_manager_harness import FakeRedis, ProbeModule, Rig, SlotLedger
 
-# Set timeout for all tests in this file (30 seconds)
-pytestmark = pytest.mark.timeout(30)
+if TYPE_CHECKING:
+    from collections.abc import AsyncIterator
 
-
-# ============================================================================
-# Fixtures
-# ============================================================================
+pytestmark = [pytest.mark.timeout(30), pytest.mark.comp_core]
 
 
 @pytest_asyncio.fixture
-async def mock_signal_service() -> Mock:  # noqa: RUF029
-    """Mock TaskManagerStrategy with all required async methods."""
-    svc = Mock(spec=TaskManagerStrategy)
-    svc.send_signal = AsyncMock(return_value={})
-    svc.close = AsyncMock()
-    return svc
+async def rig(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[Rig]:
+    async with Rig(monkeypatch) as rig:
+        yield rig
 
 
-@pytest_asyncio.fixture
-async def mock_base_module(mock_signal_service: Mock) -> Mock:  # noqa: RUF029
-    """Mock BaseModule with async stop() method and signal service."""
-    module = Mock(spec=BaseModule)
-    module.stop = AsyncMock()
-    module.context = Mock()
-    module.context.session = Mock()
-    module.context.session.setup_id = "setup:test"
-    module.context.session.setup_version_id = "setup_version:test"
-    module.context.session.current_ids = Mock(return_value={
-        "mission_id": "missions:test",
-        "task_id": "test",
-        "setup_id": "setup:test",
-        "setup_version_id": "setup_version:test",
-    })
-    module.context.task_manager = mock_signal_service
-    module.context.cleanup = AsyncMock()
-    return module
+class Bodies:
+    """Run bodies of the outcome table."""
+
+    @staticmethod
+    async def succeed() -> None:
+        await asyncio.sleep(0)
+
+    @staticmethod
+    async def refuse() -> None:
+        await asyncio.sleep(0)
+        msg = "upstream refused"
+        raise ToolError(msg, retryable=False)
+
+    @staticmethod
+    async def crash() -> None:
+        await asyncio.sleep(0)
+        msg = "bad row 7"
+        raise ValueError(msg)
+
+    @staticmethod
+    async def crash_silently() -> None:
+        await asyncio.sleep(0)
+        raise KeyError
 
 
-def _make_mock_task_session(mock_signal_service: Mock) -> Mock:
-    """Create a fresh mock task session.
+@pytest.mark.lifecycle
+@pytest.mark.smoke
+class TestRunPipeline:
+    """``create_task`` → TaskExecutor → ``module.start`` → cleanup: what the consumer and the ledger see."""
 
-    Args:
-        mock_signal_service: Signal service mock.
-
-    Returns:
-        Mock TaskSession with expected attributes.
-    """
-    session = Mock(spec=TaskSession)
-    session.mission_id = "missions:mock"
-    session.status = "pending"
-    session.cancellation_reason = CancellationReason.UNKNOWN
-    session.setup_id = "setup:test"
-    session.setup_version_id = "setup_version:test"
-    session.started_at = None
-    session.completed_at = None
-    session.signal_service = mock_signal_service
-    session.cleanup = AsyncMock()
-    session._last_exception = None
-    session._last_traceback = None
-    return session
-
-
-@pytest_asyncio.fixture
-async def mock_task_session(mock_signal_service: Mock) -> Mock:  # noqa: RUF029
-    """Mock TaskSession with expected attributes and async methods."""
-    return _make_mock_task_session(mock_signal_service)
-
-
-@pytest_asyncio.fixture
-async def task_manager(monkeypatch: pytest.MonkeyPatch) -> LocalTaskManager:  # noqa: RUF029
-    """Standard LocalTaskManager with test-friendly settings."""
-    monkeypatch.setenv("DIGITALKIN_TASK_MANAGER_MAX_CONCURRENT_TASKS", "10")
-    get_task_manager_settings.cache_clear()
-    return LocalTaskManager(default_timeout=2.0)
-
-
-@pytest_asyncio.fixture
-async def high_capacity_manager(monkeypatch: pytest.MonkeyPatch) -> LocalTaskManager:  # noqa: RUF029
-    """High-capacity manager for stress tests."""
-    monkeypatch.setenv("DIGITALKIN_TASK_MANAGER_MAX_CONCURRENT_TASKS", "150")
-    get_task_manager_settings.cache_clear()
-    return LocalTaskManager(default_timeout=1.0)
-
-
-# ============================================================================
-# Test: Task Creation & Initialization
-# ============================================================================
-
-
-class TestTaskCreation:
-    """Comprehensive task creation tests."""
-
-    @pytest.mark.asyncio
-    async def test_create_task_success(
+    @pytest.mark.parametrize(
+        ("body", "frames", "status", "reason", "module_status"),
+        [
+            pytest.param(
+                Bodies.succeed,
+                [("stream.end",)],
+                "completed",
+                CancellationReason.COMPLETED,
+                ModuleStatus.STOPPED,
+                id="run-returns",
+            ),
+            pytest.param(
+                Bodies.refuse,
+                [("code", RunErrorCode.MODULE_FAILED, "upstream refused"), ("stream.end",)],
+                "failed",
+                CancellationReason.UNKNOWN,
+                ModuleStatus.FAILED,
+                id="tool-error",
+            ),
+            pytest.param(
+                Bodies.crash,
+                [("code", RunErrorCode.MODULE_FAILED, "ValueError: bad row 7"), ("stream.end",)],
+                "failed",
+                CancellationReason.UNKNOWN,
+                ModuleStatus.FAILED,
+                id="other-exception",
+            ),
+            pytest.param(
+                Bodies.crash_silently,
+                [("code", RunErrorCode.MODULE_FAILED, "KeyError"), ("stream.end",)],
+                "failed",
+                CancellationReason.UNKNOWN,
+                ModuleStatus.FAILED,
+                id="exception-without-text",
+            ),
+        ],
+    )
+    async def test_the_run_decides_the_task_outcome_and_the_slot_always_comes_back(
         self,
-        task_manager: LocalTaskManager,
-        mock_base_module: Mock,
+        rig: Rig,
+        body: Any,
+        frames: list[tuple[Any, ...]],
+        status: str,
+        reason: CancellationReason,
+        module_status: ModuleStatus,
     ) -> None:
-        """Test successful task creation with all components initialized."""
-        task_id = "test_create_success"
-        mission_id = "missions:create"
+        rig.settings(max_concurrent=2, max_queued=1)
+        manager = rig.manager(LocalTaskManager)
+        bystander = await rig.spawn(manager, "bystander", hold=True)
+        module = rig.module("subject")
+        module.body = body
 
-        async def simple_coro() -> None:
-            await asyncio.sleep(0.1)
+        await manager.create_task("subject", "missions:alpha", module, module.launch())
+        session = manager.tasks_sessions["subject"]
+        task = manager.tasks["subject"]
+        assert task.get_name() == "subject_main"
+        # Scheduled, not started: the caller gets control back before the task's first step.
+        assert (session.status, session.started_at, module.calls) == ("pending", None, [])
+        assert rig.bus.listener._task_sessions["subject"] is session
+        await task
 
-        await task_manager.create_task(task_id, mission_id, mock_base_module, simple_coro())
+        assert task.exception() is None
+        assert module.calls == ["initialize", "run", "cleanup"]
+        assert module.frames == frames
+        assert module.status == module_status
+        assert session.status == status
+        assert session.cancellation_reason == reason
+        assert not session.cancelled
+        assert session.stream_closed
+        assert session.module is None
+        assert session.created_at <= session.started_at <= session.completed_at
 
-        assert task_id in task_manager.tasks
-        assert task_id in task_manager.tasks_sessions
-        assert task_manager.task_count >= 1
-        assert task_id in task_manager.running_tasks
+        assert manager.tasks_sessions == {"bystander": bystander.task_session}
+        assert manager.running_tasks == {"bystander"}
+        assert sorted(rig.bus.listener._task_refs) == ["bystander"]
+        assert SlotLedger.free(manager) == (1, 2, 1, 0)
+        assert rig.signals() == []
 
-    @pytest.mark.asyncio
-    async def test_create_task_duplicate_raises(
-        self,
-        task_manager: LocalTaskManager,
-        mock_base_module: Mock,
+    async def test_a_cleanup_hook_that_raises_does_not_turn_a_delivered_run_into_a_failure(
+        self, rig: Rig, caplog: pytest.LogCaptureFixture
     ) -> None:
-        """Negative: Duplicate ID raises ValueError."""
+        """DEV-1108: the outcome is the run's; the slot and the session are released all the same."""
+        rig.settings(max_concurrent=1)
+        manager = rig.manager(LocalTaskManager)
+        module = rig.module("subject")
 
-        async def work() -> None:
-            await asyncio.sleep(0.5)
+        async def close_fails() -> None:
+            await asyncio.sleep(0)
+            msg = "client close failed"
+            raise RuntimeError(msg)
 
-        await task_manager.create_task("dup", "missions:id", mock_base_module, work())
+        module.cleanup_body = close_fails
+        with caplog.at_level("INFO", logger="digitalkin"):
+            await manager.create_task("subject", "missions:alpha", module, module.launch())
+            session = manager.tasks_sessions["subject"]
+            await manager.tasks["subject"]
 
-        with pytest.raises(ValueError, match="already exists"):
-            await task_manager.create_task("dup", "missions:id", mock_base_module, work())
-
-    @pytest.mark.asyncio
-    async def test_create_task_max_limit(
-        self,
-        mock_base_module: Mock,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        """Negative: Exceeding max tasks raises RuntimeError after wait timeout."""
-        monkeypatch.setenv("DIGITALKIN_TASK_MANAGER_MAX_CONCURRENT_TASKS", "2")
-        monkeypatch.setenv("DIGITALKIN_TASK_MANAGER_MAX_QUEUED_TASKS", "0")
-        monkeypatch.setenv("DIGITALKIN_TASK_MANAGER_TASK_WAIT_TIMEOUT", "0.1")
-        get_task_manager_settings.cache_clear()
-        small_manager = LocalTaskManager(default_timeout=1.0)
-
-        async def work() -> None:
-            await asyncio.sleep(0.5)
-
-        await small_manager.create_task("t1", "missions:id", mock_base_module, work())
-        await small_manager.create_task("t2", "missions:id", mock_base_module, work())
-
-        with pytest.raises(RuntimeError, match="Maximum concurrent tasks"):
-            await small_manager.create_task("t3", "missions:id", mock_base_module, work())
-
-
-# ============================================================================
-# Test: Integration with TaskExecutor
-# ============================================================================
-
-
-class TestExecutorIntegration:
-    """Tests for LocalTaskManager integration with TaskExecutor."""
-
-    @pytest.mark.asyncio
-    async def test_executor_instance_created(self, task_manager: LocalTaskManager) -> None:
-        """Test that LocalTaskManager creates a TaskExecutor instance."""
-        from digitalkin.core.task_manager.task_executor import TaskExecutor
-
-        assert isinstance(task_manager._executor, TaskExecutor)
-
-    @pytest.mark.asyncio
-    async def test_task_stored_in_registry(
-        self,
-        task_manager: LocalTaskManager,
-        mock_base_module: Mock,
-    ) -> None:
-        """Test that supervisor task is stored in tasks registry."""
-        task_id = "registry_test"
-        mission_id = "missions:registry"
-
-        async def simple_coro() -> None:
-            await asyncio.sleep(0.05)
-
-        await task_manager.create_task(task_id, mission_id, mock_base_module, simple_coro())
-
-        assert task_id in task_manager.tasks
-        assert isinstance(task_manager.tasks[task_id], asyncio.Task)
-
-    @pytest.mark.asyncio
-    async def test_task_executes_successfully(
-        self,
-        task_manager: LocalTaskManager,
-        mock_base_module: Mock,
-    ) -> None:
-        """Test that task execution completes successfully."""
-        task_id = "exec_test"
-        mission_id = "missions:exec"
-        execution_log = []
-
-        async def logging_coro() -> None:
-            execution_log.append("started")
-            await asyncio.sleep(0.05)
-            execution_log.append("completed")
-
-        await task_manager.create_task(task_id, mission_id, mock_base_module, logging_coro())
-
-        # Capture the session reference BEFORE awaiting supervisor completion —
-        # the supervisor's `finally` now folds cleanup (former _deferred_cleanup),
-        # so by the time supervisor_task returns the session has been removed
-        # from `tasks_sessions`.
-        session = task_manager.tasks_sessions[task_id]
-        supervisor_task = task_manager.tasks[task_id]
-        await supervisor_task
-
-        assert "started" in execution_log
-        assert "completed" in execution_log
         assert session.status == "completed"
-        # Cleanup ran inside supervisor's `finally` — session should be gone.
-        assert task_id not in task_manager.tasks_sessions
+        assert session.cancellation_reason == CancellationReason.COMPLETED
+        assert module.status == ModuleStatus.STOPPED
+        assert module.calls == ["initialize", "run", "cleanup"]
+        assert "[VALIDATE STOP-ERROR-KEEPS-OUTCOME]" in caplog.text
+        assert "[VALIDATE TASK-STATUS-MODULE-FAILED]" not in caplog.text
+        assert manager.tasks_sessions == {}
+        assert SlotLedger.free(manager) == (1, 1, 0, 0)
 
-
-# ============================================================================
-# Test: Cancellation
-# ============================================================================
-
-
-class TestCancellation:
-    """Task cancellation tests."""
-
-    @pytest.mark.asyncio
-    async def test_cancel_nonexistent_task(self, task_manager: LocalTaskManager) -> None:
-        """Test cancelling a task that doesn't exist."""
-        result = await task_manager.cancel_task("nonexistent_task", "missions:cancel")
-        assert result is True
-
-    @pytest.mark.asyncio
-    async def test_cancel_task_force_after_timeout(
-        self,
-        task_manager: LocalTaskManager,
-        mock_base_module: Mock,
+    async def test_a_failed_module_is_logged_under_its_validation_marker(
+        self, rig: Rig, caplog: pytest.LogCaptureFixture
     ) -> None:
-        """Test force cancellation when graceful shutdown times out."""
-        task_id = "force_cancel"
-        mission_id = "missions:force"
+        rig.settings(max_concurrent=1)
+        manager = rig.manager(LocalTaskManager)
+        module = rig.module("subject")
+        module.body = Bodies.refuse
 
-        async def stubborn_coro() -> None:
-            try:
-                await asyncio.sleep(60)
-            except asyncio.CancelledError:
-                await asyncio.sleep(0.5)
-                raise
+        with caplog.at_level("INFO", logger="digitalkin"):
+            await manager.create_task("subject", "missions:alpha", module, module.launch())
+            await manager.tasks["subject"]
 
-        await task_manager.create_task(task_id, mission_id, mock_base_module, stubborn_coro())
-        await asyncio.sleep(0.05)
+        marked = [record for record in caplog.records if "[VALIDATE TASK-STATUS-MODULE-FAILED]" in record.message]
+        assert len(marked) == 1
+        assert (marked[0].mission_id, marked[0].task_id) == ("missions:alpha", "subject")
 
-        start = time.time()
-        result = await task_manager.cancel_task(task_id, mission_id, timeout=0.1)
-        duration = time.time() - start
+    async def test_a_module_without_a_signal_service_runs_unregistered(self, rig: Rig) -> None:
+        """No ``context.task_manager``: the task runs, the listener never hears of it."""
+        rig.settings(max_concurrent=1)
+        manager = rig.manager(LocalTaskManager)
+        module = rig.module("unwired", signals=False)
+        module.body = module.gate.wait
 
-        assert result is True
-        assert duration < 2.0
+        await manager.create_task("unwired", "missions:alpha", module, module.launch())
+        await module.entered.wait()
+        assert rig.bus.listener._task_refs == {}
+        assert manager.tasks_sessions["unwired"].signal_service is None
 
-    @pytest.mark.asyncio
-    async def test_cancel_already_completed_task(
-        self,
-        task_manager: LocalTaskManager,
-        mock_base_module: Mock,
+        module.gate.set()
+        await manager.tasks["unwired"]
+        assert module.frames == [("stream.end",)]
+        assert SlotLedger.free(manager) == (1, 1, 0, 0)
+
+
+@pytest.mark.edge_case
+class TestCancelDuringFinalize:
+    """A cancel that lands while a finished task is being cleaned up: the cleanup ends, the outcome stays."""
+
+    async def test_a_completed_task_cancelled_mid_cleanup_stays_completed_and_is_finalized_once(
+        self, rig: Rig, caplog: pytest.LogCaptureFixture
     ) -> None:
-        """Test cancelling a task that has already completed."""
-        task_id = "already_done"
-        mission_id = "missions:done"
+        rig.settings(max_concurrent=1)
+        manager = rig.manager(LocalTaskManager)
+        module = rig.module("finishing")
+        await manager.create_task("finishing", "missions:alpha", module, module.launch())
+        session = manager.tasks_sessions["finishing"]
+        task = manager.tasks["finishing"]
+        # A writer holds the session: the finalizer, run from the task's own ``finally``, parks on it.
+        await session._write_lock.acquire()
+        await rig.until(lambda: session.stream_closed)
+        assert session.status == "completed"
 
-        async def quick_coro() -> None:
-            await asyncio.sleep(0.05)
+        with caplog.at_level("WARNING", logger="digitalkin"):
+            task.cancel()
+            await asyncio.sleep(0.01)
+            assert not task.done()
+            session._write_lock.release()
+            # The cleanup the cancel interrupted finishes first; the cancel is then raised (``_cleanup_task``).
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            await asyncio.sleep(0.01)
 
-        await task_manager.create_task(task_id, mission_id, mock_base_module, quick_coro())
-        await asyncio.sleep(0.3)
-
-        result = await task_manager.cancel_task(task_id, mission_id)
-        assert result is True
-
-    @pytest.mark.asyncio
-    async def test_cancel_all_tasks(
-        self,
-        task_manager: LocalTaskManager,
-        mock_base_module: Mock,
-    ) -> None:
-        """Test cancelling all tasks at once."""
-        task_ids = [f"cancel_all_{i}" for i in range(3)]
-        mission_id = "missions:all"
-
-        async def long_coro() -> None:
-            await asyncio.sleep(10)
-
-        for task_id in task_ids:
-            await task_manager.create_task(task_id, mission_id, mock_base_module, long_coro())
-
-        await asyncio.sleep(0.05)
-        await task_manager.cancel_all_tasks(mission_id)
-
-        assert len(task_manager.running_tasks) == 0
-
-
-# ============================================================================
-# Test: Signals
-# ============================================================================
+        assert (session.status, session.cancellation_reason, session.cancelled) == (
+            "completed",
+            CancellationReason.COMPLETED,
+            False,
+        )
+        assert module.frames == [("stream.end",)]
+        assert module.calls == ["initialize", "run", "cleanup"]
+        assert "task cancelled before its first step" not in caplog.text
+        assert manager.tasks_sessions == {}
+        assert manager.tasks == {}
+        assert SlotLedger.free(manager) == (1, 1, 0, 0)
 
 
-class TestSignals:
-    """Signal handling tests."""
+@pytest.mark.edge_case
+class TestCreateTaskFailure:
+    """``create_task`` fails after the session is registered: the caller gets the error, nothing stays behind."""
 
-    @pytest.mark.asyncio
-    async def test_send_signal_cancel(
-        self,
-        task_manager: LocalTaskManager,
-        mock_base_module: Mock,
-        mock_signal_service: Mock,
-    ) -> None:
-        """Test sending cancel signal."""
-        task_id = "sig_cancel"
+    async def test_a_broken_listener_registry_fails_the_create_and_releases_everything(self, rig: Rig) -> None:
+        rig.settings(max_concurrent=2, max_queued=1)
+        manager = rig.manager(LocalTaskManager)
+        bystander = await rig.spawn(manager, "bystander", hold=True)
+        SharedRedisListener._instances["second-url"] = SharedRedisListener(FakeRedis())  # type: ignore[arg-type]
+        module = rig.module("subject")
+        coro = module.launch()
+
+        with pytest.raises(RuntimeError, match="singleton invariant violated"):
+            await manager.create_task("subject", "missions:alpha", module, coro)
+        del SharedRedisListener._instances["second-url"]
+        await rig.until(lambda: SlotLedger.free(manager) == (1, 2, 1, 0))
+
+        assert inspect.getcoroutinestate(coro) == inspect.CORO_CLOSED
+        assert "run" not in module.calls
+        assert manager.tasks_sessions == {"bystander": bystander.task_session}
+        assert manager.running_tasks == {"bystander"}
+        assert "subject" not in rig.bus.listener._task_refs
+
+        # The id and the slot are usable again.
+        again = await rig.spawn(manager, "subject")
+        await rig.until(lambda: "subject" not in manager.tasks_sessions)
+        assert again.frames == [("stream.end",)]
+        assert SlotLedger.free(manager) == (1, 2, 1, 0)
+
+
+@pytest.mark.stress
+@pytest.mark.concurrency
+class TestUnderLoad:
+    """Many tasks through few slots: the limit holds at every instant and the ledger closes at zero."""
+
+    async def test_sixty_tasks_through_five_slots_never_run_more_than_five_at_once(self, rig: Rig) -> None:
+        rig.settings(max_concurrent=5, max_queued=60, queue_slot=10.0)
+        manager = rig.manager(LocalTaskManager)
+        running = 0
+        peak = 0
+        modules: list[ProbeModule] = []
 
         async def work() -> None:
-            await asyncio.sleep(1)
+            nonlocal running, peak
+            running += 1
+            peak = max(peak, running)
+            await asyncio.sleep(0.002)
+            running -= 1
 
-        await task_manager.create_task(task_id, "missions:signal", mock_base_module, work())
+        for number in range(60):
+            module = rig.module(f"load-{number}")
+            module.body = work
+            modules.append(module)
 
-        result = await task_manager.send_signal(task_id, "missions:signal", "cancel", {})
-        assert result is True
-        mock_signal_service.send_signal.assert_called()
+        await asyncio.gather(*[
+            manager.create_task(f"load-{number}", "missions:alpha", module, module.launch())
+            for number, module in enumerate(modules)
+        ])
+        # A session is popped inside its task's finalizer: the listener drops the task a few loop turns later.
+        await rig.until(lambda: not manager.tasks_sessions and not rig.bus.listener._task_refs, timeout=10.0)
 
-    @pytest.mark.asyncio
-    async def test_signal_unknown_task(self, task_manager: LocalTaskManager) -> None:
-        """Negative: Unknown task returns False."""
-        result = await task_manager.send_signal("unknown", "missions:signal", "cancel", {})
-        assert result is False
+        assert peak == 5
+        assert [module.frames for module in modules] == [[("stream.end",)]] * 60
+        assert [module.calls for module in modules] == [["initialize", "run", "cleanup"]] * 60
+        assert manager.tasks == {}
+        assert rig.bus.listener._counters["subscribed"] == 60
+        assert SlotLedger.free(manager) == (5, 65, 0, 0)
 
+    async def test_cancelling_every_other_task_mid_run_cancels_those_and_only_those(self, rig: Rig) -> None:
+        rig.settings(max_concurrent=20, max_queued=5)
+        manager = rig.manager(LocalTaskManager)
+        modules = [await rig.spawn(manager, f"race-{number}", hold=True) for number in range(20)]
 
-# ============================================================================
-# Test: Cleanup and Shutdown
-# ============================================================================
+        results = await asyncio.gather(*[
+            manager.cancel_task(f"race-{number}", "missions:alpha", timeout=2.0) for number in range(0, 20, 2)
+        ])
+        for module in modules[1::2]:
+            module.gate.set()
+        await rig.until(lambda: not manager.tasks_sessions)
 
-
-class TestCleanupShutdown:
-    """Session cleanup and shutdown tests."""
-
-    @pytest.mark.asyncio
-    async def test_shutdown_sets_event(self, task_manager: LocalTaskManager) -> None:
-        """Test shutdown sets the shutdown event."""
-        assert not task_manager._shutdown_event.is_set()
-        await task_manager.shutdown("missions:shutdown")
-        assert task_manager._shutdown_event.is_set()
-
-    @pytest.mark.asyncio
-    async def test_shutdown_idempotent(self, task_manager: LocalTaskManager, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Test shutdown can be called multiple times safely."""
-        await task_manager.shutdown("missions:shutdown")
-        await task_manager.shutdown("missions:shutdown")
-        assert task_manager._shutdown_event.is_set()
-
-
-# ============================================================================
-# Test: Concurrency Stress Tests
-# ============================================================================
-
-
-class TestConcurrencyStress:
-    """Stress tests for concurrent operations."""
-
-    @pytest.mark.asyncio
-    async def test_high_task_churn(
-        self,
-        high_capacity_manager: LocalTaskManager,
-        mock_base_module: Mock,
-    ) -> None:
-        """Stress: Rapid create/complete cycles."""
-        completed_count = 0
-
-        async def quick_task() -> None:
-            nonlocal completed_count
-            await asyncio.sleep(random.uniform(0.01, 0.05))  # noqa: S311
-            completed_count += 1
-
-        for i in range(50):
-            await high_capacity_manager.create_task(
-                f"churn_{i}", "missions:churn", mock_base_module, quick_task(),
-            )
-
-        await asyncio.sleep(1.0)
-        assert completed_count >= 40
-
-    @pytest.mark.asyncio
-    async def test_concurrent_create_cancel_race(
-        self,
-        high_capacity_manager: LocalTaskManager,
-        mock_base_module: Mock,
-    ) -> None:
-        """Stress: Race between creation and cancellation."""
-
-        async def medium_task() -> None:
-            await asyncio.sleep(0.2)
-
-        task_ids = []
-        for i in range(20):
-            task_id = f"race_{i}"
-            task_ids.append(task_id)
-            await high_capacity_manager.create_task(
-                task_id, "missions:race", mock_base_module, medium_task(),
-            )
-
-        # Immediately start cancelling randomly
-        cancel_tasks = [
-            high_capacity_manager.cancel_task(task_id, "missions:race")
-            for task_id in random.sample(task_ids, 10)
-        ]
-
-        # Should not raise
-        await asyncio.gather(*cancel_tasks, return_exceptions=True)
-
-    @pytest.mark.asyncio
-    async def test_toctou_lock_prevents_oversubscription(
-        self,
-        mock_base_module: Mock,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        """Test that semaphore prevents oversubscription of max_concurrent_tasks."""
-        monkeypatch.setenv("DIGITALKIN_TASK_MANAGER_MAX_CONCURRENT_TASKS", "5")
-        monkeypatch.setenv("DIGITALKIN_TASK_MANAGER_MAX_QUEUED_TASKS", "0")
-        monkeypatch.setenv("DIGITALKIN_TASK_MANAGER_TASK_WAIT_TIMEOUT", "0.1")
-        get_task_manager_settings.cache_clear()
-        mgr = LocalTaskManager()
-
-        async def slow_task() -> None:
-            await asyncio.sleep(1)
-
-        # Try to create 10 tasks concurrently with max=5
-        coros = [
-            mgr.create_task(f"race_{i}", "missions:race", mock_base_module, slow_task())
-            for i in range(10)
-        ]
-
-        results = await asyncio.gather(*coros, return_exceptions=True)
-
-        successes = sum(1 for r in results if r is None)
-        failures = sum(1 for r in results if isinstance(r, RuntimeError))
-
-        assert successes == 5
-        assert failures == 5
-
-
-# ============================================================================
-# Test: Properties and State
-# ============================================================================
-
-
-class TestPropertiesState:
-    """Tests for task count and running tasks properties."""
-
-    @pytest.mark.asyncio
-    async def test_task_count_property(
-        self,
-        task_manager: LocalTaskManager,
-        mock_base_module: Mock,
-    ) -> None:
-        """Test task_count property returns correct count."""
-        assert task_manager.task_count == 0
-
-        async def work() -> None:
-            await asyncio.sleep(0.5)
-
-        await task_manager.create_task("t1", "missions:prop", mock_base_module, work())
-        assert task_manager.task_count >= 1
-
-        await task_manager.create_task("t2", "missions:prop", mock_base_module, work())
-        assert task_manager.task_count >= 2
-
-    @pytest.mark.asyncio
-    async def test_running_tasks_property(
-        self,
-        task_manager: LocalTaskManager,
-        mock_base_module: Mock,
-    ) -> None:
-        """Test running_tasks property returns active task IDs."""
-        assert len(task_manager.running_tasks) == 0
-
-        async def work() -> None:
-            await asyncio.sleep(0.5)
-
-        await task_manager.create_task("t1", "missions:prop", mock_base_module, work())
-        await task_manager.create_task("t2", "missions:prop", mock_base_module, work())
-
-        running = task_manager.running_tasks
-        assert "t1" in running
-        assert "t2" in running
-
-
-# ============================================================================
-# Test: Edge Cases
-# ============================================================================
-
-
-class TestEdgeCases:
-    """Tests for edge cases and corner scenarios."""
-
-    @pytest.mark.asyncio
-    async def test_immediate_task_completion(
-        self,
-        task_manager: LocalTaskManager,
-        mock_base_module: Mock,
-    ) -> None:
-        """Test task that completes immediately."""
-        task_id = "immediate"
-        mission_id = "missions:immediate"
-
-        async def instant() -> None:
-            pass
-
-        await task_manager.create_task(task_id, mission_id, mock_base_module, instant())
-        assert task_id in task_manager.tasks
+        assert results == [True] * 10
+        assert [module.frames for module in modules[0::2]] == [
+            [("stream.cancelled", "signal_service_cancel"), ("stream.end",)]
+        ] * 10
+        assert [module.frames for module in modules[1::2]] == [[("stream.end",)]] * 10
+        assert SlotLedger.free(manager) == (20, 25, 0, 0)

@@ -1,458 +1,110 @@
-"""Dynamic tool-loading tests that require the real agno dependency.
+"""Dynamic tool loading through the HITL runner: discover, load, call, in one turn.
 
-Covered here (not in the fake-agno toolkit tests): load_tool is a real external-execution
-Function, ``LoadToolAction.execute`` builds/append a ModuleToolkit, and ``AgnoHitlRunner``
-resolves a load_tool pause in-process and auto-continues.
+``load_manager`` is an external-execution tool: Agno pauses on it, ``AgnoHitlRunner`` runs the load
+in-process and continues the run. The loader, the context, the registry, the storage and the
+``ModuleToolkit`` a load appends are real (:class:`LoadRig`); only the remote tool module and the
+LLM are scripted. The load itself is covered in ``toolkits/test_load_manager.py``.
 """
 
 import json
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, ClassVar
 from unittest.mock import AsyncMock
 
 import pytest
 
 pytest.importorskip("agno", reason="optional agno dependency not installed")
 
+from agno.agent import Agent
 from agno.models.base import Model
 from agno.models.response import ModelResponse, ToolExecution
+from agno.run.agent import RunOutput
 from agno.run.requirement import RunRequirement
+from agno.run.team import TeamRunOutput
+from agno.team import Team
+from agno.tools import Toolkit
 from agno.tools.function import Function
 
+from digitalkin.community.agno import agno_adapter
+from digitalkin.community.agno.agui_tools import AguiTools
 from digitalkin.community.agno.hitl import AgnoHitlRunner
 from digitalkin.community.agno.models import PauseInfo
 from digitalkin.community.agno.toolkits import DkToolkit, LoadManager
-from digitalkin.models.events import RunErrorCode, ToolCallStartedEvent
-from digitalkin.models.module.tool_cache import ToolCache
-from digitalkin.models.services.registry import RegistryModuleType
+from digitalkin.models.events import AgentRunEvent, RunErrorCode, ToolCallStartedEvent
+from tests.community.agno.toolkits.toolkit_world import LoadRig
+
+pytestmark = [pytest.mark.comp_community]
+
+LOAD_RAG = {"action": {"action": "tool", "setup_id": "setups:rag"}}
+RAG_FUNCTIONS = ["document_search__read_document", "document_search__search_documents"]
 
 
-def _tool_info(
-    setup_id: str = "s1", module_id: str = "modules:duda", tools: list[Any] | None = None
-) -> SimpleNamespace:
-    """A resolved ToolModuleInfo stand-in for a TOOL_MODULE setup."""
-    return SimpleNamespace(
-        setup_id=setup_id,
-        module_id=module_id,
-        module_type=RegistryModuleType.TOOL_MODULE,
-        tool_name="Duda",
-        module_name="tool-duda",
-        slug="duda",
-        tools=[SimpleNamespace(name="run")] if tools is None else tools,
-    )
+@pytest.fixture(autouse=True)
+def _scratch_cwd(tmp_path: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    """``DefaultStorage`` writes beside the working directory: keep it out of the repo."""
+    monkeypatch.chdir(tmp_path)
 
 
-class _FakeModuleToolkit:
-    """Stand-in for ModuleToolkit — records the info it wraps, no agno introspection."""
+class Paused:
+    """Paused-run pieces as real Agno builds them."""
 
-    def __init__(self, context: Any, info: Any) -> None:
-        self._context = context
-        self.tool_module_info = info
-        self.functions: dict[str, Any] = {}
-        self.async_functions: dict[str, Any] = {f"{info.slug}__{tool.name}": None for tool in info.tools}
+    @staticmethod
+    def tool(name: str, args: dict[str, Any] | None, *, result: str | None = None, tid: str = "tc1") -> ToolExecution:
+        """A paused external tool call.
 
-
-def _load_context(
-    info: Any,
-    *,
-    module_type: RegistryModuleType = RegistryModuleType.TOOL_MODULE,
-    module_id: str = "modules:duda",
-    send_message: Any = None,
-) -> SimpleNamespace:
-    """A ModuleContext stub whose registry resolves the setup family, then resolve_tool → ``info``.
-
-    The load path reads the family first via ``registry.get_setup``/``discover_by_id``,
-    then resolves the tool. Pass ``module_type=`` a non-tool family to exercise the kind gate.
-    """
-    setup = SimpleNamespace(module_id=module_id)
-    registry = SimpleNamespace(
-        get_setup=AsyncMock(return_value=setup),
-        discover_by_id=AsyncMock(return_value=SimpleNamespace(module_type=module_type)),
-    )
-    callbacks = SimpleNamespace() if send_message is None else SimpleNamespace(send_message=send_message)
-    return SimpleNamespace(
-        registry=registry,
-        resolve_tool=AsyncMock(return_value=info),
-        # A successful load persists its setup_id so it survives into the mission's next turn.
-        persist_loaded_tool=AsyncMock(return_value=True),
-        # The already-loaded path consults ``declared`` to skip persisting a setup-declared tool.
-        tool_cache=ToolCache(),
-        callbacks=callbacks,
-    )
-
-
-def _tool(name: str, args: dict[str, Any], *, result: str | None = None, tid: str = "tc1") -> ToolExecution:
-    return ToolExecution(
-        tool_call_id=tid,
-        tool_name=name,
-        tool_args=args,
-        external_execution_required=True,
-        result=result,
-    )
-
-
-def _requirement(tool: ToolExecution) -> RunRequirement:
-    """The RunRequirement real Agno emits alongside a paused external tool."""
-    return RunRequirement(tool_execution=tool)
-
-
-async def _agen(*items: Any) -> Any:
-    for item in items:
-        yield item
-
-
-def test_load_manager_is_registered_as_external_execution() -> None:
-    loader = LoadManager()
-    fn = loader.async_functions["load_manager"]
-    assert fn.external_execution is True
-    fn.process_entrypoint()
-    assert "action" in (fn.parameters or {}).get("properties", {})
-
-
-@pytest.mark.asyncio
-async def test_load_appends_module_toolkit_and_is_idempotent(monkeypatch: pytest.MonkeyPatch) -> None:
-    import digitalkin.community.agno.module_toolkit as mt
-
-    monkeypatch.setattr(mt, "ModuleToolkit", _FakeModuleToolkit)
-    info = _tool_info()
-    send_message = AsyncMock()
-    context = _load_context(info, send_message=send_message)
-    base_tools: list[Any] = []
-    loader = LoadManager(context=context)  # type: ignore[arg-type]
-    loader.bind_tools(base_tools)
-
-    env = json.loads(await loader.run_paused({"action": {"action": "tool", "setup_id": "s1"}}))
-
-    assert env["metadata"]["success"] is True  # canonical envelope, not a bare string
-    assert env["output"]["status"] == "loaded"
-    assert env["output"]["tool_name"] == "Duda"
-    assert "duda__run" in env["output"]["loaded_functions"]  # names the now-callable function
-    assert len(base_tools) == 1
-    assert isinstance(base_tools[0], _FakeModuleToolkit)
-    send_message.assert_awaited()  # a "tool_loaded" AG-UI event was emitted
-
-    # Loading the same setup again does not duplicate the toolkit.
-    again = json.loads(await loader.run_paused({"action": {"action": "tool", "setup_id": "s1"}}))
-    assert again["metadata"]["success"] is True
-    assert again["output"]["status"] == "already_loaded"
-    assert len(base_tools) == 1
-
-
-@pytest.mark.asyncio
-async def test_load_refuses_a_different_setup_of_an_already_loaded_module(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A second setup of the same module can't rebind — refuse instead of confirming falsely."""
-    import digitalkin.community.agno.module_toolkit as mt
-
-    monkeypatch.setattr(mt, "ModuleToolkit", _FakeModuleToolkit)
-    context = _load_context(None, module_id="modules:shared", send_message=AsyncMock())
-    base_tools: list[Any] = []
-    loader = LoadManager(context=context)  # type: ignore[arg-type]
-    loader.bind_tools(base_tools)
-
-    context.resolve_tool.return_value = _tool_info(setup_id="setups:a", module_id="modules:shared")
-    await loader.run_paused({"action": {"action": "tool", "setup_id": "setups:a"}})
-    # Different setup, same backing module.
-    context.resolve_tool.return_value = _tool_info(setup_id="setups:b", module_id="modules:shared")
-    env = json.loads(await loader.run_paused({"action": {"action": "tool", "setup_id": "setups:b"}}))
-
-    assert env["metadata"]["success"] is False
-    assert "already loaded via setup setups:a" in env["error"]
-    assert len(base_tools) == 1  # the second setup was NOT appended (no duplicate tool names)
-
-
-@pytest.mark.asyncio
-async def test_load_rejects_setup_with_no_tools() -> None:
-    """A resolvable setup whose schema yields zero tools is a failure, not a phantom load."""
-    info = _tool_info(tools=[])
-    context = _load_context(info)
-    base_tools: list[Any] = []
-    loader = LoadManager(context=context)  # type: ignore[arg-type]
-    loader.bind_tools(base_tools)
-
-    env = json.loads(await loader.run_paused({"action": {"action": "tool", "setup_id": "s1"}}))
-
-    assert env["metadata"]["success"] is False
-    assert "no callable tools" in env["error"]
-    assert base_tools == []
-
-
-@pytest.mark.asyncio
-async def test_load_refuses_a_non_tool_family() -> None:
-    """A Kin/Service setup is a different family, refused (with a distinct message)."""
-    context = _load_context(None, module_type=RegistryModuleType.ARCHETYPE)
-    base_tools: list[Any] = []
-    loader = LoadManager(context=context)  # type: ignore[arg-type]
-    loader.bind_tools(base_tools)
-
-    env = json.loads(await loader.run_paused({"action": {"action": "tool", "setup_id": "k1"}}))
-
-    assert env["metadata"]["success"] is False
-    assert "not a tool" in env["error"]
-    assert "archetype" in env["error"]
-    assert base_tools == []
-    context.resolve_tool.assert_not_awaited()  # the kind gate refuses before resolve_tool
-
-
-def _runner(tool_loader: Any = None, store: Any = None) -> AgnoHitlRunner:
-    return AgnoHitlRunner(agent=SimpleNamespace(), store=store or SimpleNamespace(), tool_loader=tool_loader)
-
-
-class TestPausedToolHandling:
-    """Unit coverage for the runner's pause-classification helpers."""
-
-    @pytest.mark.asyncio
-    async def test_load_paused_tools_resolves_load_tool(self) -> None:
-        loader = SimpleNamespace(tool_name="load_manager", run_paused=AsyncMock(return_value="loaded"))
-        runner = _runner(tool_loader=loader)
-        tool = _tool("load_manager", {"action": {"action": "tool", "setup_id": "s1"}})
-        run_output = SimpleNamespace(tools=[tool], requirements=[_requirement(tool)])
-
-        assert await runner._load_paused_tools(run_output) is True
-        assert run_output.tools[0].result == "loaded"
-        loader.run_paused.assert_awaited_once_with({"action": {"action": "tool", "setup_id": "s1"}})
-
-    @pytest.mark.asyncio
-    async def test_load_paused_tools_ignores_frontend_tools(self) -> None:
-        loader = SimpleNamespace(tool_name="load_manager", run_paused=AsyncMock())
-        runner = _runner(tool_loader=loader)
-        tool = _tool("frontend_tool", {})
-        run_output = SimpleNamespace(tools=[tool], requirements=[_requirement(tool)])
-
-        assert await runner._load_paused_tools(run_output) is False
-        loader.run_paused.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_load_paused_tools_without_loader(self) -> None:
-        runner = _runner(tool_loader=None)
-        tool = _tool("load_manager", {"action": {"action": "tool", "setup_id": "s1"}})
-        run_output = SimpleNamespace(tools=[tool], requirements=[_requirement(tool)])
-        assert await runner._load_paused_tools(run_output) is False
-
-    @pytest.mark.asyncio
-    async def test_load_paused_tools_resolves_the_runs_requirement(self) -> None:
-        """Writing ``tool.result`` alone leaves the pause unresolved for Agno.
-
-        ``acontinue_run`` gates on ``RunRequirement.is_resolved()``, and
-        ``needs_external_execution`` stays True until ``external_execution_result`` is set —
-        setting ``tool_execution.result`` does not clear it. A requirement left unresolved makes
-        the continue re-pause immediately (no model call), so the loaded tool is never used.
+        Returns:
+            The ``ToolExecution``.
         """
-        loader = SimpleNamespace(tool_name="load_manager", run_paused=AsyncMock(return_value="loaded"))
-        runner = _runner(tool_loader=loader)
-        tool = _tool("load_manager", {"action": {"action": "tool", "setup_id": "s1"}})
-        requirement = _requirement(tool)
-        run_output = SimpleNamespace(tools=[tool], requirements=[requirement])
-
-        assert await runner._load_paused_tools(run_output) is True
-
-        assert requirement.is_resolved() is True
-        assert requirement.external_execution_result == "loaded"
-
-    @pytest.mark.asyncio
-    async def test_load_paused_tools_leaves_frontend_requirements_unresolved(self) -> None:
-        """Only the loader's own requirement is resolved; a frontend tool still needs the front."""
-        loader = SimpleNamespace(tool_name="load_manager", run_paused=AsyncMock(return_value="loaded"))
-        runner = _runner(tool_loader=loader)
-        load_tool = _tool("load_manager", {"action": {"action": "tool", "setup_id": "s1"}}, tid="tc1")
-        frontend_tool = _tool("frontend_tool", {}, tid="tc2")
-        requirements = [_requirement(load_tool), _requirement(frontend_tool)]
-        run_output = SimpleNamespace(tools=[load_tool, frontend_tool], requirements=requirements)
-
-        assert await runner._load_paused_tools(run_output) is True
-
-        assert requirements[0].is_resolved() is True
-        assert requirements[1].is_resolved() is False
-
-    def test_pending_external_reflects_unresolved_tools(self) -> None:
-        runner = _runner()
-        assert runner._pending_external(SimpleNamespace(tools=[_tool("f", {}, result=None)], requirements=[])) is True
-        assert (
-            runner._pending_external(SimpleNamespace(tools=[_tool("f", {}, result="done")], requirements=[])) is False
+        return ToolExecution(
+            tool_call_id=tid, tool_name=name, tool_args=args, external_execution_required=True, result=result
         )
 
+    @staticmethod
+    def run(*tools: ToolExecution, member: str | None = None) -> SimpleNamespace:
+        """A paused run output carrying the requirement Agno emits beside each external tool.
 
-class _FakeAdapter:
-    """Reports a pause and passes no events through (drives _drive deterministically)."""
-
-    is_paused = True
-
-    def __init__(self, toolkits: dict[str, Any] | None = None) -> None:
-        self.toolkits = toolkits
-
-    def set_toolkits(self, toolkits: dict[str, Any]) -> None:
-        self.toolkits = toolkits
-
-    def to_digitalkin_events(self, _event: Any) -> list[Any]:
-        return []
-
-    def flush(self) -> list[Any]:
-        return []
-
-    def resume(self) -> None:
-        pass
-
-
-class _FakeRunOutput:
-    """Minimal RunOutput: pause state, tools, requirements, messages, to_dict.
-
-    ``requirements`` is not decoration: Agno gates ``acontinue_run`` on
-    ``RunRequirement.is_resolved()``, not on ``tools[].result``, so a fake without them
-    cannot show whether a resolved pause actually continues.
-    """
-
-    def __init__(self, tools: list[Any], is_paused: bool, requirements: list[Any] | None = None) -> None:
-        self.tools = tools
-        self.requirements = [_requirement(tool) for tool in tools] if requirements is None else requirements
-        self.is_paused = is_paused
-        self.messages: list[Any] = []
-
-    def to_dict(self) -> dict[str, Any]:
-        return {}
-
-
-class TestDriveAutoContinue:
-    """The _drive loop: load_tool pauses auto-continue, frontend pauses persist."""
-
-    @pytest.mark.asyncio
-    async def test_load_tool_pause_auto_continues(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        import digitalkin.community.agno.agno_adapter as aa
-
-        monkeypatch.setattr(aa, "AgnoStreamAdapter", _FakeAdapter)
-        loader = SimpleNamespace(tool_name="load_manager", run_paused=AsyncMock(return_value="loaded"))
-        completed = _FakeRunOutput(tools=[], is_paused=False)
-        agent = SimpleNamespace(acontinue_run=lambda **_: _agen(completed))
-        store = SimpleNamespace(save=AsyncMock())
-        runner = AgnoHitlRunner(agent=agent, store=store, tool_loader=loader)
-        paused = _FakeRunOutput(
-            tools=[_tool("load_manager", {"action": {"action": "tool", "setup_id": "s1"}})], is_paused=True
-        )
-
-        result = await runner._drive(
-            stream=_agen(paused), send=AsyncMock(), thread_id="t1", run_output_cls=_FakeRunOutput, agui_tools=[]
-        )
-
-        assert result is None  # ran to completion, no frontend round-trip
-        assert paused.tools[0].result == "loaded"
-        loader.run_paused.assert_awaited_once_with({"action": {"action": "tool", "setup_id": "s1"}})
-        store.save.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_load_tool_pause_invalidates_tools_cache_before_continue(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """The freshly-loaded tool must be callable on continue.
-
-        Agno caches the tools-factory output (``cache_callables`` defaults to True), so without an
-        invalidation ``acontinue_run`` re-resolves the stale pre-load list and the appended toolkit
-        is absent from the model's function map. The runner clears the tools cache before continuing.
+        Returns:
+            The run output stand-in (``tools`` + ``requirements``).
         """
-        import digitalkin.community.agno.agno_adapter as aa
+        requirements = [RunRequirement(tool_execution=tool) for tool in tools]
+        for requirement in requirements:
+            requirement.member_agent_id = member
+        return SimpleNamespace(tools=list(tools), requirements=requirements)
 
-        monkeypatch.setattr(aa, "AgnoStreamAdapter", _FakeAdapter)
-        loader = SimpleNamespace(tool_name="load_manager", run_paused=AsyncMock(return_value="loaded"))
-        completed = _FakeRunOutput(tools=[], is_paused=False)
-        # A populated cache stands in for the stale pre-load tools resolution.
-        agent = SimpleNamespace(acontinue_run=lambda **_: _agen(completed), _callable_tools_cache={"k": ["stale"]})
-        runner = AgnoHitlRunner(agent=agent, store=SimpleNamespace(save=AsyncMock()), tool_loader=loader)
-        paused = _FakeRunOutput(
-            tools=[_tool("load_manager", {"action": {"action": "tool", "setup_id": "s1"}})], is_paused=True
-        )
+    @staticmethod
+    async def stream(*items: Any) -> Any:
+        """An Agno event stream of the given items.
 
-        await runner._drive(
-            stream=_agen(paused), send=AsyncMock(), thread_id="t1", run_output_cls=_FakeRunOutput, agui_tools=[]
-        )
-
-        assert agent._callable_tools_cache == {}  # invalidated so the continue re-resolves the enlarged tool list
-
-    @pytest.mark.asyncio
-    async def test_frontend_pause_is_persisted(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        import digitalkin.community.agno.agno_adapter as aa
-
-        monkeypatch.setattr(aa, "AgnoStreamAdapter", _FakeAdapter)
-        loader = SimpleNamespace(tool_name="load_manager", run_paused=AsyncMock())
-        store = SimpleNamespace(
-            save=AsyncMock(return_value=PauseInfo(thread_id="t1", run_id="r1", pending_tool_call_ids=["tc1"]))
-        )
-        runner = AgnoHitlRunner(agent=SimpleNamespace(), store=store, tool_loader=loader)
-        paused = _FakeRunOutput(tools=[_tool("frontend_tool", {}, tid="tc1")], is_paused=True)
-
-        result = await runner._drive(
-            stream=_agen(paused), send=AsyncMock(), thread_id="t1", run_output_cls=_FakeRunOutput, agui_tools=[]
-        )
-
-        assert result is not None
-        assert result.thread_id == "t1"
-        loader.run_paused.assert_not_called()
-        store.save.assert_awaited_once()
-
-    @pytest.mark.asyncio
-    async def test_auto_continue_limit_emits_run_error(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """A model spinning load_tool forever ends with RUN_ERROR, not a silent stream death."""
-        import digitalkin.community.agno.agno_adapter as aa
-        from digitalkin.models.events import AgentRunEvent
-
-        monkeypatch.setattr(aa, "AgnoStreamAdapter", _FakeAdapter)
-        loader = SimpleNamespace(tool_name="load_manager", run_paused=AsyncMock(return_value="loaded"))
-        counter = iter(range(1000))
-
-        def _next_paused(**_: Any) -> Any:
-            return _agen(
-                _FakeRunOutput(
-                    tools=[
-                        _tool("load_manager", {"action": {"action": "tool", "setup_id": "s"}}, tid=f"tc{next(counter)}")
-                    ],
-                    is_paused=True,
-                )
-            )
-
-        agent = SimpleNamespace(acontinue_run=_next_paused)
-        store = SimpleNamespace(save=AsyncMock())
-        runner = AgnoHitlRunner(agent=agent, store=store, tool_loader=loader)
-        send = AsyncMock()
-
-        result = await runner._drive(
-            stream=_next_paused(), send=send, thread_id="t1", run_output_cls=_FakeRunOutput, agui_tools=[]
-        )
-
-        assert result is None
-        store.save.assert_not_called()
-        errors = [c.args[0] for c in send.await_args_list if c.args[0].event == AgentRunEvent.RUN_ERROR]
-        assert len(errors) == 1
-        assert errors[0].error_type == RunErrorCode.AUTO_CONTINUE_LIMIT
-        assert loader.run_paused.await_count == AgnoHitlRunner.MAX_AUTO_CONTINUES == 100
+        Yields:
+            Each item.
+        """
+        for item in items:
+            yield item
 
 
-class TestRunnerLoaderAutoFind:
-    """The runner locates LoadManager in agent.tools when not passed explicitly."""
+class ToolsManagerStub(DkToolkit):
+    """A labelled always-present manager: the tool the model already has before any load."""
 
-    def test_finds_loader_in_tools_list(self) -> None:
-        loader = LoadManager()
-        agent = SimpleNamespace(tools=[SimpleNamespace(), loader])
-        runner = AgnoHitlRunner(agent=agent, store=SimpleNamespace())
-        assert runner._tool_loader is loader
+    def __init__(self) -> None:
+        """Register the one function."""
+        super().__init__(name="tools_manager", tools=[self.tools_manager], display_name="Tools")
 
-    def test_finds_loader_via_tools_factory(self) -> None:
-        loader = LoadManager()
-        agent = SimpleNamespace(tools=lambda _run_context=None: [loader])
-        runner = AgnoHitlRunner(agent=agent, store=SimpleNamespace())
-        assert runner._tool_loader is loader
+    async def tools_manager(self, action: str) -> str:
+        """Administer tool setups.
 
-    def test_no_tools_attribute_stays_none(self) -> None:
-        runner = AgnoHitlRunner(agent=SimpleNamespace(), store=SimpleNamespace())
-        assert runner._tool_loader is None
+        Args:
+            action: The action to run.
 
-    def test_explicit_loader_wins(self) -> None:
-        explicit = LoadManager()
-        agent = SimpleNamespace(tools=[LoadManager()])
-        runner = AgnoHitlRunner(agent=agent, store=SimpleNamespace(), tool_loader=explicit)
-        assert runner._tool_loader is explicit
+        Returns:
+            The result.
+        """
+        return f"found setups:rag for {action}"
 
 
-class _ScriptedModel(Model):
-    """Emits a preset tool-call sequence and records the function list it was handed.
+class ScriptedModel(Model):
+    """Emits a preset tool-call sequence and records the function list each model call was handed.
 
-    The fakes above cannot catch a tools-resolution regression: only a real Agno run
-    builds the model's function map, and that map is what decides whether a tool call
+    Only a real Agno run builds the model's function map, and that map decides whether a tool call
     resolves or comes back as "the requested tool does not exist".
     """
 
@@ -494,7 +146,11 @@ class _ScriptedModel(Model):
         })
 
     def _parse_provider_response_delta(self, response: Any) -> ModelResponse:
-        """Turn a scripted step into a tool-call delta, or finish the run."""
+        """Turn a scripted step into a tool-call delta, or finish the run.
+
+        Returns:
+            The model response of this step.
+        """
         step, turn = response["step"], response["turn"]
         if step is None:
             return ModelResponse(content="done")
@@ -519,240 +175,405 @@ class _ScriptedModel(Model):
             yield response
 
 
-class TestContinueKeepsResolvedTools:
-    """A load auto-continue must not strip the tools the model already had.
+class Turn:
+    """One real Agno run driven by the runner: a scripted model over a manager and a bound loader."""
 
-    A Team's async ``acontinue_run`` never resolves a callable ``tools`` factory, so without the
-    runner's own resolution *every* call fails, not just the freshly loaded one.
-    """
+    DISCOVER_LOAD_USE: ClassVar[list[dict[str, Any]]] = [
+        {"name": "tools_manager", "args": {"action": "search"}},
+        {"name": "load_manager", "args": LOAD_RAG},
+        {"name": "document_search__search_documents", "args": {"query": "invoices", "limit": 2}},
+    ]
 
-    @staticmethod
-    def _toolkits(info: Any) -> tuple[type, type]:
-        """Build the always-present toolkit and the one a load appends."""
-        from agno.tools import Toolkit
-
-        class RagToolkit(Toolkit):
-            def __init__(self, context: Any = None, module_info: Any = None) -> None:
-                super().__init__(name="rag", tools=[self.rag__search_documents])
-                self.tool_module_info = info if module_info is None else module_info
-
-            async def rag__search_documents(self, query: str) -> str:
-                """Search documents.
-
-                Args:
-                    query: The search query.
-
-                Returns:
-                    The results.
-                """
-                return "results"
-
-        class ToolsManager(Toolkit):
-            def __init__(self) -> None:
-                super().__init__(name="tools_manager", tools=[self.tools_manager])
-
-            async def tools_manager(self, action: str) -> str:
-                """Administer tool setups.
-
-                Args:
-                    action: The action to run.
-
-                Returns:
-                    The result.
-                """
-                return "found"
-
-        return RagToolkit, ToolsManager
-
-    @pytest.mark.asyncio
-    async def test_team_keeps_its_tools_across_a_load_auto_continue(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        from agno.agent import Agent
-        from agno.run.team import TeamRunOutput
-        from agno.team import Team
-
-        from digitalkin.community.agno import module_toolkit
-        from digitalkin.community.agno.agui_tools import AguiTools
-
-        info = _tool_info(setup_id="setups:rag", module_id="modules:rag")
-        info.slug = "rag"
-        rag_toolkit, tools_manager = self._toolkits(info)
-        monkeypatch.setattr(module_toolkit, "ModuleToolkit", rag_toolkit)
-
-        loader = LoadManager(context=_load_context(info, module_id="modules:rag"))
-        base_tools: list[Any] = [tools_manager(), loader]
-        loader.bind_tools(base_tools)
-
-        seen: list[list[str]] = []
-        model = _ScriptedModel(
-            script=[
-                {"name": "tools_manager", "args": {"action": "search"}},
-                {"name": "load_manager", "args": {"action": "tool", "setup_id": "setups:rag"}},
-                {"name": "rag__search_documents", "args": {"query": "hi"}},
-            ],
-            seen=seen,
+    def __init__(self, rig: LoadRig, script: list[dict[str, Any]], *, team: bool) -> None:
+        """Build the host around the rig's loader, on a tools factory as a module does."""
+        self.rig = rig
+        self.seen: list[list[str]] = []
+        self.sent: list[Any] = []
+        rig.base_tools[:0] = [ToolsManagerStub(), rig.loader]
+        self.factory = AguiTools.make_tools_factory(rig.base_tools)
+        model = ScriptedModel(script=script, seen=self.seen)
+        self.host: Agent | Team = (
+            Team(
+                name="team",
+                model=model,
+                members=[Agent(name="member", model=ScriptedModel(script=[], seen=[]), telemetry=False)],
+                tools=self.factory,
+                cache_callables=False,
+                telemetry=False,
+            )
+            if team
+            else Agent(name="agent", model=model, tools=self.factory, cache_callables=False, telemetry=False)
         )
-        factory = AguiTools.make_tools_factory(base_tools)
-        team = Team(
-            name="team",
-            model=model,
-            members=[Agent(name="member", model=_ScriptedModel(script=[], seen=[]), telemetry=False)],
-            tools=factory,
-            cache_callables=False,
-            telemetry=False,
-        )
-        runner = AgnoHitlRunner(
-            agent=team,
-            store=SimpleNamespace(save=AsyncMock(), load=AsyncMock(return_value=None), delete=AsyncMock()),
-            tool_loader=loader,
-        )
+        self.store = SimpleNamespace(save=AsyncMock(), load=AsyncMock(return_value=None), delete=AsyncMock())
+        self.runner = AgnoHitlRunner(agent=self.host, store=self.store)
 
-        await runner._drive(
-            stream=team.arun(
+    async def _send(self, event: Any) -> None:
+        self.sent.append(event)
+
+    async def drive(self) -> PauseInfo | None:
+        """Run the host through the runner's drive loop.
+
+        Returns:
+            What ``_drive`` returns: a ``PauseInfo`` on a frontend pause, ``None`` on completion.
+        """
+        return await self.runner._drive(
+            stream=self.host.arun(
                 "go", stream=True, stream_events=True, yield_run_output=True, dependencies={"agui_tools": []}
             ),
-            send=AsyncMock(),
+            send=self._send,
             thread_id="t1",
-            run_output_cls=TeamRunOutput,
+            run_output_cls=TeamRunOutput if isinstance(self.host, Team) else RunOutput,
             agui_tools=[],
         )
 
-        assert len(seen) == 2, f"expected a pre-load and a post-load model call, got {seen}"
-        assert "tools_manager" in seen[0]
-        # The continued leader must keep what it already had *and* see the freshly loaded tool.
-        assert "tools_manager" in seen[1], f"pre-existing tools were dropped on continue: {seen[1]}"
-        assert "rag__search_documents" in seen[1], f"loaded tool is not callable: {seen[1]}"
-        # The factory must survive so the next turn still merges that turn's frontend tools.
-        assert team.tools is factory
+
+@pytest.mark.contract
+class TestPausedToolHandling:
+    """``_load_paused_tools`` runs the loader's own calls and resolves the requirement Agno gates on."""
+
+    async def test_a_load_call_is_run_and_both_the_tool_and_its_requirement_carry_the_result(self) -> None:
+        """``acontinue_run`` gates on ``RunRequirement.is_resolved()``, not on ``tools[].result``."""
+        rig = await LoadRig().populate()
+        runner = AgnoHitlRunner(agent=SimpleNamespace(), store=SimpleNamespace(), tool_loader=rig.loader)
+        paused = Paused.run(Paused.tool("load_manager", LOAD_RAG))
+
+        assert await runner._load_paused_tools(paused) is True
+
+        result = paused.tools[0].result
+        assert json.loads(result)["output"]["status"] == "loaded"
+        assert paused.requirements[0].is_resolved() is True
+        assert paused.requirements[0].external_execution_result == result
+        assert rig.loaded_setups() == ["setups:rag"]
+        assert runner._pending_external(paused) is False
+
+    async def test_only_the_loaders_pending_calls_are_run_among_others(self) -> None:
+        rig = await LoadRig().populate()
+        runner = AgnoHitlRunner(agent=SimpleNamespace(), store=SimpleNamespace(), tool_loader=rig.loader)
+        paused = Paused.run(
+            Paused.tool("frontend_tool", {"action": {"action": "tool", "setup_id": "setups:crm"}}, tid="tc0"),
+            Paused.tool(
+                "load_manager", {"action": {"action": "tool", "setup_id": "setups:crm"}}, result="{}", tid="tc1"
+            ),
+            Paused.tool("load_manager", LOAD_RAG, tid="tc2"),
+        )
+
+        assert await runner._load_paused_tools(paused) is True
+
+        assert [tool.result is None for tool in paused.tools] == [True, False, False]
+        assert paused.tools[1].result == "{}", "a call that already has its result is not run again"
+        assert [requirement.is_resolved() for requirement in paused.requirements] == [False, False, True]
+        assert rig.loaded_setups() == ["setups:rag"]
+        assert runner._pending_external(paused) is True, "the frontend tool still waits on the front"
+
+    async def test_a_pause_on_frontend_tools_only_loads_nothing(self) -> None:
+        rig = await LoadRig().populate()
+        runner = AgnoHitlRunner(agent=SimpleNamespace(), store=SimpleNamespace(), tool_loader=rig.loader)
+        paused = Paused.run(Paused.tool("frontend_tool", LOAD_RAG))
+
+        assert await runner._load_paused_tools(paused) is False
+
+        assert paused.tools[0].result is None
+        assert paused.requirements[0].is_resolved() is False
+        assert rig.base_tools == []
+
+    async def test_without_a_loader_a_load_call_stays_pending(self) -> None:
+        runner = AgnoHitlRunner(agent=SimpleNamespace(), store=SimpleNamespace())
+        paused = Paused.run(Paused.tool("load_manager", LOAD_RAG))
+
+        assert await runner._load_paused_tools(paused) is False
+        assert runner._pending_external(paused) is True
+
+    def test_an_unresolved_member_requirement_keeps_the_run_pending(self) -> None:
+        runner = AgnoHitlRunner(agent=SimpleNamespace(), store=SimpleNamespace())
+        member_call = Paused.run(Paused.tool("frontend_tool", {}, result="host side is done"), member="member-1")
+
+        assert runner._pending_external(member_call) is True
+        member_call.requirements[0].set_external_execution_result("done")
+        assert runner._pending_external(member_call) is False
+
+    async def test_a_team_members_load_call_runs_with_that_members_own_loader(self) -> None:
+        head, member_rig = await LoadRig().populate(), await LoadRig().populate()
+        member = Agent(name="member", id="member-1", tools=[member_rig.loader], telemetry=False)
+        member_rig.loader.bind_to(member)
+        team = Team(name="team", members=[member], tools=[head.loader], telemetry=False)
+        runner = AgnoHitlRunner(agent=team, store=SimpleNamespace())
+        paused = Paused.run(Paused.tool("load_manager", LOAD_RAG), member="member-1")
+        paused.tools = []
+
+        assert await runner._load_paused_tools(paused) is True
+
+        assert paused.requirements[0].is_resolved() is True
+        assert head.loaded_setups() == []
+        assert [type(tool).__name__ for tool in member.tools or []] == ["LoadManager", "ModuleToolkit"]
 
 
+class _SilentAdapter:
+    """Reports a pause and passes no events through, so ``_drive`` is driven by run outputs alone."""
+
+    is_paused = True
+
+    def set_toolkits(self, toolkits: dict[str, Any]) -> None:
+        """Keep the toolkits the runner hands over."""
+        self.toolkits = toolkits
+
+    def to_digitalkin_events(self, _event: Any) -> list[Any]:
+        """Convert nothing.
+
+        Returns:
+            No event.
+        """
+        return []
+
+    def flush(self) -> list[Any]:
+        """Flush nothing.
+
+        Returns:
+            No event.
+        """
+        return []
+
+    def resume(self) -> None:
+        """Nothing to resume."""
+
+
+class _RunOutputStub:
+    """Minimal RunOutput: pause state, tools, requirements, messages, to_dict.
+
+    ``requirements`` is not decoration: Agno gates ``acontinue_run`` on
+    ``RunRequirement.is_resolved()``, not on ``tools[].result``.
+    """
+
+    def __init__(self, tools: list[ToolExecution], *, is_paused: bool) -> None:
+        self.tools = tools
+        self.requirements = [RunRequirement(tool_execution=tool) for tool in tools]
+        self.is_paused = is_paused
+        self.messages: list[Any] = []
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize nothing.
+
+        Returns:
+            An empty dict.
+        """
+        return {}
+
+
+@pytest.mark.unit
+class TestDriveLoop:
+    """The ``_drive`` decisions on scripted run outputs: continue on a load, persist a frontend pause, give up."""
+
+    @pytest.fixture(autouse=True)
+    def _silent_adapter(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(agno_adapter, "AgnoStreamAdapter", _SilentAdapter)
+
+    async def test_a_load_pause_continues_with_a_cleared_tools_cache_and_saves_nothing(self) -> None:
+        """Agno caches a tools factory's output: a stale cache would hide the freshly loaded toolkit."""
+        rig = await LoadRig().populate()
+        continued: list[dict[str, Any]] = []
+
+        def continue_run(**kwargs: Any) -> Any:
+            continued.append({"loaded_before": rig.loaded_setups(), "cache": dict(agent._callable_tools_cache)})
+            return Paused.stream(_RunOutputStub([], is_paused=False))
+
+        agent = SimpleNamespace(acontinue_run=continue_run, _callable_tools_cache={"k": ["stale"]})
+        store = SimpleNamespace(save=AsyncMock())
+        runner = AgnoHitlRunner(agent=agent, store=store, tool_loader=rig.loader)
+        paused = _RunOutputStub([Paused.tool("load_manager", LOAD_RAG)], is_paused=True)
+
+        result = await runner._drive(
+            stream=Paused.stream(paused), send=AsyncMock(), thread_id="t1", run_output_cls=_RunOutputStub, agui_tools=[]
+        )
+
+        assert result is None
+        assert continued == [{"loaded_before": ["setups:rag"], "cache": {}}]
+        assert json.loads(paused.tools[0].result)["output"]["status"] == "loaded"
+        assert paused.requirements[0].is_resolved() is True
+        store.save.assert_not_called()
+
+    @pytest.mark.parametrize("with_load", [False, True], ids=["frontend-only", "frontend-beside-a-load"])
+    async def test_a_pause_the_front_must_answer_is_persisted_not_continued(self, with_load: bool) -> None:
+        rig = await LoadRig().populate()
+        info = PauseInfo(thread_id="t1", run_id="r1", pending_tool_call_ids=["tc9"])
+        store = SimpleNamespace(save=AsyncMock(return_value=info))
+        agent = SimpleNamespace(acontinue_run=AsyncMock(side_effect=AssertionError("must not continue")))
+        runner = AgnoHitlRunner(agent=agent, store=store, tool_loader=rig.loader)
+        tools = [Paused.tool("frontend_tool", {}, tid="tc9")]
+        if with_load:
+            tools.insert(0, Paused.tool("load_manager", LOAD_RAG, tid="tc1"))
+        paused = _RunOutputStub(tools, is_paused=True)
+
+        result = await runner._drive(
+            stream=Paused.stream(paused), send=AsyncMock(), thread_id="t1", run_output_cls=_RunOutputStub, agui_tools=[]
+        )
+
+        assert result is info
+        store.save.assert_awaited_once()
+        assert rig.loaded_setups() == (["setups:rag"] if with_load else [])
+        assert paused.tools[-1].result is None
+
+    async def test_a_model_loading_forever_ends_on_one_run_error(self) -> None:
+        rig = await LoadRig().populate()
+        outputs: list[_RunOutputStub] = []
+
+        def next_paused(**_: Any) -> Any:
+            outputs.append(
+                _RunOutputStub([Paused.tool("load_manager", LOAD_RAG, tid=f"tc{len(outputs)}")], is_paused=True)
+            )
+            return Paused.stream(outputs[-1])
+
+        store = SimpleNamespace(save=AsyncMock())
+        runner = AgnoHitlRunner(agent=SimpleNamespace(acontinue_run=next_paused), store=store, tool_loader=rig.loader)
+        send = AsyncMock()
+
+        result = await runner._drive(
+            stream=next_paused(), send=send, thread_id="t1", run_output_cls=_RunOutputStub, agui_tools=[]
+        )
+
+        assert result is None
+        store.save.assert_not_called()
+        errors = [call.args[0] for call in send.await_args_list if call.args[0].event == AgentRunEvent.RUN_ERROR]
+        assert [error.error_type for error in errors] == [RunErrorCode.AUTO_CONTINUE_LIMIT]
+        assert AgnoHitlRunner.MAX_AUTO_CONTINUES == 100
+        assert sum(output.tools[0].result is not None for output in outputs) == 100
+        assert rig.loaded_setups() == ["setups:rag"], "a repeated load never duplicates the toolkit"
+
+
+@pytest.mark.unit
+class TestRunnerFindsItsLoader:
+    """The runner locates the LoadManager in ``agent.tools`` unless one is passed explicitly."""
+
+    def test_the_first_loader_of_a_list_or_a_factory_is_used(self) -> None:
+        loader, later = LoadManager(), LoadManager()
+        tools = [ToolsManagerStub(), loader, later]
+
+        assert AgnoHitlRunner(agent=SimpleNamespace(tools=tools), store=SimpleNamespace())._tool_loader is loader
+        assert (
+            AgnoHitlRunner(
+                agent=SimpleNamespace(tools=AguiTools.make_tools_factory(tools)), store=SimpleNamespace()
+            )._tool_loader
+            is loader
+        )
+
+    def test_an_explicit_loader_wins_and_no_tools_means_no_loader(self) -> None:
+        explicit = LoadManager()
+
+        assert (
+            AgnoHitlRunner(
+                agent=SimpleNamespace(tools=[LoadManager()]), store=SimpleNamespace(), tool_loader=explicit
+            )._tool_loader
+            is explicit
+        )
+        assert AgnoHitlRunner(agent=SimpleNamespace(), store=SimpleNamespace())._tool_loader is None
+        assert (
+            AgnoHitlRunner(agent=SimpleNamespace(tools=[ToolsManagerStub()]), store=SimpleNamespace())._tool_loader
+            is None
+        )
+
+
+@pytest.mark.regression
+class TestDiscoverLoadUseInOneTurn:
+    """A real Agno run: the tool loaded mid-turn is callable on the continue, beside what the model had."""
+
+    @pytest.mark.parametrize("team", [False, True], ids=["agent", "team"])
+    async def test_the_loaded_tool_is_called_in_the_same_turn_and_nothing_is_dropped(self, team: bool) -> None:
+        """The continue keeps the tools the model had and gains the loaded one.
+
+        A Team's ``acontinue_run`` never resolves a tools factory: without the runner's own
+        resolution every call of the continue fails, not just the freshly loaded one.
+        """
+        turn = Turn(await LoadRig().populate(), Turn.DISCOVER_LOAD_USE, team=team)
+
+        result = await turn.drive()
+
+        assert result is None
+        assert len(turn.seen) == 2, f"expected a pre-load and a post-load model call, got {turn.seen}"
+        before, after = ({name for name in names if "delegate" not in name} for names in turn.seen)
+        assert before == {"tools_manager", "load_manager"}
+        assert after == {"tools_manager", "load_manager", *RAG_FUNCTIONS}
+        assert [call["input"] for call in turn.rig.remote.calls] == [
+            {"root": {"query": "invoices", "limit": 2, "protocol": "search_documents"}}
+        ], "the loaded tool really ran, on its own setup"
+        assert turn.rig.remote.calls[0]["setup_id"] == "setups:rag"
+        assert await turn.rig.persisted() == ["setups:rag"]
+        assert turn.host.tools is turn.factory, "the factory must survive so the next turn merges its frontend tools"
+        turn.store.save.assert_not_called()
+
+    async def test_a_flattened_load_call_from_the_model_loads_too(self) -> None:
+        script = [
+            {"name": "load_manager", "args": {"action": "tool", "setup_id": "setups:crm"}},
+            {"name": "crm__search_documents", "args": {"query": "acme"}},
+        ]
+        turn = Turn(await LoadRig().populate(), script, team=False)
+
+        await turn.drive()
+
+        assert turn.rig.loaded_setups() == ["setups:crm"]
+        assert [(call["setup_id"], call["port"]) for call in turn.rig.remote.calls] == [("setups:crm", 50071)]
+
+    async def test_a_refused_load_continues_the_run_with_the_error_and_no_new_tool(self) -> None:
+        script = [{"name": "load_manager", "args": {"action": {"action": "tool", "setup_id": "setups:notes"}}}]
+        turn = Turn(await LoadRig().populate(), script, team=False)
+
+        result = await turn.drive()
+
+        assert result is None
+        assert turn.seen == [["load_manager", "tools_manager"], ["load_manager", "tools_manager"]]
+        assert turn.rig.loaded_setups() == []
+        assert await turn.rig.persisted() == []
+
+
+@pytest.mark.contract
 class TestToolLabels:
     """The runner hands the adapter the live toolkits, so every call carries its labels."""
 
-    @staticmethod
-    def _toolkits(info: Any) -> tuple[type, type]:
-        """Build a labelled always-present manager and the labelled toolkit a load appends."""
+    async def test_calls_before_and_after_a_load_carry_their_toolkits_labels(self) -> None:
+        turn = Turn(await LoadRig().populate(), Turn.DISCOVER_LOAD_USE, team=False)
 
-        class RagToolkit(DkToolkit):
-            def __init__(self, context: Any = None, module_info: Any = None) -> None:
-                super().__init__(name="rag", tools=[self.rag__search_documents], display_name="Document search")
-                self.tool_module_info = info if module_info is None else module_info
-
-            async def rag__search_documents(self, query: str) -> str:
-                """Search documents.
-
-                Args:
-                    query: The search query.
-
-                Returns:
-                    The results.
-                """
-                return "results"
-
-        class ToolsManager(DkToolkit):
-            def __init__(self) -> None:
-                super().__init__(name="tools_manager", tools=[self.tools_manager], display_name="Tools")
-
-            async def tools_manager(self, action: str) -> str:
-                """Administer tool setups.
-
-                Args:
-                    action: The action to run.
-
-                Returns:
-                    The result.
-                """
-                return "found"
-
-        return RagToolkit, ToolsManager
-
-    @pytest.mark.asyncio
-    async def test_loaded_tool_calls_carry_labels(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        from agno.agent import Agent
-        from agno.run.agent import RunOutput
-
-        from digitalkin.community.agno import module_toolkit
-        from digitalkin.community.agno.agui_tools import AguiTools
-
-        info = _tool_info(setup_id="setups:rag", module_id="modules:rag")
-        info.slug = "rag"
-        rag_toolkit, tools_manager = self._toolkits(info)
-        monkeypatch.setattr(module_toolkit, "ModuleToolkit", rag_toolkit)
-
-        loader = LoadManager(context=_load_context(info, module_id="modules:rag"))
-        base_tools: list[Any] = [tools_manager(), loader]
-        loader.bind_tools(base_tools)
-        model = _ScriptedModel(
-            script=[
-                {"name": "tools_manager", "args": {"action": "search"}},
-                {"name": "load_manager", "args": {"action": {"action": "tool", "setup_id": "setups:rag"}}},
-                {"name": "rag__search_documents", "args": {"query": "hi"}},
-            ],
-            seen=[],
-        )
-        agent = Agent(
-            name="agent",
-            model=model,
-            tools=AguiTools.make_tools_factory(base_tools),
-            cache_callables=False,
-            telemetry=False,
-        )
-        runner = AgnoHitlRunner(
-            agent=agent,
-            store=SimpleNamespace(save=AsyncMock(), load=AsyncMock(return_value=None), delete=AsyncMock()),
-            tool_loader=loader,
-        )
-        sent: list[Any] = []
-
-        async def _send(event: Any) -> None:
-            sent.append(event)
-
-        await runner._drive(
-            stream=agent.arun(
-                "go", stream=True, stream_events=True, yield_run_output=True, dependencies={"agui_tools": []}
-            ),
-            send=_send,
-            thread_id="t1",
-            run_output_cls=RunOutput,
-            agui_tools=[],
-        )
+        await turn.drive()
 
         labels = {
             event.tool.tool_name: (event.tool.tool_display_name, event.tool.function_display_name)
-            for event in sent
+            for event in turn.sent
             if isinstance(event, ToolCallStartedEvent) and event.tool is not None
         }
         assert labels == {
             "tools_manager": ("Tools", None),
             "load_manager": ("Load Manager", "Load tool"),
-            "rag__search_documents": ("Document search", None),
+            "document_search__search_documents": ("Document search", "Search documents"),
         }
 
-    def test_toolkit_map_indexes_each_function_of_a_dk_toolkit(self) -> None:
-        from agno.tools import Toolkit
-
-        _, tools_manager = self._toolkits(_tool_info())
-        manager, loader = tools_manager(), LoadManager()
+    def test_the_toolkit_map_indexes_every_function_of_each_dk_toolkit_only(self) -> None:
+        manager, loader = ToolsManagerStub(), LoadManager()
         plain = Toolkit(name="plain", tools=[lambda: "x"])
         runner = AgnoHitlRunner(
-            agent=SimpleNamespace(tools=lambda _deps: [manager, loader, plain, "not-a-toolkit"]),
+            agent=SimpleNamespace(tools=lambda _deps: [plain, manager, "not-a-toolkit", loader]),
             store=SimpleNamespace(),
         )
 
         assert runner._toolkit_map() == {"tools_manager": manager, "load_manager": loader}
 
-    def test_toolkit_map_without_tools_is_empty(self) -> None:
-        runner = AgnoHitlRunner(agent=SimpleNamespace(), store=SimpleNamespace())
+    async def test_the_toolkit_map_gains_the_functions_of_a_loaded_toolkit(self) -> None:
+        rig = await LoadRig().populate()
+        runner = AgnoHitlRunner(agent=SimpleNamespace(tools=rig.base_tools), store=SimpleNamespace())
+        rig.base_tools.append(rig.loader)
+        assert list(runner._toolkit_map()) == ["load_manager"]
 
-        assert runner._toolkit_map() == {}
+        await rig.load("setups:rag")
 
-    def test_toolkit_map_survives_a_failing_tools_factory(self) -> None:
-        """A custom tools factory that rejects a None argument must not fail the run for labels."""
+        assert sorted(runner._toolkit_map()) == [*RAG_FUNCTIONS, "load_manager"]
+        assert runner._toolkit_map()["document_search__read_document"] is rig.base_tools[-1]
+
+    @pytest.mark.edge_case
+    def test_labels_fall_back_when_there_are_no_tools_or_the_factory_needs_a_run_context(self) -> None:
+        """Labels are cosmetic: a custom factory that rejects ``None`` must not fail the run."""
 
         def factory(run_context: Any) -> list[Any]:
             return run_context.dependencies["tools"]
 
-        runner = AgnoHitlRunner(
-            agent=SimpleNamespace(tools=factory), store=SimpleNamespace(), tool_loader=LoadManager()
+        assert AgnoHitlRunner(agent=SimpleNamespace(), store=SimpleNamespace())._toolkit_map() == {}
+        assert (
+            AgnoHitlRunner(
+                agent=SimpleNamespace(tools=factory), store=SimpleNamespace(), tool_loader=LoadManager()
+            )._toolkit_map()
+            == {}
         )
-
-        assert runner._toolkit_map() == {}

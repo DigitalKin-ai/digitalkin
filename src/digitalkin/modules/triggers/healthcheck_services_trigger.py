@@ -2,8 +2,10 @@
 
 from typing import Any, ClassVar, Literal
 
+from digitalkin.logger import logger
 from digitalkin.mixins import BaseMixin
 from digitalkin.models.module.module_context import ModuleContext
+from digitalkin.models.module.module_types import DataModel
 from digitalkin.models.module.utility import (
     HealthcheckServicesInput,
     HealthcheckServicesOutput,
@@ -44,7 +46,10 @@ class HealthcheckServicesTrigger(TriggerHandler, BaseMixin):
             "cost": context.cost,
             "filesystem": context.filesystem,
             "registry": context.registry,
+            "identity": context.identity,
+            "communication": context.communication,
             "user_profile": context.user_profile,
+            "secret": context.secret,
         }
         services_status: list[ServiceHealthStatus] = []
 
@@ -63,8 +68,23 @@ class HealthcheckServicesTrigger(TriggerHandler, BaseMixin):
         else:
             overall_status = "unhealthy"
 
-        output = HealthcheckServicesOutput(
-            services=services_status,
-            overall_status=overall_status,  # type: ignore[arg-type]  # String value matches Literal type at runtime
+        # TODO(validate): HEALTHCHECK-SERVICES-ALL identity, communication and secret are listed and graded
+        logger.info(
+            "[VALIDATE HEALTHCHECK-SERVICES-ALL] healthcheck_services graded %s: %s",
+            overall_status,
+            services_status,
+            extra=context.session.current_ids(),
         )
-        await context.callbacks.send_message(output)
+        # TODO(validate): HEALTHCHECK-ROOT-ENVELOPE healthcheck frames reach the caller as {"root": {"protocol": ...}}
+        logger.info(
+            "[VALIDATE HEALTHCHECK-ROOT-ENVELOPE] healthcheck_services output sent under root",
+            extra=context.session.current_ids(),
+        )
+        await context.callbacks.send_message(
+            DataModel[HealthcheckServicesOutput](
+                root=HealthcheckServicesOutput(
+                    services=services_status,
+                    overall_status=overall_status,  # type: ignore[arg-type]  # String value matches Literal at runtime
+                )
+            )
+        )

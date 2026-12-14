@@ -1,281 +1,361 @@
-"""Tests for TaskProfiler."""
+"""TaskProfiler: one wrapper over VizTracer, Yappi and Pyinstrument around a task.
 
-import os
+Contract (class docstring): zero-cost when the mode is NONE; "all exceptions are caught internally —
+profiler failure never crashes a task"; output goes to ``output_dir`` as ``{task_id}_{UTC timestamp}``
+with the backend's extension (microsecond resolution so two runs of one task do not collide).
+
+The three backends are third-party packages that are not installed in the test environment: they are the
+outside boundary and are replaced by small recording modules in ``sys.modules``. ``TaskProfiler`` itself,
+the filesystem and the logger are real.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import logging
+import re
 import sys
-import time
+from pathlib import Path
 from types import ModuleType
-from unittest.mock import MagicMock, patch
+from typing import Any
 
 import pytest
 
+from digitalkin.core.profiling import task_profiler
 from digitalkin.core.profiling.task_profiler import TaskProfiler
 from digitalkin.models.settings.profiling import ProfilerMode
 
+pytestmark = [pytest.mark.comp_core, pytest.mark.timeout(10)]
 
-class TestProfilerMode:
-    """Tests for ProfilerMode enum."""
+_STAMP = r"\d{8}T\d{12}"
 
-    def test_none_is_default(self):
-        assert ProfilerMode("none") == ProfilerMode.NONE
 
-    def test_all_modes_from_string(self):
-        assert ProfilerMode("viztracer") == ProfilerMode.VIZTRACER
-        assert ProfilerMode("yappi") == ProfilerMode.YAPPI
-        assert ProfilerMode("pyinstrument") == ProfilerMode.PYINSTRUMENT
+class _Backends:
+    """Recording stand-ins for ``viztracer``, ``yappi`` and ``pyinstrument``."""
 
-    def test_invalid_mode_raises(self):
-        with pytest.raises(ValueError):
-            ProfilerMode("invalid")
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.calls: list[tuple[Any, ...]] = []
+        self.fail_on: set[str] = set()
+        self.yappi_report = "name ncall ttot tsub\nhandle 10 0.5 0.3\nsend 5 0.2 0.1\n"
+        backends = self
 
+        def record(name: str, *args: Any) -> None:
+            backends.calls.append((name, *args))
+            if name in backends.fail_on:
+                msg = f"{name} exploded"
+                raise RuntimeError(msg)
 
-class TestTaskProfilerNoneMode:
-    """Tests for zero-cost NONE mode."""
-
-    def test_no_profiler_created(self):
-        p = TaskProfiler("task_1", ProfilerMode.NONE, "/tmp/profiles")
-        assert p._profiler is None
-
-    def test_start_is_noop(self):
-        p = TaskProfiler("task_1", ProfilerMode.NONE, "/tmp/profiles")
-        p.start()
-        assert p._profiler is None
-
-    def test_stop_is_noop(self):
-        p = TaskProfiler("task_1", ProfilerMode.NONE, "/tmp/profiles")
-        p.stop()
-        assert p._profiler is None
-
-
-class TestTaskProfilerImportError:
-    """Tests for graceful degradation when profiler packages are missing."""
-
-    def test_viztracer_import_error(self):
-        with patch.dict(sys.modules, {"viztracer": None}):
-            p = TaskProfiler("task_1", ProfilerMode.VIZTRACER, "/tmp/profiles")
-            p.start()
-            assert p._profiler is None
-
-    def test_yappi_import_error(self):
-        with patch.dict(sys.modules, {"yappi": None}):
-            p = TaskProfiler("task_1", ProfilerMode.YAPPI, "/tmp/profiles")
-            p.start()
-            assert p._profiler is None
-            assert p._yappi_started is False
-
-    def test_pyinstrument_import_error(self):
-        with patch.dict(sys.modules, {"pyinstrument": None}):
-            p = TaskProfiler("task_1", ProfilerMode.PYINSTRUMENT, "/tmp/profiles")
-            p.start()
-            assert p._profiler is None
-
-
-class TestTaskProfilerVizTracer:
-    """Tests for VizTracer profiler mode with mocked imports."""
+        class VizTracer:
+            def __init__(self, **kwargs: Any) -> None:
+                record("viztracer.init", kwargs)
 
-    def test_start_and_stop(self, tmp_path):
-        mock_tracer = MagicMock()
-        mock_tracer.parse.return_value = 42
-
-        mock_module = ModuleType("viztracer")
-        mock_module.VizTracer = MagicMock(return_value=mock_tracer)
-
-        with patch.dict(sys.modules, {"viztracer": mock_module}):
-            p = TaskProfiler("task_viz", ProfilerMode.VIZTRACER, str(tmp_path))
-            p.start()
-
-            assert p._profiler is mock_tracer
-            mock_tracer.start.assert_called_once()
-
-            p.stop()
-            mock_tracer.stop.assert_called_once()
-            mock_tracer.save.assert_called_once()
-            mock_tracer.parse.assert_called_once()
-            saved_path = mock_tracer.save.call_args[0][0]
-            assert saved_path.startswith(str(tmp_path))
-            assert saved_path.endswith(".json")
-            assert p._profiler is None
+            def start(self) -> None:
+                record("viztracer.start")
 
+            def stop(self) -> None:
+                record("viztracer.stop")
 
-class TestTaskProfilerYappi:
-    """Tests for Yappi profiler mode with mocked imports."""
-
-    def test_start_and_stop(self, tmp_path):
-        mock_stats = MagicMock()
-        mock_stats.sort.return_value = mock_stats
-
-        mock_yappi = ModuleType("yappi")
-        mock_yappi.start = MagicMock()
-        mock_yappi.stop = MagicMock()
-        mock_yappi.get_func_stats = MagicMock(return_value=mock_stats)
-        mock_yappi.clear_stats = MagicMock()
-
-        with patch.dict(sys.modules, {"yappi": mock_yappi}):
-            p = TaskProfiler("task_yap", ProfilerMode.YAPPI, str(tmp_path))
-            p.start()
-
-            assert p._yappi_started is True
-            assert p._profiler is None  # yappi module NOT stored as _profiler
-            mock_yappi.start.assert_called_once()
-
-            p.stop()
-            mock_yappi.stop.assert_called_once()
-            mock_yappi.get_func_stats.assert_called_once()
-            mock_stats.save.assert_called_once()
-            saved_path = mock_stats.save.call_args[0][0]
-            assert saved_path.endswith(".pstats")
-            mock_yappi.clear_stats.assert_called_once()
-            assert p._yappi_started is False
-
-    def test_no_clear_stats_on_start(self, tmp_path):
-        """Verify clear_stats is NOT called during start (race condition fix)."""
-        mock_yappi = ModuleType("yappi")
-        mock_yappi.start = MagicMock()
-        mock_yappi.stop = MagicMock()
-        mock_yappi.clear_stats = MagicMock()
-        mock_yappi.get_func_stats = MagicMock(return_value=MagicMock())
-
-        with patch.dict(sys.modules, {"yappi": mock_yappi}):
-            p = TaskProfiler("task_race", ProfilerMode.YAPPI, str(tmp_path))
-            p.start()
-            mock_yappi.clear_stats.assert_not_called()
-
-
-class TestTaskProfilerPyinstrument:
-    """Tests for Pyinstrument profiler mode with mocked imports."""
-
-    def test_start_and_stop(self, tmp_path):
-        mock_profiler = MagicMock()
-        mock_profiler.output_html.return_value = "<html>profile</html>"
-        mock_profiler.output_text.return_value = "summary"
-
-        mock_module = ModuleType("pyinstrument")
-        mock_module.Profiler = MagicMock(return_value=mock_profiler)
-
-        with patch.dict(sys.modules, {"pyinstrument": mock_module}):
-            p = TaskProfiler("task_pi", ProfilerMode.PYINSTRUMENT, str(tmp_path))
-            p.start()
-
-            assert p._profiler is mock_profiler
-            mock_profiler.start.assert_called_once()
-
-            p.stop()
-            mock_profiler.stop.assert_called_once()
-            # Verify HTML file was written
-            files = list(tmp_path.iterdir())
-            assert len(files) == 1
-            assert files[0].suffix == ".html"
-            assert files[0].read_text() == "<html>profile</html>"
-            assert p._profiler is None
-
-
-class TestTaskProfilerOutputDir:
-    """Tests for output directory creation."""
-
-    def test_creates_output_dir_on_start(self, tmp_path):
-        """Verify output dir is created during start(), not stop()."""
-        output_dir = str(tmp_path / "nested" / "dir")
-        mock_profiler = MagicMock()
-        mock_profiler.output_html.return_value = "<html></html>"
-        mock_profiler.output_text.return_value = ""
-
-        mock_module = ModuleType("pyinstrument")
-        mock_module.Profiler = MagicMock(return_value=mock_profiler)
-
-        with patch.dict(sys.modules, {"pyinstrument": mock_module}):
-            p = TaskProfiler("task_dir", ProfilerMode.PYINSTRUMENT, output_dir)
-            p.start()
-            # Dir exists after start, before stop
-            assert os.path.isdir(output_dir)
-            p.stop()
-
-        assert os.path.isdir(output_dir)
-
-
-class TestTaskProfilerTimestampUniqueness:
-    """Tests for microsecond timestamp resolution."""
-
-    def test_microsecond_timestamps_differ(self, tmp_path):
-        """Two rapid stop() calls produce different filenames."""
-        mock_profiler1 = MagicMock()
-        mock_profiler1.output_html.return_value = "<html>1</html>"
-        mock_profiler1.output_text.return_value = ""
-        mock_profiler2 = MagicMock()
-        mock_profiler2.output_html.return_value = "<html>2</html>"
-        mock_profiler2.output_text.return_value = ""
-
-        mock_module = ModuleType("pyinstrument")
-        mock_module.Profiler = MagicMock(side_effect=[mock_profiler1, mock_profiler2])
-
-        with patch.dict(sys.modules, {"pyinstrument": mock_module}):
-            p1 = TaskProfiler("task_ts", ProfilerMode.PYINSTRUMENT, str(tmp_path))
-            p1.start()
-            p1.stop()
-
-            # Small delay to ensure different microsecond
-            time.sleep(0.001)
-
-            p2 = TaskProfiler("task_ts", ProfilerMode.PYINSTRUMENT, str(tmp_path))
-            p2.start()
-            p2.stop()
-
-        files = sorted(tmp_path.iterdir())
-        assert len(files) == 2
-        assert files[0].name != files[1].name
-
-
-class TestTaskProfilerExceptionSafety:
-    """Tests that profiler exceptions never propagate."""
-
-    def test_start_exception_caught(self):
-        mock_module = ModuleType("viztracer")
-        mock_module.VizTracer = MagicMock(side_effect=RuntimeError("boom"))
-
-        with patch.dict(sys.modules, {"viztracer": mock_module}):
-            p = TaskProfiler("task_err", ProfilerMode.VIZTRACER, "/tmp/profiles")
-            p.start()  # Should not raise
-            assert p._profiler is None
-
-    def test_stop_exception_caught(self, tmp_path):
-        mock_profiler = MagicMock()
-        mock_profiler.stop.side_effect = RuntimeError("save boom")
-
-        p = TaskProfiler("task_err", ProfilerMode.VIZTRACER, str(tmp_path))
-        p._profiler = mock_profiler
-        p.stop()  # Should not raise
-        assert p._profiler is None
-
-
-class TestYappiLogOutput:
-    """Tests that yappi stats are actually logged via StringIO."""
-
-    def test_stats_logged_via_stringio(self, tmp_path):
-        """Verify yappi stats output is captured and logged."""
-        mock_stats = MagicMock()
-        mock_stats.sort.return_value = mock_stats
-
-        def fake_print_all(out, columns):
-            out.write("func1  10  0.5  0.3\n")
-            out.write("func2   5  0.2  0.1\n")
-
-        mock_stats.print_all = fake_print_all
-
-        mock_yappi = ModuleType("yappi")
-        mock_yappi.start = MagicMock()
-        mock_yappi.stop = MagicMock()
-        mock_yappi.get_func_stats = MagicMock(return_value=mock_stats)
-        mock_yappi.clear_stats = MagicMock()
-
-        with (
-            patch.dict(sys.modules, {"yappi": mock_yappi}),
-            patch("digitalkin.core.profiling.task_profiler.logger") as mock_logger,
-        ):
-            p = TaskProfiler("task_log", ProfilerMode.YAPPI, str(tmp_path))
-            p.start()
-            p.stop()
-
-            # Find the call that logs yappi top functions
-            info_calls = [c for c in mock_logger.info.call_args_list if "Yappi top functions" in str(c)]
-            assert len(info_calls) == 1
-            logged_text = info_calls[0][0][1]
-            assert "func1" in logged_text
-            assert "func2" in logged_text
+            def save(self, path: str) -> None:
+                record("viztracer.save", path)
+                Path(path).write_text('{"traceEvents": []}', encoding="utf-8")
+
+            def parse(self) -> int:
+                record("viztracer.parse")
+                return 42
+
+        class _Stats:
+            def save(self, path: str, type: str) -> None:  # ruff: ignore[builtin-argument-shadowing]
+                record("yappi.save", path, type)
+                Path(path).write_bytes(b"pstat")
+
+            def sort(self, key: str, order: str) -> _Stats:
+                record("yappi.sort", key, order)
+                return self
+
+            def print_all(self, out: Any, columns: dict[int, tuple[str, int]]) -> None:
+                record("yappi.print_all", columns)
+                out.write(backends.yappi_report)
+
+        class Profiler:
+            def __init__(self, **kwargs: Any) -> None:
+                record("pyinstrument.init", kwargs)
+
+            def start(self) -> None:
+                record("pyinstrument.start")
+
+            def stop(self) -> None:
+                record("pyinstrument.stop")
+
+            def output_html(self) -> str:
+                record("pyinstrument.output_html")
+                return "<html>profil é ✓</html>"
+
+            def output_text(self) -> str:
+                record("pyinstrument.output_text")
+                return "  0.5s handle\n"
+
+        viztracer = ModuleType("viztracer")
+        viztracer.VizTracer = VizTracer  # type: ignore[attr-defined]
+        yappi = ModuleType("yappi")
+        yappi.start = lambda: record("yappi.start")  # type: ignore[attr-defined]
+        yappi.stop = lambda: record("yappi.stop")  # type: ignore[attr-defined]
+        yappi.get_func_stats = lambda: (record("yappi.get_func_stats"), _Stats())[1]  # type: ignore[attr-defined]
+        yappi.clear_stats = lambda: record("yappi.clear_stats")  # type: ignore[attr-defined]
+        pyinstrument = ModuleType("pyinstrument")
+        pyinstrument.Profiler = Profiler  # type: ignore[attr-defined]
+        for module in (viztracer, yappi, pyinstrument):
+            monkeypatch.setitem(sys.modules, module.__name__, module)
+
+    def names(self) -> list[str]:
+        return [call[0] for call in self.calls]
+
+
+@pytest.fixture
+def backends(monkeypatch: pytest.MonkeyPatch) -> _Backends:
+    return _Backends(monkeypatch)
+
+
+def _messages(caplog: pytest.LogCaptureFixture, level: int = logging.INFO) -> list[str]:
+    return [r.getMessage() for r in caplog.records if r.levelno >= level and r.name.startswith("digitalkin")]
+
+
+@pytest.mark.unit
+class TestNoneMode:
+    """Mode NONE is free: no backend, no directory, no log."""
+
+    def test_start_and_stop_touch_neither_a_backend_nor_the_disk(
+        self, backends: _Backends, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        out_dir = tmp_path / "profiles"
+        profiler = TaskProfiler("task-1", ProfilerMode.NONE, str(out_dir))
+
+        with caplog.at_level(logging.DEBUG, logger="digitalkin"):
+            profiler.start()
+            profiler.stop()
+            profiler.stop()
+
+        assert backends.calls == []
+        assert not out_dir.exists()
+        assert _messages(caplog, logging.DEBUG) == []
+
+
+@pytest.mark.unit
+class TestBackends:
+    """How each backend is driven and what lands on disk."""
+
+    def test_viztracer_is_started_quiet_then_saved_as_json_under_the_task_name(
+        self, backends: _Backends, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        out_dir = tmp_path / "nested" / "profiles"
+        profiler = TaskProfiler("task-viz", ProfilerMode.VIZTRACER, str(out_dir))
+
+        profiler.start()
+        assert out_dir.is_dir(), "the output directory exists from start(), before anything is saved"
+        assert backends.calls == [("viztracer.init", {"output_file": "", "verbose": 0}), ("viztracer.start",)]
+        with caplog.at_level(logging.INFO, logger="digitalkin"):
+            profiler.stop()
+
+        files = list(out_dir.iterdir())
+        assert len(files) == 1
+        assert re.fullmatch(rf"task-viz_{_STAMP}\.json", files[0].name)
+        assert backends.calls[2:] == [
+            ("viztracer.stop",),
+            ("viztracer.save", str(files[0])),
+            ("viztracer.parse",),
+        ]
+        assert _messages(caplog) == [f"VizTracer profile saved: {files[0]} (42 events)"]
+
+    def test_yappi_saves_pstats_logs_the_top_functions_and_clears_only_at_stop(
+        self, backends: _Backends, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        profiler = TaskProfiler("task-yap", ProfilerMode.YAPPI, str(tmp_path))
+
+        profiler.start()
+        # Yappi is process-wide: clearing at start would wipe the stats of a task already running.
+        assert backends.names() == ["yappi.start"]
+        with caplog.at_level(logging.INFO, logger="digitalkin"):
+            profiler.stop()
+
+        files = list(tmp_path.iterdir())
+        assert len(files) == 1
+        assert re.fullmatch(rf"task-yap_{_STAMP}\.pstats", files[0].name)
+        assert backends.calls[1:] == [
+            ("yappi.stop",),
+            ("yappi.get_func_stats",),
+            ("yappi.save", str(files[0]), "pstat"),
+            ("yappi.sort", "ttot", "desc"),
+            ("yappi.print_all", {0: ("name", 60), 1: ("ncall", 10), 2: ("ttot", 8), 3: ("tsub", 8)}),
+            ("yappi.clear_stats",),
+        ]
+        assert _messages(caplog) == [
+            f"Yappi profile saved: {files[0]}",
+            "Yappi top functions:\nname ncall ttot tsub\nhandle 10 0.5 0.3\nsend 5 0.2 0.1",
+        ]
+
+    def test_yappi_with_no_function_recorded_logs_no_empty_table(
+        self, backends: _Backends, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        backends.yappi_report = "  \n"
+        profiler = TaskProfiler("task-yap", ProfilerMode.YAPPI, str(tmp_path))
+        profiler.start()
+
+        with caplog.at_level(logging.INFO, logger="digitalkin"):
+            profiler.stop()
+
+        assert len(_messages(caplog)) == 1
+        assert _messages(caplog)[0].startswith("Yappi profile saved: ")
+        assert backends.names()[-1] == "yappi.clear_stats"
+
+    def test_pyinstrument_runs_in_async_mode_and_writes_the_html_as_utf8(
+        self, backends: _Backends, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        profiler = TaskProfiler("task-pi", ProfilerMode.PYINSTRUMENT, str(tmp_path))
+
+        profiler.start()
+        assert backends.calls == [("pyinstrument.init", {"async_mode": "enabled"}), ("pyinstrument.start",)]
+        with caplog.at_level(logging.INFO, logger="digitalkin"):
+            profiler.stop()
+
+        files = list(tmp_path.iterdir())
+        assert len(files) == 1
+        assert re.fullmatch(rf"task-pi_{_STAMP}\.html", files[0].name)
+        assert files[0].read_bytes() == "<html>profil é ✓</html>".encode()
+        assert backends.names()[2] == "pyinstrument.stop"
+        assert _messages(caplog) == [
+            f"Pyinstrument profile saved: {files[0]}",
+            "Pyinstrument summary:\n  0.5s handle\n",
+        ]
+
+    @pytest.mark.parametrize("mode", [ProfilerMode.VIZTRACER, ProfilerMode.YAPPI, ProfilerMode.PYINSTRUMENT])
+    def test_second_stop_saves_nothing_more(self, backends: _Backends, tmp_path: Path, mode: ProfilerMode) -> None:
+        profiler = TaskProfiler("task-twice", mode, str(tmp_path))
+        profiler.start()
+        profiler.stop()
+        calls_after_first_stop = list(backends.calls)
+
+        profiler.stop()
+
+        assert backends.calls == calls_after_first_stop
+        assert len(list(tmp_path.iterdir())) == 1
+
+    def test_file_name_carries_the_utc_time_to_the_microsecond_and_the_task_id(
+        self, backends: _Backends, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Two tasks stopped in the same microsecond, and one task stopped a microsecond later, all get a file."""
+        instants = iter([
+            dt.datetime(2026, 1, 2, 3, 4, 5, 6, tzinfo=dt.timezone.utc),
+            dt.datetime(2026, 1, 2, 3, 4, 5, 6, tzinfo=dt.timezone.utc),
+            dt.datetime(2026, 1, 2, 3, 4, 5, 7, tzinfo=dt.timezone.utc),
+        ])
+        asked: list[Any] = []
+
+        class _Clock(dt.datetime):
+            @classmethod
+            def now(cls, tz: Any = None) -> dt.datetime:
+                asked.append(tz)
+                return next(instants)
+
+        monkeypatch.setattr(task_profiler.dt, "datetime", _Clock)
+        for task_id in ("task-a", "task-b", "task-a"):
+            profiler = TaskProfiler(task_id, ProfilerMode.PYINSTRUMENT, str(tmp_path))
+            profiler.start()
+            profiler.stop()
+
+        assert sorted(p.name for p in tmp_path.iterdir()) == [
+            "task-a_20260102T030405000006.html",
+            "task-a_20260102T030405000007.html",
+            "task-b_20260102T030405000006.html",
+        ]
+        assert asked == [dt.timezone.utc] * 3, "the stamp is UTC, not the host's local time"
+
+
+@pytest.mark.edge_case
+class TestFailureIsolation:
+    """Profiler failure never crashes a task."""
+
+    @pytest.mark.parametrize(
+        ("mode", "package"),
+        [
+            (ProfilerMode.VIZTRACER, "viztracer"),
+            (ProfilerMode.YAPPI, "yappi"),
+            (ProfilerMode.PYINSTRUMENT, "pyinstrument"),
+        ],
+    )
+    def test_missing_backend_is_a_warning_and_stop_then_writes_nothing(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+        mode: ProfilerMode,
+        package: str,
+    ) -> None:
+        monkeypatch.setitem(sys.modules, package, None)
+        profiler = TaskProfiler("task-missing", mode, str(tmp_path / "p"))
+
+        with caplog.at_level(logging.WARNING, logger="digitalkin"):
+            profiler.start()
+            profiler.stop()
+
+        assert _messages(caplog, logging.WARNING) == [
+            f"Profiler {mode.value} requested but package not installed, skipping"
+        ]
+        assert list((tmp_path / "p").iterdir()) == []
+
+    @pytest.mark.parametrize(
+        ("mode", "failing", "prefix"),
+        [
+            (ProfilerMode.VIZTRACER, "viztracer.init", "viztracer"),
+            (ProfilerMode.VIZTRACER, "viztracer.start", "viztracer"),
+            (ProfilerMode.YAPPI, "yappi.start", "yappi"),
+            (ProfilerMode.PYINSTRUMENT, "pyinstrument.start", "pyinstrument"),
+        ],
+    )
+    def test_backend_failing_to_start_is_swallowed_and_never_stopped(
+        self, backends: _Backends, tmp_path: Path, mode: ProfilerMode, failing: str, prefix: str
+    ) -> None:
+        backends.fail_on = {failing}
+        profiler = TaskProfiler("task-bad-start", mode, str(tmp_path))
+
+        profiler.start()
+        profiler.stop()
+
+        assert f"{prefix}.stop" not in backends.names()
+        assert list(tmp_path.iterdir()) == []
+
+    @pytest.mark.parametrize(
+        ("mode", "failing"),
+        [
+            (ProfilerMode.VIZTRACER, "viztracer.stop"),
+            (ProfilerMode.VIZTRACER, "viztracer.save"),
+            (ProfilerMode.YAPPI, "yappi.save"),
+            (ProfilerMode.YAPPI, "yappi.print_all"),
+            (ProfilerMode.PYINSTRUMENT, "pyinstrument.output_html"),
+        ],
+    )
+    def test_backend_failing_at_stop_is_swallowed_logged_and_not_retried(
+        self, backends: _Backends, tmp_path: Path, caplog: pytest.LogCaptureFixture, mode: ProfilerMode, failing: str
+    ) -> None:
+        profiler = TaskProfiler("task-bad-stop", mode, str(tmp_path))
+        profiler.start()
+        backends.fail_on = {failing}
+
+        with caplog.at_level(logging.ERROR, logger="digitalkin"):
+            profiler.stop()
+        calls = list(backends.calls)
+        profiler.stop()
+
+        assert _messages(caplog, logging.ERROR) == [f"Failed to stop/save profiler {mode.value} for task task-bad-stop"]
+        assert backends.calls == calls, "a failed stop is final: the next stop() does not drive the backend again"
+
+    def test_output_dir_that_cannot_be_created_disables_the_profiler_quietly(
+        self, backends: _Backends, tmp_path: Path
+    ) -> None:
+        blocker = tmp_path / "profiles"
+        blocker.write_text("a file sits where the directory should be")
+        profiler = TaskProfiler("task-nodir", ProfilerMode.PYINSTRUMENT, str(blocker / "sub"))
+
+        profiler.start()
+        profiler.stop()
+
+        assert backends.calls == []
+        assert blocker.read_text() == "a file sits where the directory should be"

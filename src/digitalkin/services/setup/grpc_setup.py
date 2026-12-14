@@ -1,5 +1,6 @@
 """Digital Kin Setup Service gRPC Client."""
 
+import asyncio
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from typing import Any
@@ -13,6 +14,7 @@ from agentic_mesh_protocol.setup.v1 import (
     setup_version_dto_pb2,
     setup_version_service_pb2_grpc,
 )
+from google.protobuf import json_format
 from pydantic import ValidationError
 
 from digitalkin.grpc_servers.exceptions import PermissionDeniedError, ServerError
@@ -21,7 +23,7 @@ from digitalkin.grpc_servers.utils.grpc_error_handler import GrpcErrorHandlerMix
 from digitalkin.logger import logger
 from digitalkin.models.grpc_servers.models import ClientConfig
 from digitalkin.models.services.registry import RegistrySetupStatus
-from digitalkin.services.setup.exceptions import SetupServiceError
+from digitalkin.services.setup.exceptions import SetupNotFoundError, SetupServiceError
 from digitalkin.services.setup.setup_strategy import (
     SetupData,
     SetupPage,
@@ -59,7 +61,8 @@ class GrpcSetup(SetupStrategy, GrpcClientWrapper):
 
     Communicates with the remote SetupService and SetupVersionService to manage
     setup configurations. Owner/organization/module of a created setup are resolved
-    server-side from the request context metadata.
+    server-side from the request context metadata. The backend answers a missing or archived
+    setup, version or key with the ``NOT_FOUND`` status, raised as ``SetupNotFoundError``.
     """
 
     service_name: str = "SetupService"
@@ -92,6 +95,7 @@ class GrpcSetup(SetupStrategy, GrpcClientWrapper):
         Raises:
             PermissionDeniedError: Service rejected the call with PERMISSION_DENIED.
             ValueError: Pydantic model validation failed - response data is malformed.
+            SetupNotFoundError: The service answered the NOT_FOUND status.
             ServerError: gRPC communication failed - remote service returned error or is unreachable.
             SetupServiceError: The result carried an OperationError, or an unexpected error occurred
                 during the setup operation - includes connection/timeout issues.
@@ -100,9 +104,14 @@ class GrpcSetup(SetupStrategy, GrpcClientWrapper):
             yield
         except PermissionDeniedError:
             raise
-        except ServerError:
-            # Already normalised by exec_grpc_query (status code + details) — pass through.
-            raise
+        except ServerError as e:
+            # Already normalised by exec_grpc_query (status code + details). The backend answers a
+            # missing or archived setup, version or key with the NOT_FOUND status, never in-band.
+            if not isinstance(e.__cause__, grpc.aio.AioRpcError) or e.__cause__.code() != grpc.StatusCode.NOT_FOUND:
+                raise
+            # TODO(validate): SETUP-NOT-FOUND-STATUS a missing or archived setup, version or key is SetupNotFoundError
+            logger.info("[VALIDATE SETUP-NOT-FOUND-STATUS] %s not found: %s", operation, e.__cause__.details())
+            raise SetupNotFoundError(str(e)) from e
         except SetupServiceError as e:
             logger.error("%s refused: %s", operation, e)
             raise
@@ -125,7 +134,7 @@ class GrpcSetup(SetupStrategy, GrpcClientWrapper):
                 details,
             )
             raise ServerError(msg) from e
-        except (TimeoutError, ConnectionError, OSError) as e:
+        except (asyncio.TimeoutError, ConnectionError, OSError) as e:
             error_type = type(e).__name__
             msg = f"{error_type} in {operation}: {e}"
             logger.error(
@@ -171,51 +180,93 @@ class GrpcSetup(SetupStrategy, GrpcClientWrapper):
             raise SetupServiceError(msg)
         return SetupData(**ProtoUtils.proto_to_dict(setup_msg, with_defaults=True))
 
+    @staticmethod
+    def _revision(setup_dict: dict[str, Any]) -> setup_messages_pb2.SetupRevision:
+        """Build the revision a write cuts: its content, documentation and, when supplied, its map.
+
+        Args:
+            setup_dict: The write's payload: 'content', optional 'documentation' and 'structure'.
+
+        Returns:
+            The revision; without a 'structure' its map stays unset, so the version is cut without one.
+        """
+        structure = setup_dict.get("structure")
+        # TODO(validate): SETUP-NO-MAP-NONE a version written without a map reads back structure None, not {}
+        logger.debug("[VALIDATE SETUP-NO-MAP-NONE] revision sent %s a map", "without" if structure is None else "with")
+        return setup_messages_pb2.SetupRevision(
+            content=setup_dict["content"],
+            structure=None if structure is None else JsonStructure.clip(structure),
+            documentation=setup_dict.get("documentation") or "",
+        )
+
     async def get_setup(self, setup_dict: dict[str, Any]) -> SetupData:
         """Retrieve a setup by its unique identifier.
 
         Args:
             setup_dict: Dictionary with 'setup_id', optional 'version' and optional
-                'structure_key'. The wire takes one key path; the server projects the
-                version content down to it.
+                'structure_key', a key path in the ``JsonStructure`` grammar. The server projects
+                the version content down to the path when ``JsonStructure.dotted`` can write it in
+                the server's form; any other path is resolved here on the whole content.
 
         Returns:
-            The setup with its current version populated.
+            The setup with its current version populated, its content ``{structure_key: part}``
+            when a key is given.
 
         Raises:
-            ValueError: If the setup_id is missing.
+            ValueError: If the setup_id is missing or the structure_key is malformed.
             ServerError: If gRPC operation fails.
-            SetupServiceError: If the result holds an OperationError (NOT_FOUND included for
-                a structure_key the content does not have) or an unexpected error occurs.
+            SetupNotFoundError: The setup is missing or archived, no version carries the label, or
+                the content has no structure_key.
+            SetupServiceError: If the result holds an OperationError or an unexpected error occurs.
         """
         if not setup_dict.get("setup_id"):
             msg = "setup_id is required"
             raise ValueError(msg)
+        key = setup_dict.get("structure_key") or ""
+        wire_key = JsonStructure.dotted(key) if key else None
         async with self.handle_grpc_errors("Get Setup"):
             # Proto3 optional: a None kwarg leaves the field unset; "" would fail min_len.
             request = setup_dto_pb2.GetSetupRequest(
                 setup_id=setup_dict["setup_id"],
                 version=setup_dict.get("version") or None,
-                structure_key=setup_dict.get("structure_key") or None,
+                structure_key=wire_key,
             )
             response = await self.exec_grpc_query("GetSetup", request)
             GrpcErrorHandlerMixin.raise_on_error(response.result, SetupServiceError)
-            return self._to_setup_data(response.result.setup)
+            setup = self._to_setup_data(response.result.setup)
+            if not key:
+                return setup
+            version = setup.current_setup_version
+            # The server answers {key as sent: part}; a path it cannot address is read whole and resolved here.
+            content = {key: version.content[wire_key]} if wire_key else JsonStructure.resolve(version.content, [key])
+        # TODO(validate): SETUP-KEY-HORIZON-FORM a quoted key (["notes.md"]) loads against Horizon
+        logger.info(
+            "[VALIDATE SETUP-KEY-HORIZON-FORM] keyed read of %s: %r sent as %r, %s",
+            setup.id,
+            key,
+            wire_key,
+            "found" if content else "not found",
+        )
+        if not content:
+            msg = f"setup_id = {setup.id}: no path {key} in the configuration"
+            raise SetupNotFoundError(msg)
+        return setup.model_copy(update={"current_setup_version": version.model_copy(update={"content": content})})
 
     async def list_setups(self, setup_dict: dict[str, Any]) -> SetupPage:
-        """List setups, optionally filtered.
+        """List setups, optionally filtered. Horizon does not serve it: it answers ``UNIMPLEMENTED``.
 
         Args:
             setup_dict: Dictionary with optional 'organization_id', 'owner_id' and
                 'module_id' filters, optional 'statuses' (``RegistrySetupStatus`` members or
-                their names) and optional 'limit' (clamped to 1..100, default 20) / 'offset'.
+                their names) and optional 'limit' (0 asks for 20, above 100 gives 100) / 'offset'.
 
         Returns:
             The requested page and the total count of matching setups. A result holding an
-            OperationError, or a setup that has no version yet, is dropped and logged.
+            OperationError, a setup that has no version yet, or one that cannot be read (no
+            content, no creation time, a NaN), is dropped and logged.
 
         Raises:
-            ValueError: If a status is UNSPECIFIED or unknown.
+            ValueError: If a status is UNSPECIFIED or unknown, or the limit is negative.
             ServerError: If gRPC operation fails.
             SetupServiceError: For any unexpected internal error.
         """
@@ -223,6 +274,7 @@ class GrpcSetup(SetupStrategy, GrpcClientWrapper):
         if RegistrySetupStatus.UNSPECIFIED in statuses:  # fail closed: a dropped status would widen the filter
             msg = f"invalid statuses {setup_dict['statuses']!r}; each must name a defined setup status"
             raise ValueError(msg)
+        limit = self.page_limit(setup_dict.get("limit"))
         async with self.handle_grpc_errors("List Setups"):
             # Proto3 optional filters: None leaves them unset; "" would fail the id prefix rule.
             # Statuses travel by name — SetupStatus was renumbered, so values never map by number.
@@ -231,10 +283,7 @@ class GrpcSetup(SetupStrategy, GrpcClientWrapper):
                 owner_id=setup_dict.get("owner_id") or None,
                 module_id=setup_dict.get("module_id") or None,
                 statuses=[status.name for status in statuses],
-                pagination=pagination_pb2.PaginationRequest(
-                    limit=min(max(int(setup_dict.get("limit") or 20), 1), 100),
-                    offset=int(setup_dict.get("offset") or 0),
-                ),
+                pagination=pagination_pb2.PaginationRequest(limit=limit, offset=int(setup_dict.get("offset") or 0)),
             )
             response = await self.exec_grpc_query("ListSetups", request)
             setups = []
@@ -244,7 +293,16 @@ class GrpcSetup(SetupStrategy, GrpcClientWrapper):
                         "ListSetups dropped setup %s (%s): no setup version yet", result.identifier, result.setup.name
                     )
                     continue
-                setups.append(self._to_setup_data(result.setup))
+                try:
+                    setups.append(self._to_setup_data(result.setup))
+                except (SetupServiceError, ValueError, json_format.Error) as error:
+                    # TODO(validate): SETUP-LIST-SKIP-UNREADABLE one unreadable listed item is dropped, its page kept
+                    logger.warning(
+                        "[VALIDATE SETUP-LIST-SKIP-UNREADABLE] ListSetups dropped setup %s (%d bytes): %s",
+                        result.identifier,
+                        result.setup.ByteSize(),
+                        error,
+                    )
             return SetupPage(setups=setups, total_count=response.bulk.pagination.total_count)
 
     async def create_setup(self, setup_dict: dict[str, Any]) -> SetupData:
@@ -260,8 +318,8 @@ class GrpcSetup(SetupStrategy, GrpcClientWrapper):
             The created setup with its initial version and structure.
 
         Raises:
-            ValueError: If name or content is missing, or output_format_spec or documentation
-                is oversized.
+            ValueError: If name or content is missing, content holds a NaN or infinite number, or
+                output_format_spec or documentation is oversized.
             ServerError: If gRPC operation fails.
             SetupServiceError: If the result holds an OperationError or an unexpected error occurs.
         """
@@ -271,15 +329,12 @@ class GrpcSetup(SetupStrategy, GrpcClientWrapper):
         # Outside handle_grpc_errors: an input guard must stay a ValueError, not become a
         # SetupServiceError via the catch-all.
         SetupContentValidator.reject_oversized_output_format_spec(setup_dict["content"])
+        SetupContentValidator.reject_non_finite_numbers(setup_dict["content"])
         SetupContentValidator.reject_oversized_documentation(setup_dict.get("documentation") or "")
         async with self.handle_grpc_errors("Setup Creation"):
             request = setup_dto_pb2.CreateSetupRequest(
                 name=setup_dict["name"],
-                revision=setup_messages_pb2.SetupRevision(
-                    content=setup_dict["content"],
-                    structure=JsonStructure.clip(setup_dict.get("structure") or {}),
-                    documentation=setup_dict.get("documentation") or "",
-                ),
+                revision=self._revision(setup_dict),
             )
             response = await self.exec_grpc_query("CreateSetup", request)
             GrpcErrorHandlerMixin.raise_on_error(response.result, SetupServiceError)
@@ -300,8 +355,8 @@ class GrpcSetup(SetupStrategy, GrpcClientWrapper):
             The updated setup with its current version and structure.
 
         Raises:
-            ValueError: If setup_id, name or content is missing, or output_format_spec or
-                documentation is oversized.
+            ValueError: If setup_id, name or content is missing, content holds a NaN or infinite
+                number, or output_format_spec or documentation is oversized.
             ServerError: If gRPC operation fails.
             SetupServiceError: If the result holds an OperationError or an unexpected error occurs.
         """
@@ -313,6 +368,7 @@ class GrpcSetup(SetupStrategy, GrpcClientWrapper):
             msg = "setup_id, name and content (object) are required"
             raise ValueError(msg)
         SetupContentValidator.reject_oversized_output_format_spec(setup_dict["content"])
+        SetupContentValidator.reject_non_finite_numbers(setup_dict["content"])
         SetupContentValidator.reject_oversized_documentation(setup_dict.get("documentation") or "")
         async with self.handle_grpc_errors("Setup Update"):
             # The revision cuts a new version rather than editing in place; without
@@ -320,11 +376,7 @@ class GrpcSetup(SetupStrategy, GrpcClientWrapper):
             request = setup_dto_pb2.UpdateSetupRequest(
                 setup_id=setup_dict["setup_id"],
                 name=setup_dict["name"],
-                revision=setup_messages_pb2.SetupRevision(
-                    content=setup_dict["content"],
-                    structure=JsonStructure.clip(setup_dict.get("structure") or {}),
-                    documentation=setup_dict.get("documentation") or "",
-                ),
+                revision=self._revision(setup_dict),
                 set_as_current=bool(setup_dict.get("set_as_current", True)),
             )
             response = await self.exec_grpc_query("UpdateSetup", request)
@@ -333,13 +385,14 @@ class GrpcSetup(SetupStrategy, GrpcClientWrapper):
             return self._to_setup_data(response.result.setup)
 
     async def delete_setup(self, setup_dict: dict[str, Any]) -> bool:
-        """Delete a setup by its unique identifier.
+        """Delete a setup by its unique identifier: the backend archives it, and an archived setup reads as not found.
 
         Args:
             setup_dict: Dictionary with the 'setup_id'.
 
         Returns:
-            bool: True once deleted, False when the result holds an OperationError.
+            bool: True once archived, again for an archived setup; False when the setup does not exist
+                (the NOT_FOUND status) or the result holds an OperationError.
 
         Raises:
             ValueError: If the setup_id is missing.
@@ -350,14 +403,18 @@ class GrpcSetup(SetupStrategy, GrpcClientWrapper):
         if not setup_id:
             msg = "setup_id is required for deletion"
             raise ValueError(msg)
-        async with self.handle_grpc_errors("Setup Deletion"):
-            request = setup_dto_pb2.DeleteSetupRequest(setup_id=setup_id)
-            result = (await self.exec_grpc_query("DeleteSetup", request)).result
-            if result.WhichOneof("outcome") == "error":
-                logger.warning("Setup '%s' deletion refused: %s %s", setup_id, result.error.code, result.error.message)
-                return False
-            logger.debug("Setup '%s' deleted", setup_id)
-            return True
+        try:
+            async with self.handle_grpc_errors("Setup Deletion"):
+                request = setup_dto_pb2.DeleteSetupRequest(setup_id=setup_id)
+                result = (await self.exec_grpc_query("DeleteSetup", request)).result
+        except SetupNotFoundError as error:
+            logger.warning("Setup '%s' deletion refused: %s", setup_id, error)
+            return False
+        if result.WhichOneof("outcome") == "error":
+            logger.warning("Setup '%s' deletion refused: %s %s", setup_id, result.error.code, result.error.message)
+            return False
+        logger.debug("Setup '%s' deleted", setup_id)
+        return True
 
     async def change_visibility(self, setup_dict: dict[str, Any]) -> SetupData:
         """Change a setup's visibility scope.
@@ -391,7 +448,7 @@ class GrpcSetup(SetupStrategy, GrpcClientWrapper):
             return self._to_setup_data(response.result.setup)
 
     async def create_setup_version(self, setup_dict: dict[str, Any]) -> SetupVersionData:
-        """Cut a new version of a setup.
+        """Cut a new version of a setup. Horizon does not serve it: it answers ``UNIMPLEMENTED`` (use ``update_setup``).
 
         Args:
             setup_dict: Dictionary with 'setup_id', 'version' (the label), 'content',
@@ -402,8 +459,8 @@ class GrpcSetup(SetupStrategy, GrpcClientWrapper):
             The created version.
 
         Raises:
-            ValueError: If setup_id, version or content is missing, or output_format_spec or
-                documentation is oversized.
+            ValueError: If setup_id, version or content is missing, content holds a NaN or infinite
+                number, or output_format_spec or documentation is oversized.
             ServerError: If gRPC operation fails.
             SetupServiceError: If the result holds an OperationError or an unexpected error occurs.
         """
@@ -415,16 +472,13 @@ class GrpcSetup(SetupStrategy, GrpcClientWrapper):
             msg = "setup_id, version and content (object) are required"
             raise ValueError(msg)
         SetupContentValidator.reject_oversized_output_format_spec(setup_dict["content"])
+        SetupContentValidator.reject_non_finite_numbers(setup_dict["content"])
         SetupContentValidator.reject_oversized_documentation(setup_dict.get("documentation") or "")
         async with self.handle_grpc_errors("Setup Version Creation"):
             request = setup_version_dto_pb2.CreateSetupVersionRequest(
                 setup_id=setup_dict["setup_id"],
                 version=setup_dict["version"],
-                revision=setup_messages_pb2.SetupRevision(
-                    content=setup_dict["content"],
-                    structure=JsonStructure.clip(setup_dict.get("structure") or {}),
-                    documentation=setup_dict.get("documentation") or "",
-                ),
+                revision=self._revision(setup_dict),
                 set_as_current=bool(setup_dict.get("set_as_current")),
             )
             response = await self.exec_grpc_query("CreateSetupVersion", request)
@@ -457,7 +511,7 @@ class GrpcSetup(SetupStrategy, GrpcClientWrapper):
             return SetupVersionData(**ProtoUtils.proto_to_dict(response.result.version, with_defaults=True))
 
     async def update_setup_version(self, setup_dict: dict[str, Any]) -> SetupVersionData:
-        """Edit a setup version in place; only the supplied fields are sent.
+        """Edit a setup version in place; only the supplied fields are sent. Horizon answers ``UNIMPLEMENTED``.
 
         Args:
             setup_dict: Dictionary with 'setup_version_id' and at least one of 'version',
@@ -469,7 +523,8 @@ class GrpcSetup(SetupStrategy, GrpcClientWrapper):
 
         Raises:
             ValueError: If setup_version_id is missing, no field is supplied, content is not an
-                object, or output_format_spec or documentation is oversized.
+                object or holds a NaN or infinite number, or output_format_spec or documentation is
+                oversized.
             ServerError: If gRPC operation fails.
             SetupServiceError: If the result holds an OperationError or an unexpected error occurs.
         """
@@ -489,6 +544,7 @@ class GrpcSetup(SetupStrategy, GrpcClientWrapper):
             msg = "content must be an object"
             raise ValueError(msg)
         SetupContentValidator.reject_oversized_output_format_spec(content or {})
+        SetupContentValidator.reject_non_finite_numbers(content or {})
         SetupContentValidator.reject_oversized_documentation(documentation or "")
         async with self.handle_grpc_errors("Setup Version Update"):
             # A None kwarg leaves the field unset; "" stays a real documentation value (clears it).
@@ -505,13 +561,14 @@ class GrpcSetup(SetupStrategy, GrpcClientWrapper):
             return SetupVersionData(**ProtoUtils.proto_to_dict(response.result.version, with_defaults=True))
 
     async def delete_setup_version(self, setup_dict: dict[str, Any]) -> bool:
-        """Delete a setup version by its unique identifier.
+        """Delete a setup version by its unique identifier. Horizon answers ``UNIMPLEMENTED``.
 
         Args:
             setup_dict: Dictionary with the 'setup_version_id'.
 
         Returns:
-            bool: True once deleted, False when the result holds an OperationError.
+            bool: True once deleted, False when the version does not exist (the NOT_FOUND status)
+                or the result holds an OperationError.
 
         Raises:
             ValueError: If the setup_version_id is missing.
@@ -522,32 +579,38 @@ class GrpcSetup(SetupStrategy, GrpcClientWrapper):
         if not setup_version_id:
             msg = "setup_version_id is required for deletion"
             raise ValueError(msg)
-        async with self.handle_grpc_errors("Setup Version Deletion"):
-            request = setup_version_dto_pb2.DeleteSetupVersionRequest(setup_version_id=setup_version_id)
-            result = (await self.exec_grpc_query("DeleteSetupVersion", request)).result
-            if result.WhichOneof("outcome") == "error":
-                logger.warning(
-                    "Setup version '%s' deletion refused: %s %s",
-                    setup_version_id,
-                    result.error.code,
-                    result.error.message,
-                )
-                return False
-            logger.debug("Setup version '%s' deleted", setup_version_id)
-            return True
+        try:
+            async with self.handle_grpc_errors("Setup Version Deletion"):
+                request = setup_version_dto_pb2.DeleteSetupVersionRequest(setup_version_id=setup_version_id)
+                result = (await self.exec_grpc_query("DeleteSetupVersion", request)).result
+        except SetupNotFoundError as error:
+            logger.warning("Setup version '%s' deletion refused: %s", setup_version_id, error)
+            return False
+        if result.WhichOneof("outcome") == "error":
+            logger.warning(
+                "Setup version '%s' deletion refused: %s %s",
+                setup_version_id,
+                result.error.code,
+                result.error.message,
+            )
+            return False
+        logger.debug("Setup version '%s' deleted", setup_version_id)
+        return True
 
     async def list_setup_versions(self, setup_dict: dict[str, Any]) -> SetupVersionPage:
         """List a setup's versions, most recent first.
 
         Args:
-            setup_dict: Dictionary with 'setup_id' and optional 'limit' / 'offset'.
+            setup_dict: Dictionary with 'setup_id' and optional 'limit' (0 asks for 20, above 100
+                gives 100) / 'offset'.
 
         Returns:
             The requested page, its total count and the currently active version id. A result
-            holding an OperationError is dropped from the page and logged.
+            holding an OperationError, or a version that cannot be read (no content, no creation
+            time, a NaN), is dropped from the page and logged.
 
         Raises:
-            ValueError: If the setup_id is missing.
+            ValueError: If the setup_id is missing or the limit is negative.
             ServerError: If gRPC operation fails.
             SetupServiceError: For any unexpected internal error.
         """
@@ -555,21 +618,27 @@ class GrpcSetup(SetupStrategy, GrpcClientWrapper):
         if not setup_id:
             msg = "setup_id is required"
             raise ValueError(msg)
+        # The proto holds limit to 1..100: resolved before the call, never sent out of range.
+        limit = self.page_limit(setup_dict.get("limit"))
         async with self.handle_grpc_errors("List Setup Versions"):
-            # The proto floors limit at 1, so an unset/zero limit would be rejected outright.
             request = setup_version_dto_pb2.ListSetupVersionsRequest(
                 setup_id=setup_id,
-                pagination=pagination_pb2.PaginationRequest(
-                    limit=int(setup_dict.get("limit") or 20),
-                    offset=int(setup_dict.get("offset") or 0),
-                ),
+                pagination=pagination_pb2.PaginationRequest(limit=limit, offset=int(setup_dict.get("offset") or 0)),
             )
             response = await self.exec_grpc_query("ListSetupVersions", request)
+            versions = []
+            for result in GrpcErrorHandlerMixin.successful_results("ListSetupVersions", response.results):
+                try:
+                    versions.append(SetupVersionData(**ProtoUtils.proto_to_dict(result.version, with_defaults=True)))
+                except (ValueError, json_format.Error) as error:  # ruff: ignore[try-except-in-loop]
+                    logger.warning(
+                        "[VALIDATE SETUP-LIST-SKIP-UNREADABLE] ListSetupVersions dropped version %s (%d bytes): %s",
+                        result.identifier,
+                        result.version.ByteSize(),
+                        error,
+                    )
             return SetupVersionPage(
-                setup_versions=[
-                    SetupVersionData(**ProtoUtils.proto_to_dict(result.version, with_defaults=True))
-                    for result in GrpcErrorHandlerMixin.successful_results("ListSetupVersions", response.results)
-                ],
+                setup_versions=versions,
                 total_count=response.bulk.pagination.total_count,
                 current_setup_version_id=response.current_setup_version_id,
             )

@@ -137,7 +137,9 @@ class SharedRedisListener:
         reg_t0 = time.perf_counter_ns()
         self._task_sessions[task_id] = session
         self._task_refs[task_id] = task
-        task.add_done_callback(lambda _: self.unregister(task_id))
+        # Dedup memory belongs to the registration it replaces: a predecessor's cancel must not mute this run's.
+        self._last_seen.pop(task_id, None)
+        task.add_done_callback(lambda done: self.unregister(task_id, done))
 
         self._counters["subscribed"] += 1
         logger.debug(
@@ -148,8 +150,22 @@ class SharedRedisListener:
             SharedRedisListener.PROCESS_ID,
         )
 
-    def unregister(self, task_id: str) -> None:
-        """Drop the task_id. Loop lifetime is process-wide; ``close()`` is the only stop site."""
+    def unregister(self, task_id: str, task: asyncio.Task[None] | None = None) -> None:
+        """Drop the task_id. Loop lifetime is process-wide; ``close()`` is the only stop site.
+
+        Args:
+            task_id: The id to drop.
+            task: When given, drop only while ``task`` is the one registered under ``task_id``.
+        """
+        if task is not None and self._task_refs.get(task_id, task) is not task:
+            # TODO(validate): SIGNAL-SUCCESSOR-STAYS-REGISTERED a run that ends after a newer run of the same id
+            # registered leaves it registered; a cancel for the id reaches the newer run
+            logger.info(
+                "[VALIDATE SIGNAL-SUCCESSOR-STAYS-REGISTERED] finished run leaves its successor registered: task_id=%s",
+                task_id,
+                extra={"task_id": task_id},
+            )
+            return
         self._task_refs.pop(task_id, None)
         self._task_sessions.pop(task_id, None)
         self._last_seen.pop(task_id, None)
@@ -243,13 +259,25 @@ class SharedRedisListener:
         if not channel.startswith("signal_ch:"):
             return None
         task_id = channel[len("signal_ch:") :]
-        raw_json = msg["data"].decode() if isinstance(msg["data"], bytes) else msg["data"]
         try:
+            raw_json = msg["data"].decode() if isinstance(msg["data"], bytes) else msg["data"]
             data = json.loads(raw_json)
-        except (json.JSONDecodeError, TypeError):
-            logger.warning("Invalid JSON in signal for task_id=%s", task_id)
-            return None
-        return task_id, data, raw_json
+        except (ValueError, TypeError):  # ValueError covers JSONDecodeError and UnicodeDecodeError
+            data = None
+        if isinstance(data, dict):
+            pub_ns = data.get("published_at_ns") or 0
+            # 64 bits: the e2e latency maths turns it into a float, which overflows past ~1e308.
+            if isinstance(data.get("action", ""), str) and isinstance(pub_ns, int) and pub_ns.bit_length() <= 64:  # ruff: ignore[magic-value-comparison]
+                return task_id, data, raw_json
+        # A raise here would cost the listener its subscription and the signals published during the backoff.
+        # TODO(validate): SIGNAL-UNUSABLE-PAYLOAD-DROPPED a peer payload that is not a UTF-8 JSON object with a string
+        # action and an integer published_at_ns is dropped; listener_restarts stays 0 and the next cancel lands
+        logger.warning(
+            "[VALIDATE SIGNAL-UNUSABLE-PAYLOAD-DROPPED] unusable signal dropped: task_id=%s, payload size %d",
+            task_id,
+            len(msg["data"]) if isinstance(msg["data"], (bytes, str)) else 0,
+        )
+        return None
 
     async def _listen_loop(self) -> None:
         """Drain PubSub messages; exponential-backoff retry on transient Redis errors."""

@@ -1,10 +1,12 @@
 """Healthcheck ping trigger - simple alive check."""
 
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, ClassVar, Literal
 
+from digitalkin.logger import logger
 from digitalkin.mixins import BaseMixin
 from digitalkin.models.module.module_context import ModuleContext
+from digitalkin.models.module.module_types import DataModel
 from digitalkin.models.module.utility import (
     HealthcheckPingInput,
     HealthcheckPingOutput,
@@ -26,7 +28,8 @@ class HealthcheckPingTrigger(TriggerHandler, BaseMixin):
     def __init__(self, context: ModuleContext) -> None:
         """Initialize the handler."""
         super().__init__(context)
-        self._request_time = datetime.now(tz=context.session.timezone)
+        # UTC instants: two readings in the module's zone subtract as wall times, off by the DST shift.
+        self._request_time = datetime.now(tz=timezone.utc)
 
     async def handle(
         self,
@@ -41,7 +44,18 @@ class HealthcheckPingTrigger(TriggerHandler, BaseMixin):
             setup_data: The setup configuration (unused for healthcheck).
             context: The module context.
         """
-        elapsed = datetime.now(tz=context.session.timezone) - self._request_time
-        latency_ms = elapsed.total_seconds() * 1000
-        output = HealthcheckPingOutput(latency_ms=latency_ms)
-        await context.callbacks.send_message(output)
+        latency_ms = (datetime.now(tz=timezone.utc) - self._request_time).total_seconds() * 1000
+        # TODO(validate): HEALTHCHECK-PING-UTC-LATENCY latency_ms is the elapsed time, also across a DST change
+        logger.info(
+            "[VALIDATE HEALTHCHECK-PING-UTC-LATENCY] healthcheck_ping latency %.1f ms from UTC instants",
+            latency_ms,
+            extra=context.session.current_ids(),
+        )
+        # TODO(validate): HEALTHCHECK-ROOT-ENVELOPE healthcheck frames reach the caller as {"root": {"protocol": ...}}
+        logger.info(
+            "[VALIDATE HEALTHCHECK-ROOT-ENVELOPE] healthcheck_ping output sent under root",
+            extra=context.session.current_ids(),
+        )
+        await context.callbacks.send_message(
+            DataModel[HealthcheckPingOutput](root=HealthcheckPingOutput(latency_ms=latency_ms))
+        )

@@ -1,225 +1,319 @@
-"""Contract tests for gRPC proto definitions.
+"""The gateway wire contract: ``docs/gateway_protocol.md`` against the installed protocol package and the SDK.
 
-Verify that generated proto stubs match expected message shapes,
-field names, enum values, and service method signatures. Catches
-proto/code drift early without running a server.
-
-Gateway lifecycle is in-band (sentinel Structs in StreamResponse.data
-keyed under data.root.protocol). The gateway exposes only the external
-consumer surface: AssociateTask, StartStream, Stream, SendSignal.
+Three parties must agree: the document consumers code against, the generated ``agentic_mesh_protocol`` stubs
+and the SDK's ``GatewayServicer``. Each test reads at least two of them; none compares a stub with itself.
 """
 
 from __future__ import annotations
 
-import importlib
+import inspect
+import re
+from pathlib import Path
+from typing import Any
 
+import protovalidate
 import pytest
 from agentic_mesh_protocol.gateway.v1 import (
     gateway_dto_pb2,
     gateway_enums_pb2,
     gateway_messages_pb2,
     gateway_service_pb2,
-    gateway_service_pb2_grpc,
 )
-from agentic_mesh_protocol.module.v1 import module_dto_pb2, module_service_pb2_grpc
-from google.protobuf import json_format, struct_pb2
+from google.protobuf.descriptor import FieldDescriptor
 
-pytestmark = [pytest.mark.contract, pytest.mark.timeout(5)]
+from digitalkin.grpc_servers.gateway_servicer import GatewayServicer
 
-
-# ===========================================================================
-# GatewayService contract — 4 RPCs: AssociateTask, StartStream, Stream, SendSignal
-# ===========================================================================
+pytestmark = [pytest.mark.comp_gateway, pytest.mark.contract, pytest.mark.timeout(10)]
 
 
-class TestGatewayServiceContract:
-    """Verify GatewayService proto shape."""
+class Protocol:
+    """The two sources of the wire contract, in comparable form."""
 
-    def test_service_has_four_rpcs(self) -> None:
-        servicer = gateway_service_pb2_grpc.GatewayServiceServicer
-        methods = {m for m in dir(servicer) if not m.startswith("_")}
-        assert methods == {"AssociateTask", "StartStream", "Stream", "SendSignal"}
+    @staticmethod
+    def doc() -> str:
+        return (Path(__file__).resolve().parents[2] / "docs" / "gateway_protocol.md").read_text()
 
-    def test_deleted_rpcs_absent(self) -> None:
-        """ProduceStream and ConsumeStream must be gone."""
-        methods = dir(gateway_service_pb2_grpc.GatewayServiceServicer)
-        assert "ProduceStream" not in methods
-        assert "ConsumeStream" not in methods
+    @staticmethod
+    def fenced_block(opening: str) -> str:
+        """Body of the fenced block of the document that starts with ``opening``.
 
-    def test_stream_frames_follow_their_direction(self) -> None:
-        """The client sends StreamRequest; the gateway answers StreamResponse."""
-        stream = gateway_service_pb2.DESCRIPTOR.services_by_name["GatewayService"].methods_by_name["Stream"]
-        assert stream.input_type.name == "StreamRequest"
-        assert stream.output_type.name == "StreamResponse"
-        assert stream.client_streaming
-        assert stream.server_streaming
+        Returns:
+            The block's text, from ``opening`` to the closing fence.
+        """
+        doc = Protocol.doc()
+        start = doc.index(opening)
+        return doc[start : doc.index("```", start)]
 
-    def test_send_signal_types(self) -> None:
-        send = gateway_service_pb2.DESCRIPTOR.services_by_name["GatewayService"].methods_by_name["SendSignal"]
-        assert send.input_type.name == "SendSignalRequest"
-        assert send.output_type.name == "SendSignalResponse"
+    @staticmethod
+    def fields(message: Any) -> dict[str, tuple[int, str, str | None]]:
+        """``{field: (number, type, oneof)}`` of a generated message.
 
-    def test_start_stream_request_fields(self) -> None:
-        fields = {f.name for f in gateway_dto_pb2.StartStreamRequest.DESCRIPTOR.fields}
-        assert fields == {"task_id", "setup_id", "mission_id"}
+        Returns:
+            The field table read from the message descriptor.
+        """
+        kinds = {
+            FieldDescriptor.TYPE_STRING: "string",
+            FieldDescriptor.TYPE_BOOL: "bool",
+            FieldDescriptor.TYPE_UINT64: "uint64",
+        }
+        table = {}
+        for field in message.DESCRIPTOR.fields:
+            if field.message_type is not None:
+                kind = field.message_type.full_name.removeprefix("agentic_mesh_protocol.gateway.v1.")
+            elif field.enum_type is not None:
+                kind = field.enum_type.name
+            else:
+                kind = kinds[field.type]
+            table[field.name] = (field.number, kind, field.containing_oneof.name if field.containing_oneof else None)
+        return table
 
-    def test_start_stream_response_fields(self) -> None:
-        fields = {f.name for f in gateway_dto_pb2.StartStreamResponse.DESCRIPTOR.fields}
-        assert fields == {"accepted", "task_id"}
+    @staticmethod
+    def violations(message: Any) -> list[tuple[str, str]]:
+        """``(field path, rule)`` of every ``buf.validate`` rule the message breaks, as the server reports them.
 
-    def test_associate_task_request_fields(self) -> None:
-        fields = {f.name for f in gateway_dto_pb2.AssociateTaskRequest.DESCRIPTOR.fields}
-        assert fields == {"parent_task_id"}
-
-    def test_associate_task_response_fields(self) -> None:
-        fields = {f.name for f in gateway_dto_pb2.AssociateTaskResponse.DESCRIPTOR.fields}
-        assert fields == {"task_id", "parent_task_id"}
-
-    def test_stream_request_is_flat_no_oneof(self) -> None:
-        """StreamRequest is flat: from_seq=1, task_id=2, data=3 — no oneof."""
-        descriptor = gateway_messages_pb2.StreamRequest.DESCRIPTOR
-        assert len(descriptor.oneofs) == 0
-        assert {f.name: f.number for f in descriptor.fields} == {"from_seq": 1, "task_id": 2, "data": 3}
-
-    def test_stream_response_fields(self) -> None:
-        """StreamResponse carries seq=1, task_id=2, data=3."""
-        descriptor = gateway_messages_pb2.StreamResponse.DESCRIPTOR
-        assert {f.name: f.number for f in descriptor.fields} == {"seq": 1, "task_id": 2, "data": 3}
-
-    def test_legacy_gateway_module_absent(self) -> None:
-        """``gateway_pb2`` (StreamServer / StreamClient / ClientSignalRequest) is gone."""
-        with pytest.raises(ModuleNotFoundError):
-            importlib.import_module("agentic_mesh_protocol.gateway.v1.gateway_pb2")
-
-    def test_deleted_messages_absent(self) -> None:
-        """Envelope, lifecycle status, heartbeat, legacy frame and signal shells — all gone."""
-        names = set(gateway_messages_pb2.DESCRIPTOR.message_types_by_name) | set(
-            gateway_dto_pb2.DESCRIPTOR.message_types_by_name
-        )
-        for name in (
-            "GatewayResponse",
-            "StreamStatus",
-            "StreamError",
-            "ServerHeartbeat",
-            "Checkpoint",
-            "ProduceStreamRequest",
-            "ConsumeStreamRequest",
-            "StreamServer",
-            "StreamClient",
-            "ClientSignalRequest",
-            "ClientSignalResponse",
-        ):
-            assert name not in names, f"{name} should be deleted"
-
-    def test_signal_action_enum_absent(self) -> None:
-        assert "SignalAction" not in gateway_enums_pb2.DESCRIPTOR.enum_types_by_name
-
-    def test_cache_scope_enum_values(self) -> None:
-        names = {v.name for v in gateway_enums_pb2.CacheScope.DESCRIPTOR.values}
-        assert names == {"CACHE_SCOPE_UNSPECIFIED", "ALL", "CHANNELS", "MODELS", "SETUP", "TOOLS", "SHARED"}
-
-    def test_send_signal_request_is_a_oneof(self) -> None:
-        descriptor = gateway_dto_pb2.SendSignalRequest.DESCRIPTOR
-        assert [f.name for f in descriptor.oneofs_by_name["signal"].fields] == ["cancel", "invalidate"]
-
-    def test_signal_payload_fields(self) -> None:
-        assert {f.name for f in gateway_messages_pb2.CancelSignal.DESCRIPTOR.fields} == {"task_id"}
-        assert {f.name for f in gateway_messages_pb2.InvalidateSignal.DESCRIPTOR.fields} == {"scope"}
-        assert {f.name for f in gateway_dto_pb2.SendSignalResponse.DESCRIPTOR.fields} == {"success", "task_id"}
+        Returns:
+            The violations, empty for a valid message.
+        """
+        try:
+            protovalidate.validate(message)
+        except protovalidate.ValidationError as error:
+            return [
+                (".".join(element.field_name for element in v.proto.field.elements), v.proto.rule_id)
+                for v in error.violations
+            ]
+        return []
 
 
-# ===========================================================================
-# Sentinel protocol contract — in-band lifecycle via data.root.protocol
-# ===========================================================================
+@pytest.mark.contract
+@pytest.mark.parity
+class TestServiceSurface:
+    """The RPCs of the document are the RPCs of the package, and the SDK serves each with the right shape."""
+
+    def test_documented_service_block_is_the_generated_service(self) -> None:
+        documented = {
+            name: (request, response, bool(client_stream), bool(server_stream))
+            for name, client_stream, request, server_stream, response in re.findall(
+                r"rpc (\w+)\((stream )?(\w+)\) returns \((stream )?(\w+)\);",
+                Protocol.fenced_block("service GatewayService {"),
+            )
+        }
+        service = gateway_service_pb2.DESCRIPTOR.services_by_name["GatewayService"]
+        generated = {
+            m.name: (m.input_type.name, m.output_type.name, m.client_streaming, m.server_streaming)
+            for m in service.methods
+        }
+
+        assert documented == generated
+        assert generated == {
+            "AssociateTask": ("AssociateTaskRequest", "AssociateTaskResponse", False, False),
+            "StartStream": ("StartStreamRequest", "StartStreamResponse", False, False),
+            "Stream": ("StreamRequest", "StreamResponse", True, True),
+            "SendSignal": ("SendSignalRequest", "SendSignalResponse", False, False),
+        }
+
+    def test_sdk_servicer_serves_every_rpc_with_the_streaming_shape_of_its_descriptor(self) -> None:
+        service = gateway_service_pb2.DESCRIPTOR.services_by_name["GatewayService"]
+        handlers = vars(GatewayServicer)
+
+        shapes = {
+            method.name: (
+                "stream" if inspect.isasyncgenfunction(handlers[method.name]) else "unary",
+                inspect.iscoroutinefunction(handlers[method.name]),
+            )
+            for method in service.methods
+        }
+
+        assert shapes == {
+            "AssociateTask": ("unary", True),
+            "StartStream": ("unary", True),
+            "Stream": ("stream", False),
+            "SendSignal": ("unary", True),
+        }
+
+    def test_package_ships_no_message_or_enum_the_document_does_not_describe(self) -> None:
+        doc = Protocol.doc()
+        shipped = {
+            *gateway_messages_pb2.DESCRIPTOR.message_types_by_name,
+            *gateway_dto_pb2.DESCRIPTOR.message_types_by_name,
+            *gateway_enums_pb2.DESCRIPTOR.enum_types_by_name,
+        }
+
+        assert shipped == {
+            "StreamRequest",
+            "StreamResponse",
+            "CancelSignal",
+            "InvalidateSignal",
+            "AssociateTaskRequest",
+            "AssociateTaskResponse",
+            "StartStreamRequest",
+            "StartStreamResponse",
+            "SendSignalRequest",
+            "SendSignalResponse",
+            "CacheScope",
+        }
+        assert sorted(name for name in shipped if f"`{name}`" not in doc and f"{name})" not in doc) == []
 
 
-class TestSentinelProtocolContract:
-    """Verify the SDK utility models carry the renamed sentinels."""
+@pytest.mark.contract
+@pytest.mark.wire
+class TestMessageShapes:
+    """Field numbers and types are what a consumer compiled against the document sends and reads."""
 
-    def test_end_of_stream_renamed_to_stream_end(self) -> None:
-        """EndOfStreamOutput.protocol must be 'stream.end' (not 'end_of_stream')."""
-        from digitalkin.models.module.utility import EndOfStreamOutput
+    def test_stream_frames_match_the_documented_shapes_and_differ_only_by_the_name_of_field_one(self) -> None:
+        doc = Protocol.doc()
+        request = Protocol.fields(gateway_messages_pb2.StreamRequest)
+        response = Protocol.fields(gateway_messages_pb2.StreamResponse)
 
-        assert EndOfStreamOutput().protocol == "stream.end"
+        assert "{ uint64 from_seq, string task_id, google.protobuf.Struct data }" in doc
+        assert "{ uint64 seq, string task_id, google.protobuf.Struct data }" in doc
+        assert request == {
+            "from_seq": (1, "uint64", None),
+            "task_id": (2, "string", None),
+            "data": (3, "google.protobuf.Struct", None),
+        }
+        assert response == {"seq": request["from_seq"], "task_id": request["task_id"], "data": request["data"]}
 
-    def test_sentinel_namespace_is_stream_dot(self) -> None:
-        """All gateway-emitted control sentinels live under the 'stream.' namespace."""
-        from digitalkin.models.module.utility import EndOfStreamOutput
+    def test_unary_messages(self) -> None:
+        tables = {
+            message.DESCRIPTOR.name: Protocol.fields(message)
+            for message in (
+                gateway_dto_pb2.StartStreamRequest,
+                gateway_dto_pb2.StartStreamResponse,
+                gateway_dto_pb2.AssociateTaskRequest,
+                gateway_dto_pb2.AssociateTaskResponse,
+                gateway_dto_pb2.SendSignalRequest,
+                gateway_dto_pb2.SendSignalResponse,
+                gateway_messages_pb2.CancelSignal,
+                gateway_messages_pb2.InvalidateSignal,
+            )
+        }
 
-        assert EndOfStreamOutput().protocol.startswith("stream.")
+        assert tables == {
+            "StartStreamRequest": {
+                "task_id": (1, "string", None),
+                "setup_id": (2, "string", None),
+                "mission_id": (3, "string", None),
+            },
+            "StartStreamResponse": {"accepted": (1, "bool", None), "task_id": (2, "string", None)},
+            "AssociateTaskRequest": {"parent_task_id": (1, "string", None)},
+            "AssociateTaskResponse": {"task_id": (1, "string", None), "parent_task_id": (2, "string", None)},
+            "SendSignalRequest": {
+                "cancel": (1, "CancelSignal", "signal"),
+                "invalidate": (2, "InvalidateSignal", "signal"),
+            },
+            "SendSignalResponse": {"success": (1, "bool", None), "task_id": (2, "string", None)},
+            "CancelSignal": {"task_id": (1, "string", None)},
+            "InvalidateSignal": {"scope": (1, "CacheScope", None)},
+        }
+
+    def test_documented_start_stream_fields_are_the_request_fields(self) -> None:
+        doc = Protocol.doc()
+        section = doc[doc.index("### `StartStream`") : doc.index("### `Stream`")]
+        documented = dict(re.findall(r"^\| `(\w+)` \| `(\w+)` \|", section, flags=re.MULTILINE))
+
+        assert documented == {
+            name: kind for name, (_, kind, _) in Protocol.fields(gateway_dto_pb2.StartStreamRequest).items()
+        }
+
+    def test_documented_cache_scope_enum_is_the_generated_enum(self) -> None:
+        documented = {
+            name: int(number)
+            for name, number in re.findall(
+                r"^\s*(\w+)\s*=\s*(\d+);", Protocol.fenced_block("enum CacheScope {"), re.MULTILINE
+            )
+        }
+
+        assert documented == {value.name: value.number for value in gateway_enums_pb2.CacheScope.DESCRIPTOR.values}
+        assert documented == {
+            "CACHE_SCOPE_UNSPECIFIED": 0,
+            "ALL": 1,
+            "CHANNELS": 2,
+            "MODELS": 3,
+            "SETUP": 4,
+            "TOOLS": 5,
+            "SHARED": 6,
+        }
 
 
-# ===========================================================================
-# ModuleService contract
-# ===========================================================================
+@pytest.mark.contract
+@pytest.mark.validation
+class TestRequestRules:
+    """The ``buf.validate`` rules the document states, as the server evaluates them on a unary request."""
 
+    @pytest.mark.parametrize(
+        ("fields", "violations"),
+        [
+            ({"task_id": "9f1c-task_1.a:b", "setup_id": "setups:s", "mission_id": "missions:m"}, []),
+            ({}, [("task_id", "required"), ("setup_id", "required"), ("mission_id", "required")]),
+            ({"task_id": "t", "setup_id": "x-setups:s", "mission_id": "missions:m"}, [("setup_id", "string.prefix")]),
+            ({"task_id": "t", "setup_id": "Setups:s1", "mission_id": "missions:m"}, [("setup_id", "string.prefix")]),
+            ({"task_id": "t", "setup_id": "setups:", "mission_id": "missions:m"}, [("setup_id", "string.min_len")]),
+            (
+                {"task_id": "t", "setup_id": "setups:s", "mission_id": "setups:m12345"},
+                [("mission_id", "string.prefix")],
+            ),
+            (
+                {"task_id": "t", "setup_id": "missions:m", "mission_id": "missions:m"},
+                [("setup_id", "string.prefix")],
+            ),
+            (
+                {"task_id": "has space", "setup_id": "setups:s", "mission_id": "missions:m"},
+                [("task_id", "string.pattern")],
+            ),
+            (
+                {"task_id": "t" * 257, "setup_id": "setups:s", "mission_id": "missions:m"},
+                [("task_id", "string.max_len")],
+            ),
+            ({"task_id": "t" * 256, "setup_id": "setups:s", "mission_id": "missions:m"}, []),
+        ],
+        ids=[
+            "valid",
+            "empty",
+            "setup-prefix-not-at-start",
+            "setup-prefix-wrong-case",
+            "setup-prefix-alone",
+            "mission-with-setup-prefix",
+            "setup-with-mission-prefix",
+            "task-id-with-space",
+            "task-id-257-chars",
+            "task-id-256-chars",
+        ],
+    )
+    def test_start_stream_ids(self, fields: dict[str, str], violations: list[tuple[str, str]]) -> None:
+        assert Protocol.violations(gateway_dto_pb2.StartStreamRequest(**fields)) == violations
 
-class TestModuleServiceContract:
-    """Verify ModuleService proto shape."""
+    @pytest.mark.parametrize(
+        ("request_message", "violations"),
+        [
+            (gateway_dto_pb2.SendSignalRequest(), [("signal", "required")]),
+            (
+                gateway_dto_pb2.SendSignalRequest(cancel=gateway_messages_pb2.CancelSignal()),
+                [("cancel.task_id", "required")],
+            ),
+            (gateway_dto_pb2.SendSignalRequest(cancel=gateway_messages_pb2.CancelSignal(task_id="t-1")), []),
+            (
+                gateway_dto_pb2.SendSignalRequest(invalidate=gateway_messages_pb2.InvalidateSignal()),
+                [("invalidate.scope", "required")],
+            ),
+            (
+                gateway_dto_pb2.SendSignalRequest(invalidate=gateway_messages_pb2.InvalidateSignal(scope=7)),
+                [("invalidate.scope", "enum.defined_only")],
+            ),
+            (
+                gateway_dto_pb2.SendSignalRequest(
+                    invalidate=gateway_messages_pb2.InvalidateSignal(scope=gateway_enums_pb2.SHARED)
+                ),
+                [],
+            ),
+        ],
+        ids=["no-signal", "cancel-without-task", "cancel", "scope-unspecified", "scope-undefined", "scope-shared"],
+    )
+    def test_send_signal_holds_exactly_one_usable_signal(
+        self, request_message: Any, violations: list[tuple[str, str]]
+    ) -> None:
+        assert Protocol.violations(request_message) == violations
 
-    def test_start_module_is_server_streaming(self) -> None:
-        assert "StartModule" in dir(module_service_pb2_grpc.ModuleServiceServicer)
-
-    def test_no_stream_module_rpc(self) -> None:
-        """StreamModule BiDi was removed — verify it stays removed."""
-        assert "StreamModule" not in dir(module_service_pb2_grpc.ModuleServiceServicer)
-
-    def test_start_module_request_fields(self) -> None:
-        fields = {f.name for f in module_dto_pb2.StartModuleRequest.DESCRIPTOR.fields}
-        assert {"input", "setup_id", "mission_id"} <= fields
-
-    def test_start_module_response_fields(self) -> None:
-        """``success`` / ``output`` moved into the ``ModuleResult result`` envelope."""
-        fields = {f.name for f in module_dto_pb2.StartModuleResponse.DESCRIPTOR.fields}
-        assert fields == {"job_id", "result"}
-
-
-# ===========================================================================
-# Proto serialization round-trip — flat Stream frames
-# ===========================================================================
-
-
-class TestProtoSerialization:
-    """Verify proto messages serialize and deserialize correctly."""
-
-    def test_stream_response_roundtrip(self) -> None:
-        data = struct_pb2.Struct()
-        data.update({"root": {"protocol": "message", "content": "hello"}})
-
-        restored = gateway_messages_pb2.StreamResponse()
-        restored.ParseFromString(
-            gateway_messages_pb2.StreamResponse(seq=42, task_id="t1", data=data).SerializeToString()
-        )
-
-        assert restored.seq == 42
-        d = json_format.MessageToDict(restored.data)
-        assert d["root"]["content"] == "hello"
-        assert d["root"]["protocol"] == "message"
-
-    def test_stream_request_init_roundtrip(self) -> None:
-        restored = gateway_messages_pb2.StreamRequest()
-        restored.ParseFromString(gateway_messages_pb2.StreamRequest(task_id="t1", from_seq=10).SerializeToString())
-
-        assert restored.task_id == "t1"
-        assert restored.from_seq == 10
-        assert len(restored.data.fields) == 0
-
-    def test_stream_request_data_roundtrip(self) -> None:
-        data = struct_pb2.Struct()
-        data.update({"upstream": "input"})
-        restored = gateway_messages_pb2.StreamRequest()
-        restored.ParseFromString(gateway_messages_pb2.StreamRequest(data=data).SerializeToString())
-
-        assert restored.data.fields["upstream"].string_value == "input"
-
-    def test_frames_are_wire_compatible(self) -> None:
-        """The dial-back re-wraps a StreamResponse as a StreamRequest: seq lands in from_seq."""
-        data = struct_pb2.Struct()
-        data.update({"root": {"protocol": "stream.end"}})
-        as_request = gateway_messages_pb2.StreamRequest.FromString(
-            gateway_messages_pb2.StreamResponse(seq=7, task_id="t1", data=data).SerializeToString()
-        )
-
-        assert as_request.from_seq == 7
-        assert as_request.task_id == "t1"
-        assert as_request.data == data
+    def test_first_stream_frame_is_not_rejected_by_the_rules(self) -> None:
+        # "``Stream`` frames are not rejected that way — a bad frame surfaces in-band as ``stream.error``."
+        assert Protocol.violations(gateway_messages_pb2.StreamRequest()) == []
+        assert Protocol.violations(gateway_messages_pb2.StreamRequest(from_seq=2**64 - 1)) == []

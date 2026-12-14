@@ -1,498 +1,662 @@
-"""Tests for conditional schema utilities."""
+"""Conditional field visibility: the emitted JSON Schema, judged by a JSON Schema validator.
 
-from typing import Annotated, Literal
+The contract (``docs/module_authoring.md``): ``Conditional(trigger=..., show_when=...)`` in
+``Annotated`` metadata, with ``ConditionalSchemaMixin`` as a base, emits ``if``/``then`` clauses so a
+form shows the field only when the trigger matches. The clauses are checked twice: as exact
+documents, and by what ``jsonschema`` (an implementation the SDK does not own) accepts and refuses.
+"""
 
-from pydantic import BaseModel, ConfigDict, Field
+from enum import Enum
+from typing import Annotated, Any, Literal
 
-from digitalkin.utils.conditional_schema import (
-    Conditional,
-    ConditionalField,
-    ConditionalSchemaMixin,
-)
+import jsonschema
+import pytest
+from annotated_types import MinLen
+from hypothesis import given
+from hypothesis import strategies as st
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, ValidationError
+from pydantic.json_schema import SkipJsonSchema
+
+from digitalkin.utils.conditional_schema import Conditional, ConditionalField, ConditionalSchemaMixin
 from digitalkin.utils.schema_splitter import SchemaSplitter
 
+pytestmark = [pytest.mark.comp_utils]
 
-class TestConditionalField:
-    """Tests for the ConditionalField metadata class."""
 
-    def test_creates_with_boolean_show_when(self) -> None:
-        """Test ConditionalField with boolean show_when value."""
-        cond = ConditionalField(trigger="enabled", show_when=True)
+class Engine(str, Enum):
+    """Search engines, published through a ``$ref``."""
 
-        assert cond.trigger == "enabled"
-        assert cond.show_when is True
-        assert cond.required_when_shown is True
+    DUCKDUCKGO = "duckduckgo"
+    TAVILY = "tavily"
 
-    def test_creates_with_string_show_when(self) -> None:
-        """Test ConditionalField with string show_when value."""
-        cond = ConditionalField(trigger="mode", show_when="advanced")
 
-        assert cond.trigger == "mode"
-        assert cond.show_when == "advanced"
+class Retry(BaseModel):
+    """Nested model, published through a ``$ref``."""
 
-    def test_creates_with_list_show_when(self) -> None:
-        """Test ConditionalField with list show_when value."""
-        cond = ConditionalField(trigger="mode", show_when=["standard", "advanced"])
+    attempts: int = 3
 
-        assert cond.trigger == "mode"
-        assert cond.show_when == ["standard", "advanced"]
 
-    def test_normalizes_single_item_list(self) -> None:
-        """Test that single-item list is normalized to scalar."""
-        cond = ConditionalField(trigger="mode", show_when=["advanced"])
+class Tools(ConditionalSchemaMixin):
+    """Every decision of the mixin in one model: bool, const, enum, grouping, required, ``$ref``."""
 
-        assert cond.show_when == "advanced"
+    model_config = ConfigDict(json_schema_extra={"ui:order": ["mode", "web_search", "engine"]})
 
-    def test_required_when_shown_default(self) -> None:
-        """Test that required_when_shown defaults to True."""
-        cond = ConditionalField(trigger="enabled", show_when=True)
-        assert cond.required_when_shown is True
+    mode: Literal["basic", "standard", "advanced"] = "basic"
+    web_search: bool = Field(..., title="Web search")
+    engine: Annotated[Engine, Conditional(trigger="web_search", show_when=True)] = Field(
+        default=Engine.DUCKDUCKGO,
+        description="Search engine",
+        json_schema_extra={"ui:widget": "select"},
+    )
+    offline_note: Annotated[str, Conditional(trigger="web_search", show_when=False, required_when_shown=False)] = "n/a"
+    name: str = "agent"
+    retry: Annotated[Retry, Conditional(trigger="mode", show_when=["standard", "advanced"])] = Field(
+        default_factory=Retry
+    )
+    api_key: Annotated[str, MinLen(4), Conditional(trigger="web_search", show_when=True)] = Field(...)
+    expert_flag: Annotated[bool, Conditional(trigger="mode", show_when=["advanced"], required_when_shown=False)] = False
+    # Optional, in the same group as the two required fields above: the group's required list names only those.
+    region: Annotated[str, Conditional(trigger="web_search", show_when=True, required_when_shown=False)] = "eu"
 
-    def test_required_when_shown_false(self) -> None:
-        """Test ConditionalField with required_when_shown=False."""
-        cond = ConditionalField(trigger="enabled", show_when=True, required_when_shown=False)
-        assert cond.required_when_shown is False
 
-    def test_conditional_alias(self) -> None:
-        """Test that Conditional is an alias for ConditionalField."""
+class ToolsValidity:
+    """What the contract says a ``Tools`` document must satisfy, written without the schema."""
+
+    @staticmethod
+    def expected(doc: dict[str, Any]) -> bool:
+        """Tell whether ``doc`` respects the visibility rules of ``Tools``.
+
+        Args:
+            doc: Candidate setup content.
+
+        Returns:
+            True when the always-visible fields are valid and every shown field is valid.
+        """
+        if "web_search" not in doc or not isinstance(doc["web_search"], bool):
+            return False
+        if "mode" in doc and doc["mode"] not in {"basic", "standard", "advanced"}:
+            return False
+        if "name" in doc and not isinstance(doc["name"], str):
+            return False
+        search_on = doc["web_search"] is True
+        search_off = doc["web_search"] is False
+        mode = doc.get("mode")
+        if search_on:
+            if doc.get("engine") not in {"duckduckgo", "tavily"}:
+                return False
+            if not isinstance(doc.get("api_key"), str) or len(doc["api_key"]) < 4:
+                return False
+            if "region" in doc and not isinstance(doc["region"], str):
+                return False
+        if search_off and "offline_note" in doc and not isinstance(doc["offline_note"], str):
+            return False
+        if mode in {"standard", "advanced"}:
+            retry = doc.get("retry")
+            if not isinstance(retry, dict):
+                return False
+            if "attempts" in retry and (isinstance(retry["attempts"], bool) or not isinstance(retry["attempts"], int)):
+                return False
+        return not (mode == "advanced" and "expert_flag" in doc and not isinstance(doc["expert_flag"], bool))
+
+
+@pytest.mark.unit
+class TestConditionalFieldNormalization:
+    """``show_when`` accepts a bool, a string or a list; only a one-item list is collapsed."""
+
+    @pytest.mark.parametrize(
+        ("given_value", "stored"),
+        [
+            (True, True),
+            (False, False),
+            ("advanced", "advanced"),
+            (["advanced"], "advanced"),
+            (["standard", "advanced"], ["standard", "advanced"]),
+            (["advanced", "standard"], ["advanced", "standard"]),
+            ([], []),
+        ],
+    )
+    def test_show_when_is_stored_as_the_contract_says(self, given_value: Any, stored: Any) -> None:
+        cond = ConditionalField(trigger="mode", show_when=given_value)
+
+        assert cond.show_when == stored
+        assert type(cond.show_when) is type(stored)
+        assert (cond.trigger, cond.required_when_shown) == ("mode", True)
+
+    def test_conditional_is_the_documented_alias(self) -> None:
+        from digitalkin.utils import Conditional as ExportedConditional
+
+        assert ExportedConditional is ConditionalField
         assert Conditional is ConditionalField
 
 
-class TestGetConditionalMetadata:
-    """Tests for get_conditional_metadata function."""
+@pytest.mark.unit
+class TestMetadataLookup:
+    """The marker is found wherever it sits in the ``Annotated`` metadata."""
 
-    def test_extracts_conditional_from_annotated(self) -> None:
-        """Test extraction from Annotated field."""
+    def test_marker_is_found_behind_other_metadata(self) -> None:
         cond = ConditionalField(trigger="enabled", show_when=True)
 
         class Model(BaseModel):
-            option: Annotated[str, cond] = "default"
+            plain: str = "v"
+            constrained: Annotated[str, MinLen(2), "note"] = "vv"
+            option: Annotated[str, MinLen(2), "note", cond, "trailing"] = "vv"
 
-        result = ConditionalSchemaMixin.get_conditional_metadata(Model.model_fields["option"])
-        assert result is cond
-
-    def test_returns_none_without_conditional(self) -> None:
-        """Test returns None when no ConditionalField metadata."""
-
-        class Model(BaseModel):
-            field: str = "value"
-
-        result = ConditionalSchemaMixin.get_conditional_metadata(Model.model_fields["field"])
-        assert result is None
-
-    def test_returns_none_with_other_metadata(self) -> None:
-        """Test returns None with other Annotated metadata."""
-
-        class Model(BaseModel):
-            field: Annotated[str, "some_other_metadata"] = "value"
-
-        result = ConditionalSchemaMixin.get_conditional_metadata(Model.model_fields["field"])
-        assert result is None
-
-
-class TestHasConditional:
-    """Tests for the has_conditional function."""
-
-    def test_returns_true_with_conditional_metadata(self) -> None:
-        """Test detection when ConditionalField is present."""
-
-        class Model(BaseModel):
-            option: Annotated[str, Conditional(trigger="enabled", show_when=True)] = "value"
-
+        assert ConditionalSchemaMixin.get_conditional_metadata(Model.model_fields["option"]) is cond
         assert ConditionalSchemaMixin.has_conditional(Model.model_fields["option"]) is True
+        for name in ("plain", "constrained"):
+            assert ConditionalSchemaMixin.get_conditional_metadata(Model.model_fields[name]) is None
+            assert ConditionalSchemaMixin.has_conditional(Model.model_fields[name]) is False
 
-    def test_returns_false_without_conditional(self) -> None:
-        """Test returns False when no ConditionalField."""
 
-        class Model(BaseModel):
-            field: str = "value"
+@pytest.mark.contract
+class TestGeneratedSchema:
+    """The exact document handed to react-jsonschema-form."""
 
-        assert ConditionalSchemaMixin.has_conditional(Model.model_fields["field"]) is False
-
-
-class TestConditionalSchemaMixin:
-    """Tests for ConditionalSchemaMixin JSON schema generation."""
-
-    def test_generates_if_then_for_boolean_condition(self) -> None:
-        """Test schema generation for boolean conditional."""
-
-        class Config(ConditionalSchemaMixin):
-            enabled: bool = Field(default=False)
-            option: Annotated[
-                str,
-                Conditional(trigger="enabled", show_when=True),
-            ] = Field(default="value")
-
-        schema = Config.model_json_schema()
-
-        # option should not be in main properties
-        assert "option" not in schema["properties"]
-
-        # enabled should be in main properties
-        assert "enabled" in schema["properties"]
-
-        # allOf should contain if/then clause
-        assert "allOf" in schema
-        assert len(schema["allOf"]) == 1
-
-        if_then = schema["allOf"][0]
-        assert if_then["if"]["properties"]["enabled"]["const"] is True
-        assert "option" in if_then["then"]["properties"]
-        assert "option" in if_then["then"]["required"]
-
-    def test_generates_if_then_for_string_condition(self) -> None:
-        """Test schema generation for string (enum) conditional."""
-
-        class Config(ConditionalSchemaMixin):
-            mode: Literal["basic", "advanced"] = Field(default="basic")
-            advanced_option: Annotated[
-                str,
-                Conditional(trigger="mode", show_when="advanced"),
-            ] = Field(default="value")
-
-        schema = Config.model_json_schema()
-
-        # advanced_option should not be in main properties
-        assert "advanced_option" not in schema["properties"]
-
-        # mode should be in main properties
-        assert "mode" in schema["properties"]
-
-        # allOf should contain if/then clause with const
-        assert "allOf" in schema
-        if_then = schema["allOf"][0]
-        assert if_then["if"]["properties"]["mode"]["const"] == "advanced"
-
-    def test_generates_if_then_for_list_condition(self) -> None:
-        """Test schema generation for list (multiple values) conditional."""
-
-        class Config(ConditionalSchemaMixin):
-            mode: Literal["basic", "standard", "advanced"] = Field(default="basic")
-            shared_option: Annotated[
-                str,
-                Conditional(trigger="mode", show_when=["standard", "advanced"]),
-            ] = Field(default="value")
-
-        schema = Config.model_json_schema()
-
-        # shared_option should not be in main properties
-        assert "shared_option" not in schema["properties"]
-
-        # allOf should contain if/then clause with enum
-        assert "allOf" in schema
-        if_then = schema["allOf"][0]
-        assert "enum" in if_then["if"]["properties"]["mode"]
-        assert set(if_then["if"]["properties"]["mode"]["enum"]) == {"standard", "advanced"}
-
-    def test_groups_multiple_fields_same_condition(self) -> None:
-        """Test that multiple fields with same condition are grouped."""
-
-        class Config(ConditionalSchemaMixin):
-            enabled: bool = Field(default=False)
-            option1: Annotated[
-                str,
-                Conditional(trigger="enabled", show_when=True),
-            ] = Field(default="val1")
-            option2: Annotated[
-                str,
-                Conditional(trigger="enabled", show_when=True),
-            ] = Field(default="val2")
-
-        schema = Config.model_json_schema()
-
-        # Should have single allOf entry with both fields
-        assert len(schema["allOf"]) == 1
-        then_props = schema["allOf"][0]["then"]["properties"]
-        assert "option1" in then_props
-        assert "option2" in then_props
-
-    def test_multiple_conditions_different_triggers(self) -> None:
-        """Test multiple conditions with different triggers."""
-
-        class Config(ConditionalSchemaMixin):
-            feature_a: bool = Field(default=False)
-            feature_b: bool = Field(default=False)
-            option_a: Annotated[
-                str,
-                Conditional(trigger="feature_a", show_when=True),
-            ] = Field(default="val_a")
-            option_b: Annotated[
-                str,
-                Conditional(trigger="feature_b", show_when=True),
-            ] = Field(default="val_b")
-
-        schema = Config.model_json_schema()
-
-        # Should have two allOf entries
-        assert len(schema["allOf"]) == 2
-
-        # Verify each condition
-        triggers = [item["if"]["required"][0] for item in schema["allOf"]]
-        assert set(triggers) == {"feature_a", "feature_b"}
-
-    def test_required_when_shown_false_excludes_from_required(self) -> None:
-        """Test that required_when_shown=False excludes field from required."""
-
-        class Config(ConditionalSchemaMixin):
-            enabled: bool = Field(default=False)
-            optional_field: Annotated[
-                str,
-                Conditional(trigger="enabled", show_when=True, required_when_shown=False),
-            ] = Field(default="value")
-
-        schema = Config.model_json_schema()
-
-        then_clause = schema["allOf"][0]["then"]
-        # Field should be in properties but not in required
-        assert "optional_field" in then_clause["properties"]
-        assert "required" not in then_clause or "optional_field" not in then_clause.get("required", [])
-
-    def test_preserves_ui_properties(self) -> None:
-        """Test that ui:* properties are preserved in conditional fields."""
-
-        class Config(ConditionalSchemaMixin):
-            enabled: bool = Field(default=False)
-            styled_option: Annotated[
-                str,
-                Conditional(trigger="enabled", show_when=True),
-            ] = Field(
-                default="value",
-                json_schema_extra={"ui:widget": "select", "ui:placeholder": "Choose..."},
-            )
-
-        schema = Config.model_json_schema()
-
-        field_schema = schema["allOf"][0]["then"]["properties"]["styled_option"]
-        assert field_schema.get("ui:widget") == "select"
-        assert field_schema.get("ui:placeholder") == "Choose..."
-
-    def test_removes_conditional_fields_from_required(self) -> None:
-        """Test that conditional fields are removed from main required array."""
-
-        class Config(ConditionalSchemaMixin):
-            enabled: bool = Field(...)  # Required
-            conditional_required: Annotated[
-                str,
-                Conditional(trigger="enabled", show_when=True),
-            ] = Field(...)  # Required when shown
-
-        schema = Config.model_json_schema()
-
-        # Main required should only have enabled
-        assert "required" in schema
-        assert "enabled" in schema["required"]
-        assert "conditional_required" not in schema["required"]
-
-        # conditional_required should be in then.required
-        assert "conditional_required" in schema["allOf"][0]["then"]["required"]
-
-    def test_no_allof_without_conditional_fields(self) -> None:
-        """Test that allOf is not added when no conditional fields."""
-
-        class Config(ConditionalSchemaMixin):
-            normal_field: str = Field(default="value")
-            another_field: int = Field(default=42)
-
-        schema = Config.model_json_schema()
-
-        assert "allOf" not in schema
-
-    def test_model_config_preserved(self) -> None:
-        """Test that model_config json_schema_extra is preserved."""
-
-        class Config(ConditionalSchemaMixin):
-            model_config = ConfigDict(json_schema_extra={"ui:order": ["enabled", "option"]})
-
-            enabled: bool = Field(default=False)
-            option: Annotated[
-                str,
-                Conditional(trigger="enabled", show_when=True),
-            ] = Field(default="value")
-
-        schema = Config.model_json_schema()
-
-        assert schema.get("ui:order") == ["enabled", "option"]
-
-
-class TestSchemaSplitterIntegration:
-    """Tests for SchemaSplitter compatibility with conditional schemas."""
-
-    def test_schema_splitter_extracts_ui_from_conditionals(self) -> None:
-        """Test that SchemaSplitter correctly extracts ui:* from conditional fields."""
-
-        class Config(ConditionalSchemaMixin):
-            enabled: bool = Field(
-                default=False,
-                json_schema_extra={"ui:widget": "checkbox"},
-            )
-            option: Annotated[
-                Literal["a", "b", "c"],
-                Conditional(trigger="enabled", show_when=True),
-            ] = Field(
-                default="a",
-                json_schema_extra={"ui:widget": "select"},
-            )
-
-        combined = Config.model_json_schema()
-        json_schema, ui_schema = SchemaSplitter.split(combined)
-
-        # JSON schema should have allOf structure
-        assert "allOf" in json_schema
-
-        # UI schema should have widget info for enabled
-        assert ui_schema.get("enabled", {}).get("ui:widget") == "checkbox"
-
-        # UI schema should also have widget info for conditional option
-        assert ui_schema.get("option", {}).get("ui:widget") == "select"
-
-
-class TestComplexConditionalScenarios:
-    """Tests for complex conditional field scenarios."""
-
-    def test_enum_trigger_with_multiple_dependent_fields(self) -> None:
-        """Test enum trigger with fields depending on different values."""
-
-        class Config(ConditionalSchemaMixin):
-            mode: Literal["basic", "standard", "advanced"] = Field(default="basic")
-
-            # Only for standard mode
-            standard_only: Annotated[
-                str,
-                Conditional(trigger="mode", show_when="standard"),
-            ] = Field(default="std")
-
-            # Only for advanced mode
-            advanced_only: Annotated[
-                str,
-                Conditional(trigger="mode", show_when="advanced"),
-            ] = Field(default="adv")
-
-            # For both standard and advanced
-            non_basic: Annotated[
-                str,
-                Conditional(trigger="mode", show_when=["standard", "advanced"]),
-            ] = Field(default="both")
-
-        schema = Config.model_json_schema()
-
-        # Should have 3 allOf entries
-        assert len(schema["allOf"]) == 3
-
-        # Collect conditions
-        conditions = {}
-        for item in schema["allOf"]:
-            mode_cond = item["if"]["properties"]["mode"]
-            fields = list(item["then"]["properties"].keys())
-            if "const" in mode_cond:
-                conditions[mode_cond["const"]] = fields
-            else:
-                conditions[tuple(sorted(mode_cond["enum"]))] = fields
-
-        assert conditions.get("standard") == ["standard_only"]
-        assert conditions.get("advanced") == ["advanced_only"]
-        assert ("advanced", "standard") in conditions or ("standard", "advanced") in conditions
-
-    def test_nested_model_with_conditionals(self) -> None:
-        """Test that nested models with conditionals work correctly."""
-
-        class NestedConfig(ConditionalSchemaMixin):
-            enabled: bool = Field(default=False)
-            nested_option: Annotated[
-                str,
-                Conditional(trigger="enabled", show_when=True),
-            ] = Field(default="nested")
-
-        class ParentConfig(BaseModel):
-            name: str = Field(default="parent")
-            nested: NestedConfig = Field(default_factory=NestedConfig)
-
-        schema = ParentConfig.model_json_schema()
-
-        # Nested schema should be in $defs
-        assert "$defs" in schema
-        nested_def = schema["$defs"].get("NestedConfig")
-        assert nested_def is not None
-        assert "allOf" in nested_def
-
-    def test_with_literal_enum_field(self) -> None:
-        """Test conditional with Literal type field."""
-
-        class Config(ConditionalSchemaMixin):
-            web_search_enabled: bool = Field(default=False)
-            web_search_engine: Annotated[
-                Literal["duckduckgo", "google", "bing"],
-                Conditional(trigger="web_search_enabled", show_when=True),
-            ] = Field(default="duckduckgo")
-
-        schema = Config.model_json_schema()
-
-        # Verify the enum is preserved in then clause
-        then_props = schema["allOf"][0]["then"]["properties"]
-        assert "enum" in then_props["web_search_engine"]
-        assert set(then_props["web_search_engine"]["enum"]) == {"duckduckgo", "google", "bing"}
-
-
-class TestAdaSetupIntegration:
-    """Integration test with Ada setup pattern."""
-
-    def test_ada_tools_pattern(self) -> None:
-        """Test the pattern used in Ada Tools model."""
-
-        class Tools(ConditionalSchemaMixin):
-            model_config = ConfigDict(
-                json_schema_extra={
-                    "ui:order": [
-                        "web_search_tool_enabled",
-                        "web_search_tool",
-                        "other_tool",
-                    ]
-                }
-            )
-
-            web_search_tool_enabled: bool = Field(
-                ...,
-                title="Web Search tool",
-                description="Allow your agent to browse the web.",
-                json_schema_extra={"ui:widget": "checkbox"},
-            )
-            web_search_tool: Annotated[
-                Literal["duckduckgo", "tavily", "baidusearch"],
-                Conditional(trigger="web_search_tool_enabled", show_when=True),
-            ] = Field(
-                default="duckduckgo",
-                title="Web Search Engine",
-                description="Select the search engine to use.",
-                json_schema_extra={
-                    "ui:widget": "GroupedIconSelectWidget",
-                    "ui:placeholder": "Pick one...",
-                },
-            )
-            other_tool: bool = Field(
-                default=False,
-                title="Other tool",
-                json_schema_extra={"ui:widget": "checkbox"},
-            )
-
+    def test_full_document(self) -> None:
         schema = Tools.model_json_schema()
 
-        # Verify structure
-        assert "web_search_tool_enabled" in schema["properties"]
-        assert "other_tool" in schema["properties"]
-        assert "web_search_tool" not in schema["properties"]
+        assert schema == {
+            "description": "Every decision of the mixin in one model: bool, const, enum, grouping, required, ``$ref``.",
+            "title": "Tools",
+            "type": "object",
+            "ui:order": ["mode", "web_search", "engine"],
+            "properties": {
+                "mode": {
+                    "default": "basic",
+                    "enum": ["basic", "standard", "advanced"],
+                    "title": "Mode",
+                    "type": "string",
+                },
+                "web_search": {"title": "Web search", "type": "boolean"},
+                "name": {"default": "agent", "title": "Name", "type": "string"},
+            },
+            "required": ["web_search"],
+            "allOf": [
+                {
+                    "if": {"properties": {"web_search": {"const": True}}, "required": ["web_search"]},
+                    "then": {
+                        "properties": {
+                            "engine": {
+                                "description": "Search engine",
+                                "enum": ["duckduckgo", "tavily"],
+                                "title": "Engine",
+                                "type": "string",
+                                "default": "duckduckgo",
+                                "ui:widget": "select",
+                            },
+                            "api_key": {"minLength": 4, "title": "Api Key", "type": "string"},
+                            "region": {"default": "eu", "title": "Region", "type": "string"},
+                        },
+                        "required": ["engine", "api_key"],
+                    },
+                },
+                {
+                    "if": {"properties": {"web_search": {"const": False}}, "required": ["web_search"]},
+                    "then": {
+                        "properties": {"offline_note": {"default": "n/a", "title": "Offline Note", "type": "string"}}
+                    },
+                },
+                {
+                    "if": {
+                        "properties": {"mode": {"enum": ["standard", "advanced"]}},
+                        "required": ["mode"],
+                    },
+                    "then": {
+                        "properties": {
+                            "retry": {
+                                "description": "Nested model, published through a ``$ref``.",
+                                "properties": {"attempts": {"default": 3, "title": "Attempts", "type": "integer"}},
+                                "title": "Retry",
+                                "type": "object",
+                            }
+                        },
+                        "required": ["retry"],
+                    },
+                },
+                {
+                    "if": {"properties": {"mode": {"const": "advanced"}}, "required": ["mode"]},
+                    "then": {
+                        "properties": {"expert_flag": {"default": False, "title": "Expert Flag", "type": "boolean"}}
+                    },
+                },
+            ],
+        }
+        # Dict equality ignores order; the form renders fields in this order.
+        assert list(schema["properties"]) == ["mode", "web_search", "name"]
+        assert list(schema["allOf"][0]["then"]["properties"]) == ["engine", "api_key", "region"]
 
-        # Verify allOf
-        assert len(schema["allOf"]) == 1
-        if_then = schema["allOf"][0]
-        assert if_then["if"]["properties"]["web_search_tool_enabled"]["const"] is True
+    def test_false_trigger_is_a_real_const_not_a_missing_clause(self) -> None:
+        """``show_when=False`` is falsy: a truthiness check would emit ``const: True`` or nothing."""
+        clause = Tools.model_json_schema()["allOf"][1]["if"]["properties"]["web_search"]
 
-        # Verify then clause has all properties
-        then_field = if_then["then"]["properties"]["web_search_tool"]
-        assert then_field["title"] == "Web Search Engine"
-        assert then_field["ui:widget"] == "GroupedIconSelectWidget"
-        assert "enum" in then_field
+        assert clause == {"const": False}
+        assert clause["const"] is False
 
-        # Verify SchemaSplitter works
-        _, ui_schema = SchemaSplitter.split(schema)
-        assert "ui:order" in ui_schema
-        assert ui_schema.get("web_search_tool_enabled", {}).get("ui:widget") == "checkbox"
-        assert ui_schema.get("web_search_tool", {}).get("ui:widget") == "GroupedIconSelectWidget"
+    def test_the_document_is_a_valid_json_schema(self) -> None:
+        jsonschema.Draft202012Validator.check_schema(Tools.model_json_schema())
+
+    def test_generation_is_repeatable_and_leaves_the_model_intact(self) -> None:
+        """The mixin deletes properties from the document it is given; a second call must not see that."""
+        first = Tools.model_json_schema()
+        second = Tools.model_json_schema()
+
+        assert first == second
+        assert first is not second
+        assert list(Tools.model_fields) == [
+            "mode",
+            "web_search",
+            "engine",
+            "offline_note",
+            "name",
+            "retry",
+            "api_key",
+            "expert_flag",
+            "region",
+        ]
+        assert Tools(web_search=True, api_key="sk-1234").engine is Engine.DUCKDUCKGO
+
+    def test_model_without_conditionals_is_published_like_a_plain_model(self) -> None:
+        class Plain(BaseModel):
+            name: str = "x"
+            count: int = Field(..., ge=1)
+
+        class Mixed(ConditionalSchemaMixin):
+            name: str = "x"
+            count: int = Field(..., ge=1)
+
+        expected = Plain.model_json_schema()
+        expected["title"] = "Mixed"
+
+        assert Mixed.model_json_schema() == expected
+        assert "allOf" not in Mixed.model_json_schema()
+
+    def test_field_less_model_is_published(self) -> None:
+        class Empty(ConditionalSchemaMixin):
+            pass
+
+        assert Empty.model_json_schema() == {"properties": {}, "title": "Empty", "type": "object"}
+
+    def test_all_of_declared_by_the_author_is_kept_and_the_clauses_come_after_it(self) -> None:
+        """``json_schema_extra`` may already carry an ``allOf``: the mixin appends, it does not start over."""
+        own_rule = {"if": {"required": ["proxy"]}, "then": {"required": ["region"]}}
+
+        class Rules(ConditionalSchemaMixin):
+            model_config = ConfigDict(json_schema_extra={"allOf": [own_rule]})
+
+            enabled: bool = False
+            proxy: str = ""
+            region: str = ""
+            option: Annotated[str, Conditional(trigger="enabled", show_when=True)] = "v"
+            fallback: Annotated[str, Conditional(trigger="enabled", show_when=False, required_when_shown=False)] = "w"
+
+        schema = Rules.model_json_schema()
+
+        assert schema["allOf"] == [
+            own_rule,
+            {
+                "if": {"properties": {"enabled": {"const": True}}, "required": ["enabled"]},
+                "then": {
+                    "properties": {"option": {"default": "v", "title": "Option", "type": "string"}},
+                    "required": ["option"],
+                },
+            },
+            {
+                "if": {"properties": {"enabled": {"const": False}}, "required": ["enabled"]},
+                "then": {"properties": {"fallback": {"default": "w", "title": "Fallback", "type": "string"}}},
+            },
+        ]
+        validator = jsonschema.Draft202012Validator(schema)
+        # The author's rule still applies, next to the generated ones.
+        assert [e.message for e in validator.iter_errors({"enabled": True, "option": "x", "proxy": "p"})] == [
+            "'region' is a required property"
+        ]
+        assert validator.is_valid({"enabled": True, "option": "x", "proxy": "p", "region": "eu"})
+
+    def test_generation_is_repeatable_when_the_author_declares_an_all_of(self) -> None:
+        own_rule = {"if": {"required": ["proxy"]}, "then": {"required": ["region"]}}
+
+        class Rules(ConditionalSchemaMixin):
+            model_config = ConfigDict(json_schema_extra={"allOf": [own_rule]})
+
+            enabled: bool = False
+            proxy: str = ""
+            region: str = ""
+            option: Annotated[str, Conditional(trigger="enabled", show_when=True)] = "v"
+
+        first = Rules.model_json_schema()
+        second = Rules.model_json_schema()
+        third = Rules.model_json_schema(mode="serialization")
+
+        assert [len(schema["allOf"]) for schema in (first, second, third)] == [2, 2, 2]
+        assert Rules.model_config["json_schema_extra"] == {"allOf": [own_rule]}
+
+    def test_aliased_field_is_still_conditional(self) -> None:
+        class Aliased(ConditionalSchemaMixin):
+            enabled: bool = False
+            api_key: Annotated[str, Conditional(trigger="enabled", show_when=True)] = Field(default="k", alias="apiKey")
+
+        schema = Aliased.model_json_schema()
+
+        assert list(schema["properties"]) == ["enabled"]
+        assert schema["allOf"] == [
+            {
+                "if": {"properties": {"enabled": {"const": True}}, "required": ["enabled"]},
+                "then": {
+                    "properties": {"apiKey": {"default": "k", "title": "Apikey", "type": "string"}},
+                    "required": ["apiKey"],
+                },
+            }
+        ]
+
+    @pytest.mark.parametrize(
+        ("mode", "by_alias", "published"),
+        [
+            pytest.param("validation", True, ["bb", "c"], id="first-alias-choice"),
+            pytest.param("serialization", True, ["b", "cc"], id="serialization-alias"),
+            pytest.param("validation", False, ["b", "c"], id="python-names-when-aliases-are-off"),
+        ],
+    )
+    def test_field_is_conditional_under_the_name_the_schema_publishes(
+        self, mode: Literal["validation", "serialization"], *, by_alias: bool, published: list[str]
+    ) -> None:
+        class Aliased(ConditionalSchemaMixin):
+            enabled: bool = False
+            b: Annotated[str, Conditional(trigger="enabled", show_when=True)] = Field(
+                default="v", validation_alias=AliasChoices("bb", "b2")
+            )
+            c: Annotated[str, Conditional(trigger="enabled", show_when=True)] = Field(
+                default="w", serialization_alias="cc"
+            )
+
+        schema = Aliased.model_json_schema(mode=mode, by_alias=by_alias)
+
+        assert list(schema["properties"]) == ["enabled"]
+        assert list(schema["allOf"][0]["then"]["properties"]) == published
+        assert set(schema.get("required", [])) <= {"enabled"}
+
+
+@pytest.mark.validation
+class TestVisibilitySemantics:
+    """What a JSON Schema validator accepts once the clauses are in place."""
+
+    @pytest.mark.parametrize(
+        ("doc", "errors"),
+        [
+            pytest.param(
+                {"web_search": True, "engine": "tavily", "api_key": "sk-1234"},
+                [],
+                id="shown-and-filled",
+            ),
+            pytest.param(
+                {"web_search": True},
+                ["'engine' is a required property", "'api_key' is a required property"],
+                id="shown-fields-become-required",
+            ),
+            pytest.param(
+                {"web_search": True, "engine": "bing", "api_key": "sk-1234"},
+                ["'bing' is not one of ['duckduckgo', 'tavily']"],
+                id="shown-field-keeps-its-enum",
+            ),
+            pytest.param(
+                {"web_search": True, "engine": "tavily", "api_key": "sk"},
+                ["'sk' is too short"],
+                id="shown-field-keeps-its-constraint",
+            ),
+            pytest.param(
+                {"web_search": True, "engine": "tavily", "api_key": "sk-1234", "region": 5},
+                ["5 is not of type 'string'"],
+                id="optional-field-next-to-required-ones-is-validated-not-required",
+            ),
+            pytest.param({"web_search": False}, [], id="hidden-fields-are-not-required"),
+            pytest.param(
+                {"web_search": False, "engine": "bing", "api_key": 3},
+                [],
+                id="hidden-fields-are-not-validated",
+            ),
+            pytest.param(
+                {"web_search": False, "offline_note": 7},
+                ["7 is not of type 'string'"],
+                id="false-trigger-shows-its-own-field",
+            ),
+            pytest.param(
+                {"web_search": True, "engine": "tavily", "api_key": "sk-1234", "offline_note": 7},
+                [],
+                id="false-trigger-field-hidden-when-true",
+            ),
+            pytest.param(
+                {"web_search": False, "mode": "standard"},
+                ["'retry' is a required property"],
+                id="enum-trigger-first-value",
+            ),
+            pytest.param(
+                {"web_search": False, "mode": "advanced"},
+                ["'retry' is a required property"],
+                id="enum-trigger-last-value",
+            ),
+            pytest.param(
+                {"web_search": False, "mode": "advanced", "retry": {"attempts": "many"}, "expert_flag": "yes"},
+                ["'many' is not of type 'integer'", "'yes' is not of type 'boolean'"],
+                id="resolved-ref-and-one-item-list-are-enforced",
+            ),
+            pytest.param(
+                {"web_search": False, "mode": "standard", "retry": {}, "expert_flag": "yes"},
+                [],
+                id="one-item-list-does-not-leak-to-other-values",
+            ),
+            pytest.param({"web_search": False, "mode": "basic"}, [], id="enum-trigger-unlisted-value"),
+            pytest.param(
+                {"mode": "standard", "retry": {}},
+                ["'web_search' is a required property"],
+                id="unconditional-required-survives",
+            ),
+        ],
+    )
+    def test_documents_are_judged_by_the_trigger_value(self, doc: dict[str, Any], errors: list[str]) -> None:
+        validator = jsonschema.Draft202012Validator(Tools.model_json_schema())
+
+        assert sorted(error.message for error in validator.iter_errors(doc)) == sorted(errors)
+
+    def test_shown_field_is_accepted_on_a_model_that_forbids_extras(self) -> None:
+        class Strict(ConditionalSchemaMixin):
+            model_config = ConfigDict(extra="forbid")
+
+            enabled: bool = False
+            option: Annotated[str, Conditional(trigger="enabled", show_when=True)] = "v"
+
+        doc = {"enabled": True, "option": "chosen"}
+        assert Strict.model_validate(doc).option == "chosen"
+
+        validator = jsonschema.Draft202012Validator(Strict.model_json_schema())
+        assert [error.message for error in validator.iter_errors(doc)] == []
+        # The model still forbids extras: an undeclared key is refused by both.
+        unknown = {"enabled": True, "option": "chosen", "other": 1}
+        with pytest.raises(ValidationError):
+            Strict.model_validate(unknown)
+        assert not validator.is_valid(unknown)
+
+
+@pytest.mark.property
+class TestVisibilityProperty:
+    """Any document: the schema and the visibility rules written by hand must agree."""
+
+    @given(
+        doc=st.fixed_dictionaries(
+            {"web_search": st.booleans()},
+            optional={
+                "mode": st.sampled_from(["basic", "standard", "advanced", "expert"]),
+                "name": st.one_of(st.text(max_size=3), st.integers()),
+                "engine": st.sampled_from(["duckduckgo", "tavily", "bing", 3]),
+                "api_key": st.one_of(st.text(max_size=6), st.integers()),
+                "offline_note": st.one_of(st.text(max_size=3), st.integers()),
+                "retry": st.one_of(
+                    st.fixed_dictionaries({}, optional={"attempts": st.one_of(st.integers(), st.text(max_size=2))}),
+                    st.text(max_size=2),
+                ),
+                "expert_flag": st.one_of(st.booleans(), st.text(max_size=2)),
+                "region": st.one_of(st.text(max_size=2), st.integers()),
+            },
+        )
+    )
+    def test_schema_agrees_with_the_visibility_rules(self, doc: dict[str, Any]) -> None:
+        validator = jsonschema.Draft202012Validator(Tools.model_json_schema())
+
+        assert validator.is_valid(doc) is ToolsValidity.expected(doc), doc
+
+
+@pytest.mark.edge_case
+class TestInheritanceAndNesting:
+    """Subclasses, nested models and the serialization schema go through the same rewrite."""
+
+    def test_subclass_adds_conditions_on_an_inherited_trigger(self) -> None:
+        class Base(ConditionalSchemaMixin):
+            enabled: bool = False
+            base_option: Annotated[str, Conditional(trigger="enabled", show_when=True)] = "b"
+
+        class Child(Base):
+            mode: Literal["a", "b"] = "a"
+            child_option: Annotated[int, Conditional(trigger="enabled", show_when=True)] = 1
+            b_only: Annotated[int, Conditional(trigger="mode", show_when="b", required_when_shown=False)] = 2
+
+        schema = Child.model_json_schema()
+
+        assert list(schema["properties"]) == ["enabled", "mode"]
+        assert schema["allOf"] == [
+            {
+                "if": {"properties": {"enabled": {"const": True}}, "required": ["enabled"]},
+                "then": {
+                    "properties": {
+                        "base_option": {"default": "b", "title": "Base Option", "type": "string"},
+                        "child_option": {"default": 1, "title": "Child Option", "type": "integer"},
+                    },
+                    "required": ["base_option", "child_option"],
+                },
+            },
+            {
+                "if": {"properties": {"mode": {"const": "b"}}, "required": ["mode"]},
+                "then": {"properties": {"b_only": {"default": 2, "title": "B Only", "type": "integer"}}},
+            },
+        ]
+        # The parent's own schema is not polluted by the child's fields.
+        assert list(Base.model_json_schema()["allOf"][0]["then"]["properties"]) == ["base_option"]
+
+    def test_nested_mixin_model_keeps_its_clauses_under_defs(self) -> None:
+        class Inner(ConditionalSchemaMixin):
+            enabled: bool = False
+            inner_option: Annotated[str, Conditional(trigger="enabled", show_when=True)] = "i"
+
+        class Outer(ConditionalSchemaMixin):
+            advanced: bool = False
+            inner: Inner = Field(default_factory=Inner)
+            tuning: Annotated[Inner, Conditional(trigger="advanced", show_when=True)] = Field(default_factory=Inner)
+
+        schema = Outer.model_json_schema()
+        inner_clauses = [
+            {
+                "if": {"properties": {"enabled": {"const": True}}, "required": ["enabled"]},
+                "then": {
+                    "properties": {"inner_option": {"default": "i", "title": "Inner Option", "type": "string"}},
+                    "required": ["inner_option"],
+                },
+            }
+        ]
+
+        assert schema["$defs"]["Inner"]["allOf"] == inner_clauses
+        assert list(schema["$defs"]["Inner"]["properties"]) == ["enabled"]
+        assert schema["properties"] == {
+            "advanced": {"default": False, "title": "Advanced", "type": "boolean"},
+            "inner": {"$ref": "#/$defs/Inner"},
+        }
+        # The conditional nested field is inlined, clauses included.
+        tuning = schema["allOf"][0]["then"]["properties"]["tuning"]
+        assert tuning["allOf"] == inner_clauses
+        assert list(tuning["properties"]) == ["enabled"]
+        validator = jsonschema.Draft202012Validator(schema)
+        assert [e.message for e in validator.iter_errors({"advanced": True, "tuning": {"enabled": True}})] == [
+            "'inner_option' is a required property"
+        ]
+        assert validator.is_valid({"advanced": False, "tuning": {"enabled": True}})
+
+    def test_conditional_field_left_out_of_the_schema_is_skipped_without_an_error(self) -> None:
+        """A field pydantic does not publish has no property to move: the others still become conditional."""
+
+        class Partly(ConditionalSchemaMixin):
+            enabled: bool = False
+            internal: Annotated[SkipJsonSchema[str], Conditional(trigger="enabled", show_when=True)] = "hidden"
+            write_only: Annotated[str, Conditional(trigger="enabled", show_when=True)] = Field(
+                default="w", exclude=True
+            )
+            option: Annotated[str, Conditional(trigger="enabled", show_when=True)] = "v"
+
+        option = {"default": "v", "title": "Option", "type": "string"}
+        write_only = {"default": "w", "title": "Write Only", "type": "string"}
+        if_enabled = {"properties": {"enabled": {"const": True}}, "required": ["enabled"]}
+
+        validation = Partly.model_json_schema()
+        serialization = Partly.model_json_schema(mode="serialization")
+
+        # Validation publishes the excluded field, serialization does not; neither publishes the skipped one.
+        assert validation["allOf"] == [
+            {
+                "if": if_enabled,
+                "then": {
+                    "properties": {"write_only": write_only, "option": option},
+                    "required": ["write_only", "option"],
+                },
+            }
+        ]
+        assert serialization["allOf"] == [
+            {"if": if_enabled, "then": {"properties": {"option": option}, "required": ["option"]}}
+        ]
+        for schema in (validation, serialization):
+            assert list(schema["properties"]) == ["enabled"]
+            assert "internal" not in str(schema)
+
+    def test_serialization_schema_is_rewritten_too(self) -> None:
+        schema = Tools.model_json_schema(mode="serialization")
+
+        assert list(schema["properties"]) == ["mode", "web_search", "name"]
+        assert [clause["if"] for clause in schema["allOf"]] == [
+            {"properties": {"web_search": {"const": True}}, "required": ["web_search"]},
+            {"properties": {"web_search": {"const": False}}, "required": ["web_search"]},
+            {"properties": {"mode": {"enum": ["standard", "advanced"]}}, "required": ["mode"]},
+            {"properties": {"mode": {"const": "advanced"}}, "required": ["mode"]},
+        ]
+        # Serialization marks defaulted fields required; none of the moved fields may stay behind.
+        assert set(schema["required"]) <= {"mode", "web_search", "name"}
+
+
+@pytest.mark.contract
+class TestSchemaSplitterInterop:
+    """``SchemaSplitter`` reads the ``ui:*`` hints of fields that now live under ``allOf``."""
+
+    def test_ui_hints_of_conditional_fields_reach_the_ui_schema(self) -> None:
+        class Form(ConditionalSchemaMixin):
+            model_config = ConfigDict(json_schema_extra={"ui:order": ["enabled", "engine", "other"]})
+
+            enabled: bool = Field(..., json_schema_extra={"ui:widget": "checkbox"})
+            engine: Annotated[Literal["a", "b"], Conditional(trigger="enabled", show_when=True)] = Field(
+                default="a", json_schema_extra={"ui:widget": "GroupedIconSelectWidget", "ui:placeholder": "Pick..."}
+            )
+            other: bool = Field(default=False, json_schema_extra={"ui:widget": "radio"})
+
+        json_schema, ui_schema = SchemaSplitter.split(Form.model_json_schema())
+
+        assert ui_schema == {
+            "ui:order": ["enabled", "engine", "other"],
+            "enabled": {"ui:widget": "checkbox"},
+            "engine": {"ui:widget": "GroupedIconSelectWidget", "ui:placeholder": "Pick..."},
+            "other": {"ui:widget": "radio"},
+        }
+        assert json_schema["allOf"] == [
+            {
+                "if": {"properties": {"enabled": {"const": True}}, "required": ["enabled"]},
+                "then": {
+                    "properties": {"engine": {"default": "a", "enum": ["a", "b"], "title": "Engine", "type": "string"}},
+                    "required": ["engine"],
+                },
+            }
+        ]
+        assert json_schema["properties"] == {
+            "enabled": {"title": "Enabled", "type": "boolean"},
+            "other": {"default": False, "title": "Other", "type": "boolean"},
+        }

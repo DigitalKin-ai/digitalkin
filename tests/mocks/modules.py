@@ -27,9 +27,10 @@ import asyncio
 from typing import ClassVar
 
 from digitalkin.models.module.module_context import ModuleContext
-from digitalkin.modules._base_module import BaseModule
-from digitalkin.services.services_config import ServicesConfig
 from digitalkin.models.services.services import ServicesMode
+from digitalkin.modules._base_module import BaseModule
+from digitalkin.services.cost import DefaultCost
+from digitalkin.services.services_config import ServicesConfig
 from digitalkin.services.services_models import ServicesStrategy
 from tests.mocks.models import MockInputModel, MockOutputModel, MockSecretModel, MockSetupModel
 
@@ -92,7 +93,11 @@ class SimpleMockModule(
 
     def _init_strategies(self, mission_id: str, setup_id: str, setup_version_id: str) -> dict:
         """Skip service initialization in tests."""
-        return {n: None for n in self.services_config.valid_strategy_names()}
+        # Cost is the one service the job manager and stop() reach on every task (outbox, flush).
+        return {
+            **dict.fromkeys(self.services_config.valid_strategy_names()),
+            "cost": DefaultCost(mission_id, setup_id, setup_version_id, {}),
+        }
 
     async def initialize(self, context: ModuleContext, setup_data: MockSetupModel) -> None:
         """No-op initialize for testing.
@@ -200,7 +205,11 @@ class ConfigurableMockModule(
 
     def _init_strategies(self, mission_id: str, setup_id: str, setup_version_id: str) -> dict:
         """Skip service initialization in tests."""
-        return {n: None for n in self.services_config.valid_strategy_names()}
+        # Cost is the one service the job manager and stop() reach on every task (outbox, flush).
+        return {
+            **dict.fromkeys(self.services_config.valid_strategy_names()),
+            "cost": DefaultCost(mission_id, setup_id, setup_version_id, {}),
+        }
 
         # State tracking for test assertions
         self.initialize_called = False

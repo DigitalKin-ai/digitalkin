@@ -1,563 +1,375 @@
-"""L0 — Comprehensive unit tests for every RedisClient wrapper method.
+"""Every command wrapper of the production ``RedisClient``, executed against fakeredis.
 
-Hermetic: uses fakeredis only, no real Redis needed.
-Covers all data structure families exposed by RedisClient:
-STRING, HASH, STREAM, SORTED SET, SET, LUA, PIPELINE, PUB/SUB, KEY OPS.
-
-Each test exercises the production RedisClient method signature exactly
-as downstream code calls it (ProtoStreams, StreamRegistry, etc.).
+The object under test is ``RedisClient`` itself (only the socket is faked): argument mapping
+(``max_id``/``min_id``, ``numkeys``, ``maxlen`` + approximate trimming, ``ex``), return values, and
+the split between the default pool and the blocking pool (``xread`` only).
 """
 
 from __future__ import annotations
 
-import asyncio
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
-try:
-    import fakeredis.aioredis as fakeredis_aio
-except ImportError:
-    fakeredis_aio = None  # type: ignore[assignment]
+pytest.importorskip("fakeredis")
 
-pytestmark = [
-    pytest.mark.timeout(15),
-    pytest.mark.skipif(fakeredis_aio is None, reason="fakeredis not installed"),
-]
+import fakeredis
+from hypothesis import HealthCheck, given, settings
+from hypothesis import strategies as st
 
+from tests.core.redis.redis_harness import RedisHarness
 
-class _FakeRedisClient:  # ruff: ignore[too-many-public-methods] — mirrors RedisClient
-    """Full adapter matching RedisClient's public interface for fakeredis."""
+if TYPE_CHECKING:
+    from collections.abc import AsyncGenerator
 
-    def __init__(self) -> None:
-        self._client = fakeredis_aio.FakeRedis()
-        self._blocking_client = self._client  # same instance for unit tests
+    from digitalkin.core.task_manager.redis.redis_client import RedisClient
 
-    # -- STRING --
-    async def get(self, name: str) -> bytes | None:
-        return await self._client.get(name)  # type: ignore[return-value]
-
-    async def set(self, name: str, value: str | bytes, *, ex: int | None = None) -> bool:
-        return await self._client.set(name, value, ex=ex)  # type: ignore[return-value]
-
-    # -- HASH --
-    async def hset(self, name: str, mapping: dict[str, str | bytes]) -> int:
-        return await self._client.hset(name, mapping=mapping)  # type: ignore[return-value]
-
-    async def hgetall(self, name: str) -> dict[bytes, bytes]:
-        return await self._client.hgetall(name)  # type: ignore[return-value]
-
-    # -- STREAM --
-    async def xadd(self, name: str, fields: dict[str, str | bytes], *, maxlen: int | None = None) -> bytes:
-        kwargs: dict[str, Any] = {}
-        if maxlen is not None:
-            kwargs["maxlen"] = maxlen
-            kwargs["approximate"] = True
-        return await self._client.xadd(name, fields, **kwargs)  # type: ignore[return-value]
-
-    async def xread(self, streams: dict[str, str | bytes], *, count: int = 50, block: int = 0) -> list:
-        return await self._client.xread(streams, count=count, block=block)  # type: ignore[return-value]
-
-    async def xlen(self, name: str) -> int:
-        return await self._client.xlen(name)  # type: ignore[return-value]
-
-    async def xrevrange(self, name: str, max_id: str = "+", min_id: str = "-", count: int | None = None) -> list:
-        return await self._client.xrevrange(name, max=max_id, min=min_id, count=count)  # type: ignore[return-value]
-
-    # -- SORTED SET --
-    async def zadd(self, name: str, mapping: dict[str, float]) -> int:
-        return await self._client.zadd(name, mapping)  # type: ignore[return-value]
-
-    async def zrangebyscore(self, name: str, min_score: float | str = "-inf", max_score: float | str = "+inf") -> list:
-        return await self._client.zrangebyscore(name, min_score, max_score)  # type: ignore[return-value]
-
-    async def zrem(self, name: str, *members: str) -> int:
-        return await self._client.zrem(name, *members)  # type: ignore[return-value]
-
-    # -- SET --
-    async def sadd(self, name: str, *values: str) -> int:
-        return await self._client.sadd(name, *values)  # type: ignore[return-value]
-
-    async def srem(self, name: str, *values: str) -> int:
-        return await self._client.srem(name, *values)  # type: ignore[return-value]
-
-    async def smembers(self, name: str) -> set[bytes]:
-        return await self._client.smembers(name)  # type: ignore[return-value]
-
-    # -- KEY OPS --
-    async def delete(self, *names: str) -> int:
-        return await self._client.delete(*names)  # type: ignore[return-value]
-
-    async def expire(self, name: str, seconds: int) -> bool:
-        return await self._client.expire(name, seconds)  # type: ignore[return-value]
-
-    async def ping(self) -> bool:
-        return await self._client.ping()  # type: ignore[return-value]
-
-    async def decr(self, name: str) -> int:
-        return await self._client.decr(name)  # type: ignore[return-value]
-
-    async def publish(self, channel: str, message: str | bytes) -> int:
-        return await self._client.publish(channel, message)  # type: ignore[return-value]
-
-    # -- LUA --
-    async def eval(self, script: str, keys: list[str], args: list[str]) -> int | str | bytes | None:
-        return await self._client.eval(script, len(keys), *keys, *args)  # type: ignore[return-value]
-
-    # -- PIPELINE --
-    def pipeline(self) -> Any:
-        return self._client.pipeline()
-
-    def pubsub(self) -> Any:
-        return self._client.pubsub()
-
-    async def close(self) -> None:
-        await self._client.aclose()
+pytestmark = [pytest.mark.comp_core, pytest.mark.timeout(15)]
 
 
 @pytest.fixture
-async def client():
-    c = _FakeRedisClient()
+async def client() -> AsyncGenerator[RedisClient, None]:
+    c = RedisHarness.client()
     yield c
     await c.close()
 
 
-# ══════════════════════════════════════════════════════════════════════════════
-# STRING
-# ══════════════════════════════════════════════════════════════════════════════
-
-
-class TestStringOps:
-    """SET/GET round-trip and options."""
-
-    async def test_set_get_roundtrip(self, client: _FakeRedisClient) -> None:
-        await client.set("key1", b"value1")
-        result = await client.get("key1")
-        assert result == b"value1"
-
-    async def test_set_string_value(self, client: _FakeRedisClient) -> None:
-        await client.set("key2", "string_val")
-        result = await client.get("key2")
-        assert result == b"string_val"
-
-    async def test_get_nonexistent_returns_none(self, client: _FakeRedisClient) -> None:
-        result = await client.get("no_such_key")
-        assert result is None
-
-    async def test_set_with_ex_ttl(self, client: _FakeRedisClient) -> None:
-        await client.set("ttl_key", b"v", ex=3600)
-        result = await client.get("ttl_key")
-        assert result == b"v"
-        ttl = await client._client.ttl("ttl_key")
-        assert ttl > 0
-
-    async def test_set_overwrites_existing(self, client: _FakeRedisClient) -> None:
-        await client.set("k", b"old")
-        await client.set("k", b"new")
-        assert await client.get("k") == b"new"
-
-    async def test_decr_from_zero(self, client: _FakeRedisClient) -> None:
-        result = await client.decr("counter")
-        assert result == -1
-
-    async def test_decr_existing_value(self, client: _FakeRedisClient) -> None:
-        await client.set("counter", "10")
-        result = await client.decr("counter")
-        assert result == 9
-
-
-# ══════════════════════════════════════════════════════════════════════════════
-# HASH
-# ══════════════════════════════════════════════════════════════════════════════
-
-
-class TestHashOps:
-    """HSET/HGETALL round-trip."""
-
-    async def test_hset_hgetall_roundtrip(self, client: _FakeRedisClient) -> None:
-        await client.hset("hash:1", {"field1": "val1", "field2": "val2"})
-        result = await client.hgetall("hash:1")
-        assert result[b"field1"] == b"val1"
-        assert result[b"field2"] == b"val2"
-
-    async def test_hset_bytes_values(self, client: _FakeRedisClient) -> None:
-        await client.hset("hash:2", {"bin": b"\x00\x01\x02"})
-        result = await client.hgetall("hash:2")
-        assert result[b"bin"] == b"\x00\x01\x02"
-
-    async def test_hgetall_empty_hash(self, client: _FakeRedisClient) -> None:
-        result = await client.hgetall("nonexistent_hash")
-        assert result == {}
-
-    async def test_hset_overwrites_field(self, client: _FakeRedisClient) -> None:
-        await client.hset("hash:3", {"status": "pending"})
-        await client.hset("hash:3", {"status": "running"})
-        result = await client.hgetall("hash:3")
-        assert result[b"status"] == b"running"
-
-    async def test_hset_returns_new_field_count(self, client: _FakeRedisClient) -> None:
-        added = await client.hset("hash:4", {"a": "1", "b": "2"})
-        assert added == 2
-        added2 = await client.hset("hash:4", {"a": "updated", "c": "3"})
-        assert added2 == 1  # only 'c' is new
-
-
-# ══════════════════════════════════════════════════════════════════════════════
-# STREAM
-# ══════════════════════════════════════════════════════════════════════════════
-
-
-class TestStreamOps:
-    """XADD/XREAD/XLEN/XREVRANGE — core of ProtoStreamWriter/Reader."""
-
-    async def test_xadd_xlen(self, client: _FakeRedisClient) -> None:
-        await client.xadd("stream:1", {"data": b"msg1"})
-        await client.xadd("stream:1", {"data": b"msg2"})
-        length = await client.xlen("stream:1")
-        assert length == 2
-
-    async def test_xadd_returns_entry_id(self, client: _FakeRedisClient) -> None:
-        entry_id = await client.xadd("stream:2", {"k": "v"})
-        assert entry_id is not None
-        assert isinstance(entry_id, bytes)
-
-    async def test_xread_returns_entries(self, client: _FakeRedisClient) -> None:
-        await client.xadd("stream:3", {"seq": "1"})
-        await client.xadd("stream:3", {"seq": "2"})
-        result = await client.xread({"stream:3": "0-0"}, count=10, block=0)
-        assert len(result) == 1
-        _stream_name, entries = result[0]
-        assert len(entries) == 2
-
-    async def test_xread_empty_stream_returns_none_on_timeout(self, client: _FakeRedisClient) -> None:
-        """XREAD on non-existent stream with short block returns None/empty."""
-        result = await client.xread({"stream:empty": "0-0"}, count=10, block=100)
-        assert not result
-
-    async def test_xrevrange_returns_newest_first(self, client: _FakeRedisClient) -> None:
-        await client.xadd("stream:4", {"seq": "1"})
-        await client.xadd("stream:4", {"seq": "2"})
-        await client.xadd("stream:4", {"seq": "3"})
-        result = await client.xrevrange("stream:4", count=1)
-        assert len(result) == 1
-        _entry_id, fields = result[0]
-        assert fields[b"seq"] == b"3"
-
-    async def test_xadd_with_maxlen(self, client: _FakeRedisClient) -> None:
-        for i in range(500):
-            await client.xadd("stream:capped", {"i": str(i)}, maxlen=50)
-        length = await client.xlen("stream:capped")
-        # `~ MAXLEN` trims whole macro nodes (100 entries by default): bounded, not exact.
-        assert 50 <= length <= 150
-
-    async def test_xlen_nonexistent_stream(self, client: _FakeRedisClient) -> None:
-        length = await client.xlen("stream:none")
-        assert length == 0
-
-    async def test_xrevrange_empty_stream(self, client: _FakeRedisClient) -> None:
-        result = await client.xrevrange("stream:none")
-        assert result == []
-
-
-# ══════════════════════════════════════════════════════════════════════════════
-# SORTED SET
-# ══════════════════════════════════════════════════════════════════════════════
-
-
-class TestSortedSetOps:
-    """ZADD/ZRANGEBYSCORE/ZREM — used by StreamRegistry heartbeats."""
-
-    async def test_zadd_zrangebyscore_roundtrip(self, client: _FakeRedisClient) -> None:
-        await client.zadd("zs:1", {"member_a": 1.0, "member_b": 2.0, "member_c": 3.0})
-        result = await client.zrangebyscore("zs:1", 1.5, 3.0)
-        assert b"member_b" in result
-        assert b"member_c" in result
-        assert b"member_a" not in result
-
-    async def test_zrem_removes_member(self, client: _FakeRedisClient) -> None:
-        await client.zadd("zs:2", {"a": 1.0, "b": 2.0})
-        removed = await client.zrem("zs:2", "a")
-        assert removed == 1
-        result = await client.zrangebyscore("zs:2", "-inf", "+inf")
-        assert b"a" not in result
-        assert b"b" in result
-
-    async def test_zadd_returns_new_count(self, client: _FakeRedisClient) -> None:
-        added = await client.zadd("zs:3", {"x": 1.0, "y": 2.0})
-        assert added == 2
-        added2 = await client.zadd("zs:3", {"x": 5.0, "z": 3.0})
-        assert added2 == 1  # only 'z' is new
-
-    async def test_zrangebyscore_empty(self, client: _FakeRedisClient) -> None:
-        result = await client.zrangebyscore("zs:none", "-inf", "+inf")
-        assert result == []
-
-    async def test_zrem_nonexistent_member(self, client: _FakeRedisClient) -> None:
-        await client.zadd("zs:4", {"a": 1.0})
-        removed = await client.zrem("zs:4", "nonexistent")
-        assert removed == 0
-
-
-# ══════════════════════════════════════════════════════════════════════════════
-# SET
-# ══════════════════════════════════════════════════════════════════════════════
-
-
-class TestSetOps:
-    """SADD/SREM/SMEMBERS round-trips on RedisClient."""
-
-    async def test_sadd_smembers_roundtrip(self, client: _FakeRedisClient) -> None:
-        await client.sadd("set:1", "a", "b", "c")
-        members = await client.smembers("set:1")
-        assert members == {b"a", b"b", b"c"}
-
-    async def test_srem_removes_member(self, client: _FakeRedisClient) -> None:
-        await client.sadd("set:2", "x", "y")
-        await client.srem("set:2", "x")
-        members = await client.smembers("set:2")
-        assert members == {b"y"}
-
-    async def test_smembers_empty_set(self, client: _FakeRedisClient) -> None:
-        members = await client.smembers("set:none")
-        assert members == set()
-
-    async def test_sadd_idempotent(self, client: _FakeRedisClient) -> None:
-        added1 = await client.sadd("set:3", "a")
-        assert added1 == 1
-        added2 = await client.sadd("set:3", "a")
-        assert added2 == 0
-
-
-# ══════════════════════════════════════════════════════════════════════════════
-# KEY OPERATIONS
-# ══════════════════════════════════════════════════════════════════════════════
-
-
-class TestKeyOps:
-    """DELETE/EXPIRE/PING — infrastructure ops."""
-
-    async def test_delete_existing_key(self, client: _FakeRedisClient) -> None:
-        await client.set("del:1", b"v")
-        deleted = await client.delete("del:1")
-        assert deleted == 1
-        assert await client.get("del:1") is None
-
-    async def test_delete_nonexistent_key(self, client: _FakeRedisClient) -> None:
-        deleted = await client.delete("del:none")
-        assert deleted == 0
-
-    async def test_delete_multiple_keys(self, client: _FakeRedisClient) -> None:
-        await client.set("d1", b"v")
-        await client.set("d2", b"v")
-        deleted = await client.delete("d1", "d2", "d3")
-        assert deleted == 2
-
-    async def test_expire_sets_ttl(self, client: _FakeRedisClient) -> None:
-        await client.set("exp:1", b"v")
-        result = await client.expire("exp:1", 3600)
-        assert result is True
-        ttl = await client._client.ttl("exp:1")
-        assert ttl > 0
-
-    async def test_expire_nonexistent_key(self, client: _FakeRedisClient) -> None:
-        result = await client.expire("exp:none", 3600)
-        assert result is False
-
-    async def test_ping(self, client: _FakeRedisClient) -> None:
-        result = await client.ping()
-        assert result is True
-
-
-# ══════════════════════════════════════════════════════════════════════════════
-# LUA SCRIPTING
-# ══════════════════════════════════════════════════════════════════════════════
-
-
-class TestLuaScripting:
-    """EVAL — atomic scripts used by StreamRegistry and IdempotencyGuard."""
-
-    async def test_eval_simple_return(self, client: _FakeRedisClient) -> None:
-        result = await client.eval("return 42", [], [])
-        assert result == 42
-
-    async def test_eval_with_keys_and_args(self, client: _FakeRedisClient) -> None:
-        script = "redis.call('SET', KEYS[1], ARGV[1]); return 1"
-        result = await client.eval(script, ["lua:key"], ["lua:value"])
-        assert result == 1
-        val = await client.get("lua:key")
-        assert val == b"lua:value"
-
-    async def test_eval_atomic_incr_if_below(self, client: _FakeRedisClient) -> None:
-        """Simulates the _LUA_REGISTER pattern from StreamRegistry."""
-        script = """
-        local count_key = KEYS[1]
-        local max = tonumber(ARGV[1])
-        local current = tonumber(redis.call('GET', count_key) or '0')
-        if current >= max then
-            return 0
-        end
-        redis.call('INCR', count_key)
-        return 1
-        """
-        # First call: current=0, max=2 → should succeed
-        result = await client.eval(script, ["counter"], ["2"])
-        assert result == 1
-
-        # Second call: current=1, max=2 → should succeed
-        result = await client.eval(script, ["counter"], ["2"])
-        assert result == 1
-
-        # Third call: current=2, max=2 → should fail
-        result = await client.eval(script, ["counter"], ["2"])
-        assert result == 0
-
-    async def test_eval_reads_and_writes_hash(self, client: _FakeRedisClient) -> None:
-        await client.hset("lua:hash", {"status": "pending"})
-        script = """
-        local val = redis.call('HGET', KEYS[1], ARGV[1])
-        if val == ARGV[2] then
-            redis.call('HSET', KEYS[1], ARGV[1], ARGV[3])
-            return 1
-        end
-        return 0
-        """
-        result = await client.eval(script, ["lua:hash"], ["status", "pending", "running"])
-        assert result == 1
-        data = await client.hgetall("lua:hash")
-        assert data[b"status"] == b"running"
-
-
-# ══════════════════════════════════════════════════════════════════════════════
-# PIPELINE
-# ══════════════════════════════════════════════════════════════════════════════
-
-
-class TestPipeline:
-    """Pipeline batched execution — single round-trip for multiple commands."""
-
-    async def test_pipeline_execute_multiple(self, client: _FakeRedisClient) -> None:
-        pipe = client.pipeline()
-        pipe.set("p1", "v1")
-        pipe.set("p2", "v2")
-        pipe.get("p1")
-        pipe.get("p2")
-        results = await pipe.execute()
-        assert len(results) == 4
-        assert results[2] == b"v1"
-        assert results[3] == b"v2"
-
-    async def test_pipeline_hset_and_expire(self, client: _FakeRedisClient) -> None:
-        """Atomic HSET + EXPIRE pattern."""
-        pipe = client.pipeline()
-        pipe.hset("pipe:hash", mapping={"status": "running"})
-        pipe.expire("pipe:hash", 3600)
-        results = await pipe.execute()
-        assert len(results) == 2
-        data = await client.hgetall("pipe:hash")
-        assert data[b"status"] == b"running"
-
-    async def test_pipeline_stream_batch(self, client: _FakeRedisClient) -> None:
-        """Batched XADD pattern used by ProtoStreamWriter._flush()."""
-        pipe = client.pipeline()
-        for i in range(20):
-            pipe.xadd("pipe:stream", {"seq": str(i)})
-        results = await pipe.execute()
-        assert len(results) == 20
-        length = await client.xlen("pipe:stream")
-        assert length == 20
-
-
-# ══════════════════════════════════════════════════════════════════════════════
-# PUB/SUB
-# ══════════════════════════════════════════════════════════════════════════════
-
-
-class TestPubSub:
-    """Publish/subscribe — used by RedisSendBuffer for signal delivery."""
-
-    async def test_publish_returns_subscriber_count(self, client: _FakeRedisClient) -> None:
-        # No subscribers → 0
-        count = await client.publish("ch:1", "msg")
-        assert count == 0
-
-    async def test_pubsub_subscribe_receive(self, client: _FakeRedisClient) -> None:
+@pytest.mark.unit
+class TestPoolSplit:
+    """Blocking reads own a pool: ``xread`` never borrows from the pool that carries ``xadd``."""
+
+    async def test_xread_uses_the_blocking_pool_and_nothing_else_does(self) -> None:
+        default_server, blocking_server = fakeredis.FakeServer(), fakeredis.FakeServer()
+        client = RedisHarness.client(default_server, blocking_server)
+        try:
+            written = await client.xadd("stream", {"pool": "default"})
+            behind_blocking = await client._blocking_client.xadd("stream", {"pool": "blocking"})
+
+            assert await client.xread({"stream": "0-0"}, count=10, block=10) == [
+                [b"stream", [(behind_blocking, {b"pool": b"blocking"})]]
+            ]
+            assert await client.xrevrange("stream") == [(written, {b"pool": b"default"})]
+            assert await client.xlen("stream") == 1
+        finally:
+            await client.close()
+
+    async def test_every_non_blocking_command_stays_on_the_default_pool(self) -> None:
+        default_server, blocking_server = fakeredis.FakeServer(), fakeredis.FakeServer()
+        client = RedisHarness.client(default_server, blocking_server)
+        try:
+            await client.set("string", "v", ex=60)
+            await client.hset("hash", {"f": "v"})
+            await client.xadd("stream", {"f": "v"}, maxlen=10)
+            await client.zadd("zset", {"m": 1.0})
+            await client.sadd("set", "m")
+            await client.decr("counter")
+            await client.eval("return redis.call('SET', KEYS[1], ARGV[1])", ["lua"], ["v"])
+            await client.expire("hash", 60)
+            pipe = client.pipeline()
+            pipe.set("piped", "v")
+            await pipe.execute()
+
+            assert sorted(await client._client.keys("*")) == [
+                b"counter",
+                b"hash",
+                b"lua",
+                b"piped",
+                b"set",
+                b"stream",
+                b"string",
+                b"zset",
+            ]
+            assert await client._blocking_client.keys("*") == []
+            assert await client.exists("string", "hash", "stream", "zset", "set", "counter", "lua", "piped") == 8
+            assert await client.get("string") == b"v"
+            assert await client.hgetall("hash") == {b"f": b"v"}
+            assert await client.zrangebyscore("zset") == [b"m"]
+            assert await client.smembers("set") == {b"m"}
+            assert await client.delete("string", "hash") == 2
+            assert await client.zrem("zset", "m") == 1
+            assert await client.srem("set", "m") == 1
+            assert await client.ping() is True
+        finally:
+            await client.close()
+
+    async def test_pubsub_is_bound_to_the_default_pool(self) -> None:
+        default_server, blocking_server = fakeredis.FakeServer(), fakeredis.FakeServer()
+        client = RedisHarness.client(default_server, blocking_server)
         ps = client.pubsub()
-        await ps.subscribe("ch:test")
+        try:
+            await ps.subscribe("ch")
+            assert (await ps.get_message(timeout=1))["type"] == "subscribe"
 
-        # Consume the subscription confirmation message
-        msg = await ps.get_message(timeout=1)
-        assert msg is not None
-        assert msg["type"] == "subscribe"
-
-        # Publish and receive
-        await client.publish("ch:test", b"hello")
-        msg = await ps.get_message(timeout=1)
-        assert msg is not None
-        assert msg["type"] == "message"
-        assert msg["data"] == b"hello"
-
-        await ps.unsubscribe("ch:test")
-        await ps.aclose()
+            assert await client._blocking_client.publish("ch", b"wrong pool") == 0
+            assert await client.publish("ch", b"right pool") == 1
+            assert (await ps.get_message(timeout=1))["data"] == b"right pool"
+        finally:
+            await ps.aclose()
+            await client.close()
 
 
-# ══════════════════════════════════════════════════════════════════════════════
-# PROPERTY-BASED (Hypothesis)
-# ══════════════════════════════════════════════════════════════════════════════
+@pytest.mark.unit
+class TestStreamCommands:
+    """XADD / XREAD / XLEN / XREVRANGE argument mapping."""
 
+    async def test_xread_returns_only_entries_after_the_given_id_in_order(self, client: RedisClient) -> None:
+        ids = [await client.xadd("s", {"pb": bytes([0, i, 255]), "seq": str(i)}) for i in range(5)]
+        await client.xadd("other", {"seq": "99"})
 
-class TestPropertyBased:
-    """Deterministic invariant tests across diverse key/value shapes."""
+        result = await client.xread({"s": ids[1]}, count=10, block=10)
 
-    @pytest.mark.property
-    async def test_get_set_roundtrip_diverse_keys(self, client: _FakeRedisClient) -> None:
-        """GET(SET(k, v)) == v for diverse key formats and value sizes."""
-        cases = [
-            ("simple", b"v"),
-            ("a:b:c", b"colons"),
-            ("key_with_dots.and-dashes", b"special"),
-            ("k" * 200, b"long_key"),
-            ("unicode_safe_123", b"\x00\x01\xff" * 100),
-            ("empty_val", b""),
-            ("binary_val", bytes(range(256))),
-            ("task:abc-123:stream", b"realistic_key_format"),
+        assert result == [[b"s", [(ids[i], {b"pb": bytes([0, i, 255]), b"seq": str(i).encode()}) for i in (2, 3, 4)]]]
+
+    async def test_xread_count_caps_each_call_and_the_default_is_fifty(self, client: RedisClient) -> None:
+        ids = [await client.xadd("s", {"i": str(i)}) for i in range(60)]
+
+        capped = await client.xread({"s": "0-0"}, count=2, block=10)
+        default = await client.xread({"s": "0-0"}, block=10)
+
+        assert [entry_id for entry_id, _ in capped[0][1]] == ids[:2]
+        assert [entry_id for entry_id, _ in default[0][1]] == ids[:50]
+
+    async def test_xread_with_nothing_new_returns_empty_after_the_block(self, client: RedisClient) -> None:
+        last = await client.xadd("s", {"i": "0"})
+
+        assert not await client.xread({"s": last}, count=10, block=20)
+        assert not await client.xread({"missing": "0-0"}, count=10, block=20)
+
+    async def test_xadd_ids_are_bytes_and_strictly_increasing(self, client: RedisClient) -> None:
+        ids = [await client.xadd("s", {"i": str(i)}) for i in range(20)]
+
+        assert all(isinstance(entry_id, bytes) for entry_id in ids)
+        keys = [tuple(int(part) for part in entry_id.split(b"-")) for entry_id in ids]
+        assert keys == sorted(set(keys))
+
+    async def test_xadd_without_maxlen_never_trims(self, client: RedisClient) -> None:
+        for i in range(300):
+            await client.xadd("s", {"i": str(i)})
+
+        assert await client.xlen("s") == 300
+
+    async def test_xadd_maxlen_trims_the_oldest_and_keeps_the_newest(self, client: RedisClient) -> None:
+        for i in range(500):
+            await client.xadd("s", {"i": str(i)}, maxlen=50)
+
+        length = await client.xlen("s")
+        newest = await client.xrevrange("s", count=1)
+        oldest = (await client.xread({"s": "0-0"}, count=1, block=10))[0][1][0][1]
+
+        # `~ MAXLEN` trims whole macro nodes: bounded above, never below the cap.
+        assert 50 <= length <= 150
+        assert newest[0][1] == {b"i": b"499"}
+        assert int(oldest[b"i"]) == 500 - length
+
+    async def test_xadd_maxlen_asks_for_approximate_trimming(
+        self, client: RedisClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        sent: list[dict[str, Any]] = []
+        real_xadd = client._client.xadd
+
+        async def recording_xadd(name: str, fields: dict[str, Any], **kwargs: Any) -> bytes:
+            sent.append(kwargs)
+            return await real_xadd(name, fields, **kwargs)
+
+        monkeypatch.setattr(client._client, "xadd", recording_xadd)
+
+        await client.xadd("s", {"i": "0"})
+        await client.xadd("s", {"i": "1"}, maxlen=7)
+
+        assert sent == [{}, {"maxlen": 7, "approximate": True}]
+
+    async def test_xrevrange_is_newest_first_with_inclusive_bounds(self, client: RedisClient) -> None:
+        ids = [await client.xadd("s", {"i": str(i)}) for i in range(5)]
+
+        assert [e for e, _ in await client.xrevrange("s")] == ids[::-1]
+        assert [e for e, _ in await client.xrevrange("s", count=2)] == [ids[4], ids[3]]
+        assert await client.xrevrange("s", max_id=ids[3].decode(), min_id=ids[1].decode()) == [
+            (ids[3], {b"i": b"3"}),
+            (ids[2], {b"i": b"2"}),
+            (ids[1], {b"i": b"1"}),
         ]
-        for key, value in cases:
+        assert await client.xrevrange("s", max_id=ids[1].decode(), min_id=ids[3].decode()) == []
+        assert await client.xrevrange("missing") == []
+        assert await client.xlen("missing") == 0
+
+
+@pytest.mark.unit
+class TestKeyAndScriptCommands:
+    """SET/GET/DELETE/EXISTS/EXPIRE/DECR/EVAL."""
+
+    async def test_set_ex_is_a_ttl_in_seconds_and_a_plain_set_clears_it(self, client: RedisClient) -> None:
+        assert await client.set("k", "text", ex=90) is True
+        assert await client.get("k") == b"text"
+        assert 88 < await client._client.ttl("k") <= 90
+        assert 88_000 < await client._client.pttl("k") <= 90_000
+
+        await client.set("k", b"\x00bin\xff")
+
+        assert await client.get("k") == b"\x00bin\xff"
+        assert await client._client.ttl("k") == -1
+        assert await client.get("absent") is None
+
+    async def test_delete_and_exists_count_only_the_keys_that_exist(self, client: RedisClient) -> None:
+        await client.set("a", "1")
+        await client.set("b", "2")
+        await client.set("c", "3")
+
+        assert await client.exists("a", "missing", "b", "a") == 3
+        assert await client.delete("a", "missing", "c") == 2
+        assert await client.exists("a", "b", "c") == 1
+        assert await client.get("b") == b"2"
+        assert await client.delete("a") == 0
+
+    async def test_expire_reports_whether_the_key_was_there(self, client: RedisClient) -> None:
+        await client.hset("h", {"f": "v"})
+
+        assert await client.expire("h", 45) is True
+        assert await client.expire("absent", 45) is False
+        assert 43 < await client._client.ttl("h") <= 45
+        assert await client._client.ttl("absent") == -2
+
+    async def test_decr_returns_the_new_value(self, client: RedisClient) -> None:
+        await client.set("n", "10")
+
+        assert [await client.decr("n"), await client.decr("n"), await client.decr("fresh")] == [9, 8, -1]
+
+    @pytest.mark.parametrize(
+        ("keys", "args", "expected"),
+        [
+            pytest.param(["k1", "k2"], ["a1", "a2", "a3"], [2, 3, b"k2", b"a1", b"a3"], id="two-keys-three-args"),
+            pytest.param(["k1"], ["a1"], [1, 1, b"k1", b"a1", b"a1"], id="one-each"),
+            pytest.param([], ["a1", "a2"], [0, 2, b"-", b"a1", b"a2"], id="no-keys"),
+            pytest.param(["k1", "k2", "k3"], [], [3, 0, b"k3", b"-", b"-"], id="no-args"),
+        ],
+    )
+    async def test_eval_splits_keys_from_args(
+        self, client: RedisClient, keys: list[str], args: list[str], expected: list[Any]
+    ) -> None:
+        script = "return {#KEYS, #ARGV, KEYS[#KEYS] or '-', ARGV[1] or '-', ARGV[#ARGV] or '-'}"
+
+        assert await client.eval(script, keys, args) == expected
+
+    async def test_eval_runs_against_the_same_keyspace(self, client: RedisClient) -> None:
+        await client.hset("h", {"status": "pending"})
+        script = (
+            "if redis.call('HGET', KEYS[1], ARGV[1]) == ARGV[2] then "
+            "redis.call('HSET', KEYS[1], ARGV[1], ARGV[3]) return 1 end return 0"
+        )
+
+        assert await client.eval(script, ["h"], ["status", "pending", "running"]) == 1
+        assert await client.eval(script, ["h"], ["status", "pending", "done"]) == 0
+        assert await client.hgetall("h") == {b"status": b"running"}
+
+
+@pytest.mark.unit
+class TestCollectionCommands:
+    """HASH / SORTED SET / SET wrappers: return counts and exact contents."""
+
+    async def test_hset_counts_added_fields_only_and_hgetall_returns_bytes(self, client: RedisClient) -> None:
+        assert await client.hset("h", {"a": "1", "b": b"\x00\x01"}) == 2
+        assert await client.hset("h", {"a": "updated", "c": "3"}) == 1
+        assert await client.hgetall("h") == {b"a": b"updated", b"b": b"\x00\x01", b"c": b"3"}
+        assert await client.hgetall("absent") == {}
+
+    async def test_zrangebyscore_is_inclusive_ordered_by_score_and_open_by_default(self, client: RedisClient) -> None:
+        assert await client.zadd("z", {"late": 30.0, "early": 10.0, "mid": 20.0, "far": 40.5}) == 4
+        assert await client.zadd("z", {"mid": 20.0, "new": 25.0}) == 1
+
+        assert await client.zrangebyscore("z") == [b"early", b"mid", b"new", b"late", b"far"]
+        assert await client.zrangebyscore("z", 20.0, 30.0) == [b"mid", b"new", b"late"]
+        assert await client.zrangebyscore("z", "-inf", 10) == [b"early"]
+        assert await client.zrangebyscore("z", 30.5, "+inf") == [b"far"]
+        assert await client.zrangebyscore("z", 31, 40) == []
+        assert await client.zrangebyscore("absent") == []
+
+    async def test_zrem_counts_removed_members(self, client: RedisClient) -> None:
+        await client.zadd("z", {"a": 1.0, "b": 2.0, "c": 3.0})
+
+        assert await client.zrem("z", "a", "ghost", "c") == 2
+        assert await client.zrangebyscore("z") == [b"b"]
+
+    async def test_set_commands_count_changes_not_arguments(self, client: RedisClient) -> None:
+        assert await client.sadd("s", "a", "b", "a") == 2
+        assert await client.sadd("s", "b", "c") == 1
+        assert await client.srem("s", "a", "ghost") == 1
+        assert await client.smembers("s") == {b"b", b"c"}
+        assert await client.smembers("absent") == set()
+
+
+@pytest.mark.unit
+class TestPublishAndPipeline:
+    """PUBLISH receiver count and pipeline ordering."""
+
+    async def test_publish_returns_the_number_of_receivers(self, client: RedisClient) -> None:
+        first, second = client.pubsub(), client.pubsub()
+        try:
+            assert await client.publish("ch", "nobody") == 0
+            await first.subscribe("ch")
+            await second.psubscribe("c*")
+            await first.get_message(timeout=1)
+            await second.get_message(timeout=1)
+
+            assert await client.publish("ch", "text") == 2
+            assert await client.publish("other", b"bytes") == 0
+            assert (await first.get_message(timeout=1))["data"] == b"text"
+            assert (await second.get_message(timeout=1))["channel"] == b"ch"
+        finally:
+            await first.aclose()
+            await second.aclose()
+
+    async def test_pipeline_runs_queued_commands_in_order_in_one_execute(self, client: RedisClient) -> None:
+        pipe = client.pipeline()
+        pipe.set("p", "1")
+        pipe.decr("p")
+        pipe.xadd("ps", {"seq": "1"})
+        pipe.expire("ps", 30)
+        pipe.get("p")
+
+        assert await client.get("p") is None, "nothing is sent before execute()"
+        results = await pipe.execute()
+
+        assert [results[0], results[1], results[3], results[4]] == [True, 0, True, b"0"]
+        assert await client.xrevrange("ps") == [(results[2], {b"seq": b"1"})]
+        assert 28 < await client._client.ttl("ps") <= 30
+
+
+@pytest.mark.property
+class TestRoundTripProperties:
+    """Binary safety of the wrappers over arbitrary keys and payloads."""
+
+    @settings(max_examples=40, deadline=None, suppress_health_check=[HealthCheck.function_scoped_fixture])
+    @given(
+        key=st.text(min_size=1, max_size=40),
+        value=st.binary(max_size=300),
+        fields=st.dictionaries(st.text(min_size=1, max_size=12), st.binary(max_size=60), min_size=1, max_size=6),
+    )
+    async def test_string_and_hash_values_come_back_byte_for_byte(
+        self, key: str, value: bytes, fields: dict[str, bytes]
+    ) -> None:
+        client = RedisHarness.client()
+        try:
             await client.set(key, value)
-            result = await client.get(key)
-            assert result == value, f"Roundtrip failed for key={key!r}"
+            assert await client.hset(f"h:{key}", dict(fields)) == len(fields)
 
-    @pytest.mark.property
-    async def test_hgetall_consistency(self, client: _FakeRedisClient) -> None:
-        """HGETALL returns all fields set by HSET."""
-        fields = {f"f{i}": f"v{i}" for i in range(20)}
-        await client.hset("prop:hash", fields)
-        result = await client.hgetall("prop:hash")
-        assert len(result) == 20
-        for k, v in fields.items():
-            assert result[k.encode()] == v.encode()
+            assert await client.get(key) == value
+            assert await client.hgetall(f"h:{key}") == {name.encode(): data for name, data in fields.items()}
+        finally:
+            await client.close()
 
-    @pytest.mark.property
-    async def test_sadd_smembers_invariant(self, client: _FakeRedisClient) -> None:
-        """SMEMBERS after N SADD contains exactly N unique members."""
-        members = [f"m{i}" for i in range(50)]
-        for m in members:
-            await client.sadd("prop:set", m)
-        result = await client.smembers("prop:set")
-        assert len(result) == 50
+    @settings(max_examples=30, deadline=None, suppress_health_check=[HealthCheck.function_scoped_fixture])
+    @given(payloads=st.lists(st.binary(max_size=80), min_size=1, max_size=15), data=st.data())
+    async def test_reading_from_any_entry_returns_exactly_the_suffix(
+        self, payloads: list[bytes], data: st.DataObject
+    ) -> None:
+        client = RedisHarness.client()
+        try:
+            ids = [await client.xadd("s", {"pb": payload}) for payload in payloads]
+            start = data.draw(st.integers(min_value=-1, max_value=len(ids) - 1))
+            cursor = "0-0" if start < 0 else ids[start]
 
-    @pytest.mark.property
-    async def test_zrangebyscore_subset(self, client: _FakeRedisClient) -> None:
-        """ZRANGEBYSCORE result is always a subset of all members."""
-        import random
+            result = await client.xread({"s": cursor}, count=50, block=5)
 
-        all_members = {}
-        for i in range(30):
-            score = random.uniform(0, 100)  # ruff: ignore[suspicious-non-cryptographic-random-usage]
-            all_members[f"z{i}"] = score
-        await client.zadd("prop:zs", all_members)
-
-        low, high = sorted(random.sample(range(101), 2))
-        result = await client.zrangebyscore("prop:zs", low, high)
-        all_result = await client.zrangebyscore("prop:zs", "-inf", "+inf")
-        for member in result:
-            assert member in all_result
+            tail = [(ids[i], {b"pb": payloads[i]}) for i in range(start + 1, len(ids))]
+            assert (result or []) == ([[b"s", tail]] if tail else [])
+        finally:
+            await client.close()

@@ -1,2413 +1,2450 @@
-"""Full coverage tests for AgnoStreamAdapter.
+"""AgnoStreamAdapter, driven by agno's own event objects.
 
-The ``agno`` package is an optional dependency and is not installed in the
-test environment. These tests inject fake ``agno.run.agent`` and
-``agno.run.team`` modules into ``sys.modules`` so the adapter's lazy import
-resolves to controllable enum members and namespace objects.
+Every input is the dataclass agno emits, stamped the way agno stamps it (``event`` is the enum
+*value*, identity in ``agent_*`` or ``team_*`` fields, no ``timestamp`` attribute), and most
+assertions compare the whole converted sequence. ``TestRealAgnoRuns`` goes one step further and
+lets a real agno ``Agent`` or ``Team`` produce the events, with only the LLM scripted.
 """
 
 from __future__ import annotations
 
+import json
 import logging
+import re
 import sys
-import types
-from enum import Enum
+from dataclasses import dataclass
 from typing import Any
 from unittest.mock import Mock
 
 import pytest
+from agno.agent import Agent
+from agno.db.in_memory import InMemoryDb
+from agno.exceptions import (
+    AgnoError,
+    InputCheckError,
+    ModelAuthenticationError,
+    ModelProviderError,
+    ModelRateLimitError,
+    OutputCheckError,
+    RunCancelledException,
+    UnsupportedMediaError,
+)
+from agno.models.response import ModelResponse
+from agno.run.agent import CustomEvent as AgnoCustomEvent
+from agno.team import Team
+from agno.tools import tool
+from agno.tools.reasoning import ReasoningTools
+from hypothesis import given, settings
+from hypothesis import strategies as st
 
-import digitalkin.community.agno  # (real agno loads before the fakes below replace it)
+from digitalkin.community.agno.agno_adapter import AgnoStreamAdapter
+from digitalkin.community.agno.safe_litellm import ContentFilteredError, ModelCallError
 from digitalkin.community.agno.toolkits import LoadManager, ServicesManager
 from digitalkin.models.events import (
-    AgentRunEvent,
-    CustomEvent,
+    ModelInfo,
     ReasoningCompletedEvent,
     ReasoningContentDeltaEvent,
     ReasoningStartedEvent,
     ReasoningStepEvent,
-    RunCompletedEvent,
-    RunContentEvent,
     RunErrorCode,
-    RunErrorEvent,
-    RunStartedEvent,
-    SourceCitationEvent,
-    SubagentFinishedEvent,
-    SubagentStartedEvent,
-    TextMessageCompletedEvent,
+    SubagentErrorEvent,
     TextMessageStartedEvent,
     ToolCallCompletedEvent,
     ToolCallErrorEvent,
     ToolCallStartedEvent,
 )
+from tests.community.agno import agno_adapter_legacy_fakes
+from tests.community.agno.agno_adapter_events import ScriptedModel, Speaker, Trace
+
+pytestmark = [pytest.mark.comp_community]
 
 
-class _FakeRunEvent(str, Enum):
-    """Mirror of ``agno.run.agent.RunEvent`` for tests."""
+def __getattr__(name: str) -> Any:
+    """Serve the retired fake-agno helpers to ``tests/performances/test_agui_hot_path.py``.
 
-    run_started = "RunStarted"
-    run_content = "RunContent"
-    run_completed = "RunCompleted"
-    run_error = "RunError"
-    run_paused = "RunPaused"
-    run_continued = "RunContinued"
-    reasoning_started = "ReasoningStarted"
-    reasoning_content_delta = "ReasoningContentDelta"
-    reasoning_step = "ReasoningStep"
-    reasoning_completed = "ReasoningCompleted"
-    tool_call_started = "ToolCallStarted"
-    tool_call_completed = "ToolCallCompleted"
-    tool_call_error = "ToolCallError"
-    custom_event = "CustomEvent"
-    compaction_started = "CompactionStarted"
-    compaction_completed = "CompactionCompleted"
+    They stay out of this module's namespace: ``fake_agno_modules`` is an autouse fixture that
+    swaps agno for fake enums, and these tests need the real package.
 
+    Returns:
+        The legacy helper.
 
-class _FakeTeamRunEvent(str, Enum):
-    """Mirror of ``agno.run.team.TeamRunEvent`` for tests."""
-
-    run_started = "TeamRunStarted"
-    run_content = "TeamRunContent"
-    run_completed = "TeamRunCompleted"
-    run_error = "TeamRunError"
-    run_paused = "TeamRunPaused"
-    run_continued = "TeamRunContinued"
-    reasoning_started = "TeamReasoningStarted"
-    reasoning_content_delta = "TeamReasoningContentDelta"
-    reasoning_step = "TeamReasoningStep"
-    reasoning_completed = "TeamReasoningCompleted"
-    tool_call_started = "TeamToolCallStarted"
-    tool_call_completed = "TeamToolCallCompleted"
-    tool_call_error = "TeamToolCallError"
-    custom_event = "TeamCustomEvent"
-
-
-@pytest.fixture(autouse=True)
-def fake_agno_modules() -> Any:
-    """Install fake ``agno.run.agent`` and ``agno.run.team`` modules.
-
-    Yields:
-        Tuple ``(_FakeRunEvent, _FakeTeamRunEvent)`` for convenience.
+    Raises:
+        AttributeError: For any other name.
     """
-    saved = {k: sys.modules.get(k) for k in ("agno", "agno.run", "agno.run.agent", "agno.run.team")}
-
-    agno_pkg = types.ModuleType("agno")
-    agno_run_pkg = types.ModuleType("agno.run")
-    agno_run_agent = types.ModuleType("agno.run.agent")
-    agno_run_agent.RunEvent = _FakeRunEvent  # type: ignore[attr-defined]
-    agno_run_team = types.ModuleType("agno.run.team")
-    agno_run_team.TeamRunEvent = _FakeTeamRunEvent  # type: ignore[attr-defined]
-
-    sys.modules["agno"] = agno_pkg
-    sys.modules["agno.run"] = agno_run_pkg
-    sys.modules["agno.run.agent"] = agno_run_agent
-    sys.modules["agno.run.team"] = agno_run_team
-
-    try:
-        yield _FakeRunEvent, _FakeTeamRunEvent
-    finally:
-        for key, mod in saved.items():
-            if mod is None:
-                sys.modules.pop(key, None)
-            else:
-                sys.modules[key] = mod
-
-
-_EVENT_DEFAULTS: dict[str, Any] = {
-    "timestamp": 1234.5,
-    "run_id": None,
-    "session_id": None,
-    "parent_run_id": None,
-    "content": None,
-    "reasoning_content": None,
-    "citations": None,
-    "tool": None,
-    "tools": None,
-    "requirements": None,
-    "error_type": None,
-    "team_name": None,
-    "team_id": None,
-    "agent_name": None,
-    "agent_id": None,
-}
-
-_TOOL_DEFAULTS: dict[str, Any] = {
-    "tool_call_id": None,
-    "tool_name": None,
-    "tool_args": None,
-    "result": None,
-    "tool_call_error": None,
-}
-
-_TOOL_EXEC_DEFAULTS: dict[str, Any] = {
-    "tool_call_id": None,
-    "tool_name": None,
-    "tool_args": None,
-    "external_execution_required": False,
-    "result": None,
-}
-
-
-def _make_event(event: Any, **attrs: Any) -> types.SimpleNamespace:
-    """Build a namespace mimicking an Agno event object with Pydantic-like defaults."""
-    data = {**_EVENT_DEFAULTS, **attrs}
-    return types.SimpleNamespace(event=event, **data)
-
-
-def _make_tool(**attrs: Any) -> types.SimpleNamespace:
-    """Build a namespace mimicking an Agno ``ToolExecution`` (for tool_call_* events)."""
-    data = {**_TOOL_DEFAULTS, **attrs}
-    return types.SimpleNamespace(**data)
-
-
-def _make_tool_execution(**attrs: Any) -> types.SimpleNamespace:
-    """Build a namespace mimicking an Agno ``ToolExecution`` attached to ``RunPausedEvent``."""
-    data = {**_TOOL_EXEC_DEFAULTS, **attrs}
-    return types.SimpleNamespace(**data)
-
-
-def _open_message_id(adapter: Any) -> str | None:
-    """Id of the one open text message, or None.
-
-    Sequences are keyed by run, but every test below that reads an id has a single run in
-    flight — the concurrency cases assert on the emitted events instead.
-    """
-    return next((message_id for message_id, _ in adapter._messages.values()), None)
-
-
-def _open_reasoning_id(adapter: Any) -> str | None:
-    """Id of the one open reasoning sequence, or None."""
-    return next((reasoning_id for reasoning_id, _ in adapter._reasonings.values()), None)
-
-
-# ── Import / ImportError ────────────────────────────────────────────────────
-
-
-def test_import_error_when_agno_missing(monkeypatch: pytest.MonkeyPatch) -> None:
-    """First conversion raises ImportError with install hint if agno absent."""
-    from digitalkin.community.agno.agno_adapter import AgnoStreamAdapter
-
-    for key in ("agno", "agno.run", "agno.run.agent", "agno.run.team"):
-        monkeypatch.delitem(sys.modules, key, raising=False)
-
-    real_import = __builtins__["__import__"] if isinstance(__builtins__, dict) else __builtins__.__import__  # type: ignore[index]
-
-    def _blocked_import(name: str, *args: Any, **kwargs: Any) -> Any:
-        if name.startswith("agno"):
-            raise ImportError(name)
-        return real_import(name, *args, **kwargs)
-
-    monkeypatch.setattr("builtins.__import__", _blocked_import)
-
-    adapter = AgnoStreamAdapter()
-    event = _make_event("anything")
-
-    with pytest.raises(ImportError, match="agno"):
-        adapter.to_digitalkin_events(event)
-
-
-def test_dispatch_is_built_once() -> None:
-    """Dispatch table is lazily initialized on first call, reused on subsequent ones."""
-    from digitalkin.community.agno.agno_adapter import AgnoStreamAdapter
-
-    adapter = AgnoStreamAdapter()
-    assert adapter._dispatch is None
-
-    adapter.to_digitalkin_events(_make_event(_FakeRunEvent.run_started, run_id="r1"))
-    dispatch_first = adapter._dispatch
-    assert dispatch_first is not None
-
-    adapter.to_digitalkin_events(_make_event(_FakeRunEvent.run_error))
-    assert adapter._dispatch is dispatch_first
-
-
-def test_unhandled_event_returns_empty() -> None:
-    """An event type absent from the dispatch table yields no DigitalKin events."""
-    from digitalkin.community.agno.agno_adapter import AgnoStreamAdapter
-
-    adapter = AgnoStreamAdapter()
-    adapter.to_digitalkin_events(_make_event(_FakeRunEvent.run_started, run_id="r1"))
-
-    result = adapter.to_digitalkin_events(_make_event("unknown_event_type"))
-    assert result == []
-
-
-# ── Run lifecycle ───────────────────────────────────────────────────────────
-
-
-def test_run_started_emits_event() -> None:
-    from digitalkin.community.agno.agno_adapter import AgnoStreamAdapter
-
-    adapter = AgnoStreamAdapter()
-    result = adapter.to_digitalkin_events(
-        _make_event(_FakeRunEvent.run_started, run_id="r1", session_id="t1"),
-    )
-
-    assert len(result) == 1
-    event = result[0]
-    assert isinstance(event, RunStartedEvent)
-    assert event.run_id == "r1"
-    assert event.thread_id == "t1"
-    assert event.timestamp == 1234.5
-    assert adapter._active_run_id == "r1"
-
-
-def test_run_started_deduplicates_same_run_id() -> None:
-    from digitalkin.community.agno.agno_adapter import AgnoStreamAdapter
-
-    adapter = AgnoStreamAdapter()
-    adapter.to_digitalkin_events(_make_event(_FakeRunEvent.run_started, run_id="r1"))
-
-    duplicate = adapter.to_digitalkin_events(_make_event(_FakeRunEvent.run_started, run_id="r1"))
-    assert duplicate == []
-
-
-def test_run_started_without_run_id_is_not_deduped() -> None:
-    """``run_id is None`` bypasses the dedup guard and always emits."""
-    from digitalkin.community.agno.agno_adapter import AgnoStreamAdapter
-
-    adapter = AgnoStreamAdapter()
-    first = adapter.to_digitalkin_events(_make_event(_FakeRunEvent.run_started, run_id=None))
-    second = adapter.to_digitalkin_events(_make_event(_FakeRunEvent.run_started, run_id=None))
-    assert len(first) == 1
-    assert len(second) == 1
-
-
-def test_run_completed_closes_active_sequences_and_emits() -> None:
-    from digitalkin.community.agno.agno_adapter import AgnoStreamAdapter
-
-    adapter = AgnoStreamAdapter()
-    adapter.to_digitalkin_events(_make_event(_FakeRunEvent.run_started, run_id="r1"))
-    adapter.to_digitalkin_events(
-        _make_event(_FakeRunEvent.run_content, reasoning_content="think", content=None),
-    )
-    adapter.to_digitalkin_events(
-        _make_event(_FakeRunEvent.run_content, reasoning_content=None, content="hi"),
-    )
-    assert _open_message_id(adapter) is not None
-    assert adapter._reasonings == {}
-
-    # Re-open reasoning so run_completed has both to close.
-    adapter.to_digitalkin_events(
-        _make_event(_FakeRunEvent.run_content, reasoning_content="think2", content=None),
-    )
-    assert adapter._messages == {}
-    assert _open_reasoning_id(adapter) is not None
-
-    completed = adapter.to_digitalkin_events(
-        _make_event(_FakeRunEvent.run_completed, run_id="r1", content="final"),
-    )
-
-    kinds = [type(e) for e in completed]
-    assert ReasoningCompletedEvent in kinds
-    assert RunCompletedEvent in kinds
-    final = next(e for e in completed if isinstance(e, RunCompletedEvent))
-    assert final.final_content == "final"
-    assert final.run_id == "r1"
-    assert "r1" in adapter._completed_run_ids
-    assert adapter._active_run_id is None
-
-
-def test_run_completed_closes_only_active_text() -> None:
-    """When only text is active at run end, run_completed closes it then emits RunCompleted."""
-    from digitalkin.community.agno.agno_adapter import AgnoStreamAdapter
-
-    adapter = AgnoStreamAdapter()
-    adapter.to_digitalkin_events(_make_event(_FakeRunEvent.run_started, run_id="r1"))
-    adapter.to_digitalkin_events(
-        _make_event(_FakeRunEvent.run_content, reasoning_content=None, content="hi"),
-    )
-    assert _open_message_id(adapter) is not None
-    assert adapter._reasonings == {}
-
-    result = adapter.to_digitalkin_events(
-        _make_event(_FakeRunEvent.run_completed, run_id="r1", content="final"),
-    )
-    kinds = [type(e) for e in result]
-    assert TextMessageCompletedEvent in kinds
-    assert RunCompletedEvent in kinds
-
-
-def test_run_completed_without_content() -> None:
-    from digitalkin.community.agno.agno_adapter import AgnoStreamAdapter
-
-    adapter = AgnoStreamAdapter()
-    adapter.to_digitalkin_events(_make_event(_FakeRunEvent.run_started, run_id="r1"))
-    result = adapter.to_digitalkin_events(
-        _make_event(_FakeRunEvent.run_completed, run_id="r1", content=None),
-    )
-    event = next(e for e in result if isinstance(e, RunCompletedEvent))
-    assert event.final_content is None
-
-
-def test_run_completed_deduplicates() -> None:
-    from digitalkin.community.agno.agno_adapter import AgnoStreamAdapter
-
-    adapter = AgnoStreamAdapter()
-    adapter.to_digitalkin_events(_make_event(_FakeRunEvent.run_started, run_id="r1"))
-    adapter.to_digitalkin_events(_make_event(_FakeRunEvent.run_completed, run_id="r1", content=None))
-
-    duplicate = adapter.to_digitalkin_events(
-        _make_event(_FakeRunEvent.run_completed, run_id="r1", content=None),
-    )
-    assert duplicate == []
-
-
-def test_top_level_run_started_resets_dedup_state() -> None:
-    from digitalkin.community.agno.agno_adapter import AgnoStreamAdapter
-
-    adapter = AgnoStreamAdapter()
-    adapter.to_digitalkin_events(_make_event(_FakeRunEvent.run_started, run_id="r1"))
-    adapter.to_digitalkin_events(_make_event(_FakeRunEvent.run_completed, run_id="r1", content=None))
-    adapter._cited_urls.add("https://a")
-    adapter._closed_tool_call_ids.add("tc1")
-    assert adapter._completed_run_ids == {"r1"}
-
-    adapter.to_digitalkin_events(_make_event(_FakeRunEvent.run_started, run_id="r2"))
-
-    assert adapter._cited_urls == set()
-    assert adapter._closed_tool_call_ids == set()
-    assert adapter._completed_run_ids == set()
-
-
-def test_nested_or_duplicate_run_started_keeps_dedup_state() -> None:
-    from digitalkin.community.agno.agno_adapter import AgnoStreamAdapter
-
-    adapter = AgnoStreamAdapter()
-    adapter.to_digitalkin_events(_make_event(_FakeRunEvent.run_started, run_id="r1"))
-    adapter._cited_urls.add("https://a")
-    adapter._closed_tool_call_ids.add("tc1")
-
-    adapter.to_digitalkin_events(_make_event(_FakeRunEvent.run_started, run_id="r1"))
-    adapter.to_digitalkin_events(_make_event(_FakeRunEvent.run_started, run_id="m1", parent_run_id="r1"))
-
-    assert adapter._cited_urls == {"https://a"}
-    assert adapter._closed_tool_call_ids == {"tc1"}
-
-
-def test_nested_run_started_emits_subagent_not_a_second_run() -> None:
-    """A member agent's run (``parent_run_id`` set) surfaces as a delegation, not a new run."""
-    from digitalkin.community.agno.agno_adapter import AgnoStreamAdapter
-
-    adapter = AgnoStreamAdapter()
-    adapter.to_digitalkin_events(_make_event(_FakeTeamRunEvent.run_started, run_id="team-r1"))
-
-    nested = adapter.to_digitalkin_events(
-        _make_event(
-            _FakeRunEvent.run_started,
-            run_id="member-r1",
-            parent_run_id="team-r1",
-            agent_id="a1",
-            agent_name="Alice",
-        ),
-    )
-    assert [type(e) for e in nested] == [SubagentStartedEvent]
-    assert nested[0].name == "Alice"
-    assert nested[0].subagent_run_id == "member-r1"
-    # Outer run state preserved
-    assert adapter._active_run_id == "team-r1"
-
-
-def test_nested_run_completed_is_dropped() -> None:
-    """A member agent's ``run_completed`` must not close the outer team run."""
-    from digitalkin.community.agno.agno_adapter import AgnoStreamAdapter
-
-    adapter = AgnoStreamAdapter()
-    adapter.to_digitalkin_events(_make_event(_FakeTeamRunEvent.run_started, run_id="team-r1"))
-
-    nested = adapter.to_digitalkin_events(
-        _make_event(
-            _FakeRunEvent.run_completed,
-            run_id="member-r1",
-            parent_run_id="team-r1",
-            content="member reply",
-        ),
-    )
-    assert nested == []
-    # Outer run still active
-    assert adapter._active_run_id == "team-r1"
-    assert "member-r1" not in adapter._completed_run_ids
-
-
-def test_nested_member_content_still_propagates_with_metadata() -> None:
-    """Nested member content events keep flowing and carry ``parent_run_id`` in metadata."""
-    from digitalkin.community.agno.agno_adapter import AgnoStreamAdapter
-
-    adapter = AgnoStreamAdapter()
-    adapter.to_digitalkin_events(_make_event(_FakeTeamRunEvent.run_started, run_id="team-r1"))
-
-    result = adapter.to_digitalkin_events(
-        _make_event(
-            _FakeRunEvent.run_content,
-            content="member reply",
-            parent_run_id="team-r1",
-            agent_id="a1",
-            agent_name="Alice",
-        ),
-    )
-    assert any(isinstance(e, RunContentEvent) for e in result)
-    content_event = next(e for e in result if isinstance(e, RunContentEvent))
-    metadata = content_event.metadata or {}
-    assert metadata["source"] == "agent"
-    assert metadata["name"] == "Alice"
-    assert metadata["parent_run_id"] == "team-r1"
-
-
-def test_nested_run_completed_closes_open_subagent_text() -> None:
-    """Nested run_completed closes the member bubble and its step, with no text footer."""
-    from digitalkin.community.agno.agno_adapter import AgnoStreamAdapter
-
-    adapter = AgnoStreamAdapter()
-    adapter.to_digitalkin_events(_make_event(_FakeTeamRunEvent.run_started, run_id="team-r1"))
-    adapter.to_digitalkin_events(
-        _make_event(
-            _FakeRunEvent.run_started,
-            run_id="member-r1",
-            parent_run_id="team-r1",
-            agent_name="Alice",
-        ),
-    )
-    # Subagent text chunk opens its own labelled bubble. ``run_id`` is what binds it to the
-    # member's run — agno stamps it on every event, and it is how the bubble gets closed by
-    # this member's completion rather than by a sibling's.
-    adapter.to_digitalkin_events(
-        _make_event(
-            _FakeRunEvent.run_content,
-            run_id="member-r1",
-            content="hello from member",
-            parent_run_id="team-r1",
-            agent_name="Alice",
-        ),
-    )
-
-    closed = adapter.to_digitalkin_events(
-        _make_event(
-            _FakeRunEvent.run_completed,
-            run_id="member-r1",
-            parent_run_id="team-r1",
-            content="member reply",
-        ),
-    )
-
-    # Order: TextMessageCompleted → SubagentFinished. No RunCompleted (nested never closes the
-    # run), and no RunContent — the separator is structural now, not injected into the text.
-    assert [type(e) for e in closed] == [TextMessageCompletedEvent, SubagentFinishedEvent]
-    assert closed[1].subagent_run_id == "member-r1"
-    assert closed[1].result == "member reply"
-    # The member's bubble is attributed to it, which is what a client groups on.
-    assert closed[0].subagent_run_id == "member-r1"
-    # Metadata still reflects the subagent.
-    metadata = closed[0].metadata or {}
-    assert metadata["parent_run_id"] == "team-r1"
-    # The nested run must NOT appear in completed ids (outer run keeps going).
-    assert "member-r1" not in adapter._completed_run_ids
-
-
-def test_close_events_carry_the_opening_speakers_metadata() -> None:
-    """A close event belongs to whoever opened the sequence, not the current speaker.
-
-    The parent's bubble is closed when a member run starts. Stamping that
-    TEXT_MESSAGE_COMPLETED with the *member's* metadata would make any consumer
-    filtering on ``parent_run_id`` (e.g. isaac's ``stream_member_events=False``)
-    drop it, leaving the parent's message open and breaking the AG-UI stream.
-    """
-    from digitalkin.community.agno.agno_adapter import AgnoStreamAdapter
-
-    adapter = AgnoStreamAdapter()
-    adapter.to_digitalkin_events(_make_event(_FakeTeamRunEvent.run_started, run_id="team-r1"))
-    # Leader speaks first, so its bubble is open when the delegation happens.
-    adapter.to_digitalkin_events(
-        _make_event(_FakeTeamRunEvent.run_content, content="Let me delegate.", team_name="Squad"),
-    )
-
-    nested = adapter.to_digitalkin_events(
-        _make_event(_FakeRunEvent.run_started, run_id="m1", parent_run_id="team-r1", agent_name="Alice"),
-    )
-
-    closed = next(e for e in nested if isinstance(e, TextMessageCompletedEvent))
-    # The leader opened it, so the close must look like the leader — no parent_run_id.
-    assert (closed.metadata or {}).get("parent_run_id") is None
-    assert (closed.metadata or {}).get("source") == "team"
-    # The delegation itself is still the member's.
-    started = next(e for e in nested if isinstance(e, SubagentStartedEvent))
-    assert (started.metadata or {}).get("parent_run_id") == "team-r1"
-
-
-def test_force_closed_subagent_keeps_its_own_metadata() -> None:
-    """A delegation closed at run end keeps the member's metadata, so filters stay balanced."""
-    from digitalkin.community.agno.agno_adapter import AgnoStreamAdapter
-
-    adapter = AgnoStreamAdapter()
-    adapter.to_digitalkin_events(_make_event(_FakeTeamRunEvent.run_started, run_id="team-r1"))
-    adapter.to_digitalkin_events(
-        _make_event(_FakeRunEvent.run_started, run_id="m1", parent_run_id="team-r1", agent_name="Alice"),
-    )
-
-    # Team completes while the member's step is still open — _last_metadata is the team's.
-    result = adapter.to_digitalkin_events(
-        _make_event(_FakeTeamRunEvent.run_completed, run_id="team-r1", content="done"),
-    )
-
-    finished = next(e for e in result if isinstance(e, SubagentFinishedEvent))
-    assert (finished.metadata or {}).get("parent_run_id") == "team-r1"
-
-
-def test_concurrent_members_sharing_a_name_keep_that_name() -> None:
-    """Attribution is by ``subagent_run_id``, so a shared display name needs no disambiguating."""
-    from digitalkin.community.agno.agno_adapter import AgnoStreamAdapter
-
-    adapter = AgnoStreamAdapter()
-    adapter.to_digitalkin_events(_make_event(_FakeTeamRunEvent.run_started, run_id="team-r1"))
-
-    first = adapter.to_digitalkin_events(
-        _make_event(_FakeRunEvent.run_started, run_id="m1", parent_run_id="team-r1", agent_name="Alice"),
-    )
-    second = adapter.to_digitalkin_events(
-        _make_event(_FakeRunEvent.run_started, run_id="m2", parent_run_id="team-r1", agent_name="Alice"),
-    )
-
-    assert first[0].name == "Alice"
-    assert second[0].name == "Alice"
-    assert (first[0].subagent_run_id, second[0].subagent_run_id) == ("m1", "m2")
-
-    # Each closes under its own name.
-    closed_second = adapter.to_digitalkin_events(
-        _make_event(_FakeRunEvent.run_completed, run_id="m2", parent_run_id="team-r1"),
-    )
-    closed_first = adapter.to_digitalkin_events(
-        _make_event(_FakeRunEvent.run_completed, run_id="m1", parent_run_id="team-r1"),
-    )
-    assert closed_second[-1].subagent_run_id == "m2"
-    assert closed_first[-1].subagent_run_id == "m1"
-    assert adapter._subagents == {}
-
-
-def test_interleaved_members_keep_separate_bubbles() -> None:
-    """Two members streaming at once must not have their deltas spliced into one message.
-
-    Agno drains parallel ``delegate_task_to_member`` generators through a single
-    ``asyncio.Queue``, so their content events genuinely interleave on the wire. A single
-    message slot would splice both speakers into one bubble under one name.
-    """
-    from digitalkin.community.agno.agno_adapter import AgnoStreamAdapter
-
-    adapter = AgnoStreamAdapter()
-    adapter.to_digitalkin_events(_make_event(_FakeTeamRunEvent.run_started, run_id="team-r1"))
-    for run_id in ("m1", "m2"):
-        adapter.to_digitalkin_events(
-            _make_event(_FakeRunEvent.run_started, run_id=run_id, parent_run_id="team-r1", agent_name="sub"),
+    if name in {"_FakeRunEvent", "_FakeTeamRunEvent", "_make_event", "_make_tool", "_make_tool_execution"} or (
+        name == "fake_agno_modules"
+    ):
+        return vars(agno_adapter_legacy_fakes)[name]
+    raise AttributeError(name)
+
+
+@pytest.mark.edge_case
+class TestDispatch:
+    """The entry point: a missing dependency and agno events the adapter has no use for."""
+
+    def test_missing_agno_raises_the_install_hint_and_recovers(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """The hint is the adapter's own text, and a failed import does not poison the instance."""
+        adapter = AgnoStreamAdapter()
+        started = Speaker("r1").started()
+
+        with monkeypatch.context() as patch:
+            patch.setitem(sys.modules, "agno.run.agent", None)
+            with pytest.raises(ImportError, match=r"Install it with: pip install agno$"):
+                adapter.to_digitalkin_events(started)
+
+        assert Trace().feed(adapter, started) == [("run_started", "r1", "s1")]
+
+    def test_unmapped_agno_events_emit_nothing_and_leave_the_open_message_alone(self) -> None:
+        """Bookkeeping events from the run and from a member arrive between two deltas of one message."""
+        lead = Speaker("r1", name="Ada", ident="ada")
+        member = Speaker("m1", name="Bo", ident="bo", parent="r1")
+        adapter, trace = AgnoStreamAdapter(), Trace()
+
+        rows = trace.feed(
+            adapter,
+            lead.started(),
+            lead.content("Hel"),
+            lead.other("ModelRequestStartedEvent"),
+            member.other("MemoryUpdateStartedEvent"),
+            lead.other("ModelRequestCompletedEvent"),
+            lead.other("RunContentCompletedEvent"),
+            lead.content("lo"),
+            lead.completed("Hello"),
         )
 
-    emitted: list[Any] = []
-    for run_id, chunk in (("m1", "Waves "), ("m2", "# Fun "), ("m1", "crash"), ("m2", "Facts")):
-        emitted.extend(
-            adapter.to_digitalkin_events(
-                _make_event(
-                    _FakeRunEvent.run_content,
-                    run_id=run_id,
-                    parent_run_id="team-r1",
-                    agent_name="sub",
-                    content=chunk,
+        assert rows == [
+            ("run_started", "r1", "s1"),
+            ("text_start", "M1", None, None),
+            ("text", "M1", "Hel", None),
+            ("text", "M1", "lo", None),
+            ("text_end", "M1", None),
+            ("run_completed", "r1", "Hello"),
+        ]
+
+
+@pytest.mark.lifecycle
+@pytest.mark.smoke
+class TestRunLifecycle:
+    """One top-level run from its start to its completion, or to the end of a stream that had none."""
+
+    @staticmethod
+    def _everything_open(adapter: AgnoStreamAdapter, trace: Trace) -> Speaker:
+        """Leave the leader mid-message, one member mid-reasoning, one mid-message, each with a tool running.
+
+        Returns:
+            The leader.
+        """
+        lead = Speaker("r1", name="Ada", ident="ada")
+        first = Speaker("a", name="A", ident="a-id", parent="r1")
+        second = Speaker("b", name="B", ident="b-id", parent="r1")
+        assert trace.feed(
+            adapter,
+            lead.started(),
+            first.started(),
+            second.started(),
+            lead.content("L"),
+            first.tool_started(Speaker.tool("ta")),
+            first.reasoning_delta("hmm"),
+            second.tool_started(Speaker.tool("tb")),
+            second.content("B1"),
+        ) == [
+            ("run_started", "r1", "s1"),
+            ("subagent_start", "a", "A", None),
+            ("subagent_start", "b", "B", None),
+            ("text_start", "M1", None, None),
+            ("text", "M1", "L", None),
+            ("tool_start", "ta", "a"),
+            ("reasoning_start", "R1", "a"),
+            ("reasoning", "R1", "hmm", "a"),
+            ("tool_start", "tb", "b"),
+            ("text_start", "M2", "B", "b"),
+            ("text", "M2", "B1", "b"),
+        ]
+        return lead
+
+    def test_a_plain_run_is_one_start_one_message_one_completion(self) -> None:
+        lead = Speaker("r1", name="Ada", ident="ada")
+        adapter, trace = AgnoStreamAdapter(), Trace()
+
+        rows = trace.feed(adapter, lead.started(), lead.content("Hel"), lead.content("lo"), lead.completed("Hello"))
+
+        assert rows == [
+            ("run_started", "r1", "s1"),
+            ("text_start", "M1", None, None),
+            ("text", "M1", "Hel", None),
+            ("text", "M1", "lo", None),
+            ("text_end", "M1", None),
+            ("run_completed", "r1", "Hello"),
+        ]
+        assert trace.flush(adapter) == []
+
+    def test_completion_closes_what_is_still_open_before_it_finishes(self) -> None:
+        """Messages innermost first, then reasoning, unfinished tool calls as failures, then subagents."""
+        adapter, trace = AgnoStreamAdapter(), Trace()
+        lead = self._everything_open(adapter, trace)
+
+        assert trace.feed(adapter, lead.completed("done")) == [
+            ("text_end", "M2", "b"),
+            ("text_end", "M1", None),
+            ("reasoning_end", "R1", "a"),
+            ("tool_error", "ta", "tool call did not complete before its run ended", "a"),
+            ("tool_error", "tb", "tool call did not complete before its run ended", "b"),
+            ("subagent_end", "b", None, None),
+            ("subagent_end", "a", None, None),
+            ("run_completed", "r1", "done"),
+        ]
+        assert trace.flush(adapter) == []
+
+    def test_a_stream_that_ends_without_completion_is_closed_by_flush(self) -> None:
+        """Same closing order as a completion, with no RunCompleted: the caller decides how the run ended."""
+        adapter, trace = AgnoStreamAdapter(), Trace()
+        self._everything_open(adapter, trace)
+
+        assert trace.flush(adapter) == [
+            ("text_end", "M2", "b"),
+            ("text_end", "M1", None),
+            ("reasoning_end", "R1", "a"),
+            ("tool_error", "ta", "tool call did not complete before its run ended", "a"),
+            ("tool_error", "tb", "tool call did not complete before its run ended", "b"),
+            ("subagent_end", "b", None, None),
+            ("subagent_end", "a", None, None),
+        ]
+
+    def test_an_event_without_run_id_belongs_to_the_run_in_progress(self) -> None:
+        """Its message is the leader's, so the leader's next tool call closes it right away."""
+        lead = Speaker("r1", name="Ada", ident="ada")
+        anonymous = Speaker(None, name="Ada", ident="ada")
+        adapter, trace = AgnoStreamAdapter(), Trace()
+
+        rows = trace.feed(
+            adapter,
+            lead.started(),
+            anonymous.content("x"),
+            lead.tool_started(Speaker.tool("t1")),
+            lead.tool_completed(Speaker.tool("t1", result="ok"), "search() completed"),
+            lead.completed(),
+        )
+
+        assert rows == [
+            ("run_started", "r1", "s1"),
+            ("text_start", "M1", None, None),
+            ("text", "M1", "x", None),
+            ("text_end", "M1", None),
+            ("tool_start", "t1", None),
+            ("tool_end", "t1", "search() completed", None),
+            ("run_completed", "r1", None),
+        ]
+
+
+@pytest.mark.idempotency
+class TestDuplicateEvents:
+    """What agno repeats, and what a caller may call twice, reaches the stream once."""
+
+    def test_a_run_starts_and_completes_once_until_it_runs_again(self) -> None:
+        lead = Speaker("r1", name="Ada", ident="ada")
+        adapter, trace = AgnoStreamAdapter(), Trace()
+
+        assert trace.feed(adapter, lead.started(), lead.started(), lead.content("a"), lead.started()) == [
+            ("run_started", "r1", "s1"),
+            ("text_start", "M1", None, None),
+            ("text", "M1", "a", None),
+        ]
+        assert trace.feed(adapter, lead.completed("a"), lead.completed("a")) == [
+            ("text_end", "M1", None),
+            ("run_completed", "r1", "a"),
+        ]
+        # the same run id starts again when a paused run is continued
+        assert trace.feed(adapter, lead.started(), lead.completed("b"), lead.completed("b")) == [
+            ("run_started", "r1", "s1"),
+            ("run_completed", "r1", "b"),
+        ]
+
+    @pytest.mark.edge_case
+    def test_events_without_a_run_id_cannot_be_told_apart_and_all_pass(self) -> None:
+        anonymous = Speaker(None)
+        adapter, trace = AgnoStreamAdapter(), Trace()
+
+        rows = trace.feed(
+            adapter, anonymous.started(), anonymous.started(), anonymous.completed("x"), anonymous.completed("x")
+        )
+
+        assert rows == [
+            ("run_started", None, "s1"),
+            ("run_started", None, "s1"),
+            ("run_completed", None, "x"),
+            ("run_completed", None, "x"),
+        ]
+
+    @pytest.mark.parametrize(
+        ("flagged", "expected"),
+        [(True, ("tool_error", "t1", "kaboom", None)), (False, ("tool_end", "t1", "search() completed", None))],
+        ids=["raised", "succeeded"],
+    )
+    def test_the_tool_error_agno_sends_after_a_completion_is_dropped(
+        self, flagged: bool, expected: tuple[Any, ...]
+    ) -> None:
+        """Agno flags a raised tool on ToolCallCompleted, then repeats it as ToolCallError."""
+        lead = Speaker("r1", name="Ada", ident="ada")
+        adapter, trace = AgnoStreamAdapter(), Trace()
+        done = Speaker.tool("t1", result="kaboom" if flagged else "ok", tool_call_error=flagged)
+
+        rows = trace.feed(
+            adapter,
+            lead.started(),
+            lead.tool_started(Speaker.tool("t1")),
+            lead.tool_completed(done, "search() completed"),
+            lead.tool_failed(done, "kaboom"),
+            lead.completed("after"),
+        )
+
+        assert rows == [
+            ("run_started", "r1", "s1"),
+            ("tool_start", "t1", None),
+            expected,
+            ("run_completed", "r1", "after"),
+        ]
+
+    def test_flush_closes_once(self) -> None:
+        lead = Speaker("r1", name="Ada", ident="ada")
+        member = Speaker("m1", name="Bo", ident="bo", parent="r1")
+        adapter, trace = AgnoStreamAdapter(), Trace()
+        assert trace.flush(adapter) == []
+        trace.feed(adapter, lead.started(), member.started(), member.tool_started(Speaker.tool("t1")))
+        trace.feed(adapter, member.reasoning_delta("hmm"), lead.content("L"))
+
+        assert trace.flush(adapter) == [
+            ("text_end", "M1", None),
+            ("reasoning_end", "R1", "m1"),
+            ("tool_error", "t1", "tool call did not complete before its run ended", "m1"),
+            ("subagent_end", "m1", None, None),
+        ]
+        assert trace.flush(adapter) == []
+
+    def test_a_call_failed_when_its_run_ended_is_not_failed_again_by_a_late_error(self) -> None:
+        """The member's end failed its open call: agno's own error for it, arriving after, adds nothing."""
+        lead = Speaker("r1", name="Ada", ident="ada")
+        member = Speaker("m1", name="Bo", ident="bo", parent="r1")
+        adapter, trace = AgnoStreamAdapter(), Trace()
+
+        rows = trace.feed(
+            adapter,
+            lead.started(),
+            member.started(),
+            member.tool_started(Speaker.tool("t1")),
+            member.completed("gave up"),
+            member.tool_failed(Speaker.tool("t1", result="kaboom", tool_call_error=True), "kaboom"),
+            lead.completed("done"),
+        )
+
+        assert rows == [
+            ("run_started", "r1", "s1"),
+            ("subagent_start", "m1", "Bo", None),
+            ("tool_start", "t1", "m1"),
+            ("tool_error", "t1", "tool call did not complete before its run ended", "m1"),
+            ("subagent_end", "m1", "gave up", None),
+            ("run_completed", "r1", "done"),
+        ]
+
+    def test_what_was_seen_is_forgotten_by_the_next_top_level_run_only(self) -> None:
+        """A member's start keeps the run's dedup; the next top-level run cites and closes afresh."""
+        lead = Speaker("r1", name="Ada", ident="ada")
+        member = Speaker("m1", name="Bo", ident="bo", parent="r1")
+        again = Speaker("r2", name="Ada", ident="ada")
+        cited = Speaker.cited(("https://a.io/x", "A"))
+        adapter, trace = AgnoStreamAdapter(), Trace()
+
+        first = trace.feed(
+            adapter,
+            lead.started(),
+            lead.content("a", citations=cited),
+            lead.tool_started(Speaker.tool("t1")),
+            lead.tool_completed(Speaker.tool("t1", result="ok"), "ok"),
+            member.started(),
+            member.content("m", citations=cited),
+            member.completed("m", citations=cited),
+            lead.tool_failed(Speaker.tool("t1"), "late"),
+            lead.completed("a", citations=cited),
+        )
+        second = trace.feed(
+            adapter,
+            again.started(),
+            again.content("b", citations=cited),
+            again.tool_started(Speaker.tool("t1")),
+            again.tool_failed(Speaker.tool("t1"), "late"),
+            again.content("c"),
+            again.completed("bc"),
+        )
+
+        assert first == [
+            ("run_started", "r1", "s1"),
+            ("source", "https://a.io/x", "A", None),
+            ("text_start", "M1", None, None),
+            ("text", "M1", "a", None),
+            ("text_end", "M1", None),
+            ("tool_start", "t1", None),
+            ("tool_end", "t1", "ok", None),
+            ("subagent_start", "m1", "Bo", None),
+            ("text_start", "M2", "Bo", "m1"),
+            ("text", "M2", "m", "m1"),
+            ("text_end", "M2", "m1"),
+            ("subagent_end", "m1", "m", None),
+            ("run_completed", "r1", "a"),
+        ]
+        # The failure is t1's own, sent when it arrives: a t1 still open would only fail at completion.
+        assert [row[:2] for row in second] == [
+            ("run_started", "r2"),
+            ("source", "https://a.io/x"),
+            ("text_start", "M3"),
+            ("text", "M3"),
+            ("text_end", "M3"),
+            ("tool_start", "t1"),
+            ("tool_error", "t1"),
+            ("text_start", "M4"),
+            ("text", "M4"),
+            ("text_end", "M4"),
+            ("run_completed", "r2"),
+        ]
+
+
+@pytest.mark.wire
+class TestAttribution:
+    """Who an event is attributed to: the speaker agno stamped on it, and the model of its run."""
+
+    @staticmethod
+    def _models(events: list[Any]) -> list[tuple[str, str | None, str | None, str | None]]:
+        """The model named on each sequence opening.
+
+        Returns:
+            ``(event class, subagent, model name, requested name)`` per opening event.
+        """
+        return [
+            (
+                type(event).__name__,
+                event.subagent_run_id,
+                event.model.name if event.model else None,
+                event.model.requested_name if event.model else None,
+            )
+            for event in events
+            if isinstance(event, TextMessageStartedEvent | ReasoningStartedEvent | ToolCallStartedEvent)
+        ]
+
+    def test_every_event_carries_the_identity_of_the_run_that_spoke(self) -> None:
+        """No ``run_id`` key: the typed fields carry it. The leader's close is still the leader's."""
+        lead = Speaker("r1", name="Ada", ident="ada")
+        member = Speaker("m1", name="Bo", ident="bo", parent="r1")
+        ada = {"source": "agent", "name": "Ada", "id": "ada", "parent_run_id": None}
+        bo = {"source": "agent", "name": "Bo", "id": "bo", "parent_run_id": "r1"}
+        adapter = AgnoStreamAdapter()
+
+        events = [
+            event
+            for agno_event in (
+                lead.started(),
+                lead.content("a"),
+                member.started(),
+                member.content("b"),
+                member.completed("b"),
+                lead.completed("a"),
+            )
+            for event in adapter.to_digitalkin_events(agno_event)
+        ]
+
+        assert [(type(event).__name__, event.metadata) for event in events] == [
+            ("RunStartedEvent", ada),
+            ("TextMessageStartedEvent", ada),
+            ("RunContentEvent", ada),
+            ("TextMessageCompletedEvent", ada),
+            ("SubagentStartedEvent", bo),
+            ("TextMessageStartedEvent", bo),
+            ("RunContentEvent", bo),
+            ("TextMessageCompletedEvent", bo),
+            ("SubagentFinishedEvent", bo),
+            ("RunCompletedEvent", ada),
+        ]
+
+    def test_what_the_leader_closes_for_a_member_stays_the_members(self) -> None:
+        lead = Speaker("r1", name="Ada", ident="ada")
+        member = Speaker("m1", name="Bo", ident="bo", parent="r1")
+        ada = {"source": "agent", "name": "Ada", "id": "ada", "parent_run_id": None}
+        bo = {"source": "agent", "name": "Bo", "id": "bo", "parent_run_id": "r1"}
+        adapter = AgnoStreamAdapter()
+        for agno_event in (
+            lead.started(),
+            member.started(),
+            member.tool_started(Speaker.tool("t1")),
+            member.content("partial"),
+        ):
+            adapter.to_digitalkin_events(agno_event)
+
+        closing = adapter.to_digitalkin_events(lead.completed("done"))
+
+        assert [(type(event).__name__, event.subagent_run_id, event.metadata) for event in closing] == [
+            ("TextMessageCompletedEvent", "m1", bo),
+            ("ToolCallErrorEvent", "m1", bo),
+            ("SubagentFinishedEvent", "m1", bo),
+            ("RunCompletedEvent", None, ada),
+        ]
+
+    def test_a_team_run_converts_like_an_agent_run(self) -> None:
+        """Agno names team events ``TeamRunStarted``, ``TeamToolCallStarted``...: same sequence out."""
+        team = Speaker("t1", name="Crew", ident="crew", team=True)
+        member = Speaker("m1", name="Bo", ident="bo", parent="t1")
+        adapter, trace = AgnoStreamAdapter(), Trace()
+
+        rows = trace.feed(
+            adapter,
+            team.started(),
+            team.reasoning_started(),
+            team.reasoning_delta("plan"),
+            team.tool_started(Speaker.tool("d1", "delegate_task_to_member")),
+            member.started(),
+            member.content("found"),
+            member.completed("found"),
+            team.tool_completed(Speaker.tool("d1", "delegate_task_to_member", result="found"), "delegated"),
+            team.custom(name="progress", value={"step": 1}),
+            team.content("so: found"),
+            team.completed("so: found"),
+        )
+
+        assert rows == [
+            ("run_started", "t1", "s1"),
+            ("reasoning_start", "R1", None),
+            ("reasoning", "R1", "plan", None),
+            ("reasoning_end", "R1", None),
+            ("tool_start", "d1", None),
+            ("subagent_start", "m1", "Bo", None),
+            ("text_start", "M1", "Bo", "m1"),
+            ("text", "M1", "found", "m1"),
+            ("text_end", "M1", "m1"),
+            ("subagent_end", "m1", "found", None),
+            ("tool_end", "d1", "delegated", None),
+            ("custom", "progress", {"step": 1}, None),
+            ("text_start", "M2", None, None),
+            ("text", "M2", "so: found", None),
+            ("text_end", "M2", None),
+            ("run_completed", "t1", "so: found"),
+        ]
+
+    def test_a_team_leaders_events_carry_the_teams_identity(self) -> None:
+        team = Speaker("t1", name="Crew", ident="crew", team=True)
+
+        (started,) = AgnoStreamAdapter().to_digitalkin_events(team.started())
+
+        assert started.metadata == {"source": "team", "name": "Crew", "id": "crew", "parent_run_id": None}
+
+    def test_a_team_that_is_itself_a_member_is_announced_under_its_own_name(self) -> None:
+        team = Speaker("t1", name="Crew", ident="crew", team=True)
+        inner = Speaker("t2", name="Research", ident="research", parent="t1", team=True)
+        adapter, trace = AgnoStreamAdapter(), Trace()
+
+        rows = trace.feed(adapter, team.started(), inner.started(), inner.content("found"))
+
+        assert rows == [
+            ("run_started", "t1", "s1"),
+            ("subagent_start", "t2", "Research", None),
+            ("text_start", "M1", "Research", "t2"),
+            ("text", "M1", "found", "t2"),
+        ]
+
+    def test_events_are_stamped_with_the_time_agno_created_them(self) -> None:
+        lead = Speaker("r1", name="Ada", ident="ada")
+        delta = lead.content("a")
+        delta.created_at = 1_700_000_123
+        adapter = AgnoStreamAdapter()
+        adapter.to_digitalkin_events(lead.started())
+
+        events = adapter.to_digitalkin_events(delta)
+
+        assert [event.timestamp for event in events] == [1_700_000_123, 1_700_000_123]
+
+    def test_a_reasoning_sequence_opened_by_a_step_starts_under_the_identity_it_ends_with(self) -> None:
+        """``_close_reasoning``: the end carries the opener's metadata so a parent_run_id filter keeps both."""
+        lead = Speaker("r1", name="Ada", ident="ada")
+        member = Speaker("m1", name="Bo", ident="bo", parent="r1")
+        adapter = AgnoStreamAdapter()
+        adapter.to_digitalkin_events(lead.started())
+        adapter.to_digitalkin_events(member.started())
+
+        events = [
+            event
+            for agno_event in (member.reasoning_step("## Plan\n"), member.content("x"))
+            for event in adapter.to_digitalkin_events(agno_event)
+            if isinstance(event, ReasoningStartedEvent | ReasoningCompletedEvent)
+        ]
+
+        bo = {"source": "agent", "name": "Bo", "id": "bo", "parent_run_id": "r1"}
+        assert [(type(event).__name__, event.metadata) for event in events] == [
+            ("ReasoningStartedEvent", bo),
+            ("ReasoningCompletedEvent", bo),
+        ]
+
+    def test_each_sequence_names_the_model_of_its_own_run(self) -> None:
+        team = Speaker("t1", name="Crew", ident="crew", team=True)
+        member = Speaker("m1", name="Bo", ident="bo", parent="t1")
+        silent = Speaker("m2", name="Cy", ident="cy", parent="t1")
+        adapter = AgnoStreamAdapter()
+
+        events = [
+            event
+            for agno_event in (
+                team.started(model="claude-opus-4-5"),
+                member.started(model="gemini-2.5-flash"),
+                silent.started(),
+                member.reasoning_delta("hmm"),
+                member.tool_started(Speaker.tool("t1")),
+                team.content("lead"),
+                silent.content("no model known"),
+                member.content("member"),
+            )
+            for event in adapter.to_digitalkin_events(agno_event)
+        ]
+
+        assert self._models(events) == [
+            ("ReasoningStartedEvent", "m1", "gemini-2.5-flash", None),
+            ("ToolCallStartedEvent", "m1", "gemini-2.5-flash", None),
+            ("TextMessageStartedEvent", None, "claude-opus-4-5", None),
+            ("TextMessageStartedEvent", "m2", None, None),
+            ("TextMessageStartedEvent", "m1", "gemini-2.5-flash", None),
+        ]
+
+    def test_the_model_that_answered_replaces_the_configured_one_until_another_reports(self) -> None:
+        """A fallback is reported on a delta, with or without text; it labels what the run opens next."""
+        lead = Speaker("r1", name="Ada", ident="ada")
+        fallback = {ModelInfo.PROVIDER_DATA_KEY: {"name": "claude-sonnet-4-5", "requested_name": "claude-opus-4-5"}}
+        recovered = {ModelInfo.PROVIDER_DATA_KEY: {"name": "claude-opus-4-5", "requested_name": None}}
+        adapter = AgnoStreamAdapter()
+
+        events = [
+            event
+            for agno_event in (
+                lead.started(model="claude-opus-4-5"),
+                lead.content("one", model_provider_data=fallback),
+                lead.tool_started(Speaker.tool("t1")),
+                lead.tool_completed(Speaker.tool("t1", result="ok"), "ok"),
+                lead.content("two"),
+                lead.content(model_provider_data=recovered),
+                lead.tool_started(Speaker.tool("t2")),
+            )
+            for event in adapter.to_digitalkin_events(agno_event)
+        ]
+
+        assert self._models(events) == [
+            ("TextMessageStartedEvent", None, "claude-sonnet-4-5", "claude-opus-4-5"),
+            ("ToolCallStartedEvent", None, "claude-sonnet-4-5", "claude-opus-4-5"),
+            ("TextMessageStartedEvent", None, "claude-sonnet-4-5", "claude-opus-4-5"),
+            ("ToolCallStartedEvent", None, "claude-opus-4-5", None),
+        ]
+
+    @pytest.mark.parametrize(
+        "provider_data",
+        [
+            None,
+            {},
+            {"id": "chatcmpl-1"},
+            {ModelInfo.PROVIDER_DATA_KEY: None},
+            {ModelInfo.PROVIDER_DATA_KEY: "claude-sonnet-4-5"},
+            {ModelInfo.PROVIDER_DATA_KEY: {"requested_name": "claude-opus-4-5"}},
+            {ModelInfo.PROVIDER_DATA_KEY: {"name": ""}},
+        ],
+        ids=["absent", "empty", "other-keys", "null", "bare-string", "no-name", "empty-name"],
+    )
+    def test_provider_data_that_names_no_model_keeps_the_configured_one(self, provider_data: Any) -> None:
+        lead = Speaker("r1", name="Ada", ident="ada")
+        adapter = AgnoStreamAdapter()
+        adapter.to_digitalkin_events(lead.started(model="claude-opus-4-5"))
+
+        events = adapter.to_digitalkin_events(lead.content("hi", model_provider_data=provider_data))
+
+        assert self._models(events) == [("TextMessageStartedEvent", None, "claude-opus-4-5", None)]
+
+
+@pytest.mark.lifecycle
+class TestDelegation:
+    """A nested run is a subagent of the stream's single run, from its start to its completion."""
+
+    def test_a_member_run_is_announced_streams_under_its_id_and_reports_its_result(self) -> None:
+        lead = Speaker("r1", name="Ada", ident="ada")
+        member = Speaker("m1", name="analyst", ident="an", parent="r1")
+        adapter, trace = AgnoStreamAdapter(), Trace()
+
+        rows = trace.feed(
+            adapter,
+            lead.started(),
+            lead.content("Let me ask"),
+            member.started(),
+            member.content("sun"),
+            member.content("ny"),
+            member.completed("sunny"),
+            lead.content("It is sunny"),
+            lead.completed("It is sunny"),
+        )
+
+        assert rows == [
+            ("run_started", "r1", "s1"),
+            ("text_start", "M1", None, None),
+            ("text", "M1", "Let me ask", None),
+            ("text_end", "M1", None),
+            ("subagent_start", "m1", "analyst", None),
+            ("text_start", "M2", "analyst", "m1"),
+            ("text", "M2", "sun", "m1"),
+            ("text", "M2", "ny", "m1"),
+            ("text_end", "M2", "m1"),
+            ("subagent_end", "m1", "sunny", None),
+            ("text_start", "M3", None, None),
+            ("text", "M3", "It is sunny", None),
+            ("text_end", "M3", None),
+            ("run_completed", "r1", "It is sunny"),
+        ]
+
+    def test_a_member_without_a_name_gets_a_generic_label_and_no_author_on_its_text(self) -> None:
+        lead = Speaker("r1", name="Ada", ident="ada")
+        member = Speaker("m1", parent="r1")
+        adapter, trace = AgnoStreamAdapter(), Trace()
+
+        rows = trace.feed(adapter, lead.started(), member.started(), member.content("x"), member.completed())
+
+        assert rows == [
+            ("run_started", "r1", "s1"),
+            ("subagent_start", "m1", "member", None),
+            ("text_start", "M1", None, "m1"),
+            ("text", "M1", "x", "m1"),
+            ("text_end", "M1", "m1"),
+            ("subagent_end", "m1", None, None),
+        ]
+
+    @pytest.mark.edge_case
+    def test_a_nested_start_without_a_run_id_opens_nothing(self) -> None:
+        """Nothing could ever be attributed to it or close it; the leader's message stays open too."""
+        lead = Speaker("r1", name="Ada", ident="ada")
+        nameless = Speaker(None, name="Bo", ident="bo", parent="r1")
+        adapter, trace = AgnoStreamAdapter(), Trace()
+
+        rows = trace.feed(
+            adapter, lead.started(), lead.content("a"), nameless.started(), lead.content("b"), lead.completed("ab")
+        )
+
+        assert rows == [
+            ("run_started", "r1", "s1"),
+            ("text_start", "M1", None, None),
+            ("text", "M1", "a", None),
+            ("text", "M1", "b", None),
+            ("text_end", "M1", None),
+            ("run_completed", "r1", "ab"),
+        ]
+
+    def test_a_member_of_a_member_names_the_delegation_that_owns_it(self) -> None:
+        """Three levels deep; an unfinished tree is closed innermost first."""
+        team = Speaker("t1", name="Crew", ident="crew", team=True)
+        inner = Speaker("t2", name="Research", ident="research", parent="t1")
+        worker = Speaker("w1", name="Reader", ident="reader", parent="t2")
+        sibling = Speaker("w2", name="Writer", ident="writer", parent="t1")
+        adapter, trace = AgnoStreamAdapter(), Trace()
+
+        rows = trace.feed(
+            adapter,
+            team.started(),
+            inner.started(),
+            inner.content("delegating"),
+            worker.started(),
+            sibling.started(),
+            worker.content("read"),
+            team.completed("done"),
+        )
+
+        assert rows == [
+            ("run_started", "t1", "s1"),
+            ("subagent_start", "t2", "Research", None),
+            ("text_start", "M1", "Research", "t2"),
+            ("text", "M1", "delegating", "t2"),
+            ("text_end", "M1", "t2"),
+            ("subagent_start", "w1", "Reader", "t2"),
+            ("subagent_start", "w2", "Writer", None),
+            ("text_start", "M2", "Reader", "w1"),
+            ("text", "M2", "read", "w1"),
+            ("text_end", "M2", "w1"),
+            ("subagent_end", "w2", None, None),
+            ("subagent_end", "w1", None, None),
+            ("subagent_end", "t2", None, None),
+            ("run_completed", "t1", "done"),
+        ]
+
+    def test_a_member_finishing_closes_its_own_message_reasoning_and_tool_calls_only(self) -> None:
+        lead = Speaker("r1", name="Ada", ident="ada")
+        first = Speaker("a", name="A", ident="a-id", parent="r1")
+        second = Speaker("b", name="B", ident="b-id", parent="r1")
+        adapter, trace = AgnoStreamAdapter(), Trace()
+        trace.feed(
+            adapter,
+            lead.started(),
+            first.started(),
+            second.started(),
+            second.tool_started(Speaker.tool("tb")),
+            second.content("B1"),
+            first.tool_started(Speaker.tool("ta")),
+            first.reasoning_delta("hmm"),
+        )
+
+        assert trace.feed(adapter, first.completed("A done")) == [
+            ("reasoning_end", "R1", "a"),
+            ("tool_error", "ta", "tool call did not complete before its run ended", "a"),
+            ("subagent_end", "a", "A done", None),
+        ]
+        assert trace.feed(adapter, second.content("B2"), second.completed()) == [
+            ("text", "M1", "B2", "b"),
+            ("text_end", "M1", "b"),
+            ("tool_error", "tb", "tool call did not complete before its run ended", "b"),
+            ("subagent_end", "b", None, None),
+        ]
+
+    def test_a_completion_for_a_member_never_announced_finishes_nothing(self) -> None:
+        lead = Speaker("r1", name="Ada", ident="ada")
+        stray = Speaker("m9", name="Bo", ident="bo", parent="r1")
+        adapter, trace = AgnoStreamAdapter(), Trace()
+
+        rows = trace.feed(adapter, lead.started(), lead.content("a"), stray.completed("late"), lead.completed("a"))
+
+        assert rows == [
+            ("run_started", "r1", "s1"),
+            ("text_start", "M1", None, None),
+            ("text", "M1", "a", None),
+            ("text_end", "M1", None),
+            ("run_completed", "r1", "a"),
+        ]
+
+    @pytest.mark.parametrize(
+        ("run_id", "parent", "expected"),
+        [
+            ("m1", "r1", [("subagent_start", "m1", "Bo", None)]),
+            ("r1", None, []),
+            (None, "r1", []),
+        ],
+        ids=["suspended-member", "top-level", "no-run-id"],
+    )
+    def test_a_continued_run_reopens_only_a_member_that_is_not_open(
+        self, run_id: str | None, parent: str | None, expected: list[tuple[Any, ...]]
+    ) -> None:
+        """A resumed stream starts with the member's RunContinued: its delegation opens under the same id."""
+        resumed = Speaker(run_id, name="Bo", ident="bo", parent=parent)
+        adapter, trace = AgnoStreamAdapter(), Trace()
+
+        assert trace.feed(adapter, resumed.continued()) == expected
+
+    def test_a_continue_inside_the_stream_finds_the_member_still_open(self) -> None:
+        lead = Speaker("r1", name="Ada", ident="ada")
+        member = Speaker("m1", name="Bo", ident="bo", parent="r1")
+        adapter, trace = AgnoStreamAdapter(), Trace()
+
+        rows = trace.feed(
+            adapter, lead.started(), member.started(), member.content("a"), member.continued(), member.content("b")
+        )
+
+        assert rows == [
+            ("run_started", "r1", "s1"),
+            ("subagent_start", "m1", "Bo", None),
+            ("text_start", "M1", "Bo", "m1"),
+            ("text", "M1", "a", "m1"),
+            ("text", "M1", "b", "m1"),
+        ]
+
+
+@pytest.mark.concurrency
+class TestInterleavedMembers:
+    """agno drains parallel members through one queue: their events interleave on the stream."""
+
+    def test_interleaved_members_keep_their_own_messages_reasoning_and_tool_calls(self) -> None:
+        """Both members share a name; only the run id tells them apart."""
+        team = Speaker("t1", name="Crew", ident="crew", team=True)
+        first = Speaker("a", name="Twin", ident="a-id", parent="t1")
+        second = Speaker("b", name="Twin", ident="b-id", parent="t1")
+        adapter, trace = AgnoStreamAdapter(), Trace()
+
+        rows = trace.feed(
+            adapter,
+            team.started(),
+            first.started(),
+            second.started(),
+            first.content("A1"),
+            second.content("B1"),
+            first.content("A2"),
+            second.tool_started(Speaker.tool("tb")),
+            first.content("A3"),
+            second.reasoning_started(),
+            first.reasoning_delta("a thinks"),
+            second.reasoning_delta("b thinks"),
+            second.tool_completed(Speaker.tool("tb", result="ok"), "tb done"),
+            first.reasoning_completed(),
+            second.content("B2"),
+            first.completed("A"),
+            second.completed("B"),
+            team.completed("AB"),
+        )
+
+        assert rows == [
+            ("run_started", "t1", "s1"),
+            ("subagent_start", "a", "Twin", None),
+            ("subagent_start", "b", "Twin", None),
+            ("text_start", "M1", "Twin", "a"),
+            ("text", "M1", "A1", "a"),
+            ("text_start", "M2", "Twin", "b"),
+            ("text", "M2", "B1", "b"),
+            ("text", "M1", "A2", "a"),
+            ("text_end", "M2", "b"),
+            ("tool_start", "tb", "b"),
+            ("text", "M1", "A3", "a"),
+            ("reasoning_start", "R1", "b"),
+            ("text_end", "M1", "a"),
+            ("reasoning_start", "R2", "a"),
+            ("reasoning", "R2", "a thinks", "a"),
+            ("reasoning", "R1", "b thinks", "b"),
+            ("tool_end", "tb", "tb done", "b"),
+            ("reasoning_end", "R2", "a"),
+            ("reasoning_end", "R1", "b"),
+            ("text_start", "M3", "Twin", "b"),
+            ("text", "M3", "B2", "b"),
+            ("subagent_end", "a", "A", None),
+            ("text_end", "M3", "b"),
+            ("subagent_end", "b", "B", None),
+            ("run_completed", "t1", "AB"),
+        ]
+
+    @pytest.mark.property
+    @settings(max_examples=100, deadline=None)
+    @given(data=st.data())
+    def test_any_interleaving_gives_each_member_the_stream_it_has_alone(self, data: st.DataObject) -> None:
+        """Whatever order agno's queue delivers them in, a member's own events convert the same."""
+        team = Speaker("t1", name="Crew", ident="crew", team=True)
+        scripts: dict[str, list[Any]] = {}
+        for run_id in ("a", "b", "c"):
+            member = Speaker(run_id, name=f"member-{run_id}", ident=f"{run_id}-id", parent="t1")
+            events = [member.started()]
+            for index, step in enumerate(
+                data.draw(st.lists(st.sampled_from(["text", "think", "step", "tool", "pause-text"]), max_size=6))
+            ):
+                match step:
+                    case "text":
+                        events.append(member.content(f"{run_id}{index}"))
+                    case "think":
+                        events.append(member.reasoning_delta(f"{run_id}{index}"))
+                    case "step":
+                        events.append(member.reasoning_step(f"{run_id}{index}"))
+                    case "pause-text":
+                        events.append(member.content(""))
+                    case _:
+                        call = f"{run_id}-t{index}"
+                        events.extend((
+                            member.tool_started(Speaker.tool(call)),
+                            member.tool_completed(Speaker.tool(call, result="ok"), f"{call} done"),
+                        ))
+            if data.draw(st.booleans()):
+                events.append(member.completed(f"{run_id} done"))
+            scripts[run_id] = events
+        order = data.draw(st.permutations([run_id for run_id, events in scripts.items() for _ in events]))
+
+        cursors = dict.fromkeys(scripts, 0)
+        adapter = AgnoStreamAdapter()
+        mixed = adapter.to_digitalkin_events(team.started())
+        for run_id in order:
+            mixed.extend(adapter.to_digitalkin_events(scripts[run_id][cursors[run_id]]))
+            cursors[run_id] += 1
+        mixed.extend(adapter.flush())
+
+        for run_id, events in scripts.items():
+            alone = AgnoStreamAdapter()
+            expected = alone.to_digitalkin_events(team.started())
+            for agno_event in events:
+                expected.extend(alone.to_digitalkin_events(agno_event))
+            expected.extend(alone.flush())
+            assert Trace().rows([event for event in mixed if event.subagent_run_id == run_id]) == Trace().rows([
+                event for event in expected if event.subagent_run_id == run_id
+            ])
+
+
+@pytest.mark.lifecycle
+@pytest.mark.edge_case
+class TestRunFailure:
+    """A failing run: terminal for the stream when it is the top-level one, local when it is a member."""
+
+    def test_a_top_level_error_closes_text_and_reasoning_then_abandons_the_rest(self) -> None:
+        """After RUN_ERROR nothing is closed: the front treats tool calls and subagents as abandoned."""
+        lead = Speaker("r1", name="Ada", ident="ada")
+        member = Speaker("m1", name="Bo", ident="bo", parent="r1")
+        thinker = Speaker("m2", name="Cy", ident="cy", parent="r1")
+        adapter, trace = AgnoStreamAdapter(), Trace()
+
+        rows = trace.feed(
+            adapter,
+            lead.started(),
+            lead.tool_started(Speaker.tool("d1", "delegate_task_to_member")),
+            member.started(),
+            thinker.started(),
+            member.tool_started(Speaker.tool("t1")),
+            member.content("partial"),
+            thinker.reasoning_delta("hmm"),
+            lead.failed(ModelProviderError("Overloaded", status_code=529)),
+        )
+
+        assert rows == [
+            ("run_started", "r1", "s1"),
+            ("tool_start", "d1", None),
+            ("subagent_start", "m1", "Bo", None),
+            ("subagent_start", "m2", "Cy", None),
+            ("tool_start", "t1", "m1"),
+            ("text_start", "M1", "Bo", "m1"),
+            ("text", "M1", "partial", "m1"),
+            ("reasoning_start", "R1", "m2"),
+            ("reasoning", "R1", "hmm", "m2"),
+            ("text_end", "M1", "m1"),
+            ("reasoning_end", "R1", "m2"),
+            ("run_error", "MODEL_OVERLOADED", "Overloaded"),
+        ]
+        assert trace.flush(adapter) == []
+
+    def test_a_failing_member_ends_as_a_subagent_error_and_the_run_goes_on(self) -> None:
+        lead = Speaker("r1", name="Ada", ident="ada")
+        failing = Speaker("m1", name="Bo", ident="bo", parent="r1")
+        sibling = Speaker("m2", name="Cy", ident="cy", parent="r1")
+        adapter, trace = AgnoStreamAdapter(), Trace()
+
+        rows = trace.feed(
+            adapter,
+            lead.started(),
+            failing.started(),
+            sibling.started(),
+            sibling.content("still here"),
+            failing.tool_started(Speaker.tool("t1")),
+            failing.content("partial"),
+            failing.failed(ModelRateLimitError("Rate limit reached for gpt-4o")),
+            sibling.content(", going on"),
+            sibling.completed("still here, going on"),
+            lead.content("one member failed"),
+            lead.completed("one member failed"),
+        )
+
+        assert rows == [
+            ("run_started", "r1", "s1"),
+            ("subagent_start", "m1", "Bo", None),
+            ("subagent_start", "m2", "Cy", None),
+            ("text_start", "M1", "Cy", "m2"),
+            ("text", "M1", "still here", "m2"),
+            ("tool_start", "t1", "m1"),
+            ("text_start", "M2", "Bo", "m1"),
+            ("text", "M2", "partial", "m1"),
+            ("text_end", "M2", "m1"),
+            ("tool_error", "t1", "tool call did not complete before its run ended", "m1"),
+            ("subagent_error", "m1", "Rate limit reached for gpt-4o", "MODEL_RATE_LIMITED"),
+            ("text", "M1", ", going on", "m2"),
+            ("text_end", "M1", "m2"),
+            ("subagent_end", "m2", "still here, going on", None),
+            ("text_start", "M3", None, None),
+            ("text", "M3", "one member failed", None),
+            ("text_end", "M3", None),
+            ("run_completed", "r1", "one member failed"),
+        ]
+
+    def test_an_error_that_says_nothing_still_names_a_failure(self) -> None:
+        """A member's error needs a message; the run's own keeps an empty content and UNKNOWN."""
+        lead = Speaker("r1", name="Ada", ident="ada")
+        member = Speaker("m1", name="Bo", ident="bo", parent="r1")
+        adapter, trace = AgnoStreamAdapter(), Trace()
+
+        rows = trace.feed(
+            adapter, lead.started(), member.started(), member.other("RunErrorEvent"), lead.other("RunErrorEvent")
+        )
+
+        assert rows == [
+            ("run_started", "r1", "s1"),
+            ("subagent_start", "m1", "Bo", None),
+            ("subagent_error", "m1", "subagent run failed", "UNKNOWN"),
+            ("run_error", "UNKNOWN", None),
+        ]
+
+
+@pytest.mark.wire
+@pytest.mark.edge_case
+class TestErrorCode:
+    """agno's ``error_type`` and, for a provider failure, the provider's own wording -> ``RunErrorCode``.
+
+    The events are built from the exception the way agno builds them (``error_type_of``), so a slug
+    agno renames or a class that changes family shows up here.
+    """
+
+    @staticmethod
+    def _anthropic(status: int, kind: str, message: str) -> ModelProviderError:
+        """The failure agno's Claude model raises: the Anthropic SDK's ``APIStatusError.message``.
+
+        Returns:
+            The provider error, with the documented Anthropic error body in its text.
+        """
+        body = {"type": "error", "error": {"type": kind, "message": message}}
+        return ModelProviderError(message=f"Error code: {status} - {body!r}", status_code=status, model_id="claude")
+
+    @pytest.mark.parametrize(
+        ("raised", "code"),
+        [
+            (InputCheckError("prompt injection detected"), RunErrorCode.INPUT_REJECTED),
+            (UnsupportedMediaError("no video"), RunErrorCode.INPUT_REJECTED),
+            (OutputCheckError("leaked a secret"), RunErrorCode.OUTPUT_REJECTED),
+            (ContentFilteredError("claude refused"), RunErrorCode.MODEL_CONTENT_FILTERED),
+            (RunCancelledException("task cancelled before tool 'search'"), RunErrorCode.RUN_CANCELLED),
+            (ModelAuthenticationError("ANTHROPIC_API_KEY not set"), RunErrorCode.MODEL_AUTHENTICATION_FAILED),
+        ],
+        ids=lambda value: type(value).__name__ if isinstance(value, BaseException) else value.value,
+    )
+    def test_agno_typed_failures_map_to_their_code(self, raised: BaseException, code: RunErrorCode) -> None:
+        """``ContentFilteredError`` is an output check by class; its own type must win over the family's."""
+        lead = Speaker("r1", name="Ada", ident="ada")
+        member = Speaker("m1", name="Bo", ident="bo", parent="r1")
+        adapter, trace = AgnoStreamAdapter(), Trace()
+
+        rows = trace.feed(adapter, lead.started(), member.started(), member.failed(raised), lead.failed(raised))
+
+        assert rows[2:] == [("subagent_error", "m1", str(raised), code.value), ("run_error", code.value, str(raised))]
+
+    @pytest.mark.parametrize("code", list(RunErrorCode), ids=lambda code: code.value)
+    def test_a_failure_the_sdk_already_classified_keeps_its_code(self, code: RunErrorCode) -> None:
+        """``SafeLiteLLM`` raises with the code as its type; every member of the enum passes through."""
+        lead = Speaker("r1", name="Ada", ident="ada")
+        adapter, trace = AgnoStreamAdapter(), Trace()
+
+        rows = trace.feed(adapter, lead.started(), lead.failed(ModelCallError(code, "claude: provider said no")))
+
+        assert rows[1:] == [("run_error", code.value, "claude: provider said no")]
+
+    @pytest.mark.parametrize(
+        ("raised", "logged"),
+        [
+            (ValueError("boom"), "[VALIDATE RUN-ERROR-CODE-UNMAPPED] ValueError: boom"),
+            (AgnoError("generic"), "[VALIDATE RUN-ERROR-CODE-UNMAPPED] agno_error: generic"),
+            (
+                ModelProviderError("Unknown model error"),
+                "[VALIDATE RUN-ERROR-CODE-AGNO-PROVIDER] UNKNOWN: Unknown model error",
+            ),
+        ],
+        ids=["python-exception", "agno-untyped", "provider-without-cause"],
+    )
+    def test_a_failure_that_names_no_cause_is_unknown_and_logged_with_its_text(
+        self, raised: BaseException, logged: str, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        lead = Speaker("r1", name="Ada", ident="ada")
+        adapter, trace = AgnoStreamAdapter(), Trace()
+
+        with caplog.at_level(logging.WARNING, logger="digitalkin.community.agno.agno_adapter"):
+            rows = trace.feed(adapter, lead.started(), lead.failed(raised))
+
+        assert rows[1:] == [("run_error", "UNKNOWN", str(raised))]
+        assert [record.getMessage() for record in caplog.records if "VALIDATE" in record.getMessage()] == [logged]
+
+    def test_an_error_without_a_type_is_unknown_and_not_reported_as_unmapped(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        lead = Speaker("r1", name="Ada", ident="ada")
+        adapter, trace = AgnoStreamAdapter(), Trace()
+
+        with caplog.at_level(logging.WARNING, logger="digitalkin.community.agno.agno_adapter"):
+            rows = trace.feed(adapter, lead.started(), lead.other("RunErrorEvent", content="it broke"))
+
+        assert rows[1:] == [("run_error", "UNKNOWN", "it broke")]
+        assert [record.getMessage() for record in caplog.records if "VALIDATE" in record.getMessage()] == []
+
+    @pytest.mark.parametrize(
+        ("raised", "code"),
+        [
+            (
+                ModelRateLimitError(
+                    "Rate limit reached for gpt-4o in organization org-1 on tokens per min (TPM): Limit 30000, "
+                    "Used 28000, Requested 4000. Please try again in 4s."
                 ),
+                RunErrorCode.MODEL_RATE_LIMITED,
+            ),
+            (
+                ModelRateLimitError("You exceeded your current quota, please check your plan and billing details."),
+                RunErrorCode.MODEL_RATE_LIMITED,
+            ),
+            (
+                ModelProviderError(
+                    "This model's maximum context length is 128000 tokens. However, your messages resulted in "
+                    "131072 tokens. Please reduce the length of the messages.",
+                    status_code=400,
+                ),
+                RunErrorCode.MODEL_CONTEXT_LENGTH_EXCEEDED,
+            ),
+            (
+                ModelProviderError("The model `gpt-9` does not exist or you do not have access to it.", 404),
+                RunErrorCode.MODEL_NOT_FOUND,
+            ),
+            (ModelProviderError("Request timed out."), RunErrorCode.MODEL_TIMEOUT),
+            (ModelProviderError("Connection error."), RunErrorCode.MODEL_UNAVAILABLE),
+            (ModelProviderError("Error code: 403 - Forbidden", status_code=403), RunErrorCode.MODEL_PERMISSION_DENIED),
+        ],
+        ids=[
+            "openai-429",
+            "openai-quota",
+            "openai-context",
+            "openai-404",
+            "openai-timeout",
+            "openai-connection",
+            "proxy-403-forbidden",
+        ],
+    )
+    def test_openai_wording(self, raised: ModelProviderError, code: RunErrorCode) -> None:
+        """Agno's OpenAI model raises with the API's ``error.message``, or the SDK's own connection text."""
+        lead = Speaker("r1", name="Ada", ident="ada")
+        adapter, trace = AgnoStreamAdapter(), Trace()
+
+        assert trace.feed(adapter, lead.started(), lead.failed(raised))[1:] == [("run_error", code.value, str(raised))]
+
+    @pytest.mark.parametrize(
+        ("status", "kind", "message", "code"),
+        [
+            (429, "rate_limit_error", "This request would exceed your rate limit.", RunErrorCode.MODEL_RATE_LIMITED),
+            (529, "overloaded_error", "Overloaded", RunErrorCode.MODEL_OVERLOADED),
+            (404, "not_found_error", "model: claude-9", RunErrorCode.MODEL_NOT_FOUND),
+            (400, "invalid_request_error", "messages: at least one is required", RunErrorCode.MODEL_REQUEST_INVALID),
+            (
+                400,
+                "invalid_request_error",
+                "prompt is too long: 215000 tokens > 200000 maximum",
+                RunErrorCode.MODEL_CONTEXT_LENGTH_EXCEEDED,
+            ),
+            (500, "api_error", "Internal server error", RunErrorCode.MODEL_UNAVAILABLE),
+        ],
+        ids=["429", "529", "404", "400", "400-overflow", "500"],
+    )
+    def test_anthropic_wording(self, status: int, kind: str, message: str, code: RunErrorCode) -> None:
+        """The overflow is an ``invalid_request_error`` too: the more specific family must win."""
+        lead = Speaker("r1", name="Ada", ident="ada")
+        raised = self._anthropic(status, kind, message)
+        adapter, trace = AgnoStreamAdapter(), Trace()
+
+        assert trace.feed(adapter, lead.started(), lead.failed(raised))[1:] == [("run_error", code.value, str(raised))]
+
+    def test_anthropic_403_is_a_permission_denial(self) -> None:
+        lead = Speaker("r1", name="Ada", ident="ada")
+        raised = self._anthropic(
+            403, "permission_error", "Your API key does not have permission to use the specified resource."
+        )
+
+        (error,) = AgnoStreamAdapter().to_digitalkin_events(lead.failed(raised))
+
+        assert error.error_type == RunErrorCode.MODEL_PERMISSION_DENIED.value
+
+    def test_anthropic_413_names_a_request_the_model_cannot_take(self) -> None:
+        """The table has no 413 row: an oversized request is either an overflow or an invalid request."""
+        lead = Speaker("r1", name="Ada", ident="ada")
+        raised = self._anthropic(413, "request_too_large", "Request exceeds the maximum allowed number of bytes.")
+
+        (error,) = AgnoStreamAdapter().to_digitalkin_events(lead.failed(raised))
+
+        assert error.error_type in {
+            RunErrorCode.MODEL_CONTEXT_LENGTH_EXCEEDED.value,
+            RunErrorCode.MODEL_REQUEST_INVALID.value,
+        }
+
+    @staticmethod
+    def _gemini(status: int, kind: str, message: str) -> ModelProviderError:
+        """The failure agno's Gemini model raises: the google-genai response body as its text.
+
+        Returns:
+            The provider error, with Google's documented error body.
+        """
+        body = json.dumps({"error": {"code": status, "message": message, "status": kind}}, indent=2)
+        return ModelProviderError(message=body, status_code=status, model_id="gemini")
+
+    @pytest.mark.parametrize(
+        ("status", "kind", "message", "code"),
+        [
+            (
+                403,
+                "PERMISSION_DENIED",
+                "Method doesn't allow unregistered callers (callers without established identity).",
+                RunErrorCode.MODEL_PERMISSION_DENIED,
+            ),
+            (
+                404,
+                "NOT_FOUND",
+                "models/gemini-9 is not found for API version v1beta, or is not supported for generateContent.",
+                RunErrorCode.MODEL_NOT_FOUND,
+            ),
+            (
+                429,
+                "RESOURCE_EXHAUSTED",
+                "Resource has been exhausted (e.g. check quota).",
+                RunErrorCode.MODEL_RATE_LIMITED,
+            ),
+            (503, "UNAVAILABLE", "The service is currently unavailable.", RunErrorCode.MODEL_UNAVAILABLE),
+            (400, "INVALID_ARGUMENT", "Request contains an invalid argument.", RunErrorCode.MODEL_REQUEST_INVALID),
+            (
+                500,
+                "INTERNAL",
+                (
+                    "An internal error has occurred. Please retry or report in "
+                    "https://developers.generativeai.google/guide/troubleshooting"
+                ),
+                RunErrorCode.MODEL_UNAVAILABLE,
+            ),
+            (
+                504,
+                "DEADLINE_EXCEEDED",
+                "Deadline expired before operation could complete.",
+                RunErrorCode.MODEL_TIMEOUT,
+            ),
+        ],
+        ids=["403", "404", "429", "503", "400", "500", "504"],
+    )
+    def test_gemini_wording(self, status: int, kind: str, message: str, code: RunErrorCode) -> None:
+        """Google's documented error statuses, as agno's Gemini model words them (the JSON body)."""
+        lead = Speaker("r1", name="Ada", ident="ada")
+        raised = self._gemini(status, kind, message)
+
+        (error,) = AgnoStreamAdapter().to_digitalkin_events(lead.failed(raised))
+
+        assert error.error_type == code.value
+
+    def test_a_gemini_overload_is_an_overload_though_its_status_says_unavailable(self) -> None:
+        """Both families match the text; the retry hint differs, so the order is the decision."""
+        lead = Speaker("r1", name="Ada", ident="ada")
+        raised = ModelProviderError(
+            "503 UNAVAILABLE. {'error': {'code': 503, 'message': 'The model is overloaded. Please try again "
+            "later.', 'status': 'UNAVAILABLE'}}",
+            status_code=503,
+        )
+
+        (error,) = AgnoStreamAdapter().to_digitalkin_events(lead.failed(raised))
+
+        assert isinstance(error.error_type, str)
+        assert error.error_type == RunErrorCode.MODEL_OVERLOADED.value
+
+
+@pytest.mark.unit
+class TestTextAndReasoning:
+    """The per-run state machine: one text message or one reasoning sequence open at a time."""
+
+    @staticmethod
+    def _rows(*steps: tuple[str, Any]) -> list[tuple[Any, ...]]:
+        """Convert a leader's steps, the run already started.
+
+        Args:
+            *steps: ``(kind, payload)``; kinds are the ``Speaker`` builders used below.
+
+        Returns:
+            The rows the steps produced.
+        """
+        lead = Speaker("r1", name="Ada", ident="ada")
+        adapter, trace = AgnoStreamAdapter(), Trace()
+        trace.feed(adapter, lead.started())
+        agno_events = []
+        for kind, payload in steps:
+            match kind:
+                case "text":
+                    agno_events.append(lead.content(payload))
+                case "thought":
+                    agno_events.append(lead.content(reasoning_content=payload))
+                case "both":
+                    agno_events.append(lead.content(payload[1], reasoning_content=payload[0]))
+                case "reasoning_started":
+                    agno_events.append(lead.reasoning_started())
+                case "reasoning_delta":
+                    agno_events.append(lead.reasoning_delta(payload))
+                case "reasoning_step":
+                    agno_events.append(lead.reasoning_step(payload))
+                case _:
+                    agno_events.append(lead.reasoning_completed())
+        return trace.feed(adapter, *agno_events)
+
+    @pytest.mark.parametrize(
+        ("steps", "expected"),
+        [
+            (
+                [("thought", "why"), ("thought", " so"), ("text", "what")],
+                [
+                    ("reasoning_start", "R1", None),
+                    ("reasoning", "R1", "why", None),
+                    ("reasoning", "R1", " so", None),
+                    ("reasoning_end", "R1", None),
+                    ("text_start", "M1", None, None),
+                    ("text", "M1", "what", None),
+                ],
+            ),
+            (
+                [("text", "what"), ("thought", "why"), ("text", "then")],
+                [
+                    ("text_start", "M1", None, None),
+                    ("text", "M1", "what", None),
+                    ("text_end", "M1", None),
+                    ("reasoning_start", "R1", None),
+                    ("reasoning", "R1", "why", None),
+                    ("reasoning_end", "R1", None),
+                    ("text_start", "M2", None, None),
+                    ("text", "M2", "then", None),
+                ],
+            ),
+            (
+                [("both", ("why", "what"))],
+                [
+                    ("reasoning_start", "R1", None),
+                    ("reasoning", "R1", "why", None),
+                    ("reasoning_end", "R1", None),
+                    ("text_start", "M1", None, None),
+                    ("text", "M1", "what", None),
+                ],
+            ),
+            (
+                [("text", "a"), ("text", ""), ("text", ""), ("text", "b")],
+                [
+                    ("text_start", "M1", None, None),
+                    ("text", "M1", "a", None),
+                    ("text_end", "M1", None),
+                    ("text_start", "M2", None, None),
+                    ("text", "M2", "b", None),
+                ],
+            ),
+            (
+                [("thought", "a"), ("thought", ""), ("thought", ""), ("thought", "b")],
+                [
+                    ("reasoning_start", "R1", None),
+                    ("reasoning", "R1", "a", None),
+                    ("reasoning_end", "R1", None),
+                    ("reasoning_start", "R2", None),
+                    ("reasoning", "R2", "b", None),
+                ],
+            ),
+            ([("text", None), ("text", ""), ("thought", "")], []),
+            (
+                [("text", "a"), ("thought", "")],
+                [("text_start", "M1", None, None), ("text", "M1", "a", None)],
+            ),
+        ],
+        ids=[
+            "reasoning-then-text",
+            "text-reasoning-text",
+            "one-delta-carrying-both",
+            "empty-text-closes-once",
+            "empty-reasoning-closes-once",
+            "nothing-to-say",
+            "empty-reasoning-leaves-text-open",
+        ],
+    )
+    def test_run_content_deltas(self, steps: list[tuple[str, Any]], expected: list[tuple[Any, ...]]) -> None:
+        """Content opens or extends its sequence and closes the other kind; an empty string closes its own."""
+        assert self._rows(*steps) == expected
+
+    @pytest.mark.parametrize(
+        ("steps", "expected"),
+        [
+            (
+                [
+                    ("text", "a"),
+                    ("reasoning_started", None),
+                    ("reasoning_delta", "x"),
+                    ("reasoning_delta", "y"),
+                    ("reasoning_completed", None),
+                    ("reasoning_completed", None),
+                ],
+                [
+                    ("text_start", "M1", None, None),
+                    ("text", "M1", "a", None),
+                    ("text_end", "M1", None),
+                    ("reasoning_start", "R1", None),
+                    ("reasoning", "R1", "x", None),
+                    ("reasoning", "R1", "y", None),
+                    ("reasoning_end", "R1", None),
+                ],
+            ),
+            (
+                [("text", "a"), ("reasoning_delta", "x"), ("thought", "y"), ("reasoning_completed", None)],
+                [
+                    ("text_start", "M1", None, None),
+                    ("text", "M1", "a", None),
+                    ("text_end", "M1", None),
+                    ("reasoning_start", "R1", None),
+                    ("reasoning", "R1", "x", None),
+                    ("reasoning", "R1", "y", None),
+                    ("reasoning_end", "R1", None),
+                ],
+            ),
+            (
+                [("text", "a"), ("reasoning_delta", ""), ("reasoning_delta", None), ("text", "b")],
+                [("text_start", "M1", None, None), ("text", "M1", "a", None), ("text", "M1", "b", None)],
+            ),
+            ([("reasoning_completed", None)], []),
+        ],
+        ids=["native-lifecycle", "delta-without-start", "empty-delta-is-ignored", "completed-with-nothing-open"],
+    )
+    def test_native_reasoning_events(self, steps: list[tuple[str, Any]], expected: list[tuple[Any, ...]]) -> None:
+        """The model's own thinking: started, deltas, completed. A delta alone opens the sequence itself."""
+        assert self._rows(*steps) == expected
+
+    @pytest.mark.parametrize(
+        ("steps", "expected"),
+        [
+            (
+                [("text", "a"), ("reasoning_step", "## Plan\n"), ("reasoning_step", "## Check\n"), ("text", "b")],
+                [
+                    ("text_start", "M1", None, None),
+                    ("text", "M1", "a", None),
+                    ("text_end", "M1", None),
+                    ("reasoning_start", "R1", None),
+                    ("reasoning_step", "R1", "## Plan\n", None),
+                    ("reasoning_step", "R1", "## Check\n", None),
+                    ("reasoning_end", "R1", None),
+                    ("text_start", "M2", None, None),
+                    ("text", "M2", "b", None),
+                ],
+            ),
+            (
+                [("reasoning_started", None), ("reasoning_step", "## Plan\n"), ("reasoning_completed", None)],
+                [
+                    ("reasoning_start", "R1", None),
+                    ("reasoning_step", "R1", "## Plan\n", None),
+                    ("reasoning_end", "R1", None),
+                ],
+            ),
+            (
+                [("text", "a"), ("reasoning_step", ""), ("text", "b")],
+                [("text_start", "M1", None, None), ("text", "M1", "a", None), ("text", "M1", "b", None)],
+            ),
+        ],
+        ids=["step-without-start", "step-inside-a-started-sequence", "empty-step-is-ignored"],
+    )
+    def test_reasoning_tool_steps(self, steps: list[tuple[str, Any]], expected: list[tuple[Any, ...]]) -> None:
+        """``ReasoningTools`` sends steps with no lifecycle of their own; AG-UI needs one around them."""
+        assert self._rows(*steps) == expected
+
+    def test_structured_content_is_sent_as_its_text(self) -> None:
+        assert self._rows(("text", {"answer": 42})) == [
+            ("text_start", "M1", None, None),
+            ("text", "M1", "{'answer': 42}", None),
+        ]
+
+
+@pytest.mark.lifecycle
+@pytest.mark.wire
+class TestToolCalls:
+    """Tool calls as agno reports them: a start, then a completion that may carry the failure."""
+
+    @staticmethod
+    def _managers() -> dict[str, Any]:
+        """The function -> toolkit map the HITL runner hands the adapter.
+
+        Returns:
+            Two real manager toolkits, keyed by their function name.
+        """
+        return {"services_manager": ServicesManager(Mock(), Mock()), "load_manager": LoadManager()}
+
+    def test_a_call_closes_the_callers_own_sequences_and_carries_its_arguments_then_its_result(self) -> None:
+        lead = Speaker("r1", name="Ada", ident="ada")
+        adapter, trace = AgnoStreamAdapter(), Trace()
+        adapter.to_digitalkin_events(lead.started())
+        adapter.to_digitalkin_events(lead.content("searching"))
+
+        closing, started = adapter.to_digitalkin_events(
+            lead.tool_started(Speaker.tool("t1", "rag__search_documents", tool_args={"q": "x"}))
+        )
+        (completed,) = adapter.to_digitalkin_events(
+            lead.tool_completed(
+                Speaker.tool("t1", "rag__search_documents", tool_args={"q": "x"}, result="3 documents"),
+                "rag__search_documents(q=x) completed in 0.1s.",
             )
         )
 
-    starts = [e for e in emitted if isinstance(e, TextMessageStartedEvent)]
-    assert len(starts) == 2
-    # Both members are called "sub". The display label stays ambiguous on purpose — attribution
-    # rides on subagent_run_id, so the client never has to match on a name.
-    assert [e.name for e in starts] == ["sub", "sub"]
-    assert [e.subagent_run_id for e in starts] == ["m1", "m2"]
+        assert trace.row(closing) == ("text_end", "M1", None)
+        assert isinstance(started, ToolCallStartedEvent)
+        assert started.tool is not None
+        assert started.tool.model_dump() == {
+            "tool_call_id": "t1",
+            "tool_name": "rag__search_documents",
+            "tool_args": {"q": "x"},
+            "result": None,
+            "tool_display_name": "Search documents",
+            "function_display_name": None,
+        }
+        assert isinstance(completed, ToolCallCompletedEvent)
+        assert completed.tool == started.tool.model_copy(update={"result": "3 documents"})
+        assert completed.content == "rag__search_documents(q=x) completed in 0.1s."
 
-    by_message: dict[str, str] = {}
-    author: dict[str, str | None] = {}
-    for event in emitted:
-        if isinstance(event, RunContentEvent):
-            key = event.message_id or ""
-            by_message[key] = by_message.get(key, "") + event.content
-            author[key] = event.subagent_run_id
-    assert sorted(by_message.values()) == ["# Fun Facts", "Waves crash"]
-    # Every delta is stamped with its author, not just the opening event.
-    assert {by_message[k]: author[k] for k in by_message} == {"Waves crash": "m1", "# Fun Facts": "m2"}
+    def test_a_tool_that_raised_fails_on_its_completion_with_the_tools_own_text(self) -> None:
+        lead = Speaker("r1", name="Ada", ident="ada")
+        adapter = AgnoStreamAdapter()
+        adapter.to_digitalkin_events(lead.started())
+        adapter.to_digitalkin_events(lead.tool_started(Speaker.tool("t1", tool_args={"q": "x"})))
 
-
-def test_a_members_tool_call_does_not_truncate_a_sibling() -> None:
-    """Closing on tool_call_started is scoped to the calling run."""
-    from digitalkin.community.agno.agno_adapter import AgnoStreamAdapter
-
-    adapter = AgnoStreamAdapter()
-    adapter.to_digitalkin_events(_make_event(_FakeTeamRunEvent.run_started, run_id="team-r1"))
-    for run_id in ("m1", "m2"):
-        adapter.to_digitalkin_events(
-            _make_event(_FakeRunEvent.run_started, run_id=run_id, parent_run_id="team-r1", agent_name="sub"),
-        )
-        adapter.to_digitalkin_events(
-            _make_event(_FakeRunEvent.run_content, run_id=run_id, parent_run_id="team-r1", content="hi"),
-        )
-
-    result = adapter.to_digitalkin_events(
-        _make_event(_FakeRunEvent.tool_call_started, run_id="m1", parent_run_id="team-r1", tool=_make_tool()),
-    )
-
-    closed = [e for e in result if isinstance(e, TextMessageCompletedEvent)]
-    assert len(closed) == 1
-    # m2 is still mid-message.
-    assert "m2" in adapter._messages
-
-
-def test_run_completed_closes_every_members_message_before_finishing() -> None:
-    """AG-UI refuses RUN_FINISHED while any text message is still open."""
-    from digitalkin.community.agno.agno_adapter import AgnoStreamAdapter
-
-    adapter = AgnoStreamAdapter()
-    adapter.to_digitalkin_events(_make_event(_FakeTeamRunEvent.run_started, run_id="team-r1"))
-    for run_id in ("m1", "m2"):
-        adapter.to_digitalkin_events(
-            _make_event(_FakeRunEvent.run_started, run_id=run_id, parent_run_id="team-r1", agent_name="sub"),
-        )
-        adapter.to_digitalkin_events(
-            _make_event(_FakeRunEvent.run_content, run_id=run_id, parent_run_id="team-r1", content="hi"),
-        )
-
-    result = adapter.to_digitalkin_events(
-        _make_event(_FakeTeamRunEvent.run_completed, run_id="team-r1", content="done"),
-    )
-
-    kinds = [type(e) for e in result]
-    assert kinds.count(TextMessageCompletedEvent) == 2
-    assert kinds.count(SubagentFinishedEvent) == 2
-    # Everything closes before the run does.
-    assert kinds.index(RunCompletedEvent) == len(kinds) - 1
-    assert adapter._messages == {}
-
-
-def test_members_reasoning_concurrently_get_distinct_sequences() -> None:
-    """Reasoning is per-run too, or two members' thoughts merge into one block."""
-    from digitalkin.community.agno.agno_adapter import AgnoStreamAdapter
-
-    adapter = AgnoStreamAdapter()
-    adapter.to_digitalkin_events(_make_event(_FakeTeamRunEvent.run_started, run_id="team-r1"))
-
-    emitted: list[Any] = []
-    for run_id in ("m1", "m2"):
-        emitted.extend(
-            adapter.to_digitalkin_events(
-                _make_event(
-                    _FakeRunEvent.run_content,
-                    run_id=run_id,
-                    parent_run_id="team-r1",
-                    reasoning_content="thinking",
-                    content=None,
-                ),
+        (failed,) = adapter.to_digitalkin_events(
+            lead.tool_completed(
+                Speaker.tool("t1", tool_args={"q": "x"}, result="kaboom", tool_call_error=True),
+                "search(q=x) completed in 0.1s.",
             )
         )
 
-    reasoning_ids = {e.reasoning_id for e in emitted if isinstance(e, ReasoningStartedEvent)}
-    assert len(reasoning_ids) == 2
+        assert isinstance(failed, ToolCallErrorEvent)
+        assert failed.error_message == "kaboom"
+        assert failed.tool is not None
+        assert (failed.tool.tool_call_id, failed.tool.tool_args, failed.tool.result) == ("t1", {"q": "x"}, "kaboom")
 
+    def test_a_tool_error_that_arrives_alone_keeps_agnos_error_text(self) -> None:
+        """Only reachable when the completion was not streamed (agno's ``events_to_skip``)."""
+        lead = Speaker("r1", name="Ada", ident="ada")
+        adapter, trace = AgnoStreamAdapter(), Trace()
 
-def test_run_error_closes_open_messages_and_reasoning() -> None:
-    """An error ends the stream; nothing may be left half-open on the client."""
-    from digitalkin.community.agno.agno_adapter import AgnoStreamAdapter
-
-    adapter = AgnoStreamAdapter()
-    adapter.to_digitalkin_events(_make_event(_FakeRunEvent.run_started, run_id="r1"))
-    adapter.to_digitalkin_events(_make_event(_FakeRunEvent.run_content, run_id="r1", content="hi"))
-
-    result = adapter.to_digitalkin_events(_make_event(_FakeRunEvent.run_error, content="boom"))
-
-    kinds = [type(e) for e in result]
-    assert kinds == [TextMessageCompletedEvent, RunErrorEvent]
-    assert adapter._messages == {}
-
-
-def test_flush_closes_every_open_member_message() -> None:
-    """A stream cut short must still balance each member's bubble."""
-    from digitalkin.community.agno.agno_adapter import AgnoStreamAdapter
-
-    adapter = AgnoStreamAdapter()
-    adapter.to_digitalkin_events(_make_event(_FakeTeamRunEvent.run_started, run_id="team-r1"))
-    for run_id in ("m1", "m2"):
-        adapter.to_digitalkin_events(
-            _make_event(_FakeRunEvent.run_started, run_id=run_id, parent_run_id="team-r1", agent_name="sub"),
-        )
-        adapter.to_digitalkin_events(
-            _make_event(_FakeRunEvent.run_content, run_id=run_id, parent_run_id="team-r1", content="hi"),
+        rows = trace.feed(
+            adapter,
+            lead.started(),
+            lead.tool_started(Speaker.tool("t1")),
+            lead.tool_failed(Speaker.tool("t1", result="kaboom", tool_call_error=True), "kaboom"),
         )
 
-    kinds = [type(e) for e in adapter.flush()]
-    assert kinds.count(TextMessageCompletedEvent) == 2
-    assert kinds.count(SubagentFinishedEvent) == 2
-    assert adapter._messages == {}
-    assert adapter._subagents == {}
+        assert rows[1:] == [("tool_start", "t1", None), ("tool_error", "t1", "kaboom", None)]
 
+    def test_a_lone_tool_error_closes_its_call(self) -> None:
+        """Whatever its text, the call is no longer open: completion has nothing left to fail."""
+        lead = Speaker("r1", name="Ada", ident="ada")
+        adapter, trace = AgnoStreamAdapter(), Trace()
 
-def test_unnamed_member_falls_back_to_a_generic_label() -> None:
-    """A nested run with no agent name still opens a delegation; AG-UI requires a name."""
-    from digitalkin.community.agno.agno_adapter import AgnoStreamAdapter
-
-    adapter = AgnoStreamAdapter()
-    adapter.to_digitalkin_events(_make_event(_FakeTeamRunEvent.run_started, run_id="team-r1"))
-
-    started = adapter.to_digitalkin_events(
-        _make_event(_FakeRunEvent.run_started, run_id="m1", parent_run_id="team-r1"),
-    )
-    assert started[0].name == "member"
-
-
-def test_nested_run_started_without_run_id_is_dropped() -> None:
-    """The run id *is* the subagent id, so without one the delegation cannot be opened."""
-    from digitalkin.community.agno.agno_adapter import AgnoStreamAdapter
-
-    adapter = AgnoStreamAdapter()
-    adapter.to_digitalkin_events(_make_event(_FakeTeamRunEvent.run_started, run_id="team-r1"))
-
-    assert (
-        adapter.to_digitalkin_events(
-            _make_event(_FakeRunEvent.run_started, parent_run_id="team-r1", agent_name="Alice"),
-        )
-        == []
-    )
-    assert adapter._subagents == {}
-
-
-def test_run_completed_closes_subagents_before_finishing() -> None:
-    """AG-UI rejects RUN_FINISHED while a step is active, so the run closes them first."""
-    from digitalkin.community.agno.agno_adapter import AgnoStreamAdapter
-
-    adapter = AgnoStreamAdapter()
-    adapter.to_digitalkin_events(_make_event(_FakeTeamRunEvent.run_started, run_id="team-r1"))
-    adapter.to_digitalkin_events(
-        _make_event(_FakeRunEvent.run_started, run_id="m1", parent_run_id="team-r1", agent_name="Alice"),
-    )
-
-    result = adapter.to_digitalkin_events(
-        _make_event(_FakeTeamRunEvent.run_completed, run_id="team-r1", content="done"),
-    )
-
-    kinds = [type(e) for e in result]
-    assert SubagentFinishedEvent in kinds
-    assert kinds[-1] is RunCompletedEvent
-    assert kinds.index(SubagentFinishedEvent) < kinds.index(RunCompletedEvent)
-    assert adapter._subagents == {}
-
-
-def test_run_error_abandons_subagents_and_tool_calls() -> None:
-    """AG-UI 1.0: after RUN_ERROR open invocations are abandoned, never closed as a success."""
-    from digitalkin.community.agno.agno_adapter import AgnoStreamAdapter
-
-    adapter = AgnoStreamAdapter()
-    adapter.to_digitalkin_events(_make_event(_FakeTeamRunEvent.run_started, run_id="team-r1"))
-    adapter.to_digitalkin_events(
-        _make_event(_FakeRunEvent.run_started, run_id="m1", parent_run_id="team-r1", agent_name="Alice"),
-    )
-    adapter.to_digitalkin_events(
-        _make_event(_FakeRunEvent.tool_call_started, run_id="m1", tool=_make_tool(tool_call_id="c1", tool_name="t")),
-    )
-
-    result = adapter.to_digitalkin_events(_make_event(_FakeTeamRunEvent.run_error, content="boom"))
-
-    assert [type(e) for e in result] == [RunErrorEvent]
-    assert adapter._subagents == {}
-    assert adapter._open_tool_calls == {}
-
-
-def test_flush_closes_subagents() -> None:
-    """End of stream closes any step still open."""
-    from digitalkin.community.agno.agno_adapter import AgnoStreamAdapter
-
-    adapter = AgnoStreamAdapter()
-    adapter.to_digitalkin_events(_make_event(_FakeTeamRunEvent.run_started, run_id="team-r1"))
-    adapter.to_digitalkin_events(
-        _make_event(_FakeRunEvent.run_started, run_id="m1", parent_run_id="team-r1", agent_name="Alice"),
-    )
-
-    flushed = adapter.flush()
-
-    assert [type(e) for e in flushed] == [SubagentFinishedEvent]
-    assert flushed[0].subagent_run_id == "m1"
-    assert adapter._subagents == {}
-
-
-def test_main_agent_text_is_not_labelled() -> None:
-    """A top-level (non-nested) bubble carries no author name."""
-    from digitalkin.community.agno.agno_adapter import AgnoStreamAdapter
-
-    adapter = AgnoStreamAdapter()
-    adapter.to_digitalkin_events(_make_event(_FakeTeamRunEvent.run_started, run_id="team-r1"))
-
-    result = adapter.to_digitalkin_events(
-        _make_event(_FakeTeamRunEvent.run_content, content="leader text", team_name="Team"),
-    )
-
-    assert isinstance(result[0], TextMessageStartedEvent)
-    assert result[0].name is None
-
-
-def test_subagent_first_text_is_labelled_with_author_name() -> None:
-    """First subagent text chunk opens a TextMessage carrying ``name``, then the real content."""
-    from digitalkin.community.agno.agno_adapter import AgnoStreamAdapter
-
-    adapter = AgnoStreamAdapter()
-    adapter.to_digitalkin_events(_make_event(_FakeTeamRunEvent.run_started, run_id="team-r1"))
-    result = adapter.to_digitalkin_events(
-        _make_event(
-            _FakeRunEvent.run_content,
-            content="subagent text",
-            parent_run_id="team-r1",
-            agent_name="Alice",
-        ),
-    )
-
-    # Order: TextMessageStarted(name="Alice") → RunContent(actual text). The author is a
-    # structured field now, so no header chunk is injected into the message body.
-    assert [type(e) for e in result] == [TextMessageStartedEvent, RunContentEvent]
-    assert result[0].name == "Alice"
-    assert result[1].content == "subagent text"
-    # Both share the auto-minted subagent message_id.
-    assert result[0].message_id == result[1].message_id
-
-
-def test_main_agent_text_after_subagent_gets_fresh_message_id_without_header() -> None:
-    """Main agent's continuation opens a NEW TextMessage with NO subagent header."""
-    from digitalkin.community.agno.agno_adapter import AgnoStreamAdapter
-
-    adapter = AgnoStreamAdapter()
-    adapter.to_digitalkin_events(_make_event(_FakeTeamRunEvent.run_started, run_id="team-r1"))
-    sub = adapter.to_digitalkin_events(
-        _make_event(
-            _FakeRunEvent.run_content,
-            run_id="member-r1",
-            content="subagent text",
-            parent_run_id="team-r1",
-            agent_name="Alice",
-        ),
-    )
-    adapter.to_digitalkin_events(
-        _make_event(
-            _FakeRunEvent.run_completed,
-            run_id="member-r1",
-            parent_run_id="team-r1",
-            content="member reply",
-        ),
-    )
-    main = adapter.to_digitalkin_events(
-        _make_event(
-            _FakeTeamRunEvent.run_content,
-            run_id="team-r1",
-            content="main text",
-            team_name="Leader",
-        ),
-    )
-
-    main_kinds = [type(e) for e in main]
-    # Main agent opens a fresh bubble with NO header — just TextMessageStarted then its content.
-    assert main_kinds[0] is TextMessageStartedEvent
-    assert main_kinds[1] is RunContentEvent
-    assert main[1].content == "main text"
-    # New message_id, different from the subagent's.
-    sub_message_id = sub[0].message_id
-    main_message_id = main[0].message_id
-    assert sub_message_id != main_message_id
-
-
-def test_nested_run_completed_without_open_content_still_returns_empty() -> None:
-    """Nested run_completed with no active text/reasoning returns empty (regression guard)."""
-    from digitalkin.community.agno.agno_adapter import AgnoStreamAdapter
-
-    adapter = AgnoStreamAdapter()
-    adapter.to_digitalkin_events(_make_event(_FakeTeamRunEvent.run_started, run_id="team-r1"))
-    # No content opened beforehand.
-    result = adapter.to_digitalkin_events(
-        _make_event(
-            _FakeRunEvent.run_completed,
-            run_id="member-r1",
-            parent_run_id="team-r1",
-            content=None,
-        ),
-    )
-    assert result == []
-
-
-def test_run_completed_without_run_id_still_emits() -> None:
-    from digitalkin.community.agno.agno_adapter import AgnoStreamAdapter
-
-    adapter = AgnoStreamAdapter()
-    adapter.to_digitalkin_events(_make_event(_FakeRunEvent.run_started, run_id=None))
-    result = adapter.to_digitalkin_events(
-        _make_event(_FakeRunEvent.run_completed, run_id=None, content=None),
-    )
-    assert any(isinstance(e, RunCompletedEvent) for e in result)
-
-
-def test_unmapped_error_type_becomes_unknown_and_is_logged(caplog: pytest.LogCaptureFixture) -> None:
-    from digitalkin.community.agno.agno_adapter import AgnoStreamAdapter
-
-    adapter = AgnoStreamAdapter()
-    with caplog.at_level(logging.WARNING):
-        result = adapter.to_digitalkin_events(
-            _make_event(_FakeRunEvent.run_error, error_type="ValueError", content="boom"),
-        )
-    assert len(result) == 1
-    event = result[0]
-    assert isinstance(event, RunErrorEvent)
-    assert event.error_type == RunErrorCode.UNKNOWN
-    assert event.content == "boom"
-    assert "[VALIDATE RUN-ERROR-CODE-UNMAPPED] ValueError: boom" in caplog.text
-
-
-def test_known_code_passes_through() -> None:
-    from digitalkin.community.agno.agno_adapter import AgnoStreamAdapter
-
-    result = AgnoStreamAdapter().to_digitalkin_events(
-        _make_event(_FakeRunEvent.run_error, error_type="MODEL_RATE_LIMITED", content="429"),
-    )
-    assert result[0].error_type == RunErrorCode.MODEL_RATE_LIMITED
-
-
-@pytest.mark.parametrize(
-    ("agno_type", "expected"),
-    [
-        ("input_check_error", RunErrorCode.INPUT_REJECTED),
-        ("output_check_error", RunErrorCode.OUTPUT_REJECTED),
-        ("run_cancelled_error", RunErrorCode.RUN_CANCELLED),
-        ("model_authentication_error", RunErrorCode.MODEL_AUTHENTICATION_FAILED),
-        ("model_provider_error", RunErrorCode.UNKNOWN),
-    ],
-)
-def test_agno_slugs_are_mapped(agno_type: str, expected: RunErrorCode) -> None:
-    from digitalkin.community.agno.agno_adapter import AgnoStreamAdapter
-
-    result = AgnoStreamAdapter().to_digitalkin_events(
-        _make_event(_FakeRunEvent.run_error, error_type=agno_type, content="x"),
-    )
-    assert result[0].error_type == expected
-
-
-@pytest.mark.parametrize(
-    ("content", "expected"),
-    [
-        ("prompt is too long: 250000 tokens > 200000 maximum", RunErrorCode.MODEL_CONTEXT_LENGTH_EXCEEDED),
-        (
-            "The input token count (1050000) exceeds the maximum number of tokens allowed",
-            RunErrorCode.MODEL_CONTEXT_LENGTH_EXCEEDED,
-        ),
-        ("Overloaded", RunErrorCode.MODEL_OVERLOADED),
-        (
-            "Error code: 429 - rate_limit_error: Number of request tokens has exceeded your rate limit",
-            RunErrorCode.MODEL_RATE_LIMITED,
-        ),
-        ("429 RESOURCE_EXHAUSTED", RunErrorCode.MODEL_RATE_LIMITED),
-        ("Request timed out.", RunErrorCode.MODEL_TIMEOUT),
-        ("503 Service Unavailable", RunErrorCode.MODEL_UNAVAILABLE),
-        ("Connection error.", RunErrorCode.MODEL_UNAVAILABLE),
-        (
-            "Error code: 400 - invalid_request_error: messages: text content blocks must be non-empty",
-            RunErrorCode.MODEL_REQUEST_INVALID,
-        ),
-        (
-            "Error code: 400 - invalid_request_error: prompt is too long: 250000 tokens",
-            RunErrorCode.MODEL_CONTEXT_LENGTH_EXCEEDED,
-        ),
-        ("Error code: 404 - not_found_error: model: claude-x", RunErrorCode.MODEL_NOT_FOUND),
-        ("Error code: 403 - permission_error: Forbidden", RunErrorCode.MODEL_PERMISSION_DENIED),
-        ("The model refused to continue", RunErrorCode.UNKNOWN),
-    ],
-)
-def test_agno_provider_error_is_refined_from_its_text(
-    content: str, expected: RunErrorCode, caplog: pytest.LogCaptureFixture
-) -> None:
-    """agno's ``RUN_ERROR`` carries no status code, so the provider's text is the only signal left."""
-    from digitalkin.community.agno.agno_adapter import AgnoStreamAdapter
-
-    with caplog.at_level(logging.WARNING):
-        result = AgnoStreamAdapter().to_digitalkin_events(
-            _make_event(_FakeRunEvent.run_error, error_type="model_provider_error", content=content),
+        rows = trace.feed(
+            adapter,
+            lead.started(),
+            lead.tool_started(Speaker.tool("t1")),
+            lead.tool_failed(Speaker.tool("t1"), "kaboom"),
+            lead.completed("after"),
         )
 
-    assert result[0].error_type == expected
-    assert f"[VALIDATE RUN-ERROR-CODE-AGNO-PROVIDER] {expected.value}: {content}" in caplog.text
-
-
-def test_missing_error_type_is_unknown() -> None:
-    from digitalkin.community.agno.agno_adapter import AgnoStreamAdapter
-
-    adapter = AgnoStreamAdapter()
-    result = adapter.to_digitalkin_events(
-        _make_event(_FakeRunEvent.run_error, error_type=None, content=None),
-    )
-    event = result[0]
-    assert isinstance(event, RunErrorEvent)
-    assert event.error_type == RunErrorCode.UNKNOWN
-    assert event.content is None
-
-
-# ── Reasoning explicit handlers ─────────────────────────────────────────────
-
-
-def test_reasoning_started_closes_active_content() -> None:
-    from digitalkin.community.agno.agno_adapter import AgnoStreamAdapter
-
-    adapter = AgnoStreamAdapter()
-    adapter.to_digitalkin_events(_make_event(_FakeRunEvent.run_started, run_id="r1"))
-    adapter.to_digitalkin_events(
-        _make_event(_FakeRunEvent.run_content, reasoning_content=None, content="hello"),
-    )
-    assert _open_message_id(adapter) is not None
-
-    result = adapter.to_digitalkin_events(_make_event(_FakeRunEvent.reasoning_started))
-
-    kinds = [type(e) for e in result]
-    assert TextMessageCompletedEvent in kinds
-    assert ReasoningStartedEvent in kinds
-    assert _open_reasoning_id(adapter) is not None
-
-
-def test_reasoning_content_delta_passes_through() -> None:
-    from digitalkin.community.agno.agno_adapter import AgnoStreamAdapter
-
-    adapter = AgnoStreamAdapter()
-    adapter.to_digitalkin_events(_make_event(_FakeRunEvent.reasoning_started))
-    result = adapter.to_digitalkin_events(
-        _make_event(_FakeRunEvent.reasoning_content_delta, reasoning_content="step"),
-    )
-    assert len(result) == 1
-    assert isinstance(result[0], ReasoningContentDeltaEvent)
-    assert result[0].delta == "step"
-    assert result[0].reasoning_id == _open_reasoning_id(adapter)
-
-
-def test_reasoning_content_delta_without_content_emits_nothing() -> None:
-    from digitalkin.community.agno.agno_adapter import AgnoStreamAdapter
-
-    adapter = AgnoStreamAdapter()
-    adapter.to_digitalkin_events(_make_event(_FakeRunEvent.reasoning_started))
-    result = adapter.to_digitalkin_events(
-        _make_event(_FakeRunEvent.reasoning_content_delta, reasoning_content=None),
-    )
-    assert result == []
-
-
-def test_reasoning_content_delta_without_reasoning_started_opens_one() -> None:
-    """AG-UI 1.0 fails a run on content for an unopened reasoning message."""
-    from digitalkin.community.agno.agno_adapter import AgnoStreamAdapter
-
-    adapter = AgnoStreamAdapter()
-    result = adapter.to_digitalkin_events(
-        _make_event(_FakeRunEvent.reasoning_content_delta, reasoning_content="hmm"),
-    )
-    started, delta = result
-    assert isinstance(started, ReasoningStartedEvent)
-    assert isinstance(delta, ReasoningContentDeltaEvent)
-    assert started.reasoning_id == delta.reasoning_id == _open_reasoning_id(adapter)
-
-
-def test_reasoning_step_reuses_active_reasoning() -> None:
-    """When reasoning is already active, reasoning_step appends without reopening."""
-    from digitalkin.community.agno.agno_adapter import AgnoStreamAdapter
-
-    adapter = AgnoStreamAdapter()
-    adapter.to_digitalkin_events(_make_event(_FakeRunEvent.reasoning_started))
-    rid = _open_reasoning_id(adapter)
-    result = adapter.to_digitalkin_events(
-        _make_event(_FakeRunEvent.reasoning_step, reasoning_content="step body"),
-    )
-    assert len(result) == 1
-    assert isinstance(result[0], ReasoningStepEvent)
-    assert result[0].delta == "step body"
-    assert result[0].reasoning_id == rid
-
-
-def test_reasoning_step_auto_opens_lifecycle() -> None:
-    """A reasoning_step without prior reasoning_started must auto-open the lifecycle."""
-    from digitalkin.community.agno.agno_adapter import AgnoStreamAdapter
-
-    adapter = AgnoStreamAdapter()
-    result = adapter.to_digitalkin_events(
-        _make_event(_FakeRunEvent.reasoning_step, reasoning_content="step"),
-    )
-    kinds = [type(e) for e in result]
-    assert kinds == [ReasoningStartedEvent, ReasoningStepEvent]
-    assert _open_reasoning_id(adapter) is not None
-
-
-def test_reasoning_step_closes_active_content() -> None:
-    """A reasoning_step while text is active closes the text message first."""
-    from digitalkin.community.agno.agno_adapter import AgnoStreamAdapter
-
-    adapter = AgnoStreamAdapter()
-    adapter.to_digitalkin_events(
-        _make_event(_FakeRunEvent.run_content, reasoning_content=None, content="hi"),
-    )
-    assert _open_message_id(adapter) is not None
-
-    result = adapter.to_digitalkin_events(
-        _make_event(_FakeRunEvent.reasoning_step, reasoning_content="step"),
-    )
-    kinds = [type(e) for e in result]
-    assert kinds[0] is TextMessageCompletedEvent
-    assert ReasoningStartedEvent in kinds
-    assert ReasoningStepEvent in kinds
-
-
-def test_reasoning_step_empty_content_ignored() -> None:
-    """A reasoning_step with empty/absent content produces no events."""
-    from digitalkin.community.agno.agno_adapter import AgnoStreamAdapter
-
-    adapter = AgnoStreamAdapter()
-    result = adapter.to_digitalkin_events(
-        _make_event(_FakeRunEvent.reasoning_step, reasoning_content=""),
-    )
-    assert result == []
-    assert adapter._reasonings == {}
-
-
-def test_multiple_reasoning_steps_share_lifecycle() -> None:
-    """Two consecutive reasoning_steps produce one lifecycle."""
-    from digitalkin.community.agno.agno_adapter import AgnoStreamAdapter
-
-    adapter = AgnoStreamAdapter()
-    first = adapter.to_digitalkin_events(
-        _make_event(_FakeRunEvent.reasoning_step, reasoning_content="a"),
-    )
-    second = adapter.to_digitalkin_events(
-        _make_event(_FakeRunEvent.reasoning_step, reasoning_content="b"),
-    )
-    kinds_first = [type(e) for e in first]
-    kinds_second = [type(e) for e in second]
-    assert kinds_first == [ReasoningStartedEvent, ReasoningStepEvent]
-    assert kinds_second == [ReasoningStepEvent]
-
-
-def test_reasoning_completed_when_active() -> None:
-    from digitalkin.community.agno.agno_adapter import AgnoStreamAdapter
-
-    adapter = AgnoStreamAdapter()
-    adapter.to_digitalkin_events(_make_event(_FakeRunEvent.reasoning_started))
-    result = adapter.to_digitalkin_events(_make_event(_FakeRunEvent.reasoning_completed))
-    assert len(result) == 1
-    assert isinstance(result[0], ReasoningCompletedEvent)
-    assert adapter._reasonings == {}
-
-
-def test_reasoning_completed_when_inactive_returns_empty() -> None:
-    from digitalkin.community.agno.agno_adapter import AgnoStreamAdapter
-
-    adapter = AgnoStreamAdapter()
-    result = adapter.to_digitalkin_events(_make_event(_FakeRunEvent.reasoning_completed))
-    assert result == []
-
-
-# ── Tool call handlers ──────────────────────────────────────────────────────
-
-
-def test_tool_call_started_closes_reasoning_and_content() -> None:
-    from digitalkin.community.agno.agno_adapter import AgnoStreamAdapter
-
-    adapter = AgnoStreamAdapter()
-    adapter.to_digitalkin_events(_make_event(_FakeRunEvent.run_started, run_id="r1"))
-    adapter.to_digitalkin_events(
-        _make_event(_FakeRunEvent.run_content, reasoning_content=None, content="hi"),
-    )
-    adapter._reasonings[adapter._active_run_id or ""] = ("rid", None)
-
-    tool = _make_tool(tool_call_id="tc1", tool_name="search", tool_args={"q": "x"})
-    result = adapter.to_digitalkin_events(
-        _make_event(_FakeRunEvent.tool_call_started, tool=tool),
-    )
-
-    kinds = [type(e) for e in result]
-    assert ReasoningCompletedEvent in kinds
-    assert TextMessageCompletedEvent in kinds
-    assert ToolCallStartedEvent in kinds
-    started = next(e for e in result if isinstance(e, ToolCallStartedEvent))
-    assert started.tool is not None
-    assert started.tool.tool_call_id == "tc1"
-    assert started.tool.tool_name == "search"
-    assert started.tool.tool_args == {"q": "x"}
-
-
-def _manager_toolkits() -> dict[str, Any]:
-    """The function name -> toolkit map the HITL runner hands the adapter, for two managers."""
-    return {"services_manager": ServicesManager(Mock(), Mock()), "load_manager": LoadManager()}
-
-
-def test_manager_call_keeps_technical_name_and_carries_labels() -> None:
-    """A manager call keeps toolCallName technical; the labels travel beside it."""
-    from digitalkin.community.agno.agno_adapter import AgnoStreamAdapter
-
-    adapter = AgnoStreamAdapter(toolkits=_manager_toolkits())
-    args = {"action": {"action": "create", "name": "x", "content": {"a": 1}}}
-    tool = _make_tool(tool_call_id="tc1", tool_name="services_manager", tool_args=args)
-    result = adapter.to_digitalkin_events(_make_event(_FakeRunEvent.tool_call_started, tool=tool))
-    started = next(e for e in result if isinstance(e, ToolCallStartedEvent))
-    assert started.tool is not None
-    assert started.tool.tool_name == "services_manager"
-    assert (started.tool.tool_display_name, started.tool.function_display_name) == ("Services Manager", "Create")
-    assert started.tool.tool_args == args
-
-
-def test_manager_labels_on_completed() -> None:
-    """Completion carries the same labels as the start."""
-    from digitalkin.community.agno.agno_adapter import AgnoStreamAdapter
-
-    adapter = AgnoStreamAdapter(toolkits=_manager_toolkits())
-    tool = _make_tool(
-        tool_call_id="tc1",
-        tool_name="services_manager",
-        tool_args={"action": '{"action": "search", "query": "zzz"}'},
-        result="ok",
-    )
-    result = adapter.to_digitalkin_events(_make_event(_FakeRunEvent.tool_call_completed, tool=tool, content="ok"))
-    assert result[0].tool is not None
-    assert result[0].tool.tool_name == "services_manager"
-    assert (result[0].tool.tool_display_name, result[0].tool.function_display_name) == ("Services Manager", "Search")
-
-
-def test_manager_labels_on_error() -> None:
-    """A tool-call error carries the labels, resolved from the call's own arguments."""
-    from digitalkin.community.agno.agno_adapter import AgnoStreamAdapter
-
-    adapter = AgnoStreamAdapter(toolkits=_manager_toolkits())
-    tool = _make_tool(tool_call_id="tc1", tool_name="services_manager", tool_args={"action": {"action": "delete"}})
-    result = adapter.to_digitalkin_events(_make_event(_FakeRunEvent.tool_call_error, tool=tool, content="boom"))
-    assert isinstance(result[0], ToolCallErrorEvent)
-    assert result[0].tool is not None
-    assert (result[0].tool.tool_display_name, result[0].tool.function_display_name) == ("Services Manager", "Delete")
-
-
-def test_unknown_function_is_humanized() -> None:
-    """A tool no toolkit owns (an AG-UI frontend tool) keeps its name and gets a humanized label."""
-    from digitalkin.community.agno.agno_adapter import AgnoStreamAdapter
-
-    tool = _make_tool(tool_call_id="tc1", tool_name="ask_form", tool_args={})
-    result = AgnoStreamAdapter().to_digitalkin_events(_make_event(_FakeRunEvent.tool_call_started, tool=tool))
-    started = next(e for e in result if isinstance(e, ToolCallStartedEvent))
-    assert started.tool is not None
-    assert (started.tool.tool_name, started.tool.tool_display_name, started.tool.function_display_name) == (
-        "ask_form",
-        "Ask form",
-        None,
-    )
-
-
-def test_manager_without_readable_action_has_no_function_label() -> None:
-    """A manager call with unreadable args keeps the manager label only."""
-    from digitalkin.community.agno.agno_adapter import AgnoStreamAdapter
-
-    adapter = AgnoStreamAdapter(toolkits=_manager_toolkits())
-    tool = _make_tool(tool_call_id="tc1", tool_name="services_manager", tool_args=None)
-    result = adapter.to_digitalkin_events(_make_event(_FakeRunEvent.tool_call_started, tool=tool))
-    started = next(e for e in result if isinstance(e, ToolCallStartedEvent))
-    assert started.tool is not None
-    assert (started.tool.tool_name, started.tool.tool_display_name, started.tool.function_display_name) == (
-        "services_manager",
-        "Services Manager",
-        None,
-    )
-
-
-def test_tool_call_started_without_tool() -> None:
-    from digitalkin.community.agno.agno_adapter import AgnoStreamAdapter
-
-    adapter = AgnoStreamAdapter()
-    result = adapter.to_digitalkin_events(
-        _make_event(_FakeRunEvent.tool_call_started, tool=None),
-    )
-    assert len(result) == 1
-    assert isinstance(result[0], ToolCallStartedEvent)
-    assert result[0].tool is None
-
-
-def test_tool_call_completed() -> None:
-    from digitalkin.community.agno.agno_adapter import AgnoStreamAdapter
-
-    adapter = AgnoStreamAdapter()
-    tool = _make_tool(tool_call_id="tc1", tool_name="search", tool_args={"q": "x"}, result="ok")
-    result = adapter.to_digitalkin_events(
-        _make_event(_FakeRunEvent.tool_call_completed, tool=tool, content="ok"),
-    )
-    assert len(result) == 1
-    event = result[0]
-    assert isinstance(event, ToolCallCompletedEvent)
-    assert event.tool is not None
-    assert event.tool.result == "ok"
-    assert event.content == "ok"
-    assert "tc1" in adapter._closed_tool_call_ids
-
-
-def test_tool_call_completed_without_tool_or_content() -> None:
-    from digitalkin.community.agno.agno_adapter import AgnoStreamAdapter
-
-    adapter = AgnoStreamAdapter()
-    result = adapter.to_digitalkin_events(
-        _make_event(_FakeRunEvent.tool_call_completed, tool=None, content=None),
-    )
-    event = result[0]
-    assert isinstance(event, ToolCallCompletedEvent)
-    assert event.tool is None
-    assert event.content is None
-
-
-def test_tool_call_error_first_time() -> None:
-    from digitalkin.community.agno.agno_adapter import AgnoStreamAdapter
-
-    adapter = AgnoStreamAdapter()
-    tool = _make_tool(tool_call_id="tc1", tool_name="search")
-    result = adapter.to_digitalkin_events(
-        _make_event(_FakeRunEvent.tool_call_error, tool=tool, content="boom"),
-    )
-    assert len(result) == 1
-    event = result[0]
-    assert isinstance(event, ToolCallErrorEvent)
-    assert event.error_message == "boom"
-    assert "tc1" in adapter._closed_tool_call_ids
-
-
-def test_tool_call_error_after_completed_is_deduped() -> None:
-    from digitalkin.community.agno.agno_adapter import AgnoStreamAdapter
-
-    adapter = AgnoStreamAdapter()
-    tool = _make_tool(tool_call_id="tc1", tool_name="search", tool_args=None, result="ok")
-    adapter.to_digitalkin_events(
-        _make_event(_FakeRunEvent.tool_call_completed, tool=tool, content="ok"),
-    )
-    duplicate = adapter.to_digitalkin_events(
-        _make_event(_FakeRunEvent.tool_call_error, tool=tool, content="boom"),
-    )
-    assert duplicate == []
-
-
-@pytest.mark.regression
-def test_flagged_tool_call_completed_becomes_tool_call_error() -> None:
-    """Agno flags a raised tool on the completed event; the later tool_call_error is deduped."""
-    from digitalkin.community.agno.agno_adapter import AgnoStreamAdapter
-
-    adapter = AgnoStreamAdapter()
-    tool = _make_tool(tool_call_id="tc1", tool_name="search", result='{"error": "[X] boom"}', tool_call_error=True)
-    result = adapter.to_digitalkin_events(_make_event(_FakeRunEvent.tool_call_completed, tool=tool, content="x"))
-    duplicate = adapter.to_digitalkin_events(_make_event(_FakeRunEvent.tool_call_error, tool=tool, content="x"))
-
-    assert len(result) == 1
-    assert isinstance(result[0], ToolCallErrorEvent)
-    assert result[0].tool is not None
-    assert result[0].tool.tool_call_id == "tc1"
-    assert result[0].error_message == '{"error": "[X] boom"}'
-    assert duplicate == []
-
-
-def test_tool_call_error_without_tool() -> None:
-    from digitalkin.community.agno.agno_adapter import AgnoStreamAdapter
-
-    adapter = AgnoStreamAdapter()
-    result = adapter.to_digitalkin_events(
-        _make_event(_FakeRunEvent.tool_call_error, tool=None, content="boom"),
-    )
-    event = result[0]
-    assert isinstance(event, ToolCallErrorEvent)
-    assert event.tool is None
-    assert event.error_message == "boom"
-
-
-def test_tool_call_error_without_tool_call_id_and_without_content() -> None:
-    from digitalkin.community.agno.agno_adapter import AgnoStreamAdapter
-
-    adapter = AgnoStreamAdapter()
-    tool = _make_tool(tool_call_id=None, tool_name="search")
-    result = adapter.to_digitalkin_events(
-        _make_event(_FakeRunEvent.tool_call_error, tool=tool, content=None),
-    )
-    event = result[0]
-    assert isinstance(event, ToolCallErrorEvent)
-    assert event.tool is not None
-    assert event.tool.tool_call_id is None
-    assert event.error_message is None
-
-
-# ── HITL pause (run_paused) ─────────────────────────────────────────────────
-
-
-def test_run_paused_synthesizes_tool_events_for_external_tool() -> None:
-    """A single external tool yields a synthesized ToolCallStarted + ToolCallCompleted pair."""
-    from digitalkin.community.agno.agno_adapter import AgnoStreamAdapter
-
-    adapter = AgnoStreamAdapter()
-    tool = _make_tool_execution(
-        tool_call_id="ext1",
-        tool_name="get_weather",
-        tool_args={"city": "Lyon"},
-        external_execution_required=True,
-    )
-    result = adapter.to_digitalkin_events(
-        _make_event(_FakeRunEvent.run_paused, tools=[tool], requirements=[]),
-    )
-    kinds = [type(e) for e in result]
-    assert kinds == [ToolCallStartedEvent, ToolCallCompletedEvent]
-    started = result[0]
-    completed = result[1]
-    assert isinstance(started, ToolCallStartedEvent)
-    assert isinstance(completed, ToolCallCompletedEvent)
-    assert started.tool is not None
-    assert started.tool.tool_name == "get_weather"
-    assert completed.content is None
-    assert completed.tool is not None
-    assert completed.tool.result is None
-    assert adapter.is_paused is True
-    assert "ext1" in adapter._closed_tool_call_ids
-
-
-def test_run_paused_carries_manager_labels() -> None:
-    """An external-execution manager (load_manager) keeps its name and carries its labels."""
-    from digitalkin.community.agno.agno_adapter import AgnoStreamAdapter
-
-    adapter = AgnoStreamAdapter(toolkits=_manager_toolkits())
-    tool = _make_tool_execution(
-        tool_call_id="load1",
-        tool_name="load_manager",
-        tool_args={"action": {"action": "tool", "setup_id": "s1"}},
-        external_execution_required=True,
-    )
-    result = adapter.to_digitalkin_events(
-        _make_event(_FakeRunEvent.run_paused, tools=[tool], requirements=[]),
-    )
-    started, completed = result[0], result[1]
-    assert isinstance(started, ToolCallStartedEvent)
-    assert isinstance(completed, ToolCallCompletedEvent)
-    for event in (started, completed):
-        assert event.tool is not None
-        assert event.tool.tool_name == "load_manager"
-        assert (event.tool.tool_display_name, event.tool.function_display_name) == ("Load Manager", "Load tool")
-
-
-def test_run_paused_skips_backend_only_tools() -> None:
-    """Server-side tools (external_execution_required=False) must not be synthesized."""
-    from digitalkin.community.agno.agno_adapter import AgnoStreamAdapter
-
-    adapter = AgnoStreamAdapter()
-    backend = _make_tool_execution(
-        tool_call_id="tc-think",
-        tool_name="think",
-        external_execution_required=False,
-    )
-    result = adapter.to_digitalkin_events(
-        _make_event(_FakeRunEvent.run_paused, tools=[backend], requirements=[]),
-    )
-    tool_events = [e for e in result if isinstance(e, (ToolCallStartedEvent, ToolCallCompletedEvent))]
-    assert tool_events == []
-    assert adapter.is_paused is True
-
-
-def test_run_paused_deduplicates_repeated_tool_call_ids() -> None:
-    """Agno may accumulate tools across yields; duplicate ids emit only one pair."""
-    from digitalkin.community.agno.agno_adapter import AgnoStreamAdapter
-
-    adapter = AgnoStreamAdapter()
-    ext1 = _make_tool_execution(
-        tool_call_id="ext-ask",
-        tool_name="ask_question",
-        external_execution_required=True,
-    )
-    ext1_dup = _make_tool_execution(
-        tool_call_id="ext-ask",
-        tool_name="ask_question",
-        external_execution_required=True,
-    )
-    ext2 = _make_tool_execution(
-        tool_call_id="ext-map",
-        tool_name="show_map",
-        external_execution_required=True,
-    )
-    backend = _make_tool_execution(
-        tool_call_id="tc-think",
-        tool_name="think",
-        external_execution_required=False,
-    )
-    result = adapter.to_digitalkin_events(
-        _make_event(
-            _FakeRunEvent.run_paused,
-            tools=[backend, ext1, ext1_dup, ext2],
-            requirements=[],
-        ),
-    )
-    kinds = [type(e) for e in result]
-    assert kinds == [
-        ToolCallStartedEvent,
-        ToolCallCompletedEvent,
-        ToolCallStartedEvent,
-        ToolCallCompletedEvent,
-    ]
-    names = [e.tool.tool_name for e in result if e.tool is not None]
-    assert names == ["ask_question", "ask_question", "show_map", "show_map"]
-
-
-def test_run_paused_skips_external_tool_without_tool_call_id() -> None:
-    """External tools missing ``tool_call_id`` cannot be identified; they are skipped."""
-    from digitalkin.community.agno.agno_adapter import AgnoStreamAdapter
-
-    adapter = AgnoStreamAdapter()
-    tool = _make_tool_execution(
-        tool_call_id=None,
-        tool_name="anon",
-        external_execution_required=True,
-    )
-    result = adapter.to_digitalkin_events(
-        _make_event(_FakeRunEvent.run_paused, tools=[tool], requirements=[]),
-    )
-    tool_events = [e for e in result if isinstance(e, (ToolCallStartedEvent, ToolCallCompletedEvent))]
-    assert tool_events == []
-    assert adapter.is_paused is True
-
-
-def test_run_paused_closes_active_content_and_reasoning() -> None:
-    from digitalkin.community.agno.agno_adapter import AgnoStreamAdapter
-
-    adapter = AgnoStreamAdapter()
-    # Open text content
-    adapter.to_digitalkin_events(
-        _make_event(_FakeRunEvent.run_content, reasoning_content=None, content="thinking"),
-    )
-    # Force reasoning active too to exercise both branches
-    adapter._reasonings[adapter._active_run_id or ""] = ("rid", None)
-
-    tool = _make_tool_execution(
-        tool_call_id="ext1",
-        tool_name="ask",
-        external_execution_required=True,
-    )
-    result = adapter.to_digitalkin_events(
-        _make_event(_FakeRunEvent.run_paused, tools=[tool], requirements=[]),
-    )
-    kinds = [type(e) for e in result]
-    assert kinds[0] is ReasoningCompletedEvent
-    assert TextMessageCompletedEvent in kinds
-    idx_close_text = kinds.index(TextMessageCompletedEvent)
-    idx_start_tool = kinds.index(ToolCallStartedEvent)
-    assert idx_close_text < idx_start_tool
-
-
-def test_run_paused_records_paused_state_and_properties() -> None:
-    from digitalkin.community.agno.agno_adapter import AgnoStreamAdapter
-
-    adapter = AgnoStreamAdapter()
-    assert adapter.is_paused is False
-    assert adapter.paused_tool_executions == []
-    assert adapter.paused_requirements == []
-
-    tool = _make_tool_execution(
-        tool_call_id="ext1",
-        tool_name="ask",
-        external_execution_required=True,
-    )
-    requirement = types.SimpleNamespace(tool_execution=tool)
-    adapter.to_digitalkin_events(
-        _make_event(_FakeRunEvent.run_paused, tools=[tool], requirements=[requirement]),
-    )
-
-    assert adapter.is_paused is True
-    assert len(adapter.paused_tool_executions) == 1
-    assert adapter.paused_tool_executions[0] is tool
-    assert len(adapter.paused_requirements) == 1
-    assert adapter.paused_requirements[0] is requirement
-
-
-def test_run_paused_with_null_tools_and_requirements_lists() -> None:
-    """``tools=None`` and ``requirements=None`` are normalised to empty lists."""
-    from digitalkin.community.agno.agno_adapter import AgnoStreamAdapter
-
-    adapter = AgnoStreamAdapter()
-    result = adapter.to_digitalkin_events(
-        _make_event(_FakeRunEvent.run_paused, tools=None, requirements=None),
-    )
-    assert result == []
-    assert adapter.is_paused is True
-    assert adapter.paused_tool_executions == []
-    assert adapter.paused_requirements == []
-
-
-# ── run_content state machine ───────────────────────────────────────────────
-
-
-def test_run_content_text_auto_opens_and_deltas() -> None:
-    from digitalkin.community.agno.agno_adapter import AgnoStreamAdapter
-
-    adapter = AgnoStreamAdapter()
-    result = adapter.to_digitalkin_events(
-        _make_event(_FakeRunEvent.run_content, reasoning_content=None, content="hello"),
-    )
-    assert isinstance(result[0], TextMessageStartedEvent)
-    assert isinstance(result[1], RunContentEvent)
-    assert result[1].content == "hello"
-    assert result[1].message_id == _open_message_id(adapter)
-
-    result2 = adapter.to_digitalkin_events(
-        _make_event(_FakeRunEvent.run_content, reasoning_content=None, content=" world"),
-    )
-    assert len(result2) == 1
-    assert isinstance(result2[0], RunContentEvent)
-
-
-def test_run_content_reasoning_auto_opens_and_deltas() -> None:
-    from digitalkin.community.agno.agno_adapter import AgnoStreamAdapter
-
-    adapter = AgnoStreamAdapter()
-    result = adapter.to_digitalkin_events(
-        _make_event(_FakeRunEvent.run_content, reasoning_content="think", content=None),
-    )
-    assert isinstance(result[0], ReasoningStartedEvent)
-    assert isinstance(result[1], ReasoningContentDeltaEvent)
-
-    result2 = adapter.to_digitalkin_events(
-        _make_event(_FakeRunEvent.run_content, reasoning_content="more", content=None),
-    )
-    assert len(result2) == 1
-    assert isinstance(result2[0], ReasoningContentDeltaEvent)
-
-
-def test_run_content_transition_reasoning_to_text_closes_reasoning() -> None:
-    from digitalkin.community.agno.agno_adapter import AgnoStreamAdapter
-
-    adapter = AgnoStreamAdapter()
-    adapter.to_digitalkin_events(
-        _make_event(_FakeRunEvent.run_content, reasoning_content="think", content=None),
-    )
-    result = adapter.to_digitalkin_events(
-        _make_event(_FakeRunEvent.run_content, reasoning_content=None, content="hi"),
-    )
-    kinds = [type(e) for e in result]
-    assert ReasoningCompletedEvent in kinds
-    assert TextMessageStartedEvent in kinds
-    assert RunContentEvent in kinds
-
-
-def test_run_content_transition_text_to_reasoning_closes_text() -> None:
-    from digitalkin.community.agno.agno_adapter import AgnoStreamAdapter
-
-    adapter = AgnoStreamAdapter()
-    adapter.to_digitalkin_events(
-        _make_event(_FakeRunEvent.run_content, reasoning_content=None, content="hi"),
-    )
-    result = adapter.to_digitalkin_events(
-        _make_event(_FakeRunEvent.run_content, reasoning_content="think", content=None),
-    )
-    kinds = [type(e) for e in result]
-    assert TextMessageCompletedEvent in kinds
-    assert ReasoningStartedEvent in kinds
-    assert ReasoningContentDeltaEvent in kinds
-
-
-def test_run_content_empty_content_closes_active_text() -> None:
-    from digitalkin.community.agno.agno_adapter import AgnoStreamAdapter
-
-    adapter = AgnoStreamAdapter()
-    adapter.to_digitalkin_events(
-        _make_event(_FakeRunEvent.run_content, reasoning_content=None, content="hi"),
-    )
-    result = adapter.to_digitalkin_events(
-        _make_event(_FakeRunEvent.run_content, reasoning_content=None, content=""),
-    )
-    assert len(result) == 1
-    assert isinstance(result[0], TextMessageCompletedEvent)
-    assert adapter._messages == {}
-
-
-def test_run_content_empty_content_when_inactive_is_noop() -> None:
-    from digitalkin.community.agno.agno_adapter import AgnoStreamAdapter
-
-    adapter = AgnoStreamAdapter()
-    result = adapter.to_digitalkin_events(
-        _make_event(_FakeRunEvent.run_content, reasoning_content=None, content=""),
-    )
-    assert result == []
-
-
-def test_run_content_empty_reasoning_closes_active_reasoning() -> None:
-    from digitalkin.community.agno.agno_adapter import AgnoStreamAdapter
-
-    adapter = AgnoStreamAdapter()
-    adapter.to_digitalkin_events(
-        _make_event(_FakeRunEvent.run_content, reasoning_content="think", content=None),
-    )
-    result = adapter.to_digitalkin_events(
-        _make_event(_FakeRunEvent.run_content, reasoning_content="", content=None),
-    )
-    assert len(result) == 1
-    assert isinstance(result[0], ReasoningCompletedEvent)
-    assert adapter._reasonings == {}
-
-
-def test_run_content_empty_reasoning_when_inactive_is_noop() -> None:
-    from digitalkin.community.agno.agno_adapter import AgnoStreamAdapter
-
-    adapter = AgnoStreamAdapter()
-    result = adapter.to_digitalkin_events(
-        _make_event(_FakeRunEvent.run_content, reasoning_content="", content=None),
-    )
-    assert result == []
-
-
-def test_run_content_both_none_is_debug_noop() -> None:
-    from digitalkin.community.agno.agno_adapter import AgnoStreamAdapter
-
-    adapter = AgnoStreamAdapter()
-    result = adapter.to_digitalkin_events(
-        _make_event(_FakeRunEvent.run_content, reasoning_content=None, content=None),
-    )
-    assert result == []
-
-
-def test_run_content_reasoning_after_explicit_started() -> None:
-    """When reasoning_started already fired, a reasoning delta must not re-open."""
-    from digitalkin.community.agno.agno_adapter import AgnoStreamAdapter
-
-    adapter = AgnoStreamAdapter()
-    adapter.to_digitalkin_events(_make_event(_FakeRunEvent.reasoning_started))
-    rid = _open_reasoning_id(adapter)
-    result = adapter.to_digitalkin_events(
-        _make_event(_FakeRunEvent.run_content, reasoning_content="step", content=None),
-    )
-    assert len(result) == 1
-    assert isinstance(result[0], ReasoningContentDeltaEvent)
-    assert _open_reasoning_id(adapter) == rid
-
-
-# ── flush() ─────────────────────────────────────────────────────────────────
-
-
-def test_close_content_noop_when_inactive() -> None:
-    """Direct call returns empty list (defensive early exit in ``_close_content``)."""
-    from digitalkin.community.agno.agno_adapter import AgnoStreamAdapter
-
-    adapter = AgnoStreamAdapter()
-    assert adapter._close_content("", None) == []
-
-
-def test_close_reasoning_noop_when_inactive() -> None:
-    """Direct call returns empty list (defensive early exit in ``_close_reasoning``)."""
-    from digitalkin.community.agno.agno_adapter import AgnoStreamAdapter
-
-    adapter = AgnoStreamAdapter()
-    assert adapter._close_reasoning("", None) == []
-
-
-def test_flush_empty() -> None:
-    from digitalkin.community.agno.agno_adapter import AgnoStreamAdapter
-
-    adapter = AgnoStreamAdapter()
-    assert adapter.flush() == []
-
-
-def test_flush_closes_active_content() -> None:
-    from digitalkin.community.agno.agno_adapter import AgnoStreamAdapter
-
-    adapter = AgnoStreamAdapter()
-    adapter.to_digitalkin_events(
-        _make_event(_FakeRunEvent.run_content, reasoning_content=None, content="hi"),
-    )
-    result = adapter.flush()
-    assert len(result) == 1
-    assert isinstance(result[0], TextMessageCompletedEvent)
-    assert adapter._messages == {}
-
-
-def test_flush_closes_active_reasoning() -> None:
-    from digitalkin.community.agno.agno_adapter import AgnoStreamAdapter
-
-    adapter = AgnoStreamAdapter()
-    adapter.to_digitalkin_events(
-        _make_event(_FakeRunEvent.run_content, reasoning_content="think", content=None),
-    )
-    result = adapter.flush()
-    assert len(result) == 1
-    assert isinstance(result[0], ReasoningCompletedEvent)
-    assert adapter._reasonings == {}
-
-
-def test_flush_closes_both_when_both_forced() -> None:
-    from digitalkin.community.agno.agno_adapter import AgnoStreamAdapter
-
-    adapter = AgnoStreamAdapter()
-    adapter.to_digitalkin_events(
-        _make_event(_FakeRunEvent.run_content, reasoning_content="think", content=None),
-    )
-    # Force content active too (normally mutually exclusive) to exercise both branches
-    adapter._messages[adapter._active_run_id or ""] = ("m1", None)
-
-    result = adapter.flush()
-    kinds = [type(e) for e in result]
-    assert TextMessageCompletedEvent in kinds
-    assert ReasoningCompletedEvent in kinds
-
-
-def test_double_flush_is_idempotent() -> None:
-    from digitalkin.community.agno.agno_adapter import AgnoStreamAdapter
-
-    adapter = AgnoStreamAdapter()
-    adapter.to_digitalkin_events(
-        _make_event(_FakeRunEvent.run_content, reasoning_content=None, content="hi"),
-    )
-    adapter.flush()
-    assert adapter.flush() == []
-
-
-# ── Team events share the same dispatch ─────────────────────────────────────
-
-
-def test_team_run_started_dispatches() -> None:
-    from digitalkin.community.agno.agno_adapter import AgnoStreamAdapter
-
-    adapter = AgnoStreamAdapter()
-    result = adapter.to_digitalkin_events(
-        _make_event(_FakeTeamRunEvent.run_started, run_id="team-r1", session_id="t-t1"),
-    )
-    assert isinstance(result[0], RunStartedEvent)
-    assert result[0].run_id == "team-r1"
-    assert result[0].thread_id == "t-t1"
-
-
-def test_team_events_route_like_agent_events() -> None:
-    """Smoke-test that each TeamRunEvent key resolves to the matching handler."""
-    from digitalkin.community.agno.agno_adapter import AgnoStreamAdapter
-
-    adapter = AgnoStreamAdapter()
-    adapter.to_digitalkin_events(_make_event(_FakeTeamRunEvent.run_started, run_id="r1"))
-    adapter.to_digitalkin_events(
-        _make_event(_FakeTeamRunEvent.run_content, reasoning_content="r", content=None),
-    )
-    adapter.to_digitalkin_events(
-        _make_event(_FakeTeamRunEvent.reasoning_step, reasoning_content="s"),
-    )
-    adapter.to_digitalkin_events(_make_event(_FakeTeamRunEvent.reasoning_completed))
-    tool = _make_tool(tool_call_id="tc", tool_name="t", tool_args=None, result="r")
-    adapter.to_digitalkin_events(_make_event(_FakeTeamRunEvent.tool_call_started, tool=tool))
-    adapter.to_digitalkin_events(
-        _make_event(_FakeTeamRunEvent.tool_call_completed, tool=tool, content=None),
-    )
-    err_tool = _make_tool(tool_call_id="tc2", tool_name="t")
-    adapter.to_digitalkin_events(
-        _make_event(_FakeTeamRunEvent.tool_call_error, tool=err_tool, content="x"),
-    )
-    adapter.to_digitalkin_events(
-        _make_event(_FakeTeamRunEvent.run_error, error_type=None, content=None),
-    )
-    ext_tool = _make_tool_execution(
-        tool_call_id="ext-team",
-        tool_name="frontend",
-        external_execution_required=True,
-    )
-    paused = adapter.to_digitalkin_events(
-        _make_event(_FakeTeamRunEvent.run_paused, tools=[ext_tool], requirements=[]),
-    )
-    assert any(isinstance(e, ToolCallStartedEvent) for e in paused)
-    completed = adapter.to_digitalkin_events(
-        _make_event(_FakeTeamRunEvent.run_completed, run_id="r1", content=None),
-    )
-    assert any(isinstance(e, RunCompletedEvent) for e in completed)
-
-
-# ── Metadata propagation ────────────────────────────────────────────────────
-
-
-def test_metadata_agent_event_has_source_and_identity() -> None:
-    """Agent-scoped events populate ``metadata`` with agent identity.
-
-    Uses ``run_content`` (not ``run_started``) because nested ``run_started``
-    events are dropped at the adapter boundary to preserve the single-
-    ``RUN_STARTED`` AG-UI contract; ``run_content`` propagates through.
-    """
-    from digitalkin.community.agno.agno_adapter import AgnoStreamAdapter
-
-    adapter = AgnoStreamAdapter()
-    result = adapter.to_digitalkin_events(
-        _make_event(
-            _FakeRunEvent.run_content,
-            content="hello",
-            agent_id="a1",
-            agent_name="Alice",
-            parent_run_id="team-r1",
-        ),
-    )
-    content_event = next(e for e in result if isinstance(e, RunContentEvent))
-    assert content_event.metadata == {
-        "source": "agent",
-        "name": "Alice",
-        "id": "a1",
-        "parent_run_id": "team-r1",
-    }
-
-
-def test_metadata_team_event_has_source_and_identity() -> None:
-    """Team-scoped events populate ``metadata`` with team identity."""
-    from digitalkin.community.agno.agno_adapter import AgnoStreamAdapter
-
-    adapter = AgnoStreamAdapter()
-    result = adapter.to_digitalkin_events(
-        _make_event(
-            _FakeTeamRunEvent.run_started,
-            run_id="tr1",
-            team_id="t1",
-            team_name="CrewA",
-        ),
-    )
-    assert result[0].metadata == {
-        "source": "team",
-        "name": "CrewA",
-        "id": "t1",
-        "parent_run_id": None,
-    }
-
-
-def test_metadata_does_not_duplicate_run_id() -> None:
-    """``run_id`` is already on typed fields and must not appear in metadata."""
-    from digitalkin.community.agno.agno_adapter import AgnoStreamAdapter
-
-    adapter = AgnoStreamAdapter()
-    result = adapter.to_digitalkin_events(
-        _make_event(_FakeRunEvent.run_started, run_id="r1", agent_name="Alice"),
-    )
-    event = result[0]
-    metadata = event.metadata or {}
-    assert "run_id" not in metadata
-    assert isinstance(event, RunStartedEvent)
-    assert event.run_id == "r1"
-
-
-def test_metadata_not_polluted_by_unhandled_event() -> None:
-    """Unhandled events must not overwrite the cached ``_last_metadata``."""
-    from digitalkin.community.agno.agno_adapter import AgnoStreamAdapter
-
-    adapter = AgnoStreamAdapter()
-    adapter.to_digitalkin_events(
-        _make_event(_FakeRunEvent.run_started, run_id="r1", agent_name="Alice", agent_id="a1"),
-    )
-    snapshot = dict(adapter._last_metadata or {})
-    assert snapshot["name"] == "Alice"
-
-    adapter.to_digitalkin_events(_make_event("completely_unknown_event"))
-
-    assert adapter._last_metadata == snapshot
-
-
-def test_metadata_propagates_to_text_message_events() -> None:
-    """Text message sequence events inherit the emitter's metadata."""
-    from digitalkin.community.agno.agno_adapter import AgnoStreamAdapter
-
-    adapter = AgnoStreamAdapter()
-    adapter.to_digitalkin_events(
-        _make_event(_FakeRunEvent.run_started, run_id="r1", agent_name="Alice", agent_id="a1"),
-    )
-    result = adapter.to_digitalkin_events(
-        _make_event(
-            _FakeRunEvent.run_content,
-            agent_name="Alice",
-            agent_id="a1",
-            content="hello",
-        ),
-    )
-    for event in result:
-        assert (event.metadata or {}).get("name") == "Alice"
-        assert (event.metadata or {}).get("source") == "agent"
-
-
-def test_metadata_switches_between_team_and_agent_events() -> None:
-    """Switching emitters between events yields distinct metadata dicts."""
-    from digitalkin.community.agno.agno_adapter import AgnoStreamAdapter
-
-    adapter = AgnoStreamAdapter()
-    team_result = adapter.to_digitalkin_events(
-        _make_event(_FakeTeamRunEvent.run_started, run_id="tr1", team_id="t1", team_name="CrewA"),
-    )
-    assert (team_result[0].metadata or {})["source"] == "team"
-
-    agent_result = adapter.to_digitalkin_events(
-        _make_event(
-            _FakeRunEvent.run_content,
-            agent_id="a1",
-            agent_name="Alice",
-            parent_run_id="tr1",
-            content="hi",
-        ),
-    )
-    for event in agent_result:
-        metadata = event.metadata or {}
-        assert metadata["source"] == "agent"
-        assert metadata["name"] == "Alice"
-        assert metadata["parent_run_id"] == "tr1"
-
-
-# ── Full realistic sequences ────────────────────────────────────────────────
-
-
-def test_realistic_sequence_with_reasoning_text_tool_and_pause() -> None:
-    """Think → reasoning_step → text → search → analyze → reasoning_step → text → frontend pause."""
-    from digitalkin.community.agno.agno_adapter import AgnoStreamAdapter
-
-    adapter = AgnoStreamAdapter()
-    events: list[Any] = []
-
-    events.extend(adapter.to_digitalkin_events(_make_event(_FakeRunEvent.run_started, run_id="r1")))
-    events.extend(
-        adapter.to_digitalkin_events(
-            _make_event(
-                _FakeRunEvent.tool_call_started,
-                tool=_make_tool(tool_call_id="tc-think", tool_name="think"),
+        assert [row[:2] for row in rows] == [
+            ("run_started", "r1"),
+            ("tool_start", "t1"),
+            ("tool_error", "t1"),
+            ("run_completed", "r1"),
+        ]
+
+    @pytest.mark.edge_case
+    def test_events_without_a_tool_or_without_an_id_are_forwarded_untracked(self) -> None:
+        """Nothing to pair them with: they pass through and completion fails no phantom call."""
+        lead = Speaker("r1", name="Ada", ident="ada")
+        adapter, trace = AgnoStreamAdapter(), Trace()
+
+        rows = trace.feed(
+            adapter,
+            lead.started(),
+            lead.tool_started(None),
+            lead.tool_completed(None),
+            lead.tool_failed(None),
+            lead.tool_started(Speaker.tool(None, "search")),
+            lead.tool_completed(Speaker.tool(None, "search", result="ok"), "done"),
+            lead.completed(),
+        )
+
+        assert rows == [
+            ("run_started", "r1", "s1"),
+            ("tool_start", None, None),
+            ("tool_end", None, None, None),
+            ("tool_error", None, None, None),
+            ("tool_start", None, None),
+            ("tool_end", None, "done", None),
+            ("run_completed", "r1", None),
+        ]
+
+    @pytest.mark.parametrize(
+        ("name", "args", "labels"),
+        [
+            (
+                "services_manager",
+                {"action": {"action": "create", "name": "x", "content": {"a": 1}}},
+                ("Services Manager", "Create"),
             ),
-        ),
+            ("services_manager", {"action": '{"action": "search", "query": "zzz"}'}, ("Services Manager", "Search")),
+            ("services_manager", None, ("Services Manager", None)),
+            ("load_manager", {"action": {"action": "tool", "setup_id": "s1"}}, ("Load Manager", "Load tool")),
+            ("ask_form", {}, ("Ask form", None)),
+            ("delegate_task_to_member", {"member_id": "analyst"}, ("Delegate task to member", None)),
+            (None, None, (None, None)),
+        ],
+        ids=["manager-dict", "manager-json", "manager-unreadable", "loader", "frontend-tool", "delegation", "unnamed"],
     )
-    events.extend(
-        adapter.to_digitalkin_events(
-            _make_event(
-                _FakeRunEvent.tool_call_completed,
-                tool=_make_tool(tool_call_id="tc-think", tool_name="think", result="planned"),
-                content="planned",
+    def test_user_facing_labels_travel_beside_the_technical_name(
+        self, name: str | None, args: dict[str, Any] | None, labels: tuple[str | None, str | None]
+    ) -> None:
+        """The owning toolkit labels the call from its arguments; an unowned function is humanized.
+
+        Start, completion and failure of one call carry the same labels, and ``tool_name`` never changes.
+        """
+        lead = Speaker("r1", name="Ada", ident="ada")
+        adapter = AgnoStreamAdapter(toolkits=self._managers())
+        adapter.to_digitalkin_events(lead.started())
+
+        events = [
+            *adapter.to_digitalkin_events(lead.tool_started(Speaker.tool("t1", name, tool_args=args))),
+            *adapter.to_digitalkin_events(
+                lead.tool_completed(Speaker.tool("t1", name, tool_args=args, result="ok"), "ok")
             ),
-        ),
-    )
-    events.extend(
-        adapter.to_digitalkin_events(
-            _make_event(_FakeRunEvent.reasoning_step, reasoning_content="## Plan"),
-        ),
-    )
-    events.extend(
-        adapter.to_digitalkin_events(
-            _make_event(_FakeRunEvent.run_content, reasoning_content=None, content="Searching..."),
-        ),
-    )
-    events.extend(
-        adapter.to_digitalkin_events(
-            _make_event(
-                _FakeRunEvent.tool_call_started,
-                tool=_make_tool(tool_call_id="tc-search", tool_name="web_search"),
+            *adapter.to_digitalkin_events(
+                lead.tool_completed(
+                    Speaker.tool("t2", name, tool_args=args, result="kaboom", tool_call_error=True), "ko"
+                )
             ),
-        ),
-    )
-    events.extend(
-        adapter.to_digitalkin_events(
-            _make_event(
-                _FakeRunEvent.tool_call_completed,
-                tool=_make_tool(tool_call_id="tc-search", tool_name="web_search", result="results"),
-                content="results",
+            *adapter.to_digitalkin_events(
+                lead.paused([Speaker.tool("t3", name, tool_args=args, external_execution_required=True)])
             ),
-        ),
-    )
-    events.extend(
-        adapter.to_digitalkin_events(
-            _make_event(_FakeRunEvent.reasoning_step, reasoning_content="## Analysis"),
-        ),
-    )
-    events.extend(
-        adapter.to_digitalkin_events(
-            _make_event(_FakeRunEvent.run_content, reasoning_content=None, content="Here!"),
-        ),
-    )
-    backend = _make_tool_execution(
-        tool_call_id="tc-think",
-        tool_name="think",
-        external_execution_required=False,
-    )
-    frontend = _make_tool_execution(
-        tool_call_id="ext-show",
-        tool_name="show_sources",
-        external_execution_required=True,
-    )
-    events.extend(
-        adapter.to_digitalkin_events(
-            _make_event(_FakeRunEvent.run_paused, tools=[backend, frontend], requirements=[]),
-        ),
-    )
+        ]
 
-    kinds = [type(e) for e in events]
+        assert [
+            (type(event).__name__, event.tool.tool_name, event.tool.tool_display_name, event.tool.function_display_name)
+            for event in events
+        ] == [
+            ("ToolCallStartedEvent", name, *labels),
+            ("ToolCallCompletedEvent", name, *labels),
+            ("ToolCallErrorEvent", name, *labels),
+            ("ToolCallStartedEvent", name, *labels),
+            ("ToolCallCompletedEvent", name, *labels),
+        ]
 
-    # Reasoning lifecycle: each REASONING_STARTED has a matching REASONING_COMPLETED
-    starts = [i for i, k in enumerate(kinds) if k is ReasoningStartedEvent]
-    ends = [i for i, k in enumerate(kinds) if k is ReasoningCompletedEvent]
-    assert len(starts) == len(ends)
-    for start, end in zip(starts, ends, strict=True):
-        assert start < end
+    def test_toolkits_set_after_construction_label_the_next_call(self) -> None:
+        """``load_manager`` enlarges the tool list mid-run; the runner then replaces the map."""
+        lead = Speaker("r1", name="Ada", ident="ada")
+        call = Speaker.tool("t1", "load_manager", tool_args={"action": {"action": "tool", "setup_id": "s1"}})
+        adapter = AgnoStreamAdapter()
+        adapter.to_digitalkin_events(lead.started())
 
-    # Text message lifecycle balanced
-    text_starts = [i for i, k in enumerate(kinds) if k is TextMessageStartedEvent]
-    text_ends = [i for i, k in enumerate(kinds) if k is TextMessageCompletedEvent]
-    assert len(text_starts) == len(text_ends)
+        (before,) = adapter.to_digitalkin_events(lead.tool_started(call))
+        adapter.set_toolkits(self._managers())
+        (after,) = adapter.to_digitalkin_events(lead.tool_started(call))
 
-    # Paused at the end with exactly one synthesised external tool pair
-    assert adapter.is_paused is True
-    synthesised = [e for e in events[-2:] if isinstance(e, (ToolCallStartedEvent, ToolCallCompletedEvent))]
-    assert len(synthesised) == 2
+        assert (before.tool.tool_display_name, before.tool.function_display_name) == ("Load manager", None)
+        assert (after.tool.tool_display_name, after.tool.function_display_name) == ("Load Manager", "Load tool")
 
 
-# ── Enum value exposure ─────────────────────────────────────────────────────
+@pytest.mark.lifecycle
+@pytest.mark.idempotency
+class TestPause:
+    """A run paused on a tool the front must execute: what the front is shown, once."""
 
+    def test_a_frontend_tool_agno_never_streamed_is_announced_as_a_started_and_ended_call(self) -> None:
+        """A tool the server runs was streamed already, and one already answered is not asked again."""
+        lead = Speaker("r1", name="Ada", ident="ada")
+        asked = Speaker.tool("ask-1", "ask_user", tool_args={"question": "which?"}, external_execution_required=True)
+        answered = Speaker.tool("ask-0", "ask_user", external_execution_required=True, result="blue")
+        server_side = Speaker.tool("srv-1", "search", result="3 documents")
+        nameless = Speaker.tool(None, "ask_user", external_execution_required=True)
+        adapter, trace = AgnoStreamAdapter(), Trace()
+        trace.feed(adapter, lead.started(), lead.content("let me ask"))
 
-def test_event_types_use_enum_values_in_serialization() -> None:
-    """Pydantic config ``use_enum_values`` keeps payloads as plain strings."""
-    from digitalkin.community.agno.agno_adapter import AgnoStreamAdapter
+        events = adapter.to_digitalkin_events(lead.paused([server_side, answered, asked, nameless, asked]))
 
-    adapter = AgnoStreamAdapter()
-    result = adapter.to_digitalkin_events(_make_event(_FakeRunEvent.run_started, run_id="r1"))
-    assert result[0].event == AgentRunEvent.RUN_STARTED.value
+        assert trace.rows(events) == [
+            ("text_end", "M1", None),
+            ("tool_start", "ask-1", None),
+            ("tool_end", "ask-1", None, None),
+        ]
+        assert events[1].tool.model_dump() == {
+            "tool_call_id": "ask-1",
+            "tool_name": "ask_user",
+            "tool_args": {"question": "which?"},
+            "result": None,
+            "tool_display_name": "Ask user",
+            "function_display_name": None,
+        }
+        assert events[2].tool == events[1].tool
+        assert adapter.is_paused is True
+        assert adapter.paused_tool_executions == [server_side, answered, asked, nameless, asked]
+        assert trace.flush(adapter) == []
 
-
-# ── Source citations ────────────────────────────────────────────────────────
-
-
-def _citations(*urls: tuple[str | None, str | None]) -> types.SimpleNamespace:
-    """Build a namespace mimicking agno ``Citations`` with ``UrlCitation`` entries."""
-    return types.SimpleNamespace(urls=[types.SimpleNamespace(url=u, title=t) for u, t in urls])
-
-
-def test_native_source_citation_custom_event() -> None:
-    """An agno tool yielding ``CustomEvent(name="source_citation")`` maps to a SourceCitationEvent."""
-    from digitalkin.community.agno.agno_adapter import AgnoStreamAdapter
-
-    adapter = AgnoStreamAdapter()
-    result = adapter.to_digitalkin_events(
-        _make_event(
-            _FakeRunEvent.custom_event,
-            run_id="r1",
-            name="source_citation",
-            value={"url": "https://docs.digitalkin.ai/pricing", "title": "Pricing", "description": "Pro is 49 €"},
+    def test_a_call_agno_did_stream_is_closed_not_opened_twice_and_the_others_cannot_finish(self) -> None:
+        """The paused call ends clean under its opener; a server tool still running fails."""
+        lead = Speaker("r1", name="Ada", ident="ada")
+        adapter, trace = AgnoStreamAdapter(), Trace()
+        trace.feed(
+            adapter,
+            lead.started(),
+            lead.tool_started(Speaker.tool("ask-1", "ask_user")),
+            lead.tool_started(Speaker.tool("srv-1", "search")),
         )
-    )
-    assert [type(e) for e in result] == [SourceCitationEvent]
-    assert result[0].value.model_dump(mode="json") == {
-        "url": "https://docs.digitalkin.ai/pricing",
-        "title": "Pricing",
-        "description": "Pro is 49 €",
-    }
-    assert result[0].subagent_run_id is None
 
+        rows = trace.feed(adapter, lead.paused([Speaker.tool("ask-1", "ask_user", external_execution_required=True)]))
 
-def test_native_generic_custom_event() -> None:
-    """Any other custom event name is forwarded as a generic CustomEvent."""
-    from digitalkin.community.agno.agno_adapter import AgnoStreamAdapter
+        assert rows == [
+            ("tool_end", "ask-1", None, None),
+            ("tool_error", "srv-1", "tool call did not complete before its run ended", None),
+        ]
 
-    adapter = AgnoStreamAdapter()
-    result = adapter.to_digitalkin_events(
-        _make_event(_FakeTeamRunEvent.custom_event, run_id="r1", name="progress", value={"pct": 40})
-    )
-    assert [type(e) for e in result] == [CustomEvent]
-    assert result[0].name == "progress"
-    assert result[0].value == {"pct": 40}
+    def test_a_members_call_closed_by_the_teams_pause_ends_under_the_member(self) -> None:
+        """Every ``*_END`` carries the attribution of its ``*_START``: the opener's, not the pausing run's."""
+        team = Speaker("t1", name="Crew", ident="crew", team=True)
+        member = Speaker("m1", name="Bo", ident="bo", parent="t1")
+        adapter = AgnoStreamAdapter()
+        for agno_event in (team.started(), member.started()):
+            adapter.to_digitalkin_events(agno_event)
+        (opened,) = adapter.to_digitalkin_events(member.tool_started(Speaker.tool("ask-1", "ask_user")))
 
-
-def test_compaction_started_is_forwarded_as_a_custom_event() -> None:
-    """Agno's agent-side CompactionStarted becomes a ``compaction_started`` custom event."""
-    from digitalkin.community.agno.agno_adapter import AgnoStreamAdapter
-
-    adapter = AgnoStreamAdapter()
-    result = adapter.to_digitalkin_events(_make_event(_FakeRunEvent.compaction_started, run_id="r1", agent_id="a1"))
-
-    assert [type(e) for e in result] == [CustomEvent]
-    assert result[0].name == "compaction_started"
-    assert result[0].value == {}
-    assert result[0].metadata == {"source": "agent", "name": None, "id": "a1", "parent_run_id": None}
-
-
-def test_compaction_completed_carries_the_fold_counts() -> None:
-    """CompactionCompleted forwards what the fold did as the custom event's value."""
-    from digitalkin.community.agno.agno_adapter import AgnoStreamAdapter
-
-    adapter = AgnoStreamAdapter()
-    result = adapter.to_digitalkin_events(
-        _make_event(
-            _FakeRunEvent.compaction_completed,
-            run_id="r1",
-            messages_compacted=16,
-            tokens_before=600_000,
-            tokens_after=40_000,
-            archived=False,
+        closing = adapter.to_digitalkin_events(
+            team.paused([Speaker.tool("ask-1", "ask_user", external_execution_required=True)])
         )
-    )
 
-    assert [type(e) for e in result] == [CustomEvent]
-    assert result[0].name == "compaction_completed"
-    assert result[0].value == {
-        "messages_compacted": 16,
-        "tokens_before": 600_000,
-        "tokens_after": 40_000,
-        "archived": False,
-    }
-    assert result[0].timestamp == 1234.5
+        assert [(type(event).__name__, event.subagent_run_id, event.metadata) for event in closing] == [
+            ("ToolCallCompletedEvent", "m1", opened.metadata)
+        ]
+        assert opened.metadata == {"source": "agent", "name": "Bo", "id": "bo", "parent_run_id": "t1"}
 
+    def test_a_pause_exposes_what_agno_is_waiting_for_until_resume(self) -> None:
+        lead = Speaker("r1", name="Ada", ident="ada")
+        asked = Speaker.tool("ask-1", "ask_user", external_execution_required=True)
+        requirement = object()
+        adapter = AgnoStreamAdapter()
+        assert (adapter.is_paused, adapter.paused_tool_executions, adapter.paused_requirements) == (False, [], [])
+        adapter.to_digitalkin_events(lead.started())
 
-@pytest.mark.parametrize(
-    "attrs",
-    [
-        {"name": "source_citation", "value": {"url": "not-a-url"}},
-        {"name": "source_citation", "value": None},
-        {"value": {"url": "https://x.io"}},
-    ],
-)
-def test_native_custom_event_dropped(attrs: dict[str, Any]) -> None:
-    """An invalid source or an unnamed custom event is dropped."""
-    from digitalkin.community.agno.agno_adapter import AgnoStreamAdapter
+        adapter.to_digitalkin_events(lead.paused([asked], [requirement]))
+        handed_out = adapter.paused_tool_executions
+        handed_out.clear()
 
-    adapter = AgnoStreamAdapter()
-    assert adapter.to_digitalkin_events(_make_event(_FakeRunEvent.custom_event, run_id="r1", **attrs)) == []
-
-
-def test_native_custom_event_attributed_to_subagent() -> None:
-    """A citation made inside a delegated run carries that run's ``subagent_run_id``."""
-    from digitalkin.community.agno.agno_adapter import AgnoStreamAdapter
-
-    adapter = AgnoStreamAdapter()
-    adapter.to_digitalkin_events(_make_event(_FakeTeamRunEvent.run_started, run_id="team-r1"))
-    adapter.to_digitalkin_events(
-        _make_event(_FakeRunEvent.run_started, run_id="member-r1", parent_run_id="team-r1", agent_name="Alice")
-    )
-    result = adapter.to_digitalkin_events(
-        _make_event(
-            _FakeRunEvent.custom_event,
-            run_id="member-r1",
-            parent_run_id="team-r1",
-            agent_name="Alice",
-            name="source_citation",
-            value={"url": "https://x.io/a"},
+        assert (adapter.is_paused, adapter.paused_tool_executions, adapter.paused_requirements) == (
+            True,
+            [asked],
+            [requirement],
         )
-    )
-    assert result[0].subagent_run_id == "member-r1"
-    assert result[0].metadata["name"] == "Alice"
+        adapter.resume()
+        assert (adapter.is_paused, adapter.paused_tool_executions, adapter.paused_requirements) == (False, [], [])
 
+    @pytest.mark.edge_case
+    def test_a_pause_listing_nothing_still_pauses(self) -> None:
+        lead = Speaker("r1", name="Ada", ident="ada")
+        adapter, trace = AgnoStreamAdapter(), Trace()
 
-def test_model_citations_emitted_once_per_url() -> None:
-    """Model-native citations become one event per URL, deduplicated across deltas and completion."""
-    from digitalkin.community.agno.agno_adapter import AgnoStreamAdapter
+        assert trace.feed(adapter, lead.started(), lead.paused(None, None)) == [("run_started", "r1", "s1")]
+        assert (adapter.is_paused, adapter.paused_tool_executions, adapter.paused_requirements) == (True, [], [])
 
-    adapter = AgnoStreamAdapter()
-    adapter.to_digitalkin_events(_make_event(_FakeRunEvent.run_started, run_id="r1"))
-    first = adapter.to_digitalkin_events(
-        _make_event(
-            _FakeRunEvent.run_content,
-            run_id="r1",
-            content="Hello",
-            citations=_citations(("https://a.io/", "A"), (None, "no url"), ("https://b.io/", None)),
+    def test_a_members_pause_suspends_that_member_only_and_holds_its_delegation(self) -> None:
+        """The stream ends on the pause: the delegation closes with agno's marker, the member as suspended."""
+        team = Speaker("t1", name="Crew", ident="crew", team=True)
+        asking = Speaker("m1", name="Bo", ident="bo", parent="t1")
+        sibling = Speaker("m2", name="Cy", ident="cy", parent="t1")
+        delegation = Speaker.tool("d1", "delegate_task_to_member")
+        marker = "Member 'Bo' requires human input before continuing."
+        adapter, trace = AgnoStreamAdapter(), Trace()
+
+        rows = trace.feed(
+            adapter,
+            team.started(),
+            team.tool_started(delegation),
+            asking.started(),
+            sibling.started(),
+            sibling.content("still"),
+            asking.content("I need to ask"),
+            asking.paused([Speaker.tool("ask-1", "ask_user", external_execution_required=True)]),
+            sibling.content(" streaming"),
+            team.tool_completed(Speaker.tool("d1", "delegate_task_to_member", result=marker), "delegated"),
+            sibling.completed("still streaming"),
+            team.paused(),
         )
-    )
-    assert [type(e) for e in first][:2] == [SourceCitationEvent, SourceCitationEvent]
-    assert [e.value.model_dump(mode="json", exclude_none=True) for e in first[:2]] == [
-        {"url": "https://a.io/", "title": "A"},
-        {"url": "https://b.io/"},
-    ]
 
-    again = adapter.to_digitalkin_events(
-        _make_event(
-            _FakeRunEvent.run_content, run_id="r1", content=" world", citations=_citations(("https://a.io/", "A"))
+        assert rows == [
+            ("run_started", "t1", "s1"),
+            ("tool_start", "d1", None),
+            ("subagent_start", "m1", "Bo", None),
+            ("subagent_start", "m2", "Cy", None),
+            ("text_start", "M1", "Cy", "m2"),
+            ("text", "M1", "still", "m2"),
+            ("text_start", "M2", "Bo", "m1"),
+            ("text", "M2", "I need to ask", "m1"),
+            ("text_end", "M2", "m1"),
+            ("tool_start", "ask-1", "m1"),
+            ("tool_end", "ask-1", None, "m1"),
+            ("text", "M1", " streaming", "m2"),
+            ("text_end", "M1", "m2"),
+            ("subagent_end", "m2", "still streaming", None),
+        ]
+        assert trace.flush(adapter) == [
+            ("tool_end", "d1", "delegated", None),
+            ("subagent_end", "m1", None, "suspended"),
+        ]
+        assert trace.flush(adapter) == []
+
+    def test_a_pause_resolved_in_process_leaves_no_trace_and_the_delegation_reports_the_real_answer(self) -> None:
+        """The runner continues the member itself: same delegation, closed with what the member returned."""
+        team = Speaker("t1", name="Crew", ident="crew", team=True)
+        member = Speaker("m1", name="Bo", ident="bo", parent="t1")
+        marker = "Member 'Bo' requires human input before continuing."
+        adapter, trace = AgnoStreamAdapter(), Trace()
+        trace.feed(
+            adapter,
+            team.started(),
+            team.tool_started(Speaker.tool("d1", "delegate_task_to_member")),
+            member.started(),
+            member.paused([Speaker.tool("load-1", "load_manager", external_execution_required=True)]),
+            team.tool_completed(Speaker.tool("d1", "delegate_task_to_member", result=marker), "delegated"),
+            team.paused(),
         )
-    )
-    assert not any(isinstance(e, SourceCitationEvent) for e in again)
 
-    done = adapter.to_digitalkin_events(
-        _make_event(
-            _FakeRunEvent.run_completed,
-            run_id="r1",
-            citations=_citations(("https://a.io/", "A"), ("https://c.io/", "C")),
+        adapter.resume()
+        rows = trace.feed(
+            adapter,
+            member.continued(),
+            member.content("sunny"),
+            member.completed("sunny"),
+            team.content("it is sunny"),
+            team.completed("it is sunny"),
         )
-    )
-    kinds = [type(e) for e in done]
-    assert kinds[0] is SourceCitationEvent
-    assert done[0].value.title == "C"
-    assert kinds.count(SourceCitationEvent) == 1
-    assert kinds[-1] is RunCompletedEvent
 
+        assert rows == [
+            ("text_start", "M1", "Bo", "m1"),
+            ("text", "M1", "sunny", "m1"),
+            ("text_end", "M1", "m1"),
+            ("subagent_end", "m1", "sunny", None),
+            ("tool_end", "d1", "sunny", None),
+            ("text_start", "M2", None, None),
+            ("text", "M2", "it is sunny", None),
+            ("text_end", "M2", None),
+            ("run_completed", "t1", "it is sunny"),
+        ]
+        assert trace.flush(adapter) == []
 
-# ── Model labels ────────────────────────────────────────────────────────────
-
-
-def _served(name: str, requested: str | None = None) -> dict[str, Any]:
-    """``model_provider_data`` of a content event whose LLM call reported its served model."""
-    from digitalkin.models.events import ModelInfo
-
-    return {ModelInfo.PROVIDER_DATA_KEY: {"name": name, "requested_name": requested}}
-
-
-def test_messages_carry_the_configured_model_from_run_started() -> None:
-    from digitalkin.community.agno.agno_adapter import AgnoStreamAdapter
-
-    adapter = AgnoStreamAdapter()
-    adapter.to_digitalkin_events(_make_event(_FakeRunEvent.run_started, run_id="r1", model="claude-opus-4-5"))
-    result = adapter.to_digitalkin_events(_make_event(_FakeRunEvent.run_content, content="hi"))
-
-    started = next(e for e in result if isinstance(e, TextMessageStartedEvent))
-    assert started.model is not None
-    assert (started.model.name, started.model.requested_name) == ("claude-opus-4-5", None)
-
-
-def test_fallback_reported_by_the_model_replaces_the_configured_one() -> None:
-    """The first delta of a fallen-back call names the served model before any text opens."""
-    from digitalkin.community.agno.agno_adapter import AgnoStreamAdapter
-
-    adapter = AgnoStreamAdapter()
-    adapter.to_digitalkin_events(_make_event(_FakeRunEvent.run_started, run_id="r1", model="claude-opus-4-5"))
-    result = adapter.to_digitalkin_events(
-        _make_event(
-            _FakeRunEvent.run_content,
-            content="hi",
-            model_provider_data=_served("claude-sonnet-4.5", "claude-opus-4-5"),
+    def test_an_earlier_delegations_answer_never_reaches_the_one_held_across_the_pause(self) -> None:
+        """Two delegations in a row: only the second pauses, and it reports its own member's answer."""
+        team = Speaker("t1", name="Crew", ident="crew", team=True)
+        first = Speaker("x", name="Xia", ident="xia", parent="t1")
+        second = Speaker("y", name="Yan", ident="yan", parent="t1")
+        marker = "Member 'Yan' requires human input before continuing."
+        adapter, trace = AgnoStreamAdapter(), Trace()
+        trace.feed(
+            adapter,
+            team.started(),
+            team.tool_started(Speaker.tool("d0", "delegate_task_to_member")),
+            first.started(),
+            first.completed("x-answer"),
+            team.tool_completed(Speaker.tool("d0", "delegate_task_to_member", result="x-answer"), "delegated"),
+            team.tool_started(Speaker.tool("d1", "delegate_task_to_member")),
+            second.started(),
+            second.paused([Speaker.tool("load-1", "load_manager", external_execution_required=True)]),
+            team.tool_completed(Speaker.tool("d1", "delegate_task_to_member", result=marker), "delegated"),
+            team.paused(),
         )
-    )
 
-    started = next(e for e in result if isinstance(e, TextMessageStartedEvent))
-    assert started.model is not None
-    assert (started.model.name, started.model.requested_name) == ("claude-sonnet-4.5", "claude-opus-4-5")
+        adapter.resume()
+        rows = trace.feed(adapter, second.continued(), second.completed("y-answer"), team.completed("both"))
+
+        assert rows == [
+            ("subagent_end", "y", "y-answer", None),
+            ("tool_end", "d1", "y-answer", None),
+            ("run_completed", "t1", "both"),
+        ]
+
+    def test_a_member_failing_after_the_resume_closes_its_delegation_at_once(self) -> None:
+        """The member is gone: its delegation closes with no answer, before the leader speaks again."""
+        team = Speaker("t1", name="Crew", ident="crew", team=True)
+        member = Speaker("m1", name="Bo", ident="bo", parent="t1")
+        marker = "Member 'Bo' requires human input before continuing."
+        adapter, trace = AgnoStreamAdapter(), Trace()
+        trace.feed(
+            adapter,
+            team.started(),
+            team.tool_started(Speaker.tool("d1", "delegate_task_to_member")),
+            member.started(),
+            member.paused([Speaker.tool("load-1", "load_manager", external_execution_required=True)]),
+            team.tool_completed(Speaker.tool("d1", "delegate_task_to_member", result=marker), "delegated"),
+            team.paused(),
+        )
+
+        adapter.resume()
+        rows = trace.feed(
+            adapter,
+            member.continued(),
+            member.failed(ModelProviderError("Internal server error", status_code=500)),
+            team.content("Bo failed"),
+            team.completed("Bo failed"),
+        )
+
+        assert rows == [
+            ("subagent_error", "m1", "Internal server error", "MODEL_UNAVAILABLE"),
+            ("tool_end", "d1", None, None),
+            ("text_start", "M1", None, None),
+            ("text", "M1", "Bo failed", None),
+            ("text_end", "M1", None),
+            ("run_completed", "t1", "Bo failed"),
+        ]
+
+    def test_a_fan_out_whose_members_all_paused_reports_each_answer_once_the_last_one_is_done(self) -> None:
+        """``delegate_task_to_members`` words its marker ``Agent <name>: Requires human input``, capitalised."""
+        team = Speaker("t1", name="Crew", ident="crew", team=True)
+        first = Speaker("a", name="Ann", ident="ann", parent="t1")
+        second = Speaker("b", name="Ben", ident="ben", parent="t1")
+        marker = "Agent Ann: Requires human input before continuing.Agent Ben: Requires human input before continuing."
+        adapter, trace = AgnoStreamAdapter(), Trace()
+        trace.feed(
+            adapter,
+            team.started(),
+            team.tool_started(Speaker.tool("d-all", "delegate_task_to_members")),
+            first.started(),
+            second.started(),
+            first.paused([Speaker.tool("load-a", "load_manager", external_execution_required=True)]),
+            second.paused([Speaker.tool("load-b", "load_manager", external_execution_required=True)]),
+        )
+        assert (
+            trace.feed(
+                adapter,
+                team.tool_completed(Speaker.tool("d-all", "delegate_task_to_members", result=marker), "delegated"),
+                team.paused(),
+            )
+            == []
+        )
+
+        adapter.resume()
+        rows = trace.feed(
+            adapter,
+            first.continued(),
+            second.continued(),
+            first.completed("sunny"),
+            second.completed("rainy"),
+            team.completed("mixed"),
+        )
+
+        assert [row for row in rows if row[0] != "tool_end"] == [
+            ("subagent_end", "a", "sunny", None),
+            ("subagent_end", "b", "rainy", None),
+            ("run_completed", "t1", "mixed"),
+        ]
+        (released,) = [row for row in rows if row[0] == "tool_end"]
+        assert rows.index(released) == 2
+        assert (released[1], released[3]) == ("d-all", None)
+        assert [answer for answer in ("sunny", "rainy", "Requires human input") if answer in released[2]] == [
+            "sunny",
+            "rainy",
+        ]
+        assert released[2].index("sunny") < released[2].index("rainy")
+
+    @pytest.mark.parametrize("side_by_side", [False, True], ids=["one-after-the-other", "side-by-side"])
+    def test_a_fan_out_released_after_a_pause_keeps_the_answer_given_before_it(self, side_by_side: bool) -> None:
+        """The leader reads every member's answer; the front's card for the same call must not lose one."""
+        team = Speaker("t1", name="Crew", ident="crew", team=True)
+        writer = Speaker("w", name="writer", ident="writer", parent="t1")
+        analyst = Speaker("a", name="analyst", ident="analyst", parent="t1")
+        adapter = AgnoStreamAdapter()
+        members = (
+            (writer.started(), analyst.started(), writer.completed("written"))
+            if side_by_side
+            else (writer.started(), writer.completed("written"), analyst.started())
+        )
+        for agno_event in (
+            team.started(),
+            team.tool_started(Speaker.tool("d-all", "delegate_task_to_members")),
+            *members,
+            analyst.paused([Speaker.tool("load-1", "load_manager", external_execution_required=True)]),
+            team.tool_completed(
+                Speaker.tool(
+                    "d-all",
+                    "delegate_task_to_members",
+                    result="writtenAgent analyst: Requires human input before continuing.",
+                ),
+                "delegated",
+            ),
+            team.paused(),
+        ):
+            adapter.to_digitalkin_events(agno_event)
+        adapter.resume()
+
+        events = [
+            event
+            for agno_event in (analyst.continued(), analyst.completed("found doc-7"))
+            for event in adapter.to_digitalkin_events(agno_event)
+        ]
+
+        (released,) = [event for event in events if isinstance(event, ToolCallCompletedEvent)]
+        assert released.tool is not None
+        assert ("written" in str(released.tool.result), "found doc-7" in str(released.tool.result)) == (True, True)
+
+    def test_a_delegation_that_completes_with_the_marker_while_nothing_is_paused_is_a_plain_result(self) -> None:
+        team = Speaker("t1", name="Crew", ident="crew", team=True)
+        marker = "Member 'Bo' requires human input before continuing."
+        adapter, trace = AgnoStreamAdapter(), Trace()
+
+        rows = trace.feed(
+            adapter,
+            team.started(),
+            team.tool_started(Speaker.tool("d1", "delegate_task_to_member")),
+            team.tool_completed(Speaker.tool("d1", "delegate_task_to_member", result=marker), "delegated"),
+        )
+
+        assert rows[1:] == [("tool_start", "d1", None), ("tool_end", "d1", "delegated", None)]
 
 
-def test_tool_only_call_labels_its_tool_call_with_the_served_model() -> None:
-    """A delta with no text but the served model still labels the tool call that follows."""
-    from digitalkin.community.agno.agno_adapter import AgnoStreamAdapter
+@pytest.mark.validation
+class TestCitationsAndCustomEvents:
+    """Sources and custom events: what is forwarded, what is refused, and to whom it is attributed."""
 
-    adapter = AgnoStreamAdapter()
-    adapter.to_digitalkin_events(_make_event(_FakeRunEvent.run_started, run_id="r1", model="gpt-5.1"))
-    silent = adapter.to_digitalkin_events(
-        _make_event(_FakeRunEvent.run_content, model_provider_data=_served("gpt-5", "gpt-5.1"))
-    )
-    result = adapter.to_digitalkin_events(
-        _make_event(_FakeRunEvent.tool_call_started, tool=_make_tool(tool_call_id="tc1", tool_name="search"))
-    )
+    def test_model_citations_are_sent_once_per_url_ahead_of_the_text_they_support(self) -> None:
+        """Providers repeat the list on every delta and on completion; a member cites under its own id."""
+        lead = Speaker("r1", name="Ada", ident="ada")
+        member = Speaker("m1", name="Bo", ident="bo", parent="r1")
+        adapter, trace = AgnoStreamAdapter(), Trace()
 
-    assert silent == []
-    started = next(e for e in result if isinstance(e, ToolCallStartedEvent))
-    assert started.model is not None
-    assert (started.model.name, started.model.requested_name) == ("gpt-5", "gpt-5.1")
+        rows = trace.feed(
+            adapter,
+            lead.started(),
+            member.started(),
+            member.content("see", citations=Speaker.cited(("https://a.io/x", "A"), (None, "no link"), ("", "empty"))),
+            member.content(" more", citations=Speaker.cited(("https://a.io/x", "A"), ("https://b.io/y", None))),
+            member.completed("see more", citations=Speaker.cited(("https://c.io/z", "C"), ("https://b.io/y", "B"))),
+            lead.completed("done", citations=Speaker.cited(("https://a.io/x", "A"), ("https://d.io/", "D"))),
+        )
+
+        assert rows == [
+            ("run_started", "r1", "s1"),
+            ("subagent_start", "m1", "Bo", None),
+            ("source", "https://a.io/x", "A", "m1"),
+            ("text_start", "M1", "Bo", "m1"),
+            ("text", "M1", "see", "m1"),
+            ("source", "https://b.io/y", None, "m1"),
+            ("text", "M1", " more", "m1"),
+            ("source", "https://c.io/z", "C", "m1"),
+            ("text_end", "M1", "m1"),
+            ("subagent_end", "m1", "see more", None),
+            ("source", "https://d.io/", "D", None),
+            ("run_completed", "r1", "done"),
+        ]
+
+    @pytest.mark.security
+    def test_a_citation_that_is_not_a_web_link_is_refused(self, caplog: pytest.LogCaptureFixture) -> None:
+        """The front renders a source as a link: only http(s) goes out, the refused one is logged."""
+        lead = Speaker("r1", name="Ada", ident="ada")
+        adapter, trace = AgnoStreamAdapter(), Trace()
+
+        with caplog.at_level(logging.WARNING, logger="digitalkin.community.agno.agno_adapter"):
+            rows = trace.feed(
+                adapter,
+                lead.started(),
+                lead.content(
+                    "x",
+                    citations=Speaker.cited(
+                        ("javascript:alert(1)", "xss"), ("file:///etc/passwd", "local"), ("https://ok.io/", "ok")
+                    ),
+                ),
+                lead.custom(name="source_citation", value={"url": "not a url"}),
+                lead.custom(name="source_citation", value=None),
+            )
+
+        assert rows[1:] == [
+            ("source", "https://ok.io/", "ok", None),
+            ("text_start", "M1", None, None),
+            ("text", "M1", "x", None),
+        ]
+        dropped = [record.getMessage() for record in caplog.records if "Dropped source citation" in record.getMessage()]
+        assert [message.split(": 1 validation error")[0] for message in dropped] == [
+            "Dropped source citation {'url': 'javascript:alert(1)', 'title': 'xss'}",
+            "Dropped source citation {'url': 'file:///etc/passwd', 'title': 'local'}",
+            "Dropped source citation {'url': 'not a url'}",
+            "Dropped source citation None",
+        ]
+
+    def test_a_tools_custom_event_is_forwarded_under_the_run_that_emitted_it(self) -> None:
+        lead = Speaker("r1", name="Ada", ident="ada")
+        member = Speaker("m1", name="Bo", ident="bo", parent="r1")
+        adapter, trace = AgnoStreamAdapter(), Trace()
+
+        rows = trace.feed(
+            adapter,
+            lead.started(),
+            lead.custom(name="progress", value={"done": 1, "of": 3}),
+            member.started(),
+            member.custom(name="source_citation", value={"url": "https://a.io/x", "title": "A", "description": "why"}),
+            member.custom(name="progress", value=[1, 2]),
+            member.custom(name="flag"),
+            lead.custom(name="", value="unnamed"),
+            lead.custom(value="unnamed"),
+        )
+
+        assert rows == [
+            ("run_started", "r1", "s1"),
+            ("custom", "progress", {"done": 1, "of": 3}, None),
+            ("subagent_start", "m1", "Bo", None),
+            ("source", "https://a.io/x", "A", "m1"),
+            ("custom", "progress", [1, 2], "m1"),
+            ("custom", "flag", None, "m1"),
+        ]
+
+    def test_a_custom_source_keeps_its_description_and_is_not_deduplicated_here(self) -> None:
+        """Only the model's own citations repeat per delta; a tool citing twice is the tool's call."""
+        lead = Speaker("r1", name="Ada", ident="ada")
+        cite = {"url": "https://a.io/x", "title": "A", "description": "supports the claim"}
+        adapter = AgnoStreamAdapter()
+        adapter.to_digitalkin_events(lead.started())
+
+        events = [
+            *adapter.to_digitalkin_events(lead.custom(name="source_citation", value=cite)),
+            *adapter.to_digitalkin_events(lead.custom(name="source_citation", value=cite)),
+        ]
+
+        assert [event.model_dump(mode="json")["value"] for event in events] == [cite, cite]
+
+    def test_compaction_is_forwarded_with_its_fold_counts(self) -> None:
+        lead = Speaker("r1", name="Ada", ident="ada")
+        member = Speaker("m1", name="Bo", ident="bo", parent="r1")
+        adapter, trace = AgnoStreamAdapter(), Trace()
+
+        rows = trace.feed(
+            adapter,
+            lead.started(),
+            lead.other("CompactionStartedEvent"),
+            lead.other(
+                "CompactionCompletedEvent", messages_compacted=12, tokens_before=90_000, tokens_after=8_000, archived=3
+            ),
+            member.started(),
+            member.other("CompactionStartedEvent"),
+            member.other("CompactionCompletedEvent"),
+        )
+
+        assert rows == [
+            ("run_started", "r1", "s1"),
+            ("custom", "compaction_started", {}, None),
+            (
+                "custom",
+                "compaction_completed",
+                {"messages_compacted": 12, "tokens_before": 90_000, "tokens_after": 8_000, "archived": 3},
+                None,
+            ),
+            ("subagent_start", "m1", "Bo", None),
+            ("custom", "compaction_started", {}, "m1"),
+            (
+                "custom",
+                "compaction_completed",
+                {"messages_compacted": None, "tokens_before": None, "tokens_after": None, "archived": None},
+                "m1",
+            ),
+        ]
 
 
-def test_reasoning_carries_the_model() -> None:
-    from digitalkin.community.agno.agno_adapter import AgnoStreamAdapter
+@pytest.mark.wire
+@pytest.mark.smoke
+class TestRealAgnoRuns:
+    """A real agno ``Agent`` or ``Team`` produces the events; only the LLM's replies are scripted."""
 
-    adapter = AgnoStreamAdapter()
-    adapter.to_digitalkin_events(_make_event(_FakeRunEvent.run_started, run_id="r1", model="claude-opus-4-5"))
-    result = adapter.to_digitalkin_events(_make_event(_FakeRunEvent.run_content, reasoning_content="thinking"))
+    @staticmethod
+    def _call(name: str, arguments: dict[str, Any], call_id: str) -> ModelResponse:
+        """A model reply asking for one tool call.
 
-    started = next(e for e in result if isinstance(e, ReasoningStartedEvent))
-    assert started.model is not None
-    assert started.model.name == "claude-opus-4-5"
+        Returns:
+            The reply.
+        """
+        return ModelResponse(
+            role="assistant",
+            tool_calls=[
+                {"id": call_id, "type": "function", "function": {"name": name, "arguments": json.dumps(arguments)}}
+            ],
+        )
 
+    @staticmethod
+    async def _run(runner: Agent | Team) -> tuple[AgnoStreamAdapter, Trace, list[Any], list[tuple[Any, ...]]]:
+        """Stream one run through a fresh adapter.
 
-def test_members_keep_their_own_model() -> None:
-    """A team member's messages carry the member's model, not the leader's."""
-    from digitalkin.community.agno.agno_adapter import AgnoStreamAdapter
+        Returns:
+            The adapter, its trace, the converted events and their rows, tool timings blanked.
+        """
+        adapter, trace = AgnoStreamAdapter(), Trace(anonymous=True)
+        events = [
+            event
+            async for agno_event in runner.arun("go", stream=True, stream_events=True)
+            for event in adapter.to_digitalkin_events(agno_event)
+        ]
+        rows = [
+            tuple(
+                re.sub(r" completed in \S+s\. $", " completed", cell) if isinstance(cell, str) else cell for cell in row
+            )
+            for row in trace.rows(events)
+        ]
+        return adapter, trace, events, rows
 
-    adapter = AgnoStreamAdapter()
-    adapter.to_digitalkin_events(_make_event(_FakeTeamRunEvent.run_started, run_id="team", model="claude-opus-4-5"))
-    adapter.to_digitalkin_events(
-        _make_event(_FakeRunEvent.run_started, run_id="m1", parent_run_id="team", model="gemini-3.8-flash")
-    )
-    member = adapter.to_digitalkin_events(_make_event(_FakeRunEvent.run_content, run_id="m1", content="member"))
-    leader = adapter.to_digitalkin_events(_make_event(_FakeTeamRunEvent.run_content, run_id="team", content="lead"))
+    def _leader(self, messages: list[Any], _tools: list[str]) -> ModelResponse:
+        if any(message.role == "tool" for message in messages):
+            return ModelResponse(role="assistant", content="leader done")
+        return self._call("delegate_task_to_member", {"member_id": "analyst", "task": "weather?"}, "call-delegate")
 
-    member_start = next(e for e in member if isinstance(e, TextMessageStartedEvent))
-    leader_start = next(e for e in leader if isinstance(e, TextMessageStartedEvent))
-    assert member_start.model is not None
-    assert member_start.model.name == "gemini-3.8-flash"
-    assert leader_start.model is not None
-    assert leader_start.model.name == "claude-opus-4-5"
+    async def test_an_agent_whose_tool_raises(self) -> None:
+        """Agno reports the failure twice (flagged completion, then error): the call fails once."""
 
+        @tool
+        def boom(x: str) -> str:
+            """Fail.
 
-def test_no_model_known_sends_no_model() -> None:
-    from digitalkin.community.agno.agno_adapter import AgnoStreamAdapter
+            Raises:
+                ValueError: Always.
+            """
+            raise ValueError("kaboom " + x)
 
-    adapter = AgnoStreamAdapter()
-    adapter.to_digitalkin_events(_make_event(_FakeRunEvent.run_started, run_id="r1"))
-    result = adapter.to_digitalkin_events(_make_event(_FakeRunEvent.run_content, content="hi"))
+        def script(messages: list[Any], _tools: list[str]) -> ModelResponse:
+            if any(message.role == "tool" for message in messages):
+                return ModelResponse(role="assistant", content="recovered")
+            return self._call("boom", {"x": "1"}, "c1")
 
-    started = next(e for e in result if isinstance(e, TextMessageStartedEvent))
-    assert started.model is None
+        adapter, trace, _, rows = await self._run(
+            Agent(name="Ada", model=ScriptedModel(script), tools=[boom], telemetry=False)
+        )
+
+        assert rows == [
+            ("run_started", "run-1", "thread-1"),
+            ("tool_start", "c1", None),
+            ("tool_error", "c1", "kaboom 1", None),
+            ("text_start", "M1", None, None),
+            ("text", "M1", "recovered", None),
+            ("text_end", "M1", None),
+            ("run_completed", "run-1", "recovered"),
+        ]
+        assert trace.flush(adapter) == []
+
+    async def test_an_agent_pausing_on_a_frontend_tool(self) -> None:
+        @tool(external_execution=True)
+        def ask_user(question: str) -> str:
+            """Ask the user.
+
+            Returns:
+                The question.
+            """
+            return question
+
+        def script(_messages: list[Any], _tools: list[str]) -> ModelResponse:
+            reply = self._call("ask_user", {"question": "which?"}, "c-ask")
+            reply.content = "let me ask"
+            return reply
+
+        adapter, trace, events, rows = await self._run(
+            Agent(name="Ada", model=ScriptedModel(script), tools=[ask_user], telemetry=False)
+        )
+
+        assert rows == [
+            ("run_started", "run-1", "thread-1"),
+            ("text_start", "M1", None, None),
+            ("text", "M1", "let me ask", None),
+            ("text_end", "M1", None),
+            ("tool_start", "c-ask", None),
+            ("tool_end", "c-ask", None, None),
+        ]
+        assert events[-2].tool.tool_args == {"question": "which?"}
+        assert adapter.is_paused is True
+        assert [paused.tool_call_id for paused in adapter.paused_tool_executions] == ["c-ask"]
+        assert trace.flush(adapter) == []
+
+    async def test_a_team_delegating_to_a_member(self) -> None:
+        def member(_messages: list[Any], _tools: list[str]) -> ModelResponse:
+            return ModelResponse(role="assistant", content="sunny")
+
+        team = Team(
+            name="Crew",
+            model=ScriptedModel(self._leader),
+            members=[Agent(name="analyst", model=ScriptedModel(member))],
+            db=InMemoryDb(),
+            telemetry=False,
+        )
+
+        adapter, trace, _, rows = await self._run(team)
+
+        assert rows == [
+            ("run_started", "run-1", "thread-1"),
+            ("tool_start", "call-delegate", None),
+            ("subagent_start", "run-2", "analyst", None),
+            ("text_start", "M1", "analyst", "run-2"),
+            ("text", "M1", "sunny", "run-2"),
+            ("text_end", "M1", "run-2"),
+            ("subagent_end", "run-2", "sunny", None),
+            ("tool_end", "call-delegate", "delegate_task_to_member(member_id=analyst, task=weather?) completed", None),
+            ("text_start", "M2", None, None),
+            ("text", "M2", "leader done", None),
+            ("text_end", "M2", None),
+            ("run_completed", "run-1", "leader done"),
+        ]
+        assert trace.flush(adapter) == []
+
+    async def test_a_team_whose_member_fails(self) -> None:
+        """The member's provider error stays the member's: classified, and the leader finishes the run."""
+
+        def member(_messages: list[Any], _tools: list[str]) -> ModelResponse:
+            raise ModelProviderError(message="Overloaded", status_code=529)
+
+        team = Team(
+            name="Crew",
+            model=ScriptedModel(self._leader),
+            members=[Agent(name="analyst", model=ScriptedModel(member), retries=0)],
+            db=InMemoryDb(),
+            telemetry=False,
+        )
+
+        _, _, events, rows = await self._run(team)
+
+        assert rows == [
+            ("run_started", "run-1", "thread-1"),
+            ("tool_start", "call-delegate", None),
+            ("subagent_start", "run-2", "analyst", None),
+            ("subagent_error", "run-2", "Overloaded", "MODEL_OVERLOADED"),
+            ("tool_end", "call-delegate", "delegate_task_to_member(member_id=analyst, task=weather?) completed", None),
+            ("text_start", "M1", None, None),
+            ("text", "M1", "leader done", None),
+            ("text_end", "M1", None),
+            ("run_completed", "run-1", "leader done"),
+        ]
+        assert [type(event) for event in events].count(SubagentErrorEvent) == 1
+
+    async def test_a_real_teams_leader_is_identified_as_the_team(self) -> None:
+        team = Team(
+            id="crew",
+            name="Crew",
+            model=ScriptedModel(lambda _messages, _tools: ModelResponse(role="assistant", content="hi")),
+            members=[Agent(name="analyst", model=ScriptedModel(self._leader))],
+            db=InMemoryDb(),
+            telemetry=False,
+        )
+
+        _, _, events, _ = await self._run(team)
+
+        assert events[0].metadata == {"source": "team", "name": "Crew", "id": "crew", "parent_run_id": None}
+
+    async def test_reasoning_tool_steps_reach_the_front_once_each(self) -> None:
+        """Two ``think`` calls: the second step event repeats the first step's text ahead of its own."""
+
+        def script(messages: list[Any], _tools: list[str]) -> ModelResponse:
+            thoughts = sum(message.role == "tool" for message in messages)
+            if thoughts == 2:
+                return ModelResponse(role="assistant", content="answer")
+            return self._call(
+                "think", {"title": f"Step {thoughts}", "thought": f"thought {thoughts}"}, f"call-{thoughts}"
+            )
+
+        _, _, events, _ = await self._run(
+            Agent(name="Ada", model=ScriptedModel(script), tools=[ReasoningTools()], telemetry=False)
+        )
+
+        shown = "".join(
+            event.delta for event in events if isinstance(event, ReasoningStepEvent | ReasoningContentDeltaEvent)
+        )
+        assert (shown.count("thought 0"), shown.count("thought 1")) == (1, 1)
+
+    async def test_a_tool_yielding_a_source_cites_it_under_the_member_that_ran_it(self) -> None:
+        @dataclass
+        class Cited(AgnoCustomEvent):
+            name: str = "source_citation"
+            value: Any = None
+
+        @tool
+        async def cite(topic: str) -> Any:  # ruff: ignore[unused-async] - agno runs an async generator tool
+            """Cite a source.
+
+            Yields:
+                The citation, then the result.
+            """
+            yield Cited(value={"url": "https://a.io/x", "title": topic})
+            yield "cited"
+
+        def member(messages: list[Any], _tools: list[str]) -> ModelResponse:
+            if any(message.role == "tool" for message in messages):
+                return ModelResponse(role="assistant", content="sunny")
+            return self._call("cite", {"topic": "weather"}, "c-cite")
+
+        team = Team(
+            name="Crew",
+            model=ScriptedModel(self._leader),
+            members=[Agent(name="analyst", model=ScriptedModel(member), tools=[cite])],
+            db=InMemoryDb(),
+            telemetry=False,
+        )
+
+        _, _, _, rows = await self._run(team)
+
+        assert rows[2:8] == [
+            ("subagent_start", "run-2", "analyst", None),
+            ("tool_start", "c-cite", "run-2"),
+            ("source", "https://a.io/x", "weather", "run-2"),
+            ("tool_end", "c-cite", "cite(topic=weather) completed", "run-2"),
+            ("text_start", "M1", "analyst", "run-2"),
+            ("text", "M1", "sunny", "run-2"),
+        ]

@@ -1,30 +1,37 @@
 """Tests for SafeLiteLLM — empty content must never reach litellm's Anthropic sanitizer."""
 
 import asyncio
-import contextlib
 import json
 import logging
 from collections.abc import AsyncIterator, Iterator
-from types import SimpleNamespace
 
 import httpx
 import litellm
 import openai
 import pytest
+from agno.compaction.prompts import SUMMARY_PREFIX
 from agno.exceptions import RunCancelledException
 from agno.media import Image
-from agno.metrics import MessageMetrics
 from agno.models.litellm import LiteLLM
 from agno.models.message import Message
+from agno.run.agent import RunOutput
+from agno.utils.tokens import count_tokens
 from litellm.exceptions import MidStreamFallbackError
 from litellm.litellm_core_utils.prompt_templates.factory import anthropic_messages_pt
+from litellm.types.utils import Delta, ModelResponseStream, StreamingChoices
 
+from digitalkin.community.agno.compaction import DkCompaction, HistoryCompactor
+from digitalkin.community.agno.db import AGNO_STORAGE_CONFIG, StorageDb
 from digitalkin.community.agno.safe_litellm import ModelCallError, SafeLiteLLM
-from digitalkin.models.events import ModelInfo
+from digitalkin.community.litellm import LiteLLMConfig, LiteLLMRegistry
+from digitalkin.models.events import RunErrorCode
+from tests.community.agno.agno_llm_storage_backend import StorageBackend
 
 EMPTY_RESPONSE_NOTICE = SafeLiteLLM.empty_response_notice
 
 PLACEHOLDER = "[System: Empty message content sanitised"
+
+pytestmark = [pytest.mark.comp_community]
 
 
 def _tool_call(call_id: str = "call_1") -> dict:
@@ -41,6 +48,12 @@ def _conversation() -> list[Message]:
     ]
 
 
+def _logged(caplog: pytest.LogCaptureFixture, prefix: str) -> list[str]:
+    """Messages starting with ``prefix``, in order; a record caught by two handlers counts once."""
+    records = {id(record): record for record in caplog.records}
+    return [record.getMessage() for record in records.values() if record.getMessage().startswith(prefix)]
+
+
 def _safe_model() -> SafeLiteLLM:
     return SafeLiteLLM(id="claude-sonnet-4-6", append_trailing_user_message=False)
 
@@ -49,39 +62,35 @@ def _stock_model() -> LiteLLM:
     return LiteLLM(id="claude-sonnet-4-6", append_trailing_user_message=False)
 
 
+@pytest.mark.regression
 class TestSafeLiteLLMFormatMessages:
-    def test_assistant_tool_call_message_has_no_content_key(self) -> None:
-        formatted = _safe_model()._format_messages(_conversation())
-
-        tool_call_msgs = [m for m in formatted if m["role"] == "assistant" and m.get("tool_calls")]
-        assert len(tool_call_msgs) == 1
-        assert "content" not in tool_call_msgs[0]
-        assert tool_call_msgs[0]["tool_calls"][0]["id"] == "call_1"
-
-    def test_no_empty_string_content_in_output(self) -> None:
-        messages = [*_conversation(), Message(role="assistant", content="   "), Message(role="user", content="")]
-
-        formatted = _safe_model()._format_messages(messages)
-
-        for msg in formatted:
-            content = msg.get("content")
-            if isinstance(content, str):
-                assert content.strip(), f"empty string content leaked: {msg}"
-            if isinstance(content, list):
-                for block in content:
-                    if isinstance(block, dict) and block.get("type") == "text":
-                        assert block["text"].strip(), f"empty text block leaked: {msg}"
-
-    def test_empty_messages_without_tool_calls_are_dropped(self) -> None:
+    def test_empty_content_never_reaches_litellm_and_each_dropped_message_is_logged(
+        self, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(logging.getLogger("digitalkin"), "propagate", True)
         messages = [
-            Message(role="user", content="hi"),
-            Message(role="assistant", content=""),
-            Message(role="user", content="   "),
+            *_conversation()[:2],
+            Message(role="assistant", content="   "),
+            *_conversation()[2:],
+            Message(role="user", content=""),
         ]
 
-        formatted = _safe_model()._format_messages(messages)
+        with caplog.at_level(logging.INFO, logger="digitalkin"):
+            formatted = _safe_model()._format_messages(messages)
 
-        assert formatted == [{"role": "user", "content": "hi"}]
+        assert formatted == [
+            {"role": "user", "content": "What is the weather in Paris?"},
+            {"role": "assistant", "tool_calls": [_tool_call()]},
+            {"role": "tool", "content": "Sunny, 22C", "tool_call_id": "call_1", "name": "get_weather"},
+            {"role": "assistant", "content": "It is sunny in Paris."},
+        ]
+        assert _logged(caplog, "Empty ") == [
+            (
+                "Empty assistant message dropped from the request (model=claude-sonnet-4-6): "
+                "{'role': 'assistant', 'content': '   '}"
+            ),
+            "Empty user message dropped from the request (model=claude-sonnet-4-6): {'role': 'user', 'content': ''}",
+        ]
 
     def test_tool_messages_left_intact_even_when_empty(self) -> None:
         messages = [
@@ -105,40 +114,73 @@ class TestSafeLiteLLMFormatMessages:
         assert tool_call_msgs[0]["content"] == ""  # ruff: ignore[compare-to-empty-string] - "" exactly, not None
 
 
+_IMAGE_BLOCK = {"type": "image_url", "image_url": {"url": "https://example.com/x.png"}}
+
+
+@pytest.mark.unit
 class TestStripEmptyContentListBlocks:
-    def test_empty_text_blocks_removed(self) -> None:
-        msg = {
-            "role": "user",
-            "content": [{"type": "text", "text": ""}, {"type": "text", "text": "keep me"}],
-        }
+    """A formatted message keeps its non-empty blocks; emptied, it loses its content or is dropped."""
 
-        result = _safe_model()._strip_empty_content(msg)
+    @pytest.mark.parametrize(
+        ("msg", "expected"),
+        [
+            (
+                {"role": "user", "content": [{"type": "text", "text": ""}, {"type": "text", "text": "keep me"}]},
+                {"role": "user", "content": [{"type": "text", "text": "keep me"}]},
+            ),
+            (
+                {"role": "user", "content": [{"type": "text", "text": " \n\t"}, _IMAGE_BLOCK]},
+                {"role": "user", "content": [_IMAGE_BLOCK]},
+            ),
+            (
+                {"role": "user", "content": [_IMAGE_BLOCK, {"type": "text", "text": None}, {"type": "text"}]},
+                {"role": "user", "content": [_IMAGE_BLOCK]},
+            ),
+            (
+                {"role": "assistant", "content": [{"type": "text", "text": "   "}], "tool_calls": [_tool_call()]},
+                {"role": "assistant", "tool_calls": [_tool_call()]},
+            ),
+            (
+                {"role": "assistant", "content": "", "tool_calls": [_tool_call()], "name": "kin"},
+                {"role": "assistant", "tool_calls": [_tool_call()], "name": "kin"},
+            ),
+            ({"role": "assistant", "content": [{"type": "text", "text": ""}]}, None),
+            ({"role": "assistant", "content": []}, None),
+            ({"role": "user", "content": "  "}, None),
+            ({"role": "assistant", "content": "", "tool_calls": []}, None),
+        ],
+        ids=[
+            "empty-block-removed",
+            "blank-block-before-an-image",
+            "text-that-is-not-a-string",
+            "emptied-list-with-tool-calls",
+            "empty-string-with-tool-calls",
+            "emptied-list-alone",
+            "empty-list",
+            "blank-string",
+            "empty-tool-call-list",
+        ],
+    )
+    def test_the_empty_parts_go_and_an_emptied_message_without_tool_calls_is_dropped(
+        self, msg: dict, expected: dict | None
+    ) -> None:
+        assert _safe_model()._strip_empty_content(msg) == expected
 
-        assert result == {"role": "user", "content": [{"type": "text", "text": "keep me"}]}
-
-    def test_emptied_list_with_tool_calls_removes_content_key(self) -> None:
-        msg = {"role": "assistant", "content": [{"type": "text", "text": "   "}], "tool_calls": [_tool_call()]}
-
-        result = _safe_model()._strip_empty_content(msg)
-
-        assert result is not None
-        assert "content" not in result
-        assert result["tool_calls"]
-
-    def test_emptied_list_without_tool_calls_drops_message(self) -> None:
-        msg = {"role": "assistant", "content": [{"type": "text", "text": ""}]}
-
-        assert _safe_model()._strip_empty_content(msg) is None
-
-    def test_non_text_blocks_preserved(self) -> None:
-        image_block = {"type": "image_url", "image_url": {"url": "https://example.com/x.png"}}
-        msg = {"role": "user", "content": [{"type": "text", "text": ""}, image_block]}
-
-        result = _safe_model()._strip_empty_content(msg)
-
-        assert result == {"role": "user", "content": [image_block]}
+    @pytest.mark.parametrize(
+        "msg",
+        [
+            {"role": "tool", "content": "", "tool_call_id": "call_1"},
+            {"role": "tool", "content": [{"type": "text", "text": ""}], "tool_call_id": "call_1"},
+            {"role": "user", "content": [{"type": "text", "text": "a"}, _IMAGE_BLOCK]},
+            {"role": "assistant", "content": "kept"},
+        ],
+        ids=["empty-tool-result", "empty-tool-block", "nothing-empty", "plain-text"],
+    )
+    def test_a_message_with_nothing_to_strip_is_returned_as_is(self, msg: dict) -> None:
+        assert _safe_model()._strip_empty_content(msg) is msg
 
 
+@pytest.mark.regression
 class TestAnthropicPayload:
     def test_placeholder_absent_from_final_payload_with_safe_model(self) -> None:
         formatted = _safe_model()._format_messages(_conversation())
@@ -163,21 +205,24 @@ class TestAnthropicPayload:
         assert "Replaced empty text content in user message" not in caplog.text
 
 
+@pytest.mark.unit
 class TestTemperatureGate:
-    def test_claude_5_family_is_detected(self) -> None:
-        assert SafeLiteLLM.supports_temperature("claude-sonnet-5") is False
-        assert SafeLiteLLM.supports_temperature("claude-opus-5") is False
-        assert SafeLiteLLM.supports_temperature("claude-haiku-5.1") is False
-        assert SafeLiteLLM.supports_temperature("claude-haiku-4.5") is True
-        assert SafeLiteLLM.supports_temperature("gpt-5") is True
-
-    def test_request_omits_temperature_when_disabled(self) -> None:
-        model = SafeLiteLLM(id="claude-sonnet-5", send_temperature=False)
-        assert "temperature" not in model.get_request_params()
-
-    def test_request_keeps_temperature_by_default(self) -> None:
-        model = SafeLiteLLM(id="gpt-5", temperature=0.3)
-        assert model.get_request_params()["temperature"] == pytest.approx(0.3)
+    @pytest.mark.parametrize(
+        ("model_id", "accepted"),
+        [
+            ("claude-sonnet-5", False),
+            ("claude-opus-5", False),
+            ("claude-haiku-5.1", False),
+            ("claude-sonnet-5-20260101", False),
+            ("claude-haiku-4.5", True),
+            ("claude-sonnet-4-5", True),  # the 5 is a minor version here
+            ("claude-sonnet-50", True),  # another major version
+            ("vertex_ai/claude-sonnet-5", True),  # a provider path is not a model group
+            ("gpt-5", True),
+        ],
+    )
+    def test_claude_5_family_is_detected(self, model_id: str, accepted: bool) -> None:
+        assert SafeLiteLLM.supports_temperature(model_id) is accepted
 
 
 CACHE = {"type": "ephemeral"}
@@ -187,12 +232,37 @@ def _cached_model() -> SafeLiteLLM:
     return SafeLiteLLM(id="claude-sonnet-5", append_trailing_user_message=False, enable_prompt_caching=True)
 
 
+@pytest.mark.unit
 class TestPromptCaching:
-    def test_model_family_detection(self) -> None:
-        assert SafeLiteLLM.uses_anthropic_cache("claude-sonnet-5") is True
-        assert SafeLiteLLM.uses_anthropic_cache("claude-haiku-4.5") is True
-        assert SafeLiteLLM.uses_anthropic_cache("gpt-5") is False
-        assert SafeLiteLLM.uses_anthropic_cache("gemini-2.5-pro") is False
+    def test_a_multi_turn_request_marks_the_first_system_prompt_and_the_newest_turn_only(self) -> None:
+        """Anthropic takes four breakpoints: the tools, the system prompt and the newest turn use three."""
+        messages = [
+            Message(role="system", content="You are a kin."),
+            Message(role="user", content="q1"),
+            Message(role="assistant", content="a1"),
+            Message(role="system", content="Reminder."),
+            Message(role="user", content="q2"),
+            Message(role="assistant", content="a2"),
+            Message(role="user", content="look", images=[Image(url="https://x.test/a.png")]),
+        ]
+
+        formatted = _cached_model()._format_messages(messages)
+
+        assert formatted == [
+            {"role": "system", "content": [{"type": "text", "text": "You are a kin.", "cache_control": CACHE}]},
+            {"role": "user", "content": "q1"},
+            {"role": "assistant", "content": "a1"},
+            {"role": "system", "content": "Reminder."},
+            {"role": "user", "content": "q2"},
+            {"role": "assistant", "content": "a2"},
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "look", "cache_control": CACHE},
+                    {"type": "image_url", "image_url": {"url": "https://x.test/a.png"}},
+                ],
+            },
+        ]
 
     def test_system_prompt_gets_a_breakpoint(self) -> None:
         messages = [Message(role="system", content="You are a kin."), *_conversation()]
@@ -211,6 +281,39 @@ class TestPromptCaching:
         formatted = _cached_model()._format_messages([Message(role="user", content="hi")])
         assert formatted[-1]["content"] == [{"type": "text", "text": "hi", "cache_control": CACHE}]
 
+    def test_only_the_last_text_block_of_the_newest_turn_is_marked(self) -> None:
+        """The breakpoint caches the prefix up to the marked block: on an earlier block it leaves the rest out."""
+        newest = {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "first part"},
+                {"type": "image_url", "image_url": {"url": "https://x.test/a.png"}},
+                {"type": "text", "text": "second part"},
+                {"type": "image_url", "image_url": {"url": "https://x.test/b.png"}},
+            ],
+        }
+
+        (marked,) = _cached_model()._mark_cache_breakpoints([newest])
+
+        assert marked["content"] == [
+            {"type": "text", "text": "first part"},
+            {"type": "image_url", "image_url": {"url": "https://x.test/a.png"}},
+            {"type": "text", "text": "second part", "cache_control": CACHE},
+            {"type": "image_url", "image_url": {"url": "https://x.test/b.png"}},
+        ]
+        assert "cache_control" not in newest["content"][2], "the formatted message is copied, not marked in place"
+
+    def test_a_request_ending_on_an_assistant_turn_marks_no_assistant_content(self) -> None:
+        """Only a user or tool message takes the newest-turn breakpoint; an assistant prefill is sent as written."""
+        formatted = _cached_model()._format_messages([
+            Message(role="system", content="You are a kin."),
+            Message(role="user", content="q1"),
+            Message(role="assistant", content="Sure, here"),
+        ])
+
+        assert formatted[-1] == {"role": "assistant", "content": "Sure, here"}
+        assert [m for m in formatted if "cache_control" in str(m)] == [formatted[0]]
+
     def test_last_tool_definition_gets_a_breakpoint(self) -> None:
         tools = [
             {"type": "function", "function": {"name": "a", "parameters": {}}},
@@ -227,6 +330,7 @@ class TestPromptCaching:
         assert all("cache_control" not in m for m in formatted)
 
 
+@pytest.mark.edge_case
 class TestToolResultCap:
     def _model(self, **kwargs: object) -> SafeLiteLLM:
         return SafeLiteLLM(
@@ -241,15 +345,19 @@ class TestToolResultCap:
 
     def test_oversized_tool_result_is_cut_with_a_note(self) -> None:
         formatted = self._model()._format_messages(self._tool_turn(500))
-        content = formatted[-1]["content"]
-        assert content.startswith("x" * 50)
-        assert "x" * 51 not in content
-        assert "truncated" in content
-        assert "50 of 500" in content
+
+        assert formatted[-1]["content"] == (
+            "x" * 50 + "\n\n[Tool result truncated: the first 50 of 500 characters are shown. "
+            "Ask the tool for a narrower result instead of repeating the same call.]"
+        )
+        assert formatted[-1]["tool_call_id"] == "call_1"
 
     def test_tool_result_under_the_cap_is_untouched(self) -> None:
         formatted = self._model()._format_messages(self._tool_turn(50))
         assert formatted[-1]["content"] == "x" * 50
+
+        over_by_one = self._model()._format_messages(self._tool_turn(51))[-1]["content"]
+        assert over_by_one.startswith("x" * 50 + "\n\n[Tool result truncated: the first 50 of 51 characters")
 
     def test_user_content_is_never_capped(self) -> None:
         formatted = self._model()._format_messages([Message(role="user", content="y" * 500)])
@@ -257,10 +365,36 @@ class TestToolResultCap:
 
     def test_cap_applies_before_the_cache_breakpoint(self) -> None:
         formatted = self._model(enable_prompt_caching=True)._format_messages(self._tool_turn(500))
-        assert formatted[-1]["cache_control"] == CACHE
-        assert "truncated" in formatted[-1]["content"]
+        assert formatted[-1] == {
+            "role": "tool",
+            "content": "x" * 50 + "\n\n[Tool result truncated: the first 50 of 500 characters are shown. "
+            "Ask the tool for a narrower result instead of repeating the same call.]",
+            "tool_call_id": "call_1",
+            "name": "get_weather",
+            "cache_control": CACHE,
+        }
+
+    def test_each_tool_result_is_capped_on_its_own_history_included(self) -> None:
+        """A stored run holding an oversized result is replayed capped: the mission recovers."""
+        calls = [_tool_call("call_1"), _tool_call("call_2")]
+        messages = [
+            Message(role="user", content="compare", from_history=True),
+            Message(role="assistant", content=None, tool_calls=calls, from_history=True),
+            Message(role="tool", content="a" * 49, tool_call_id="call_1", name="get_weather", from_history=True),
+            Message(role="tool", content="b" * 80, tool_call_id="call_2", name="get_weather", from_history=True),
+            Message(role="user", content="again"),
+        ]
+
+        formatted = self._model()._format_messages(messages)
+
+        assert [m.get("content") for m in formatted if m["role"] == "tool"] == [
+            "a" * 49,
+            "b" * 50 + "\n\n[Tool result truncated: the first 50 of 80 characters are shown. "
+            "Ask the tool for a narrower result instead of repeating the same call.]",
+        ]
 
 
+@pytest.mark.edge_case
 class TestContextWindowTrim:
     """The trim must see string system content: litellm's trimmer cannot read cache-marked blocks."""
 
@@ -285,11 +419,29 @@ class TestContextWindowTrim:
         return [Message(role="system", content="You are a kin."), *turns]
 
     @pytest.mark.usefixtures("tiny_window")
-    def test_oldest_turns_are_dropped_to_fit(self) -> None:
-        formatted = _safe_model()._format_messages(self._long_conversation())
-        assert len(formatted) < 21
-        assert formatted[0]["role"] == "system"
-        assert formatted[-1]["content"].startswith("turn 19")
+    def test_oldest_turns_are_dropped_to_fit_and_each_one_cut_is_logged(
+        self, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(logging.getLogger("digitalkin"), "propagate", True)
+        conversation = self._long_conversation()
+
+        with caplog.at_level(logging.WARNING, logger="digitalkin"):
+            formatted = _safe_model()._format_messages(conversation)
+
+        assert formatted[0] == {"role": "system", "content": "You are a kin."}
+        kept = [int(m["content"].split()[1]) for m in formatted[1:]]
+        assert 0 < len(kept) < 20
+        assert kept == list(range(20 - len(kept), 20)), "the newest turns are kept, in order, with no gap"
+        whole = {m["content"] for m in formatted[1:]}
+        cut = [i for i, message in enumerate(conversation[1:]) if message.content not in whole]
+        logged = [
+            int(message.split("'turn ")[1].split()[0])
+            for message in _logged(caplog, "Message trimmed or shortened in the request")
+        ]
+        assert logged == cut, "every message dropped or shortened is logged with its content"
+        assert _logged(caplog, "Context window trim") == [
+            f"Context window trim applied: 21 -> {len(formatted)} messages (model=claude-sonnet-4-6)"
+        ]
 
     @pytest.mark.usefixtures("tiny_window")
     def test_trim_runs_before_cache_marking(self, caplog: pytest.LogCaptureFixture) -> None:
@@ -324,13 +476,10 @@ class TestContextWindowTrim:
         assert len(model._format_messages(self._long_conversation())) == 21
 
 
+@pytest.mark.lifecycle
 class TestCancelToken:
     @pytest.mark.asyncio
     async def test_ainvoke_refuses_after_cancel(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        import asyncio
-
-        from agno.exceptions import RunCancelledException
-
         event = asyncio.Event()
         event.set()
         model = SafeLiteLLM(id="claude-sonnet-5", cancel_event=event)
@@ -342,10 +491,6 @@ class TestCancelToken:
 
     @pytest.mark.asyncio
     async def test_ainvoke_stream_refuses_after_cancel(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        import asyncio
-
-        from agno.exceptions import RunCancelledException
-
         event = asyncio.Event()
         event.set()
         model = SafeLiteLLM(id="claude-sonnet-5", cancel_event=event)
@@ -356,7 +501,29 @@ class TestCancelToken:
             ):
                 pass
 
+    @pytest.mark.parametrize("stream", [False, True], ids=["completion", "stream"])
+    async def test_a_cancel_during_the_backoff_refuses_the_resend(
+        self, monkeypatch: pytest.MonkeyPatch, stream: bool
+    ) -> None:
+        """The task is cancelled while a transient failure waits ``delay_between_retries``."""
+        cancel, sleep = asyncio.Event(), asyncio.sleep
 
+        async def cancelled_while_waiting(delay: float, *args: object) -> None:
+            if delay == 7:
+                cancel.set()
+            await sleep(0)
+
+        monkeypatch.setattr(asyncio, "sleep", cancelled_while_waiting)
+        unavailable = litellm.ServiceUnavailableError(message="503", model="gpt-5", llm_provider="litellm_proxy")
+        client = _FakeClient(unavailable, _chunks("Unexpected") if stream else _completion("Unexpected"))
+        model = _model_with(client, cancel_event=cancel, delay_between_retries=7)
+
+        with pytest.raises(RunCancelledException):
+            await _reply(model, [Message(role="user", content="hi")], stream=stream)
+        assert len(client.requests) == 1
+
+
+@pytest.mark.edge_case
 class TestHistoryAlignment:
     @staticmethod
     def _history(*messages: Message) -> list[Message]:
@@ -408,25 +575,20 @@ class TestHistoryAlignment:
         assert [m["role"] for m in formatted] == ["assistant", "tool", "assistant"]
 
 
-class _Ns(SimpleNamespace):
-    """A litellm message/delta stand-in: litellm's objects expose a dict-like ``get``."""
+def _completion(content: str | None, tool_calls: list | None = None, prompt_tokens: int = 0) -> litellm.ModelResponse:
+    """A completion as litellm hands it over; a proxy answer always carries a usage block."""
+    message: dict = {"role": "assistant", "content": content}
+    if tool_calls:
+        message["tool_calls"] = tool_calls
+    return litellm.ModelResponse(
+        model="gpt-5",
+        choices=[{"index": 0, "message": message, "finish_reason": "tool_calls" if tool_calls else "stop"}],
+        usage=litellm.Usage(prompt_tokens=prompt_tokens, completion_tokens=5 if prompt_tokens else 0),
+    )
 
-    def get(self, key: str, default: object = None) -> object:
-        return self.__dict__.get(key, default)
 
-
-def _completion(content: str | None, tool_calls: list | None = None) -> SimpleNamespace:
-    message = _Ns(content=content, tool_calls=tool_calls)
-    return SimpleNamespace(choices=[SimpleNamespace(message=message, finish_reason="stop")], usage=None)
-
-
-def _chunks(*contents: str | None) -> list[SimpleNamespace]:
-    return [
-        SimpleNamespace(
-            choices=[SimpleNamespace(delta=_Ns(content=c, tool_calls=None), finish_reason=None)], usage=None
-        )
-        for c in contents
-    ]
+def _chunks(*contents: str | None) -> list[ModelResponseStream]:
+    return [ModelResponseStream(choices=[StreamingChoices(index=0, delta=Delta(content=c))]) for c in contents]
 
 
 class _FakeClient:
@@ -455,6 +617,13 @@ class _FakeClient:
         return stream()
 
 
+async def _reply(model: SafeLiteLLM, messages: list[Message], *, stream: bool) -> str | None:
+    """Send one request as a completion or as a stream; return the text received."""
+    if not stream:
+        return (await model.ainvoke(messages, Message(role="assistant"))).content
+    return "".join([chunk.content or "" async for chunk in model.ainvoke_stream(messages, Message(role="assistant"))])
+
+
 def _model_with(client: _FakeClient, **kwargs: object) -> SafeLiteLLM:
     model = SafeLiteLLM(id="gpt-5", append_trailing_user_message=False, **kwargs)
     model.get_client = lambda: client  # type: ignore[method-assign]
@@ -466,6 +635,7 @@ def _last_text(request: list[dict]) -> str:
     return content if isinstance(content, str) else content[-1]["text"]
 
 
+@pytest.mark.regression
 class TestEmptyReplyRecovery:
     @pytest.mark.asyncio
     async def test_non_empty_reply_is_not_retried(self) -> None:
@@ -477,13 +647,23 @@ class TestEmptyReplyRecovery:
         assert len(client.requests) == 1
 
     @pytest.mark.asyncio
+    async def test_a_stream_ending_on_a_blank_chunk_is_not_empty(self) -> None:
+        """The whole streamed text decides, not its last chunk: a reply often ends on a newline chunk."""
+        client = _FakeClient(_chunks("Here is the answer.", "\n", ""), _chunks("Unexpected"))
+
+        text = await _reply(_model_with(client), [Message(role="user", content="hi")], stream=True)
+
+        assert text == "Here is the answer.\n"
+        assert len(client.requests) == 1
+
+    @pytest.mark.asyncio
     async def test_tool_call_reply_is_not_empty(self) -> None:
-        call = SimpleNamespace(id="call_1", function=SimpleNamespace(name="get_weather", arguments="{}"))
-        client = _FakeClient(_completion(None, [call]))
+        client = _FakeClient(_completion(None, [_tool_call()]), _completion("Unexpected"))
 
         response = await _model_with(client).ainvoke([Message(role="user", content="hi")], Message(role="assistant"))
 
-        assert response.tool_calls
+        assert response.tool_calls == [_tool_call()]
+        assert response.content is None, "a reply that only calls a tool gets no notice"
         assert len(client.requests) == 1
 
     @pytest.mark.asyncio
@@ -494,7 +674,7 @@ class TestEmptyReplyRecovery:
         response = await _model_with(client).ainvoke(messages, Message(role="assistant"))
 
         assert response.content == "Recovered"
-        assert _last_text(client.requests[1]) == "Please continue."
+        assert (client.requests[1][-1]["role"], _last_text(client.requests[1])) == ("user", "Please continue.")
         assert len(messages) == 1, "the continuation prompt must not leak into the persisted run"
 
     @pytest.mark.asyncio
@@ -515,6 +695,35 @@ class TestEmptyReplyRecovery:
         )
 
         assert response.content is None
+        assert len(client.requests) == 2, "the continuation retry still runs; only the notice is withheld"
+
+    async def test_the_retry_reports_the_usage_of_both_requests(self) -> None:
+        """Both requests were billed by the provider: the run's metrics count both prompts."""
+        client = _FakeClient(_completion("  ", prompt_tokens=1_000), _completion("Recovered", prompt_tokens=1_010))
+
+        response = await _model_with(client).ainvoke([Message(role="user", content="hi")], Message(role="assistant"))
+
+        assert response.content == "Recovered"
+        assert response.response_usage is not None
+        assert (response.response_usage.input_tokens, response.response_usage.output_tokens) == (2_010, 10)
+
+    async def test_a_stream_that_only_calls_a_tool_is_not_retried(self) -> None:
+        call = {"index": 0, "id": "call_1", "type": "function", "function": {"name": "get_weather", "arguments": "{}"}}
+        tool_only = [
+            ModelResponseStream(choices=[StreamingChoices(index=0, delta=Delta(content=None, tool_calls=[call]))])
+        ]
+        client = _FakeClient(tool_only, _chunks("Unexpected"))
+
+        chunks = [
+            c
+            async for c in _model_with(client).ainvoke_stream(
+                [Message(role="user", content="hi")], Message(role="assistant")
+            )
+        ]
+
+        assert [c.content for c in chunks] == [None]
+        assert [tc["function"]["name"] for c in chunks for tc in c.tool_calls or []] == ["get_weather"]
+        assert len(client.requests) == 1
 
     @pytest.mark.asyncio
     async def test_notice_can_be_disabled(self) -> None:
@@ -570,10 +779,6 @@ class TestEmptyReplyRecovery:
 
     @pytest.mark.asyncio
     async def test_retry_is_refused_once_cancelled(self) -> None:
-        import asyncio
-
-        from agno.exceptions import RunCancelledException
-
         event = asyncio.Event()
         client = _FakeClient(_completion(None))
         model = _model_with(client, cancel_event=event)
@@ -652,6 +857,7 @@ def _mixed_turn() -> list[Message]:
     ]
 
 
+@pytest.mark.edge_case
 class TestUnfetchableImageUrls:
     """A provider that cannot fetch an image URL costs only the URL images, inline ones are kept."""
 
@@ -693,6 +899,38 @@ class TestUnfetchableImageUrls:
         assert _image_parts(client.requests[1]) == 1
 
     @pytest.mark.asyncio
+    async def test_a_url_the_provider_could_not_download_costs_only_the_url_images(self) -> None:
+        """A URL the provider could not download is unfetchable, like one it could not fetch or found blocked."""
+        rejection = litellm.BadRequestError(
+            message="Failed to download image from http://localhost:3000/v1/files/f1: connection refused",
+            model="gemini-4-argon",
+            llm_provider="litellm_proxy",
+        )
+        client = _FakeClient(rejection, _completion("Done"))
+        model = _model_with(client)
+
+        await model.ainvoke(_mixed_turn(), Message(role="assistant"))
+
+        assert (model.drop_image_urls, model.drop_images) == (True, False)
+        assert _image_parts(client.requests[1]) == 1, "the inline image is still sent"
+
+    @pytest.mark.asyncio
+    async def test_a_fetch_wording_without_any_url_image_drops_the_inline_images(self) -> None:
+        """Only URL images can be unfetchable: with none sent, the rejection costs the inline images."""
+        rejection = litellm.BadRequestError(
+            message="Could not fetch the image content: invalid image data", model="m", llm_provider="litellm_proxy"
+        )
+        client = _FakeClient(rejection, _completion("Done"))
+        model = _model_with(client)
+        inline_only = [Message(role="user", content="What is this?", images=[Image(content=b"\x89PNG", format="png")])]
+
+        response = await model.ainvoke(inline_only, Message(role="assistant"))
+
+        assert response.content == "Done"
+        assert (model.drop_image_urls, model.drop_images) == (False, True)
+        assert (_image_parts(client.requests[0]), _image_parts(client.requests[1])) == (1, 0)
+
+    @pytest.mark.asyncio
     async def test_a_500_unrelated_to_images_is_raised(self) -> None:
         """Resent once unchanged as a transient failure, with the images, then raised."""
         failure = litellm.APIConnectionError(message="Error code: 500 - upstream error", model="m", llm_provider="p")
@@ -705,6 +943,7 @@ class TestUnfetchableImageUrls:
         assert (model.drop_image_urls, model.drop_images) == (False, False)
 
 
+@pytest.mark.regression
 class TestImageRejectionFallback:
     @pytest.mark.asyncio
     async def test_image_rejection_is_retried_without_images(self) -> None:
@@ -772,10 +1011,6 @@ class TestImageRejectionFallback:
 
     @pytest.mark.asyncio
     async def test_retry_without_images_is_refused_once_cancelled(self) -> None:
-        import asyncio
-
-        from agno.exceptions import RunCancelledException
-
         event = asyncio.Event()
         client = _FakeClient(_image_rejection())
         model = _model_with(client, cancel_event=event)
@@ -844,6 +1079,7 @@ class _ConcurrentClient:
         return _completion("Done")
 
 
+@pytest.mark.concurrency
 class TestImageRejectionFallbackConcurrency:
     @pytest.mark.asyncio
     async def test_parallel_calls_on_one_model_each_keep_their_own_image_count(self) -> None:
@@ -871,6 +1107,7 @@ class _FakeCompactor:
         self.forced: list[list[Message]] = []
         self.observed: list[int] = []
         self.calibrated: list[bool] = []
+        self.counted: list[list[object]] = []
 
     async def view(self, messages: list[Message], tools: object = None, run_response: object = None) -> list[Message]:
         self.views.append(messages)
@@ -887,6 +1124,7 @@ class _FakeCompactor:
     ) -> None:
         self.observed.append(provider_tokens)
         self.calibrated.append(calibrate)
+        self.counted.append([message.content for message in sent])
 
 
 def _overflow() -> litellm.ContextWindowExceededError:
@@ -915,6 +1153,7 @@ def _output_overflow() -> litellm.BadRequestError:
     )
 
 
+@pytest.mark.unit
 class TestHistoryCompaction:
     @pytest.mark.asyncio
     async def test_the_compacted_view_is_what_is_sent(self) -> None:
@@ -943,6 +1182,23 @@ class TestHistoryCompaction:
 
         assert [c.content for c in chunks] == ["Done"]
         assert "COMPACTED VIEW" in _all_text(client.requests[0])
+
+    @pytest.mark.parametrize("stream", [False, True], ids=["completion", "stream"])
+    async def test_the_continuation_retry_sends_the_compacted_view_too(self, stream: bool) -> None:
+        """The retry of an empty reply must not resend the full history the first request folded away."""
+        client = _FakeClient(
+            *((_chunks(""), _chunks("Recovered")) if stream else (_completion(""), _completion("Recovered")))
+        )
+        compactor = _FakeCompactor()
+        model = _model_with(client, compactor=compactor)
+        messages = [Message(role="user", content="old", from_history=True), Message(role="user", content="now")]
+
+        assert await _reply(model, messages, stream=stream) == "Recovered"
+        assert compactor.views == [messages, messages]
+        assert [[m["content"] for m in request] for request in client.requests] == [
+            ["COMPACTED VIEW", "now"],
+            ["COMPACTED VIEW", "now", "Please continue."],
+        ]
 
     @pytest.mark.asyncio
     async def test_without_a_compactor_the_messages_are_sent_as_is(self) -> None:
@@ -979,6 +1235,27 @@ class TestHistoryCompaction:
 
         assert [c.content for c in chunks] == ["Done"]
         assert "REFOLDED VIEW" in _all_text(client.requests[1])
+
+    async def test_an_overflow_after_streamed_output_is_raised_not_refolded(self) -> None:
+        """A resend after the reply started would send the user the beginning twice."""
+
+        class _OutputThenOverflow:
+            def __iter__(self) -> Iterator[object]:
+                yield from _chunks("Partial")
+                raise _overflow()
+
+        client = _FakeClient(_OutputThenOverflow(), _chunks("Duplicated"))
+        compactor = _FakeCompactor()
+        received: list[str] = []
+
+        with pytest.raises(ModelCallError) as raised:  # ruff: ignore[pytest-raises-with-multiple-statements]
+            async for chunk in _model_with(client, compactor=compactor).ainvoke_stream(
+                [Message(role="user", content="now")], Message(role="assistant")
+            ):
+                received.append(chunk.content or "")  # ruff: ignore[manual-list-comprehension] - keep chunks seen before the error
+
+        assert raised.value.code == RunErrorCode.MODEL_CONTEXT_LENGTH_EXCEEDED
+        assert (received, len(client.requests), compactor.forced) == (["Partial"], 1, [])
 
     @pytest.mark.asyncio
     async def test_an_overflow_nothing_can_fold_is_raised(self) -> None:
@@ -1035,24 +1312,153 @@ class TestHistoryCompaction:
             return messages[1:]
 
         monkeypatch.setattr(safe_mod, "trim_messages", fake_trim)
+        # litellm's map knows the id with another window: the spec's budget still decides.
+        monkeypatch.setitem(safe_mod.litellm.model_cost, "claude-sonnet-5", {"max_input_tokens": 1_000_000})
         model = SafeLiteLLM(id="claude-sonnet-5", append_trailing_user_message=False, input_tokens=136_000)
 
-        model._format_messages([Message(role="user", content="old"), Message(role="user", content="hi")])
+        formatted = model._format_messages([Message(role="user", content="old"), Message(role="user", content="hi")])
 
         assert calls == [{"max_tokens": 129_200}]
+        assert formatted == [{"role": "user", "content": "hi"}], "what the trim returns is what is sent"
 
 
-def _usage(prompt_tokens: int) -> SimpleNamespace:
-    return SimpleNamespace(
-        prompt_tokens=prompt_tokens, completion_tokens=5, prompt_tokens_details=None, completion_tokens_details=None
-    )
+class _SummaryModel:
+    """The summarizer's LLM call, the only scripted part of the real compactor below."""
+
+    id = "gpt-5"
+
+    def __init__(self) -> None:
+        self.requests = 0
+
+    async def aresponse(self, messages: list[Message], **_: object) -> Message:
+        self.requests += 1
+        await asyncio.sleep(0)
+        return Message(role="assistant", content="## Goal\nFOLDED")
 
 
+@pytest.mark.parity
+class TestRealCompactor:
+    """``_FakeCompactor`` above answers what the tests tell it to: here the production compactor decides."""
+
+    @pytest.fixture(autouse=True)
+    async def release_storage_clients(self) -> AsyncIterator[None]:
+        """Release the ``GrpcStorage`` clients a test built, so the circuit breaker does not outlive it."""
+        yield
+        await StorageBackend.close_all()
+
+    @staticmethod
+    def _turns(runs: int) -> list[Message]:
+        history: list[Message] = []
+        for index in range(runs):
+            history.extend((
+                Message(id=f"u{index}", role="user", content=f"question {index} " + "word " * 200, from_history=True),
+                Message(
+                    id=f"a{index}", role="assistant", content=f"answer {index} " + "word " * 200, from_history=True
+                ),
+            ))
+        return [Message(role="system", content="You are a kin."), *history, Message(role="user", content="now")]
+
+    @staticmethod
+    def _compactor(summary: _SummaryModel, backend: StorageBackend, compact_at_tokens: int) -> HistoryCompactor:
+        compaction = DkCompaction(
+            model=summary,  # type: ignore[arg-type]
+            compact_at_tokens=compact_at_tokens,
+            uncompacted_runs=2,
+            store_compacted_messages=False,
+        )
+        db = StorageDb(storage=backend.client(dict(AGNO_STORAGE_CONFIG)))
+        return HistoryCompactor(compaction=compaction, db=db, session_id="s1", model_id="gpt-5")
+
+    async def test_a_history_over_the_threshold_is_sent_folded_and_the_count_is_stored(self) -> None:
+        summary, backend = _SummaryModel(), StorageBackend()
+        client = _FakeClient(_completion("Done", prompt_tokens=1_234))
+        messages = self._turns(5)
+
+        await _model_with(client, compactor=self._compactor(summary, backend, 2_000)).ainvoke(
+            messages, Message(role="assistant")
+        )
+
+        sent = client.requests[0]
+        assert [m["role"] for m in sent] == ["system", "user", "user", "assistant", "user", "assistant", "user"]
+        assert sent[1]["content"] == f"{SUMMARY_PREFIX}## Goal\nFOLDED"
+        assert [m["content"].split(" word")[0] for m in sent[2:-1]] == [
+            "question 3",
+            "answer 3",
+            "question 4",
+            "answer 4",
+        ]
+        assert len(messages) == 12, "Agno's own list is never rewritten"
+        record = backend.data("agno_compactions", "s1")
+        assert record is not None
+        assert (record["summary"], record["first_kept_message_id"]) == ("## Goal\nFOLDED", "u3")
+        assert [sample[1] for sample in record["token_samples"]] == [1_234], "the provider's count calibrates"
+
+    async def test_an_overflow_under_the_threshold_is_folded_and_resent(self) -> None:
+        summary, backend = _SummaryModel(), StorageBackend()
+        client = _FakeClient(_overflow(), _completion("Done"))
+
+        response = await _model_with(client, compactor=self._compactor(summary, backend, 1_000_000)).ainvoke(
+            self._turns(5), Message(role="assistant")
+        )
+
+        assert response.content == "Done"
+        assert (len(client.requests[0]), len(client.requests[1])) == (12, 7)
+        assert client.requests[1][1]["content"] == f"{SUMMARY_PREFIX}## Goal\nFOLDED"
+        assert summary.requests == 1
+
+    @staticmethod
+    def _tools() -> list[dict]:
+        """One tool whose definition weighs about 600 tokens, as a large tool schema does."""
+        description = "Look up a record. " + "detail " * 600
+        return [{"type": "function", "function": {"name": "lookup", "description": description, "parameters": {}}}]
+
+    async def test_the_tool_definitions_count_toward_the_threshold_and_the_calibration(self) -> None:
+        summary, backend = _SummaryModel(), StorageBackend()
+        client = _FakeClient(_completion("Done", prompt_tokens=1_234))
+        messages, tools = self._turns(5), self._tools()
+        without, with_tools = count_tokens(messages[:-1], None, "gpt-5"), count_tokens(messages[:-1], tools, "gpt-5")
+        compactor = self._compactor(summary, backend, (without + with_tools) // 2)
+
+        await _model_with(client, compactor=compactor).ainvoke(messages, Message(role="assistant"), tools=tools)
+
+        assert summary.requests == 1, "the history alone is under the threshold, the tools take it over"
+        assert client.requests[0][1]["content"] == f"{SUMMARY_PREFIX}## Goal\nFOLDED"
+        sent = await compactor.view(messages, tools)
+        record = backend.data("agno_compactions", "s1")
+        assert record is not None
+        assert record["token_samples"] == [[count_tokens(sent, tools, "gpt-5"), 1_234]], "estimated with the tools"
+
+    async def test_an_overflow_fold_is_credited_to_the_run_that_overflowed(self) -> None:
+        summary, backend = _SummaryModel(), StorageBackend()
+        client = _FakeClient(_overflow(), _completion("Done"))
+        run = RunOutput(run_id="run-9", agent_id="a1", session_id="s1")
+
+        await _model_with(client, compactor=self._compactor(summary, backend, 1_000_000)).ainvoke(
+            self._turns(5), Message(role="assistant"), tools=self._tools(), run_response=run
+        )
+
+        record = backend.data("agno_compactions", "s1")
+        assert record is not None
+        assert (record["summary"], record["run_id"]) == ("## Goal\nFOLDED", "run-9")
+
+    async def test_an_overflow_with_nothing_left_to_fold_is_raised_after_one_request(self) -> None:
+        summary, backend = _SummaryModel(), StorageBackend()
+        client = _FakeClient(_overflow(), _completion("Unexpected"))
+
+        with pytest.raises(ModelCallError) as raised:
+            await _model_with(client, compactor=self._compactor(summary, backend, 1_000_000)).ainvoke(
+                self._turns(2), Message(role="assistant")
+            )
+
+        assert raised.value.code == RunErrorCode.MODEL_CONTEXT_LENGTH_EXCEEDED
+        assert (len(client.requests), summary.requests, backend.writes) == (1, 0, 0)
+
+
+@pytest.mark.unit
 class TestTokenCalibration:
     @pytest.mark.asyncio
     async def test_the_provider_prompt_size_reaches_the_compactor(self) -> None:
-        reply = _completion("Done")
-        reply.usage = _usage(46_996)
+        reply = _completion("Done", prompt_tokens=46_996)
         compactor = _FakeCompactor()
 
         await _model_with(_FakeClient(reply), compactor=compactor).ainvoke(
@@ -1064,7 +1470,7 @@ class TestTokenCalibration:
     @pytest.mark.asyncio
     async def test_the_streamed_usage_reaches_the_compactor(self) -> None:
         chunks = _chunks("Done", None)
-        chunks[-1].usage = _usage(12_345)
+        chunks[-1].usage = litellm.Usage(prompt_tokens=12_345, completion_tokens=5)
         compactor = _FakeCompactor()
 
         async for _ in _model_with(_FakeClient(chunks), compactor=compactor).ainvoke_stream(
@@ -1074,22 +1480,49 @@ class TestTokenCalibration:
 
         assert compactor.observed == [12_345]
 
-    @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        ("served", "calibrate"),
-        [
-            ({"name": "claude-sonnet-5", "requested_name": None}, True),
-            ({"name": "gpt-5", "requested_name": "claude-sonnet-5"}, False),
-        ],
+        ("group", "calibrate"),
+        [("gpt-5", True), ("claude-sonnet-5", False), (None, True)],
+        ids=["requested-group", "fallback-group", "no-proxy-header"],
     )
-    async def test_a_fallback_count_is_kept_but_not_calibrated_on(self, served: dict, calibrate: bool) -> None:
+    @pytest.mark.parametrize("stream", [False, True], ids=["completion", "stream"])
+    async def test_a_fallback_count_is_kept_but_not_calibrated_on(
+        self, monkeypatch: pytest.MonkeyPatch, group: str | None, calibrate: bool, stream: bool
+    ) -> None:
+        """The proxy names the group that answered in its headers; a fallback's tokenizer is another model's."""
+        monkeypatch.setattr(
+            LiteLLMRegistry,
+            "_shared",
+            LiteLLMRegistry(LiteLLMConfig(base_url="http://proxy.test", bearer_token="t")),  # ruff: ignore[hardcoded-password-func-arg] - a test token
+        )
+        headers = {"llm_provider-x-litellm-model-group": group} if group else {}
+        if stream:
+            reply: object = _chunks("Done", None)
+            reply[0]._hidden_params = {"additional_headers": headers}  # type: ignore[index]
+            reply[-1].usage = litellm.Usage(prompt_tokens=700_000, completion_tokens=5)  # type: ignore[index]
+        else:
+            reply = _completion("Done", prompt_tokens=700_000)
+            reply._hidden_params = {"additional_headers": headers}  # type: ignore[attr-defined]
         compactor = _FakeCompactor()
-        model = _model_with(_FakeClient(_completion("Done")), compactor=compactor)
+        model = _model_with(_FakeClient(reply), compactor=compactor)
 
-        await model._observe([], {}, MessageMetrics(input_tokens=700_000), {ModelInfo.PROVIDER_DATA_KEY: served})
-
+        assert await _reply(model, [Message(role="user", content="now")], stream=stream) == "Done"
         assert compactor.observed == [700_000], "every count reaches the mid-run fold"
         assert compactor.calibrated == [calibrate]
+
+    @pytest.mark.parametrize("stream", [False, True], ids=["completion", "stream"])
+    async def test_the_count_of_a_refolded_request_is_held_against_what_was_resent(self, stream: bool) -> None:
+        """Calibrating the refolded request's count on the overflowing messages would skew every later fold."""
+        if stream:
+            resent: object = _chunks("Done", None)
+            resent[-1].usage = litellm.Usage(prompt_tokens=777, completion_tokens=5)  # type: ignore[index]
+        else:
+            resent = _completion("Done", prompt_tokens=777)
+        compactor = _FakeCompactor()
+        model = _model_with(_FakeClient(_overflow(), resent), compactor=compactor)
+
+        assert await _reply(model, [Message(role="user", content="now")], stream=stream) == "Done"
+        assert (compactor.observed, compactor.counted) == ([777], [["REFOLDED VIEW", "now"]])
 
     @pytest.mark.asyncio
     async def test_no_usage_no_calibration(self) -> None:
@@ -1102,6 +1535,7 @@ class TestTokenCalibration:
         assert compactor.observed == []
 
 
+@pytest.mark.regression
 class TestStreamDropRetry:
     """A stream the proxy drops before its first chunk is resent once; one that produced output is not."""
 
@@ -1203,6 +1637,7 @@ class TestStreamDropRetry:
         assert len(client.requests) == 1
 
 
+@pytest.mark.regression
 class TestNoBlindResend:
     """A request the proxy cut at its timeout is not resent unchanged; a fast transient failure is (DEV-937).
 
@@ -1287,6 +1722,40 @@ class TestNoBlindResend:
             )
         assert len(client.requests) == 1
 
+    @pytest.mark.parametrize(
+        ("failure", "waits"),
+        [
+            (lambda: litellm.ServiceUnavailableError(message="503", model="gpt-5", llm_provider="p"), [7]),
+            (lambda: litellm.RateLimitError(message="429", model="gpt-5", llm_provider="p"), [7]),
+            (lambda: litellm.APIConnectionError(message="Connection error.", model="gpt-5", llm_provider="p"), [7]),
+            (lambda: litellm.Timeout(message="504 Gateway Time-out", model="gpt-5", llm_provider="p"), []),
+            (lambda: litellm.NotFoundError(message="404", model="gpt-5", llm_provider="p"), []),
+        ],
+        ids=["503", "429", "connection", "timeout", "404"],
+    )
+    @pytest.mark.parametrize("stream", [False, True], ids=["completion", "stream"])
+    async def test_only_a_transient_failure_waits_the_retry_delay_and_only_once(
+        self, monkeypatch: pytest.MonkeyPatch, failure: object, waits: list[int], stream: bool
+    ) -> None:
+        """Resent at once, a 429 hits the rate limit again; a timeout or a rejection is not resent at all."""
+        sleep, delays = asyncio.sleep, []
+
+        async def recorded_sleep(delay: float, *args: object) -> None:
+            delays.append(delay)
+            await sleep(0)
+
+        monkeypatch.setattr(asyncio, "sleep", recorded_sleep)
+        client = _FakeClient(failure(), _chunks("Done") if stream else _completion("Done"))  # type: ignore[operator]
+        model = _model_with(client, delay_between_retries=7)
+
+        try:
+            assert await _reply(model, [Message(role="user", content="hi")], stream=stream) == "Done"
+        except ModelCallError:
+            assert waits == [], "a transient failure is resent, not raised"
+
+        assert [delay for delay in delays if delay] == waits
+        assert len(client.requests) == 1 + len(waits)
+
 
 class _SseProxy:
     """Stands in for the LiteLLM proxy behind the real litellm and openai SSE decoding.
@@ -1317,6 +1786,35 @@ class _SseProxy:
         })
 
 
+@pytest.mark.wire
+class TestUsageChunk:
+    """With ``include_usage`` the stream ends on a chunk that carries the usage and no choice."""
+
+    async def test_a_stream_ending_on_a_usage_only_chunk_is_read_whole(self) -> None:
+        base = {"id": "chatcmpl-1", "object": "chat.completion.chunk", "created": 0, "model": "gpt-5"}
+        frames = [
+            {
+                **base,
+                "choices": [{"index": 0, "delta": {"role": "assistant", "content": "Hello"}, "finish_reason": None}],
+            },
+            {**base, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+            {**base, "choices": [], "usage": {"prompt_tokens": 11, "completion_tokens": 2, "total_tokens": 13}},
+        ]
+        body = "".join(f"data: {json.dumps(frame)}\n\n" for frame in frames) + "data: [DONE]\n\n"
+        compactor = _FakeCompactor()
+
+        chunks = [
+            chunk
+            async for chunk in _model_with(_SseProxy(body.encode()), compactor=compactor).ainvoke_stream(  # type: ignore[arg-type]
+                [Message(role="user", content="hi")], Message(role="assistant")
+            )
+        ]
+
+        assert "".join(c.content or "" for c in chunks) == "Hello"
+        assert compactor.observed == [11], "the usage of the last chunk is read"
+
+
+@pytest.mark.wire
 class TestErrorFrameAfterPing:
     """Once the proxy has sent a keepalive ping, a failure arrives as an SSE error frame under a 200 (DEV-981).
 
@@ -1457,9 +1955,12 @@ class TestErrorFrameAfterPing:
         proxy = _SseProxy(body, self._reply("Unexpected"))
         received: list[str] = []
 
-        with pytest.raises(Exception):  # ruff: ignore[pytest-raises-too-broad] - litellm's own error type for a mid-stream frame
+        with pytest.raises(ModelCallError, match="upstream reset") as raised:
             await self._drain(_model_with(proxy), received)  # type: ignore[arg-type]
 
+        assert raised.value.code == RunErrorCode.MODEL_STREAM_INTERRUPTED
+        assert isinstance(raised.value.__cause__, MidStreamFallbackError)
+        assert raised.value.__cause__.is_pre_first_chunk is False
         assert "".join(received) == "Début"
         assert len(proxy.requests) == 1
 
@@ -1469,10 +1970,16 @@ class TestErrorFrameAfterPing:
         broken = b": ping\n\n" * 2 + b"data: {not json at all\n\ndata: [DONE]\n\n"
         proxy = _SseProxy(broken, broken, self._reply("Unexpected"))
 
-        with contextlib.suppress(Exception):  # only the number of requests matters here
+        with pytest.raises(ModelCallError) as raised:
             await self._drain(_model_with(proxy), [])  # type: ignore[arg-type]
 
-        assert len(proxy.requests) <= 2
+        assert raised.value.code == RunErrorCode.MODEL_STREAM_INTERRUPTED
+        assert len(proxy.requests) == 2
+
+        recovered: list[str] = []
+        proxy = _SseProxy(broken, self._reply("Recovered"))
+        await self._drain(_model_with(proxy), recovered)  # type: ignore[arg-type]
+        assert ("".join(recovered), len(proxy.requests)) == ("Recovered", 2)
 
     @pytest.mark.edge_case
     async def test_a_frame_blaming_the_images_is_resent_without_them(self) -> None:
@@ -1487,7 +1994,35 @@ class TestErrorFrameAfterPing:
         assert len(proxy.requests) == 2
         assert _image_parts(proxy.requests[1]) == 0
 
+    _OVERFLOW = "litellm.BadRequestError: AnthropicException - prompt is too long: 1050000 tokens > 1000000 maximum"
 
+    async def test_an_overflow_frame_is_folded_and_resent_like_an_overflow_answer(self) -> None:
+        """The class contract: a request rejected as too long is folded and resent once, streamed or not."""
+        proxy = _SseProxy(self._error_frame("400", self._OVERFLOW), self._reply("Recovered"))
+        compactor = _FakeCompactor()
+        request = [Message(role="user", content="old turn", from_history=True), Message(role="user", content="hi")]
+
+        chunks = [
+            c
+            async for c in _model_with(proxy, compactor=compactor).ainvoke_stream(  # type: ignore[arg-type]
+                request, Message(role="assistant")
+            )
+        ]
+
+        assert "".join(c.content or "" for c in chunks) == "Recovered"
+        assert len(compactor.forced) == 1
+        assert [m["content"] for m in proxy.requests[1]] == ["REFOLDED VIEW", "hi"]
+
+    async def test_an_overflow_frame_is_reported_as_an_overflow(self) -> None:
+        proxy = _SseProxy(self._error_frame("400", self._OVERFLOW), self._reply("Unexpected"))
+
+        with pytest.raises(ModelCallError) as raised:
+            await self._drain(_model_with(proxy), [])  # type: ignore[arg-type]
+
+        assert (raised.value.code, len(proxy.requests)) == (RunErrorCode.MODEL_CONTEXT_LENGTH_EXCEEDED, 1)
+
+
+@pytest.mark.unit
 class TestStreamDiagnostics:
     """A streamed call that fails, or ends slowly, logs what it had received (timeout diagnosis)."""
 

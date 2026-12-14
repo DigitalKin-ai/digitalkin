@@ -3,8 +3,10 @@
 This module contains custom exceptions for registry service operations.
 """
 
+from digitalkin.exceptions import DigitalKinError
 
-class RegistryServiceError(Exception):
+
+class RegistryServiceError(DigitalKinError):
     """Base exception for registry service errors."""
 
 

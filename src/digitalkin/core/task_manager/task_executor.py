@@ -66,7 +66,9 @@ class TaskExecutor:
             reason = session.cancel_cause()
             session.pending_signal_action = ""
             if reason == CancellationReason.UNKNOWN:
-                reason = CancellationReason.SIGNAL_SERVICE_CANCEL
+                # Recorded as the stream.cancelled the module emitted says, not as a user cancel.
+                # TODO(validate): CANCEL-CAUSE-UNKNOWN-KEPT a cancel nobody explained is unknown on session and stream
+                logger.info("[VALIDATE CANCEL-CAUSE-UNKNOWN-KEPT] task cancelled with no recorded cause", extra=ids)
             await session._handle_cancel(reason)  # ruff: ignore[private-member-access]
 
         async def _finalize() -> None:

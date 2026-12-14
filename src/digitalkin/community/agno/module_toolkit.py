@@ -623,7 +623,7 @@ class ModuleToolkit(DkToolkit):
                     ModuleToolkit._drain(context, fn(**kwargs)),
                     timeout=timeout,
                 )
-            except TimeoutError:
+            except asyncio.TimeoutError:  # not the builtin before Python 3.11
                 outcome = "timeout"
                 duration_ms = round((time.perf_counter() - start_time) * 1000, 2)
                 error_msg = f"Tool '{tool_name}' timed out after {timeout}s"

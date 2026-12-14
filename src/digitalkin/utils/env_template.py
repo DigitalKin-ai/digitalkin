@@ -31,7 +31,11 @@ from typing import Any, get_args
 
 from pydantic import BaseModel, SecretStr
 from pydantic.fields import FieldInfo
+from pydantic_core import PydanticUndefined, to_json
 from pydantic_settings import BaseSettings
+
+from digitalkin.logger import logger
+from digitalkin.utils.env_manager import EnvManager
 
 
 class EnvTemplate:
@@ -62,7 +66,8 @@ class EnvTemplate:
             packages: Importable package or module names to scan.
 
         Returns:
-            The classes, ordered by declaring module then declaration order.
+            The classes, sorted by ``module.qualname``: by declaring module, then alphabetically within one
+            module (not in declaration order).
         """
         found: dict[str, type[BaseSettings]] = {}
         for name in packages:
@@ -87,9 +92,12 @@ class EnvTemplate:
     def _render_value(cls, value: Any) -> str:
         r"""Render a field default as an env-file value.
 
+        A list, dict, tuple, set or nested model is written as JSON, as pydantic-settings parses it.
         A value with whitespace, ``#``, ``$`` or a quote is quoted so env files read it whole
         and literally: single quotes, or double quotes (``\\`` and ``"`` escaped) when it holds
-        a single quote.
+        a single quote, a backslash pair or a trailing backslash, which python-dotenv decodes
+        inside single quotes. A double-quoted value holding ``$`` or a backtick is literal for
+        python-dotenv only: ``sh`` expands it there, so :meth:`_entries` writes its row commented.
 
         Args:
             value: The default to render.
@@ -105,17 +113,30 @@ class EnvTemplate:
             text = str(value.value)
         elif isinstance(value, bool):
             text = "true" if value else "false"
+        elif isinstance(value, list | dict | tuple | set | frozenset | BaseModel):
+            # pydantic-settings reads a complex field as JSON, not as a Python repr.
+            text = to_json(value).decode()
+            # TODO(validate): ENV-TEMPLATE-JSON-DEFAULT a copied template builds the settings with collection defaults
+            logger.debug("[VALIDATE ENV-TEMPLATE-JSON-DEFAULT] default written as JSON: %s", text)
         else:
             text = str(value)
         if not any(char.isspace() or char in "#$'\"" for char in text):
             return text
         if "'" not in text:
-            return f"'{text}'"
+            if "\\\\" not in text and not text.endswith("\\"):
+                return f"'{text}'"
+            # TODO(validate): ENV-TEMPLATE-BACKSLASH-QUOTE python-dotenv reads a value with a backslash pair back whole
+            logger.debug(
+                "[VALIDATE ENV-TEMPLATE-BACKSLASH-QUOTE] value with a backslash pair or trailing one double-quoted"
+            )
         return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
     @classmethod
     def _entries(cls, model: type[BaseSettings], *, minimum: bool) -> list[tuple[str, str, str, bool]]:
         """Build the (name, value, description, commented) rows of one settings class.
+
+        A default no quoting keeps literal under both ``sh`` and python-dotenv (a single quote or a
+        backslash pair next to ``$`` or a backtick) is written commented, with a note in its description.
 
         Args:
             model: The settings class to render.
@@ -125,7 +146,6 @@ class EnvTemplate:
             One row per environment variable.
         """
         prefix = model.model_config.get("env_prefix", "")
-        delimiter = model.model_config.get("env_nested_delimiter")
         rows: list[tuple[str, str, str, bool]] = []
 
         for field_name, field in model.model_fields.items():
@@ -140,13 +160,30 @@ class EnvTemplate:
             if minimum and not required:
                 continue
 
-            name = str(field.alias or field.validation_alias or f"{prefix}{field_name}").upper()
+            name = EnvManager.variable_name(model, field_name)
             description = field.description or ""
-            nested = cls._nested_rows(field, name, delimiter)
+            nested = cls._nested_rows(model, field, name)
             if nested:
                 rows += nested
                 continue
-            value = cls._render_value(extra.get("env_example", field.default))
+            default = extra.get("env_example", field.default)
+            if default is PydanticUndefined:
+                # TODO(validate): ENV-TEMPLATE-NO-DEFAULT a field without a default is rendered commented out
+                logger.debug("[VALIDATE ENV-TEMPLATE-NO-DEFAULT] %s has no default: rendered empty", name)
+                default = None
+            value = cls._render_value(default)
+            if value.startswith('"') and ("$" in value or "`" in value):
+                # sh expands $ and ` inside double quotes, python-dotenv keeps a \$ escape: no quoting is literal
+                # for both, so the line is never live and the field's default applies.
+                # TODO(validate): ENV-TEMPLATE-NO-LITERAL-QUOTING no generated template holds such a default
+                logger.info(
+                    "[VALIDATE ENV-TEMPLATE-NO-LITERAL-QUOTING] %s=%s written commented: no quoting keeps it literal",
+                    name,
+                    value,
+                )
+                note = "Commented: no env-file quoting keeps this value literal under sh; the field default applies."
+                rows.append((name, value, f"{description} {note}" if description else note, True))
+                continue
             # Nothing to show — an absent default, or one this machine computes
             # (cpu_count) that must not be frozen into the template.
             rows.append((name, value, description, not required and not value))
@@ -154,23 +191,28 @@ class EnvTemplate:
         return rows
 
     @classmethod
-    def _nested_rows(cls, field: FieldInfo, name: str, delimiter: str | None) -> list[tuple[str, str, str, bool]]:
+    def _nested_rows(cls, model: type[BaseSettings], field: FieldInfo, name: str) -> list[tuple[str, str, str, bool]]:
         """Expand a nested model field into its ``PREFIX__SUBFIELD`` rows.
 
         Args:
-            field: The field to expand.
+            model: The settings class declaring the field: its ``env_nested_delimiter`` and case sensitivity.
+            field: The field to expand, annotated with a model or a union holding one.
             name: The env-var name of the field itself.
-            delimiter: The class's ``env_nested_delimiter``, if any.
 
         Returns:
             One commented row per sub-field, empty when the field is not a nested model.
         """
+        delimiter = model.model_config.get("env_nested_delimiter")
         if delimiter is None:
             return []
-        for candidate in get_args(field.annotation):
+        case_sensitive = model.model_config.get("case_sensitive")
+        for candidate in (field.annotation, *get_args(field.annotation)):
             if inspect.isclass(candidate) and issubclass(candidate, BaseModel):
+                if candidate is field.annotation:
+                    # TODO(validate): ENV-TEMPLATE-BARE-NESTED a field annotated with the model itself is expanded
+                    logger.debug("[VALIDATE ENV-TEMPLATE-BARE-NESTED] %s expanded into %s rows", name, candidate)
                 return [
-                    (f"{name}{delimiter}{sub}".upper(), "", info.description or "", True)
+                    (f"{name}{delimiter}{sub if case_sensitive else sub.upper()}", "", info.description or "", True)
                     for sub, info in candidate.model_fields.items()
                 ]
         return []
@@ -203,8 +245,11 @@ class EnvTemplate:
                 lines.append(f"# {summary}")
             for name, value, description, commented in rows:
                 lines.append("")
-                if description:
-                    lines.append(f"# {description}")
+                # Every line is a comment: a bare second line would be live env-file text.
+                if "\n" in description.strip():
+                    # TODO(validate): ENV-TEMPLATE-COMMENT-LINES no line of a multi-line description is live
+                    logger.debug("[VALIDATE ENV-TEMPLATE-COMMENT-LINES] %s: every description line commented", name)
+                lines += [f"# {line}".rstrip() for line in description.splitlines()]
                 lines.append(f"{'#' if commented else ''}{name}={value}")
             blocks.append("\n".join(lines) + "\n")
 

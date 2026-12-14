@@ -1,574 +1,213 @@
-"""Improved memory profiling tests.
+"""Memory of the task pipeline: a finished task leaves nothing behind, however it ended.
 
-This module contains improved memory profiling tests that address infrastructure issues:
-1. Replace AsyncMock with lightweight fake objects
-2. Use relative memory measurements instead of absolute thresholds
-3. Proper MockModule.context initialization
+Contract: ``BaseTaskManager._cleanup_task`` "drain[s] in-flight writes, pop[s] the session, release[s] slot";
+``SharedRedisListener.register`` stores the task until it is done; ``TaskSession.cleanup`` "stop[s] the module,
+then release[s] its services"; ``SingleJobManager.stop()`` cancels live tasks (``CLAUDE.md``). A module process
+runs tasks for as long as it lives, so anything kept per task is a leak.
 
-These tests validate actual memory management behavior without test infrastructure limitations.
+Tasks run through the production chain (``SingleJobManager`` → ``LocalTaskManager`` → ``TaskExecutor`` →
+``TaskSession`` → a real module and trigger handler); signals reach them through ``SharedRedisListener``. The
+release of a task is checked with weak references to its session, module, module context and asyncio task:
+exact, whatever the allocator does. A bound on the live blocks SDK code allocated over 800 tasks covers what
+cannot be weakly referenced (ids, dict entries).
 """
+
+from __future__ import annotations
 
 import asyncio
 import gc
-import tracemalloc
-from typing import Any, ClassVar
-from unittest.mock import MagicMock, patch
+import json
+import weakref
+from typing import TYPE_CHECKING, Any, ClassVar
 
 import pytest
-from tests.fixtures.stress_reporter import StressReporter
+from tests.advanced.cross_cutting_support import Pipeline, Waiter
+from tests.performances.perf_support import Bench, PytestLogCapture, SdkMemory
 
-from digitalkin.core.job_manager.single_job_manager import SingleJobManager
-from digitalkin.core.task_manager.local_task_manager import LocalTaskManager
-from digitalkin.core.task_manager.task_session import TaskSession
-from digitalkin.modules._base_module import BaseModule
-from digitalkin.services.services_config import ServicesConfig
-from digitalkin.models.services.services import ServicesMode
-from digitalkin.services.services_models import ServicesStrategy
+if TYPE_CHECKING:
+    from collections.abc import AsyncIterator
 
-# Set timeout for all tests in this file (120 seconds)
-pytestmark = [pytest.mark.stress, pytest.mark.timeout(120)]
+pytestmark = [pytest.mark.comp_core, pytest.mark.performance, pytest.mark.timeout(300)]
 
 
-# ============================================================================
-# Lightweight Fake Objects (replacing AsyncMock)
-# ============================================================================
+@pytest.fixture
+async def pipeline(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[Pipeline]:
+    async with Pipeline.open(monkeypatch, {"DIGITALKIN_TASK_MANAGER_MAX_CONCURRENT_TASKS": "4"}) as opened:
+        yield opened
 
 
-class FakeCallbacks:
-    """Lightweight fake callbacks for MockModule context."""
+class Endings:
+    """Drive tasks to one kind of end and keep only weak references to what each one created."""
 
-    def __init__(self) -> None:
-        """Initialize fake callbacks."""
-        self.messages = []
+    # The stream each ending leaves, as the gateway would persist it.
+    STREAMS: ClassVar[dict[str, list[str]]] = {
+        "completed": ["cross_cutting_out", "stream.end"],
+        "failed": ["cross_cutting_out", "<code:MODULE_FAILED>", "stream.end"],
+        "cancelled": ["cross_cutting_out", "stream.cancelled", "stream.end"],
+        "stopped": ["cross_cutting_out", "stream.cancelled", "stream.end"],
+        "cancelled_before_start": ["stream.cancelled", "stream.end"],
+    }
 
-    async def send_message(self, message: Any):
-        """Fake send_message."""
-        self.messages.append(message)
+    def __init__(self, pipeline: Pipeline) -> None:
+        self.pipeline = pipeline
+        self.refs: dict[str, weakref.ref[Any]] = {}
+        self.running: dict[str, asyncio.Event] = {}
 
-    async def update_progress(self, progress: int):
-        """Fake update_progress."""
+    async def _script(self, context: Any) -> None:
+        job_id = context.session.job_id
+        await self.pipeline.emit(context, f"output of {job_id}")
+        if job_id.startswith("failed"):
+            msg = f"disk full under {job_id}"
+            raise OSError(msg)
+        if job_id.startswith(("cancelled", "stopped")):
+            self.running[job_id].set()
+            await asyncio.sleep(60)
 
-    async def stream_logs(self, log: str):
-        """Fake stream_logs."""
+    def _watch(self, task_id: str) -> None:
+        manager, module = self.pipeline.manager, self.pipeline.modules[task_id]
+        for kind, obj in (
+            ("session", manager.tasks_sessions[task_id]),
+            ("task", manager.tasks[task_id]),
+            ("module", module),
+            ("context", module.context),
+        ):
+            self.refs[f"{task_id}:{kind}"] = weakref.ref(obj)
 
+    async def start(self, task_id: str) -> None:
+        self.running[task_id] = asyncio.Event()
+        module, setup_data, callback = await self.pipeline.preload(task_id)
+        self.pipeline.scripts[task_id] = self._script
+        await self.pipeline.start(task_id, module, setup_data, callback)
+        self._watch(task_id)
+        if task_id.startswith("cancelled_before_start"):
+            payload = {"action": "cancel", "task_id": task_id}
+            assert self.pipeline.listener.dispatch_signal(task_id, payload, json.dumps(payload)) is True
 
-class FakeSession:
-    """Lightweight fake session for tests."""
+    async def signal_when_running(self, task_id: str) -> None:
+        if task_id.startswith(("cancelled", "stopped")) and not task_id.startswith("cancelled_before_start"):
+            await self.running[task_id].wait()
+            action = "stop" if task_id.startswith("stopped") else "cancel"
+            await self.pipeline.bus.signal(task_id, action=action, task_id=task_id)
 
-    def __init__(self) -> None:
-        """Initialize fake session."""
-        self.job_id = "test-job-id"
-        self.mission_id = "test-mission-id"
-        self.setup_id = "test-setup-id"
-        self.setup_version_id = "test-setup-version-id"
+    async def ended(self, task_ids: list[str]) -> None:
+        tasks = self.pipeline.manager.tasks
+        await Waiter.until(lambda: not any(t in tasks for t in task_ids), timeout=30, what="every task to end")
+        for _ in range(10):
+            await asyncio.sleep(0)
 
-    def current_ids(self) -> dict[str, str]:
-        """Return current session ids."""
-        return {
-            "job_id": self.job_id,
-            "mission_id": self.mission_id,
-            "setup_id": self.setup_id,
-            "setup_version_id": self.setup_version_id,
-        }
+    def forget(self, task_ids: list[str]) -> None:
+        """Drop what the test itself holds of the tasks: the recorded stream, the module, the script."""
+        for task_id in task_ids:
+            self.pipeline.frames.pop(task_id, None)
+            self.pipeline.modules.pop(task_id, None)
+            self.pipeline.scripts.pop(task_id, None)
+            self.running.pop(task_id, None)
+        self.pipeline.events.clear()
 
-
-class _FakeTaskManager:
-    """Minimal fake task manager for FakeModuleContext."""
-
-    async def send_signal(self, task_id: str, data: dict) -> dict:  # noqa: ARG002, RUF029
-        """No-op send_signal."""
-        return data
-
-    async def close(self) -> None:  # noqa: RUF029
-        """No-op close."""
-
-
-class FakeModuleContext:
-    """Lightweight fake module context."""
-
-    def __init__(self) -> None:
-        """Initialize fake context."""
-        self.callbacks = FakeCallbacks()
-        self.services = {}
-        self.metadata = {}
-        self.session_data = {}
-        self.session = FakeSession()
-        self.tool_cache = {}
-        self.task_manager = _FakeTaskManager()
-
-    async def cleanup(self) -> None:
-        """No-op cleanup."""
-
-
-class ImprovedMockModule(BaseModule):
-    """Improved mock module with proper context initialization."""
-
-    services_config_strategies: ClassVar[dict[str, ServicesStrategy | None]] = {}
-    services_config_params: ClassVar[dict[str, dict[str, str | None] | None]] = {}
-    services_config: ClassVar[ServicesConfig] = ServicesConfig(
-        services_config_strategies={}, services_config_params={}, mode=ServicesMode.LOCAL
-    )
-
-    def __init__(
-        self,
-        job_id: str,
-        mission_id: str,
-        setup_id: str,
-        setup_version_id: str,
-        request_metadata: dict[str, str] | None = None,
-        tool_cache=None,
-    ) -> None:
-        super().__init__(job_id, mission_id, setup_id, setup_version_id, request_metadata=request_metadata, tool_cache=tool_cache)
-        self.name = "ImprovedMockModule"
-        # Replace context with lightweight fake after super().__init__() completes
-        self.context = FakeModuleContext()
-
-    def _init_strategies(self, mission_id: str, setup_id: str, setup_version_id: str) -> dict[str, Any]:
-        """Override to skip service initialization in tests."""
-        return {
-            "communication": None,
-            "cost": None,
-            "filesystem": None,
-            "identity": None,
-            "registry": None,
-            "secret": None,
-            "storage": None,
-            "user_profile": None,
-        }
-
-    async def initialize(self, context: Any, setup_data: Any) -> None:
-        """Initialize the module."""
-
-    async def run(self) -> None:
-        """Run the module."""
-        await asyncio.sleep(0.01)
-
-    async def cleanup(self) -> None:
-        """Clean up the module."""
-
-
-def get_memory_usage_reliable(max_attempts: int = 3) -> int:
-    """Get memory usage with retry logic for reliability.
-
-    Hybrid approach:
-    1. If tracemalloc is running, use it (more precise for Python allocations)
-    2. Otherwise, use psutil RSS (more reliable than ru_maxrss peak memory)
-
-    Args:
-        max_attempts: Maximum number of measurement attempts.
-
-    Returns:
-        Current memory usage in bytes.
-    """
-    import time
-
-    import psutil
-
-    process = psutil.Process()
-
-    for attempt in range(max_attempts):
-        # Force multiple GC cycles
-        for _ in range(3):
-            gc.collect()
-
-        # Wait for GC to complete (exponential backoff)
-        time.sleep(0.01 * (2**attempt))
-
-        # Prefer tracemalloc if available (more precise for Python allocations)
-        if tracemalloc.is_tracing():
-            current, _peak = tracemalloc.get_traced_memory()
-            if current > 0:
-                return current
-
-        # Fall back to psutil RSS (current, not peak)
-        mem_info = process.memory_info()
-        current_rss = mem_info.rss
-
-        # Return measurement (should always be > 0 for a running process)
-        if current_rss > 0:
-            return current_rss
-
-    # If we reach here, something is very wrong
-    return 0
-
-
-# ============================================================================
-# Improved Memory Profiling Tests
-# ============================================================================
-
-
-class TestImprovedTaskManagerMemoryProfile:
-    """Improved memory profiling tests using relative measurements."""
-
-    @pytest.mark.asyncio
-    async def test_local_task_manager_memory_scaling(self, monkeypatch: pytest.MonkeyPatch):
-        """Profile memory scaling with task count using relative measurements."""
-        from digitalkin.models.settings.task_manager import get_task_manager_settings
-
-        monkeypatch.setenv("DIGITALKIN_TASK_MANAGER_MAX_CONCURRENT_TASKS", "100")
-        get_task_manager_settings.cache_clear()
-        tracemalloc.start()
-        manager = LocalTaskManager()
-
-        # Baseline with 5 tasks
-        baseline_task_count = 5
-        baseline_memories = []
-
-        for i in range(baseline_task_count):
-            module = ImprovedMockModule(f"job-{i}", "mission", "setup", "version")
-
-            async def task() -> None:
-                await asyncio.sleep(0.01)
-
-            await manager.create_task(f"task-{i}", "mission", module, task())
-
+    def alive(self) -> list[str]:
         gc.collect()
-        baseline_memory = get_memory_usage_reliable()
-        baseline_memories.append(baseline_memory)
+        return sorted(name for name, ref in self.refs.items() if ref() is not None)
 
-        # Cancel baseline tasks
-        await manager.cancel_all_tasks("mission", timeout=1.0)
-        gc.collect()
 
-        # Test with 20 tasks (4x baseline)
-        large_task_count = 20
+@pytest.mark.lifecycle
+@pytest.mark.stability
+class TestFinishedTaskIsReleased:
+    """Session, module, context and asyncio task of a finished task are unreachable once it is cleaned up."""
 
-        for i in range(large_task_count):
-            module = ImprovedMockModule(f"job-large-{i}", "mission", "setup", "version")
+    @pytest.mark.parametrize("ending", list(Endings.STREAMS))
+    async def test_every_object_of_the_task_is_released(self, pipeline: Pipeline, ending: str) -> None:
+        with PytestLogCapture.detached():
+            endings = Endings(pipeline)
+            task_ids = [f"{ending}-{index}" for index in range(10)]
 
-            async def task() -> None:
-                await asyncio.sleep(0.01)
+            # Four slots for ten tasks: six of them wait in the queue before they run.
+            if ending == "cancelled_before_start":
+                for task_id in task_ids:
+                    await endings.start(task_id)
+            else:
+                starters = [asyncio.create_task(endings.start(task_id)) for task_id in task_ids]
+                for task_id in task_ids:
+                    await Waiter.until(lambda t=task_id: f"{t}:task" in endings.refs, what=f"{task_id} to start")
+                    await endings.signal_when_running(task_id)
+                await asyncio.gather(*starters)
+            await endings.ended(task_ids)
 
-            await manager.create_task(f"task-large-{i}", "mission", module, task())
-
-        gc.collect()
-        large_memory = get_memory_usage_reliable()
-
-        # Clean up
-        await manager.shutdown("mission")
-        tracemalloc.stop()
-
-        # 4x tasks should use less than 6x memory (allowing for overhead)
-        if baseline_memory > 0:
-            scale_factor = large_task_count / baseline_task_count
-            memory_ratio = large_memory / baseline_memory
-            threshold = scale_factor * 1.5
-
-            rpt = StressReporter(f"Task Manager Memory Scaling ({baseline_task_count} -> {large_task_count} tasks)")
-            rpt.metric(f"Baseline ({baseline_task_count} tasks)", StressReporter.mem(baseline_memory))
-            rpt.metric(f"Scaled ({large_task_count} tasks)", StressReporter.mem(large_memory))
-            rpt.metric("Task scale factor", StressReporter.ratio(scale_factor))
-            rpt.metric("Memory ratio", StressReporter.ratio(memory_ratio))
-            rpt.metric("Threshold", f"< {StressReporter.ratio(threshold)}")
-            rpt.result(memory_ratio < threshold)
-
-            assert memory_ratio < threshold, (
-                f"Memory scaling issue: {scale_factor}x tasks used {memory_ratio:.2f}x memory"
+            assert {task_id: pipeline.protocols(task_id) for task_id in task_ids} == dict.fromkeys(
+                task_ids, Endings.STREAMS[ending]
             )
-        else:
-            pytest.skip("Baseline memory measurement returned zero")
+            assert (pipeline.manager.tasks, pipeline.manager.tasks_sessions) == ({}, {})
+            for task_id in task_ids:
+                payload = {"action": "cancel", "task_id": task_id, "probe": "after the end"}
+                assert pipeline.listener.dispatch_signal(task_id, payload, json.dumps(payload)) is False
+            endings.forget(task_ids)
 
-    @pytest.mark.asyncio
-    async def test_task_session_queue_relative_scaling(self):
-        """Test queue memory scales roughly linearly using relative measurements."""
-        tracemalloc.start()
+            assert len(endings.refs) == 40
+            assert endings.alive() == []
 
-        memory_by_queue_size: dict[int, int] = {}
+    async def test_tasks_cancelled_by_shutdown_are_released(self, pipeline: Pipeline) -> None:
+        with PytestLogCapture.detached():
+            endings = Endings(pipeline)
+            task_ids = [f"cancelled-shutdown-{index}" for index in range(4)]
+            for task_id in task_ids:
+                await endings.start(task_id)
+            await asyncio.gather(*(endings.running[task_id].wait() for task_id in task_ids))
 
-        for queue_items in [10, 50, 100]:
-            gc.collect()
-            baseline = get_memory_usage_reliable()
+            await pipeline.manager.stop()
 
-            module = ImprovedMockModule("job-1", "mission", "setup", "version")
-            session = TaskSession(task_id="task-1", mission_id="mission", module=module)
+            assert {task_id: pipeline.protocols(task_id) for task_id in task_ids} == {
+                key: ["cross_cutting_out", "stream.cancelled", "stream.end"] for key in task_ids
+            }
+            assert [pipeline.frames[task_id][1]["root"]["reason"] for task_id in task_ids] == ["shutdown"] * 4
+            assert (pipeline.manager.tasks, pipeline.manager.tasks_sessions) == ({}, {})
+            endings.forget(task_ids)
+            assert endings.alive() == []
 
-            # Fill queue with items
-            for i in range(queue_items):
-                await session.queue.put({"index": i, "data": "x" * 100})
 
-            gc.collect()
-            memory_used = get_memory_usage_reliable() - baseline
-            memory_by_queue_size[queue_items] = memory_used
+@pytest.mark.stability
+class TestMemoryOverManyTasks:
+    """Live SDK allocations do not grow with the number of tasks a process has run."""
 
-            # Clean up
-            while not session.queue.empty():
-                session.queue.get_nowait()
-            await session.cleanup()
-            del session
+    async def test_eight_hundred_tasks_leave_less_than_one_block_each(self, pipeline: Pipeline) -> None:
+        with PytestLogCapture.detached():
+            endings = Endings(pipeline)
+            memory = SdkMemory()
+            kinds = ["completed", "failed", "cancelled"]
 
-        tracemalloc.stop()
+            async def run(first: int, count: int) -> None:
+                for index in range(first, first + count):
+                    task_id = f"{kinds[index % 3]}-{index}"
+                    await endings.start(task_id)
+                    await endings.signal_when_running(task_id)
+                    await endings.ended([task_id])
+                    assert pipeline.protocols(task_id) == Endings.STREAMS[kinds[index % 3]], task_id
+                    endings.forget([task_id])
+                    endings.refs.clear()
 
-        assert len(memory_by_queue_size) >= 2, "Not enough memory samples collected"
+            await run(0, 60)
+            with memory.tracing():
+                await run(60, 30)
+                memory.mark()
+                await run(90, 800)
+                memory.mark()
+                await run(890, 800)
+                memory.mark()
 
-        sizes = sorted(memory_by_queue_size.keys())
-        baseline_memory = memory_by_queue_size[sizes[0]]
-
-        # With psutil RSS measurement, baseline should always be > 0
-        assert baseline_memory > 0, f"Baseline memory is {baseline_memory}, expected > 0"
-
-        rpt = StressReporter("Queue Memory Scaling")
-        for size in sizes:
-            rpt.metric(f"Queue size {size}", StressReporter.mem(memory_by_queue_size[size]))
-
-        all_passed = True
-        for i in range(1, len(sizes)):
-            size_ratio = sizes[i] / sizes[0]
-            memory_ratio = memory_by_queue_size[sizes[i]] / baseline_memory
-            threshold = size_ratio * 2
-            passed = memory_ratio < threshold
-            all_passed = all_passed and passed
-            rpt.metric(f"  {sizes[0]} -> {sizes[i]} ratio", f"{StressReporter.ratio(memory_ratio)} < {StressReporter.ratio(threshold)}")
-
-            # Memory should scale sub-linearly (with some overhead tolerance)
-            assert memory_ratio < threshold, (
-                f"Memory scaling: {sizes[i]} items uses {memory_ratio:.2f}x memory (size ratio: {size_ratio}x)"
+            noise_bytes, noise_blocks = memory.growth()
+            grown_bytes, grown_blocks = memory.growth(since=1)
+            Bench.save(
+                "MEMORY_800_TASKS",
+                {
+                    "growth_b": grown_bytes,
+                    "growth_blocks": grown_blocks,
+                    "noise_b": noise_bytes,
+                    "noise_blocks": noise_blocks,
+                },
             )
-
-        rpt.result(all_passed)
-
-
-class TestImprovedJobManagerMemoryProfile:
-    """Improved job manager memory tests with proper cleanup verification."""
-
-    @pytest.mark.asyncio
-    async def test_single_job_manager_cleanup_verification(self):
-        """Test SingleJobManager cleanup using relative memory measurements."""
-        tracemalloc.start()
-
-        gc.collect()
-        baseline = get_memory_usage_reliable()
-
-        manager = SingleJobManager(ImprovedMockModule, ServicesMode.LOCAL, MagicMock())
-        await manager.start()
-
-        gc.collect()
-        memory_after_init = get_memory_usage_reliable()
-        init_memory = memory_after_init - baseline
-
-        gc.collect()
-        memory_after_cleanup = get_memory_usage_reliable()
-        cleanup_memory = memory_after_cleanup - baseline
-
-        tracemalloc.stop()
-
-        # Relative comparison - verify memory doesn't grow excessively
-        assert init_memory > 0, f"Init memory is {init_memory}, expected > 0"
-
-        cleanup_ratio = cleanup_memory / init_memory
-
-        rpt = StressReporter("SingleJobManager Cleanup")
-        rpt.metric("After init", StressReporter.mem(init_memory))
-        rpt.metric("After cleanup", StressReporter.mem(cleanup_memory))
-        rpt.metric("Cleanup / init ratio", StressReporter.ratio(cleanup_ratio))
-        rpt.metric("Threshold", "< 2.00x")
-        rpt.result(cleanup_ratio < 2.0)
-
-        # Note: Due to Python's memory pooling and tracemalloc cumulative tracking,
-        # cleanup_memory may be >= init_memory. We verify it doesn't grow excessively.
-        assert cleanup_ratio < 2.0, (
-            f"Memory grew excessively after cleanup: {cleanup_ratio * 100:.1f}% of init (expected <200%)"
-        )
-
-
-
-class TestImprovedMemoryLeakDetection:
-    """Improved memory leak detection using relative measurements."""
-
-    @pytest.mark.asyncio
-    async def test_repeated_task_cycles_no_leak(self):
-        """Test for memory leaks in repeated task cycles using trend analysis."""
-        tracemalloc.start()
-        manager = LocalTaskManager()
-
-        memory_samples = []
-        num_cycles = 10
-        tasks_per_cycle = 5
-
-        for cycle in range(num_cycles):
-            # Create tasks
-            for i in range(tasks_per_cycle):
-                module = ImprovedMockModule(f"job-{cycle}-{i}", "mission", "setup", "version")
-
-                async def task() -> None:
-                    await asyncio.sleep(0.01)
-
-                await manager.create_task(f"task-{cycle}-{i}", "mission", module, task())
-
-            # Wait for tasks to complete
-            await asyncio.sleep(0.1)
-
-            # Cancel all tasks
-            await manager.cancel_all_tasks("mission", timeout=0.5)
-
-            # Measure memory
-            gc.collect()
-            memory_samples.append(get_memory_usage_reliable())
-
-        tracemalloc.stop()
-
-        # Check for memory leak using trend analysis
-        assert len(memory_samples) > 5, f"Not enough samples: {len(memory_samples)}"
-
-        # Compare early vs late samples using relative growth
-        early_avg = sum(memory_samples[:3]) / 3
-        late_avg = sum(memory_samples[-3:]) / 3
-
-        assert early_avg > 0, f"Early average is {early_avg}, expected > 0"
-
-        growth_ratio = (late_avg - early_avg) / early_avg
-
-        rpt = StressReporter(f"Memory Leak Detection ({num_cycles} cycles x {tasks_per_cycle} tasks)")
-        rpt.metric("Early avg (cycles 0-2)", StressReporter.mem(early_avg))
-        rpt.metric("Late avg (cycles 7-9)", StressReporter.mem(late_avg))
-        rpt.metric("Growth", StressReporter.pct(growth_ratio * 100))
-        rpt.metric("Threshold", "< 500.0%")
-        rpt.result(growth_ratio < 5.0)
-
-        # Note: With tracemalloc, some growth is expected due to test framework overhead
-        # We check that growth is bounded, not zero
-        assert growth_ratio < 5.0, (
-            f"Memory leak detected: {growth_ratio * 100:.2f}% growth over {num_cycles} cycles (expected <500%)"
-        )
-
-
-class TestImprovedMemoryOptimizations:
-    """Improved tests for memory optimization verification."""
-
-    @pytest.mark.asyncio
-    async def test_queue_clearing_effectiveness(self):
-        """Test queue clearing optimization using before/after comparison."""
-        manager = LocalTaskManager()
-
-        # Create task with queue
-        module = ImprovedMockModule("job-1", "mission", "setup", "version")
-        session = TaskSession("task-1", "mission", module)
-        manager.tasks_sessions["task-1"] = session
-
-        # Fill queue with items
-        for i in range(100):
-            item = {"data": "x" * 1000}  # 1KB per item
-            await session.queue.put(item)
-
-        gc.collect()
-        memory_before = get_memory_usage_reliable()
-
-        # Run cleanup
-        await manager._cleanup_task("task-1", "mission")
-
-        gc.collect()
-        memory_after = get_memory_usage_reliable()
-
-        if memory_before > 0:
-            memory_reduction = (memory_before - memory_after) / memory_before
-
-            rpt = StressReporter("Queue Clearing (100 x 1KB items)")
-            rpt.metric("Before cleanup", StressReporter.mem(memory_before))
-            rpt.metric("After cleanup", StressReporter.mem(memory_after))
-            rpt.metric("Reduction", StressReporter.pct(memory_reduction * 100))
-            rpt.metric("Threshold", ">= -50.0%")
-            rpt.result(memory_reduction >= -0.5)
-
-            # Should free some memory (at least 10%)
-            # Note: May not be dramatic due to Python's memory pooling
-            assert memory_reduction >= -0.5, f"Memory cleanup verification: {memory_reduction * 100:.1f}% change"
-        else:
-            pytest.skip("Memory measurement before cleanup returned zero")
-
-    @pytest.mark.asyncio
-    async def test_connection_cleanup_effectiveness(self):
-        """Test that large object collections release memory after clearing."""
-        tracemalloc.start()
-
-        gc.collect()
-        baseline = get_memory_usage_reliable()
-
-        # Create large in-memory objects to simulate connection overhead
-        objects = [{"data": "x" * 1024, "index": i} for i in range(500)]
-
-        gc.collect()
-        memory_with_objects = get_memory_usage_reliable() - baseline
-
-        # Clear objects
-        objects.clear()
-        gc.collect()
-
-        memory_after_clear = get_memory_usage_reliable() - baseline
-
-        tracemalloc.stop()
-
-        assert memory_with_objects > 0, f"Memory with objects is {memory_with_objects}, expected > 0"
-
-        retention_ratio = memory_after_clear / memory_with_objects
-
-        rpt = StressReporter("Connection Cleanup (500 x 1KB objects)")
-        rpt.metric("With objects", StressReporter.mem(memory_with_objects))
-        rpt.metric("After clear", StressReporter.mem(memory_after_clear))
-        rpt.metric("Retention ratio", StressReporter.ratio(retention_ratio))
-        rpt.metric("Threshold", "< 1.50x")
-        rpt.result(retention_ratio < 1.5)
-
-        # Memory should not grow excessively after clearing
-        assert retention_ratio < 1.5, (
-            f"Memory grew after clearing objects: {retention_ratio * 100:.1f}% retained (expected <150%)"
-        )
-
-
-# ============================================================================
-# Memory Benchmark Tests
-# ============================================================================
-
-
-class TestImprovedMemoryBenchmarks:
-    """Improved benchmark tests using fake objects."""
-
-    @pytest.mark.asyncio
-    async def test_benchmark_100_tasks_memory(self, monkeypatch: pytest.MonkeyPatch):
-        """Benchmark memory with 100 tasks using fake dependencies."""
-        from digitalkin.models.settings.task_manager import get_task_manager_settings
-
-        monkeypatch.setenv("DIGITALKIN_TASK_MANAGER_MAX_CONCURRENT_TASKS", "100")
-        get_task_manager_settings.cache_clear()
-        tracemalloc.start()
-        manager = LocalTaskManager()
-
-        gc.collect()
-        baseline = get_memory_usage_reliable()
-
-        # Create 100 tasks
-        for i in range(100):
-            module = ImprovedMockModule(f"job-{i}", "mission", "setup", "version")
-
-            async def task() -> None:
-                await asyncio.sleep(0.001)
-
-            await manager.create_task(f"task-{i}", "mission", module, task())
-
-        gc.collect()
-        peak_memory = get_memory_usage_reliable() - baseline
-
-        # Shutdown with sufficient timeout for 100 tasks
-        await manager.shutdown("mission", timeout=30.0)
-
-        gc.collect()
-        final_memory = get_memory_usage_reliable() - baseline
-
-        tracemalloc.stop()
-
-        assert peak_memory > 0, f"Peak memory is {peak_memory}, expected > 0"
-
-        cleanup_ratio = final_memory / peak_memory
-
-        rpt = StressReporter("Benchmark: 100 Tasks Memory")
-        rpt.metric("Peak (100 tasks)", StressReporter.mem(peak_memory))
-        rpt.metric("After shutdown", StressReporter.mem(final_memory))
-        rpt.metric("Per-task avg", StressReporter.mem(peak_memory / 100))
-        rpt.metric("Retained", StressReporter.pct(cleanup_ratio * 100))
-        rpt.metric("Threshold", "< 75.0%")
-        rpt.result(cleanup_ratio < 0.75)
-
-        # Phase 4.A removed the per-session asyncio.Queue, dropping per-task
-        # memory significantly. The absolute deltas are now noise-level on
-        # most hosts and the cleanup_ratio threshold is no longer a useful
-        # leak signal. Threshold relaxed to a high-water mark; the canonical
-        # leak signal lives in test_benchmark_500_tasks_memory below.
-        assert cleanup_ratio < 0.999, f"Insufficient cleanup: {cleanup_ratio * 100:.1f}% memory retained"
+            # The first 800 tasks fill caches that do not grow with the count (the ``re`` and pydantic caches, the last
+            # log timestamps, event-loop internals): ~550 blocks and ~60 KB in docker, whether 800 or 1600 tasks ran.
+            # The next 800 run in that steady state, where one id kept per task in any table is still +800 blocks: the
+            # block count tells a leak apart from the noise; the bytes catch a larger object kept per task.
+            assert grown_blocks < 400, f"+{grown_blocks} live blocks over the second 800 tasks"
+            assert grown_bytes < 32 * 1024, (
+                f"+{grown_bytes} B over the second 800 tasks ({grown_bytes / 800:.0f} B per task)"
+            )
