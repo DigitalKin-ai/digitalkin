@@ -2,11 +2,21 @@
 
 > A modular framework for building AI agents with gRPC servers and flexible service strategies
 
-## Usage
+## Guides
 
-- [DigitalKin Python SDK](https://digitalkin.com/dev/index.md)
+- [Home](https://digitalkin.com/dev/index.md)
+- [Architecture](https://digitalkin.com/dev/architecture/index.md)
+- [Writing modules](https://digitalkin.com/dev/module_authoring/index.md)
+- [Deploy and tune](https://digitalkin.com/dev/operations/index.md)
+- [Testing](https://digitalkin.com/dev/testing/index.md)
+
+## Contracts
+
+- [Gateway protocol](https://digitalkin.com/dev/gateway_protocol/index.md)
+- [AG-UI events](https://digitalkin.com/dev/agui_events/index.md)
+- [Environment variables](https://digitalkin.com/dev/environment_variables/index.md)
 
 ## API
 
-- [Api](https://digitalkin.com/dev/api/api/index.md)
+- [API reference](https://digitalkin.com/dev/api/api/index.md)
 

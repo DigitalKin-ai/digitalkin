@@ -89,6 +89,7 @@ Methods:
 
 - **`__init_subclass__`** – Ensure each subclass has its own copy of mutable class variables.
 - **`build_registry_documentation`** – Assemble the registry documentation: author description + LLM-readable trigger table.
+- **`build_registry_schemas`** – Collect the schemas sent at registration, keyed by RegisterModuleRequest field.
 - **`cleanup`** – Run the module.
 - **`clear_shared`** – Swap shared cache with a fresh dict.
 - **`create_config_setup_model`** – Create the setup model from the setup data.
@@ -155,6 +156,20 @@ Returns:
 Raises:
 
 - `ValueError` – If the module declares no description.
+
+### build_registry_schemas
+
+```python
+build_registry_schemas() -> dict[str, dict[str, Any]]
+```
+
+Collect the schemas sent at registration, keyed by `RegisterModuleRequest` field.
+
+Each is the `llm_format=True` form: `{"json_schema": ...}`, plus `"ui_schema"` for the secret and config-setup forms. Covers every schema served by `ModuleService` except the user-info one. The registry requires each of them: a schema the module does not declare, or fails to build, is sent as an empty object so registration still goes through.
+
+Returns:
+
+- `dict[str, dict[str, Any]]` – Parsed schema per request field name.
 
 ### cleanup
 
@@ -583,10 +598,24 @@ Parameters:
 ### stop
 
 ```python
-stop() -> None
+stop(cancel_reason: str | None = None) -> None
 ```
 
 Stop the module. Idempotent — second call is a no-op.
+
+A cancelled module (status `CANCELLED` or a `cancel_reason` given) closes its AG-UI run, then emits `stream.cancelled` right before `stream.end`. A user's cancel or stop signal ends the run as `RUN_FINISHED` cancelled; any other cause (shutdown, timeout, unknown) as a retryable `RUN_ERROR` `RUN_INTERRUPTED`.
+
+A `cleanup()` that raises, or a cancel landing in it, still ends the stream; the cancel ends it as cancelled.
+
+Parameters:
+
+- #### **`cancel_reason`**
+
+  (`str | None`, default: `None` ) – Cancellation reason carried by stream.cancelled; read from the task session when the module was cancelled without one.
+
+Raises:
+
+- `CancelledError` – A cancel that landed in cleanup(), raised again once the stream ended.
 
 ## GrpcCommunication
 
@@ -607,6 +636,7 @@ GrpcCommunication(
               digitalkin.services.communication.communication_strategy.CommunicationStrategy[CommunicationStrategy]
               digitalkin.services.base_strategy.BaseStrategy[BaseStrategy]
               digitalkin.grpc_servers.utils.grpc_client_wrapper.GrpcClientWrapper[GrpcClientWrapper]
+              digitalkin.grpc_servers.utils.grpc_error_handler.GrpcErrorHandlerMixin[GrpcErrorHandlerMixin]
 
                               digitalkin.services.communication.communication_strategy.CommunicationStrategy --> digitalkin.GrpcCommunication
                                 digitalkin.services.base_strategy.BaseStrategy --> digitalkin.services.communication.communication_strategy.CommunicationStrategy
@@ -614,12 +644,15 @@ GrpcCommunication(
 
                 digitalkin.grpc_servers.utils.grpc_client_wrapper.GrpcClientWrapper --> digitalkin.GrpcCommunication
                 
+                digitalkin.grpc_servers.utils.grpc_error_handler.GrpcErrorHandlerMixin --> digitalkin.GrpcCommunication
+                
 
 
               click digitalkin.GrpcCommunication href "" "digitalkin.GrpcCommunication"
               click digitalkin.services.communication.communication_strategy.CommunicationStrategy href "" "digitalkin.services.communication.communication_strategy.CommunicationStrategy"
               click digitalkin.services.base_strategy.BaseStrategy href "" "digitalkin.services.base_strategy.BaseStrategy"
               click digitalkin.grpc_servers.utils.grpc_client_wrapper.GrpcClientWrapper href "" "digitalkin.grpc_servers.utils.grpc_client_wrapper.GrpcClientWrapper"
+              click digitalkin.grpc_servers.utils.grpc_error_handler.GrpcErrorHandlerMixin href "" "digitalkin.grpc_servers.utils.grpc_error_handler.GrpcErrorHandlerMixin"
 ```
 
 gRPC client for module-to-module communication.
@@ -653,19 +686,22 @@ Parameters:
 Methods:
 
 - **`call_module`** – Invoke a remote module through its GatewayService and stream output.
+- **`channel_cache_key`** – Return the channel cache key for a config.
 - **`close`** – Release all pooled gRPC channels.
 - **`close_all_cached_channels`** – Close all cached channels, reset cache, and clear circuit breakers.
 - **`close_all_channels`** – Release refs on all pooled gRPC channels.
 - **`close_channel`** – Release this instance's ref on the cached channel.
-- **`dial_consumer_stream`** – Open (or reuse) a pooled channel to a consumer's GatewayService.
-- **`evict_cached_channel`** – Force-close and remove a cached channel regardless of refcount.
+- **`dial_consumer_stream`** – Open (or reuse) a shared channel to a consumer's GatewayService.
+- **`evict_cached_channel`** – Drop a cached channel so the next dial to key opens a fresh connection.
 - **`evict_consumer_channel`** – Force a fresh channel on the next dial to address.
 - **`exec_grpc_query`** – Execute a gRPC query with circuit breaker protection and retry.
 - **`get_module_config_schema`** – Get the module's config-setup JSON schema via gRPC (GetConfigSetupModule).
 - **`get_module_schemas`** – Get module schemas via gRPC.
-- **`release_cached_channel`** – Decrement refcount for a cache key and close channel when last ref is released.
+- **`handle_grpc_errors`** – Handle gRPC errors for the given operation.
+- **`raise_on_error`** – Raise when a <Domain>Result outcome holds an OperationError.
+- **`release_cached_channel`** – Release one ref on channel and close it when the last ref is released.
 - **`set_m2m_call_registry`** – Register the process-singleton M2MCallRegistry for call_module.
-- **`stream_error`** – Decode a stream.error Struct from :meth:call_module.
+- **`successful_results`** – Keep the <Domain>Result items of a bulk response that hold an item.
 
 ### call_module
 
@@ -683,7 +719,7 @@ call_module(
 
 Invoke a remote module through its GatewayService and stream output.
 
-Resilience belts (concurrency cap, per-target breaker, deadline, TTL, CANCEL propagation) come from :class:`GatewayM2MSettings`.
+Resilience belts (concurrency cap, per-target breaker, deadline, lease of `call_ttl_s` renewed by every output read, resume window, CANCEL propagation) come from :class:`GatewayM2MSettings`. A dial-back cut before `stream.end` is resumed by the target's re-dial within `call_resume_grace_s`; a call that ends cut, reaped or silent past `call_timeout_s` cancels its target task.
 
 Parameters:
 
@@ -713,7 +749,7 @@ Parameters:
 
 - #### **`metadata`**
 
-  (`dict[str, str] | None`, default: `None` ) – Optional gRPC metadata for StartStream.
+  (`dict[str, str] | None`, default: `None` ) – Optional gRPC metadata for StartStream. Keys are lower-cased; a header gRPC cannot carry (illegal key or value characters) is dropped and logged.
 
 Yields:
 
@@ -726,7 +762,28 @@ Raises:
 - `RuntimeError` – No GatewayServicer wired.
 - `M2MAtCapacityError` – Concurrency semaphore timed out.
 - `M2MTargetUnavailable` – Target's breaker is open.
-- `M2MCallTimeout` – Output queue stalled past call_timeout_s.
+- `TransientServerError` – No answer confirmed AssociateTask; no call was started.
+- `M2MCallTimeout` – Output queue stalled past call_timeout_s; the target task is cancelled.
+- `RuntimeError` – The dial-back ended before stream.end (cut and not resumed within call_resume_grace_s, or reaped after call_ttl_s with no reader).
+- `GeneratorExit` – The caller closed the stream; a cancelled caller's close cancels the child task.
+
+### channel_cache_key
+
+```python
+channel_cache_key(config: ClientConfig) -> str
+```
+
+Return the channel cache key for a config.
+
+Parameters:
+
+- #### **`config`**
+
+  (`ClientConfig`) – Client configuration for the channel.
+
+Returns:
+
+- `str` – address:security:compression.
 
 ### close
 
@@ -762,7 +819,7 @@ close_channel() -> None
 
 Release this instance's ref on the cached channel.
 
-The underlying channel is only closed when the last ref is released. When the last ref is released, the corresponding circuit breaker singleton is also removed to prevent unbounded accumulation.
+The underlying channel is only closed when the last ref is released. The service's circuit breaker and bulkhead are removed with it, unless another holder of the same `service_name` (on another channel) still serves the service.
 
 ### dial_consumer_stream
 
@@ -772,7 +829,9 @@ dial_consumer_stream(
 ) -> tuple[GatewayServiceStub, Callable[[], Awaitable[None]]]
 ```
 
-Open (or reuse) a pooled channel to a consumer's GatewayService.
+Open (or reuse) a shared channel to a consumer's GatewayService.
+
+Every dial takes its own channel ref, released by the returned callable.
 
 Parameters:
 
@@ -794,9 +853,9 @@ Raises:
 evict_cached_channel(key: str) -> None
 ```
 
-Force-close and remove a cached channel regardless of refcount.
+Drop a cached channel so the next dial to `key` opens a fresh connection.
 
-Guarantees a fresh connection on re-dial: a channel left cached after a peer died can be wedged mid-reconnect, so a resume must not reuse it. A missing key is a no-op.
+A channel left cached after a peer died can be wedged mid-reconnect, so a resume must not reuse it. Current holders keep the evicted channel until they release it; it is closed on their last release. A missing key is a no-op.
 
 Parameters:
 
@@ -812,7 +871,7 @@ evict_consumer_channel(address: str) -> None
 
 Force a fresh channel on the next dial to `address`.
 
-Removes any cached (possibly wedged) channel so a resume re-dial does not reuse a connection left broken by a peer that died. No-op if the address is malformed or no channel is cached.
+Drops any cached (possibly wedged) channel so a resume re-dial does not reuse a connection left broken by a peer that died; current holders keep it until they release. No-op if the address is malformed or nothing is cached.
 
 Parameters:
 
@@ -828,6 +887,8 @@ exec_grpc_query(
     request: Any,
     timeout: float | None = None,
     metadata: tuple[tuple[str, str], ...] | None = None,
+    *,
+    retry: bool = True,
 ) -> Any
 ```
 
@@ -853,7 +914,11 @@ Parameters:
 
 - #### **`metadata`**
 
-  (`tuple[tuple[str, str], ...] | None`, default: `None` ) – Optional gRPC metadata pairs (e.g. an idempotency key); the same metadata is sent on every retry attempt.
+  (`tuple[tuple[str, str], ...] | None`, default: `None` ) – Optional gRPC metadata pairs; the same metadata is sent on every retry attempt. Without an x-idempotency-key among them, one is minted for this call: a resend the server already applied is recognised by a backend that reads it. A caller that sends the same write again later (a parked cost) passes its own.
+
+- #### **`retry`**
+
+  (`bool`, default: `True` ) – Resend on a transient status. False sends the call once: for a write the backend cannot recognise as a resend.
 
 Returns:
 
@@ -861,13 +926,15 @@ Returns:
 
 Raises:
 
-- `ServerError` – gRPC error with status code and details for caller to handle.
+- `PermissionDeniedError` – The peer answered PERMISSION_DENIED (counted as an answer by the breaker).
+- `TransientServerError` – The circuit is open, or every attempt ended on a retryable status.
+- `ServerError` – The peer answered any other status, final for this request.
 
 ### get_module_config_schema
 
 ```python
 get_module_config_schema(
-    module_address: str, module_port: int, *, llm_format: bool = False
+    module_address: str, module_port: int, *, module_id: str, llm_format: bool = False
 ) -> dict[str, Any]
 ```
 
@@ -883,6 +950,10 @@ Parameters:
 
   (`int`) – Target module port.
 
+- #### **`module_id`**
+
+  (`str`) – Target module ID (modules:...).
+
 - #### **`llm_format`**
 
   (`bool`, default: `False` ) – Return the LLM-friendly schema format.
@@ -891,11 +962,15 @@ Returns:
 
 - `dict[str, Any]` – The config-setup JSON schema (the fields a caller fills at setup/update).
 
+Raises:
+
+- `CommunicationServiceError` – The result holds an OperationError.
+
 ### get_module_schemas
 
 ```python
 get_module_schemas(
-    module_address: str, module_port: int, *, llm_format: bool = False
+    module_address: str, module_port: int, *, module_id: str, llm_format: bool = False
 ) -> dict[str, dict]
 ```
 
@@ -911,6 +986,10 @@ Parameters:
 
   (`int`) – Target module port
 
+- #### **`module_id`**
+
+  (`str`) – Target module ID (modules:...).
+
 - #### **`llm_format`**
 
   (`bool`, default: `False` ) – Return LLM-friendly format
@@ -919,19 +998,86 @@ Returns:
 
 - `dict[str, dict]` – Dictionary containing schemas: input, output, setup, secret, cost
 
+Raises:
+
+- `CommunicationServiceError` – A schema result holds an OperationError.
+
+### handle_grpc_errors
+
+```python
+handle_grpc_errors(
+    operation: str, service_error_class: type[Exception] | None = None
+) -> AsyncGenerator[Any, Any]
+```
+
+Handle gRPC errors for the given operation.
+
+Parameters:
+
+- #### **`operation`**
+
+  (`str`) – Name of the operation being performed.
+
+- #### **`service_error_class`**
+
+  (`type[Exception] | None`, default: `None` ) – Optional specific service exception class to raise. If not provided, uses the generic ServerError.
+
+Yields:
+
+- `AsyncGenerator[Any, Any]` – Context for the operation.
+
+Raises:
+
+- `PermissionDeniedError` – Re-raised as-is so the authz status is never masked.
+- `TransientServerError` – No answer confirmed the call, unless failed_call_as_service_error is set.
+- `ServerError` – For gRPC-related errors, unless failed_call_as_service_error is set.
+- `service_error_class` – For service-specific errors if provided.
+
+### raise_on_error
+
+```python
+raise_on_error(result: Any, service_error_class: type[Exception]) -> None
+```
+
+Raise when a `<Domain>Result` outcome holds an `OperationError`.
+
+Parameters:
+
+- #### **`result`**
+
+  (`Any`) – A <Domain>Result message (oneof outcome with an error branch).
+
+- #### **`service_error_class`**
+
+  (`type[Exception]`) – Exception raised with the error code and message.
+
+Raises:
+
+- `service_error_class` – When the outcome is an OperationError.
+
 ### release_cached_channel
 
 ```python
-release_cached_channel(key: str) -> None
+release_cached_channel(key: str, channel: Channel) -> bool
 ```
 
-Decrement refcount for a cache key and close channel when last ref is released.
+Release one ref on `channel` and close it when the last ref is released.
+
+The ref is matched by channel identity: a holder of a channel that was evicted (and replaced under the same key) never decrements the replacement's refcount.
 
 Parameters:
 
 - #### **`key`**
 
-  (`str`) – Channel cache key to release.
+  (`str`) – Channel cache key the channel was acquired under.
+
+- #### **`channel`**
+
+  (`Channel`) – The channel the caller holds.
+
+Returns:
+
+- `bool` – True when this released the last ref and the channel was closed.
 
 ### set_m2m_call_registry
 
@@ -941,33 +1087,43 @@ set_m2m_call_registry(registry: M2MCallRegistry | None) -> None
 
 Register the process-singleton `M2MCallRegistry` for `call_module`.
 
-### stream_error
+### successful_results
 
 ```python
-stream_error(data: Struct) -> tuple[str, str] | None
+successful_results(operation: str, results: Iterable[Any]) -> list[Any]
 ```
 
-Decode a `stream.error` Struct from :meth:`call_module`.
+Keep the `<Domain>Result` items of a bulk response that hold an item.
+
+Every item holding an `OperationError` is dropped and logged with its content.
 
 Parameters:
 
-- #### **`data`**
+- #### **`operation`**
 
-  (`Struct`) – A Struct yielded by call_module.
+  (`str`) – RPC name, for the log line.
+
+- #### **`results`**
+
+  (`Iterable[Any]`) – The results of a list or batch response.
 
 Returns:
 
-- `tuple[str, str] | None` – (code, message) if data is a stream.error, else None.
+- `list[Any]` – The results whose outcome is not an OperationError, in order.
 
 ## M2MAtCapacityError
 
 ```
               flowchart TD
               digitalkin.M2MAtCapacityError[M2MAtCapacityError]
+              digitalkin.exceptions.DigitalKinError[DigitalKinError]
 
-              
+                              digitalkin.exceptions.DigitalKinError --> digitalkin.M2MAtCapacityError
+                
+
 
               click digitalkin.M2MAtCapacityError href "" "digitalkin.M2MAtCapacityError"
+              click digitalkin.exceptions.DigitalKinError href "" "digitalkin.exceptions.DigitalKinError"
 ```
 
 Concurrency slot couldn't be acquired before timeout.
@@ -977,10 +1133,14 @@ Concurrency slot couldn't be acquired before timeout.
 ```
               flowchart TD
               digitalkin.M2MCallTimeout[M2MCallTimeout]
+              digitalkin.exceptions.DigitalKinError[DigitalKinError]
 
-              
+                              digitalkin.exceptions.DigitalKinError --> digitalkin.M2MCallTimeout
+                
+
 
               click digitalkin.M2MCallTimeout href "" "digitalkin.M2MCallTimeout"
+              click digitalkin.exceptions.DigitalKinError href "" "digitalkin.exceptions.DigitalKinError"
 ```
 
 `output_queue.get()` exceeded `call_timeout_s` waiting for a target output.
@@ -990,10 +1150,14 @@ Concurrency slot couldn't be acquired before timeout.
 ```
               flowchart TD
               digitalkin.M2MTargetUnavailable[M2MTargetUnavailable]
+              digitalkin.exceptions.DigitalKinError[DigitalKinError]
 
-              
+                              digitalkin.exceptions.DigitalKinError --> digitalkin.M2MTargetUnavailable
+                
+
 
               click digitalkin.M2MTargetUnavailable href "" "digitalkin.M2MTargetUnavailable"
+              click digitalkin.exceptions.DigitalKinError href "" "digitalkin.exceptions.DigitalKinError"
 ```
 
 The per-target circuit breaker is open; fast-fail without hitting the wire.
@@ -1071,7 +1235,7 @@ Parameters:
 
 - ### **`metadata`**
 
-  (`dict[str, Any] | None`, default: `None` ) – dict defining differents Module metadata.
+  (`dict[str, Any] | None`, default: `None` ) – Static facts about the module; BaseModule sets name (the module's name).
 
 - ### **`helpers`**
 
@@ -1120,7 +1284,7 @@ cleanup() -> None
 
 Close owned service strategies and release their resources.
 
-Borrowed strategies (shared singletons) are skipped — they are closed at server shutdown, not per-request.
+Borrowed strategies (shared singletons) are skipped — they are closed at server shutdown, not per-request. An AG-UI run left open stops counting usage.
 
 ### create_openai_style_tools
 
@@ -1335,7 +1499,7 @@ Methods:
 
 - **`get_strategy_config`** – Get the configuration for a specific strategy.
 - **`init_strategy`** – Initialize a specific strategy.
-- **`update_mode`** – Update the strategy mode.
+- **`update_mode`** – Update the strategy mode, closing the cached singletons of the previous mode.
 - **`valid_strategy_names`** – Get the list of valid strategy names.
 
 Attributes:
@@ -1421,6 +1585,8 @@ get_strategy_config(name: str) -> dict[str, Any]
 
 Get the configuration for a specific strategy.
 
+In REMOTE mode, communication also gets the AssociateTask backend, unless the module names its own: the user_profile client config, else the environment's.
+
 Parameters:
 
 - #### **`name`**
@@ -1471,7 +1637,7 @@ Raises:
 update_mode(mode: ServicesMode) -> None
 ```
 
-Update the strategy mode.
+Update the strategy mode, closing the cached singletons of the previous mode.
 
 Parameters:
 
@@ -1547,8 +1713,9 @@ Parameters:
 
 Methods:
 
-- **`__init_subclass__`** – Ensure each subclass has its own copy of mutable class variables.
+- **`__init_subclass__`** – Require a display_name on every tool trigger of the subclass's own input_format.
 - **`build_registry_documentation`** – Assemble the registry documentation: author description + LLM-readable trigger table.
+- **`build_registry_schemas`** – Collect the schemas sent at registration, keyed by RegisterModuleRequest field.
 - **`cleanup`** – Run the module.
 - **`clear_shared`** – Swap shared cache with a fresh dict.
 - **`create_config_setup_model`** – Create the setup model from the setup data.
@@ -1596,7 +1763,11 @@ Returns:
 __init_subclass__(**kwargs: Any) -> None
 ```
 
-Ensure each subclass has its own copy of mutable class variables.
+Require a `display_name` on every tool trigger of the subclass's own `input_format`.
+
+Raises:
+
+- `TypeError` – When a tool trigger declares no display_name.
 
 ### build_registry_documentation
 
@@ -1615,6 +1786,20 @@ Returns:
 Raises:
 
 - `ValueError` – If the module declares no description.
+
+### build_registry_schemas
+
+```python
+build_registry_schemas() -> dict[str, dict[str, Any]]
+```
+
+Collect the schemas sent at registration, keyed by `RegisterModuleRequest` field.
+
+Each is the `llm_format=True` form: `{"json_schema": ...}`, plus `"ui_schema"` for the secret and config-setup forms. Covers every schema served by `ModuleService` except the user-info one. The registry requires each of them: a schema the module does not declare, or fails to build, is sent as an empty object so registration still goes through.
+
+Returns:
+
+- `dict[str, dict[str, Any]]` – Parsed schema per request field name.
 
 ### cleanup
 
@@ -2043,10 +2228,24 @@ Parameters:
 ### stop
 
 ```python
-stop() -> None
+stop(cancel_reason: str | None = None) -> None
 ```
 
 Stop the module. Idempotent — second call is a no-op.
+
+A cancelled module (status `CANCELLED` or a `cancel_reason` given) closes its AG-UI run, then emits `stream.cancelled` right before `stream.end`. A user's cancel or stop signal ends the run as `RUN_FINISHED` cancelled; any other cause (shutdown, timeout, unknown) as a retryable `RUN_ERROR` `RUN_INTERRUPTED`.
+
+A `cleanup()` that raises, or a cancel landing in it, still ends the stream; the cancel ends it as cancelled.
+
+Parameters:
+
+- #### **`cancel_reason`**
+
+  (`str | None`, default: `None` ) – Cancellation reason carried by stream.cancelled; read from the task session when the module was cancelled without one.
+
+Raises:
+
+- `CancelledError` – A cancel that landed in cleanup(), raised again once the stream ended.
 
 ## TriggerHandler
 
@@ -2101,8 +2300,8 @@ Methods:
 - **`__init_subclass__`** – Build dispatch table from unbound method references.
 - **`add_cost`** – Add a cost entry using the cost strategy.
 - **`append_files_history`** – Append files to file history.
-- **`clear_fh_mission_cache`** – Remove a mission's entries from in-memory caches after flush.
-- **`flush_file_history`** – Flush the current mission's dirty file history to storage.
+- **`clear_fh_mission_cache`** – Remove a mission's view and this handler's pending state from in-memory caches after flush.
+- **`flush_file_history`** – Flush this handler's pending files of context's mission to storage.
 - **`get_cost`** – Get cost entries for a specific name.
 - **`get_costs`** – Get filtered cost entries.
 - **`handle`** – Asynchronously processes the input data specific to Handler and streams results via the provided callback.
@@ -2111,6 +2310,7 @@ Methods:
 - **`log_error`** – Log error message using the callbacks strategy.
 - **`log_info`** – Log info message using the callbacks strategy.
 - **`log_warning`** – Log warning message using the callbacks strategy.
+- **`mission_title`** – Title to propose for the mission, emitted once as a mission_title custom event.
 - **`read_storage`** – Read data from storage.
 - **`send_message`** – Convert agent event to AG-UI protocol and send via context callbacks.
 - **`store_storage`** – Store data using the storage strategy.
@@ -2161,7 +2361,7 @@ append_files_history(context: ModuleContext, files: list[FileMetadata]) -> None
 
 Append files to file history.
 
-Files are added to the in-memory cache immediately. A storage write is deferred until the batch threshold is reached (default 10, env: DIGITALKIN_MODULE_FILE_HISTORY_FLUSH_THRESHOLD) or flush_file_history().
+Files are added to the in-memory cache immediately. A storage write is deferred until the pending files reach the batch threshold (default 10, env: DIGITALKIN_MODULE_FILE_HISTORY_FLUSH_THRESHOLD) or flush_file_history().
 
 Parameters:
 
@@ -2173,13 +2373,17 @@ Parameters:
 
   (`list[FileMetadata]`) – Files to append.
 
+Raises:
+
+- `StorageServiceError` – When the history cannot be read from storage; the files are not recorded.
+
 ### clear_fh_mission_cache
 
 ```python
 clear_fh_mission_cache(context: ModuleContext) -> None
 ```
 
-Remove a mission's entries from in-memory caches after flush.
+Remove a mission's view and this handler's pending state from in-memory caches after flush.
 
 Parameters:
 
@@ -2193,9 +2397,9 @@ Parameters:
 flush_file_history(context: ModuleContext) -> None
 ```
 
-Flush the current mission's dirty file history to storage.
+Flush this handler's pending files of context's mission to storage.
 
-Only flushes the key belonging to context's mission_id, preventing cross-mission contamination when handlers are shared.
+Only flushes the record of context's mission, preventing cross-mission contamination when handlers are shared.
 
 Parameters:
 
@@ -2300,7 +2504,7 @@ load_file_history(context: ModuleContext) -> FileHistory
 
 Load file history for the current session.
 
-Returns cached history on subsequent calls to avoid gRPC reads.
+Returns cached history on subsequent calls to avoid gRPC reads. A failed load is not cached: the next call reads again.
 
 Parameters:
 
@@ -2399,6 +2603,27 @@ Parameters:
 - #### **`*args`**
 
   (`Any`, default: `()` ) – Format arguments for lazy string interpolation
+
+### mission_title
+
+```python
+mission_title(context: ModuleContext) -> str | None
+```
+
+Title to propose for the mission, emitted once as a `mission_title` custom event.
+
+Override it in the trigger to name the mission; without an override no title task runs. Called as a background task on each `RUN_STARTED` until the mission has a title, so it runs alongside the agent; `RUN_FINISHED` waits for it and `RUN_ERROR` cancels it. Return None while the conversation does not say enough: after `mission_title_attempts` such runs the SDK emits a null title and stops asking.
+
+Parameters:
+
+- #### **`context`**
+
+  (`ModuleContext`) – Module context of the run being started.
+
+Returns:
+
+- `str | None` – The title to emit, already cleaned, or None (or an empty string) when there is not
+- `str | None` – enough context yet.
 
 ### read_storage
 
@@ -2587,6 +2812,8 @@ This package contains community-contributed integrations with various AI framewo
 Modules:
 
 - **`agno`** – Agno framework integration for DigitalKin.
+- **`langfuse`** – Langfuse tracing over OpenTelemetry (optional langfuse extra).
+- **`litellm`** – LiteLLM proxy integration (optional litellm extra).
 
 ### agno
 
@@ -2596,29 +2823,60 @@ Adapters, converters, and HITL helpers for building DigitalKin modules on top of
 
 - :class:`AgnoStreamAdapter` — Agno streaming events → DigitalKin events.
 - :class:`AguiTools` — register AG-UI client-side (frontend) tools as Agno external Functions.
-- :class:`AgnoHitlRunner`, :class:`PausedRunStore`, :class:`PauseInfo`, :class:`PausedRunRecord`, :data:`HITL_STORAGE_CONFIG`, :class:`HitlEvents` — human-in-the-loop (HITL) runner that persists a paused Agno run via the module's :class:`~digitalkin.services.storage.StorageStrategy` and resumes it when the front replies with a `ToolMessage`.
+- :class:`AgnoHitlRunner`, :class:`PausedRunStore`, :class:`PauseInfo`, :class:`PausedRunRecord`, :data:`HITL_STORAGE_CONFIG`, :class:`HitlEvents` — human-in-the-loop (HITL) runner that persists a paused Agno agent or team run via the module's :class:`~digitalkin.services.storage.StorageStrategy` and resumes it when the front replies with a `ToolMessage`.
+- :class:`AgUiStreamInput` — AG-UI 1.0 run input trigger; upgrades legacy `binary` attachments to 1.0 media parts.
 - :class:`ToolCallMetadata`, :class:`ToolOutputMetadata` — metadata models for module tool calls made through the toolkit.
 
-`ModuleToolkit` (Agno Toolkit wrapping a module's remote tools) requires the optional `agno` dependency at import time and is therefore NOT exported here; import it directly::
+The modules below require the optional `agno` dependency at import time and are therefore NOT exported here; import them directly::
 
 ```text
 from digitalkin.community.agno.module_toolkit import ModuleToolkit
+from digitalkin.community.agno.agui_content import AgUiContent
+from digitalkin.community.agno.cancel_guard import CancelGuard
+from digitalkin.community.agno.db import (
+    AGNO_STORAGE_CONFIG,
+    AgnoCompaction,
+    AgnoSession,
+    StorageDb,
+)
+from digitalkin.community.agno.compaction import (
+    ContextSize,
+    DkCompaction,
+    HistoryCompactor,
+    TokenCalibration,
+)
+from digitalkin.community.agno.safe_litellm import SafeLiteLLM
 ```
 
-Default agent toolkits (`ChatHistoryTools`, `UserProfileTools`, the registry managers, `DefaultToolkits`) live in :mod:`digitalkin.community.agno.toolkits` — imported separately because they require the optional `agno` dependency at import time.
+- `ModuleToolkit` — Agno Toolkit wrapping a module's remote tools.
+- `AgUiContent` — AG-UI user content to an Agno prompt and images, attachments included.
+- `CancelGuard` — tool hook refusing tool calls once the task is cancelled.
+- `StorageDb` (+ `AgnoSession`, `AgnoCompaction`, `AGNO_STORAGE_CONFIG`) — Agno session storage over the module's StorageStrategy.
+- `HistoryCompactor`, `DkCompaction`, `TokenCalibration`, `ContextSize` — chat history compaction.
+- `SafeLiteLLM` — Agno LiteLLM model routed through the LiteLLM proxy.
+
+Default agent toolkits (`ChatHistoryTools`, `UserProfileTools`, the registry managers, `LoadManager`, `DefaultToolkits`, `ModuleToolkits`, `MediaViewerTools`) live in :mod:`digitalkin.community.agno.toolkits` — imported separately for the same reason.
 
 Modules:
 
 - **`agno_adapter`** – Convert Agno streaming events into framework-agnostic DigitalKin events.
+- **`agui_content`** – AG-UI user message content to an Agno prompt and images, attachments included.
 - **`agui_tools`** – AG-UI frontend tools → Agno external Functions.
-- **`hitl`** – HITL runner for Agno agents with AG-UI frontend tools.
+- **`cancel_guard`** – Agno tool hook that refuses to run a tool once the owning task has been cancelled.
+- **`compaction`** – Token-threshold history compaction at the model layer, for Agno agents and team leaders alike.
+- **`db`** – Agno AsyncBaseDb over a DigitalKin StorageStrategy: sessions, their runs, compaction records.
+- **`hitl`** – HITL runner for Agno agents and teams with AG-UI frontend tools.
 - **`models`** – Models for the Agno community integration.
 - **`module_toolkit`** – Agno Toolkit wrapper for SDK module tools.
+- **`safe_litellm`** – Agno LiteLLM model carrying the request-shaping fixes neither agno nor the LiteLLM proxy applies.
+- **`stream_progress`** – What one streamed model call received, to tell why a call was slow or cut by the proxy.
 - **`toolkits`** – Default Agno toolkits for DigitalKin modules.
 
 Classes:
 
-- **`AgnoHitlRunner`** – Runs an Agno agent and persists/resumes paused runs on external tools.
+- **`AgUiRunInput`** – The RunAgentInput fields the HITL runner reads; ag_ui.core.RunAgentInput satisfies it.
+- **`AgUiStreamInput`** – AG-UI 1.0 RunAgentInput as a module input trigger.
+- **`AgnoHitlRunner`** – Runs an Agno agent or team and persists/resumes paused runs on external tools.
 - **`AgnoStreamAdapter`** – Stateful Agno→DigitalKin event converter.
 - **`AguiTools`** – Convert AG-UI frontend tool declarations into Agno external Functions.
 - **`HitlEvents`** – AG-UI message conversion and event emission for the HITL flow.
@@ -2642,12 +2900,111 @@ HITL_STORAGE_CONFIG: dict[str, type[BaseModel]] = {
 
 Storage config fragment for the `paused_runs` collection.
 
+#### AgUiRunInput
+
+```
+              flowchart TD
+              digitalkin.community.agno.AgUiRunInput[AgUiRunInput]
+
+              
+
+              click digitalkin.community.agno.AgUiRunInput href "" "digitalkin.community.agno.AgUiRunInput"
+```
+
+The `RunAgentInput` fields the HITL runner reads; `ag_ui.core.RunAgentInput` satisfies it.
+
+Attributes:
+
+- **`messages`** (`list[Message]`) – Conversation messages.
+- **`run_id`** (`str`) – AG-UI run identifier.
+- **`thread_id`** (`str`) – AG-UI thread identifier.
+- **`tools`** (`list[Tool] | None`) – Frontend tools available to the agent.
+
+##### messages
+
+```python
+messages: list[Message]
+```
+
+Conversation messages.
+
+##### run_id
+
+```python
+run_id: str
+```
+
+AG-UI run identifier.
+
+##### thread_id
+
+```python
+thread_id: str
+```
+
+AG-UI thread identifier.
+
+##### tools
+
+```python
+tools: list[Tool] | None
+```
+
+Frontend tools available to the agent.
+
+#### AgUiStreamInput
+
+```
+              flowchart TD
+              digitalkin.community.agno.AgUiStreamInput[AgUiStreamInput]
+              digitalkin.models.module.base_types.DataTrigger[DataTrigger]
+
+                              digitalkin.models.module.base_types.DataTrigger --> digitalkin.community.agno.AgUiStreamInput
+                
+
+
+              click digitalkin.community.agno.AgUiStreamInput href "" "digitalkin.community.agno.AgUiStreamInput"
+              click digitalkin.models.module.base_types.DataTrigger href "" "digitalkin.models.module.base_types.DataTrigger"
+```
+
+AG-UI 1.0 `RunAgentInput` as a module input trigger.
+
+Legacy `binary` parts in user messages, which 1.0 rejects, are upgraded to media parts before validation, as `@ag-ui/client` 1.x does; the file id is kept in `metadata.fileId`.
+
+Methods:
+
+- **`__get_pydantic_json_schema__`** – Add display_name to the trigger's own schema when declared.
+
+##### __get_pydantic_json_schema__
+
+```python
+__get_pydantic_json_schema__(
+    core_schema: CoreSchema, handler: GetJsonSchemaHandler
+) -> JsonSchemaValue
+```
+
+Add `display_name` to the trigger's own schema when declared.
+
+Parameters:
+
+- ###### **`core_schema`**
+
+  (`CoreSchema`) – Pydantic core schema of the trigger.
+
+- ###### **`handler`**
+
+  (`GetJsonSchemaHandler`) – Pydantic JSON schema handler.
+
+Returns:
+
+- `JsonSchemaValue` – The trigger JSON schema.
+
 #### AgnoHitlRunner
 
 ```python
 AgnoHitlRunner(
     *,
-    agent: Agent,
+    agent: Agent | Team,
     storage: StorageStrategy | None = None,
     store: PausedRunStore | None = None,
     dependency_key: str = "agui_tools",
@@ -2655,13 +3012,15 @@ AgnoHitlRunner(
 )
 ```
 
-Runs an Agno agent and persists/resumes paused runs on external tools.
+Runs an Agno agent or team and persists/resumes paused runs on external tools.
+
+A `Team` host round-trips `TeamRunOutput`; a member's `load_manager` pause, which Agno lifts onto the team run as a requirement tagged with the member id, is resolved with that member's own :class:`LoadManager`.
 
 Parameters:
 
 - ##### **`agent`**
 
-  (`Agent`) – Agno agent built with tools=make_tools_factory(...) and cache_callables=False.
+  (`Agent | Team`) – Agno agent or team built with tools=make_tools_factory(...) and cache_callables=False.
 
 - ##### **`storage`**
 
@@ -2689,6 +3048,18 @@ Methods:
 - **`handle_agui_input`** – Dispatch an AG-UI RunAgentInput (resume / abandon / fresh).
 - **`run`** – Stream a fresh Agno run.
 - **`try_resume`** – Try to resume a paused run from an AG-UI input.
+
+Attributes:
+
+- **`MAX_AUTO_CONTINUES`** (`int`) – In-process load_manager continues of one run: a long task loads many tools, a reload loop
+
+##### MAX_AUTO_CONTINUES
+
+```python
+MAX_AUTO_CONTINUES: int = 100
+```
+
+In-process `load_manager` continues of one run: a long task loads many tools, a reload loop never ends, and each continue also resets Agno's `tool_call_limit`.
 
 ##### continue_paused_run
 
@@ -2736,7 +3107,7 @@ Returns:
 
 ```python
 handle_agui_input(
-    input_data: Any,
+    input_data: AgUiRunInput,
     *,
     send: Callable[[BaseAgentRunEvent], Coroutine[Any, Any, None]],
     context: ModuleContext | None = None,
@@ -2753,7 +3124,7 @@ Parameters:
 
 - ###### **`input_data`**
 
-  (`Any`) – Object exposing thread_id, messages, tools.
+  (`AgUiRunInput`) – The run input (thread_id, run_id, messages, tools).
 
 - ###### **`send`**
 
@@ -2769,7 +3140,7 @@ Parameters:
 
 - ###### **`images`**
 
-  (`list[Any] | None`, default: `None` ) – Optional multimodal inputs.
+  (`list[Any] | None`, default: `None` ) – Optional multimodal inputs; inline image parts of the last user message are appended to them.
 
 Returns:
 
@@ -2821,7 +3192,9 @@ Returns:
 
 ```python
 try_resume(
-    input_data: Any, *, send: Callable[[BaseAgentRunEvent], Coroutine[Any, Any, None]]
+    input_data: AgUiRunInput,
+    *,
+    send: Callable[[BaseAgentRunEvent], Coroutine[Any, Any, None]],
 ) -> tuple[bool, PauseInfo | None]
 ```
 
@@ -2835,16 +3208,24 @@ Returns:
 #### AgnoStreamAdapter
 
 ```python
-AgnoStreamAdapter()
+AgnoStreamAdapter(toolkits: dict[str, DkToolkit] | None = None)
 ```
 
 Stateful Agno→DigitalKin event converter.
 
-Auto-wraps `run_content` deltas in TextMessage/Reasoning lifecycle events and tracks HITL pause state.
+Auto-wraps `run_content` deltas in TextMessage/Reasoning lifecycle events and tracks HITL pause state. One adapter serves one stream: its dedup state (citations, closed tool calls, completed runs) is reset on each top-level `run_started`, so it must not be shared across concurrent streams.
+
+Parameters:
+
+- ##### **`toolkits`**
+
+  (`dict[str, DkToolkit] | None`, default: `None` ) – Function name -> owning toolkit, used to label tool calls for users.
 
 Methods:
 
 - **`flush`** – Emit closing events for any active sequences at end of stream.
+- **`resume`** – Forget the pause: the same stream goes on, as when a load is resolved in-process.
+- **`set_toolkits`** – Replace the function -> toolkit map, e.g. after load_manager enlarged the tool list.
 - **`to_digitalkin_events`** – Convert one Agno event into one or more DigitalKin events.
 
 Attributes:
@@ -2885,9 +3266,35 @@ flush() -> list[BaseAgentRunEvent]
 
 Emit closing events for any active sequences at end of stream.
 
+A stream that ended paused closes its delegations as `suspended`. Only the caller knows whether a pause really goes out to the client: one it resolves itself goes through :meth:`resume` instead, and never reaches this.
+
 Returns:
 
 - `list[BaseAgentRunEvent]` – List of closing events (empty if nothing is active).
+
+##### resume
+
+```python
+resume() -> None
+```
+
+Forget the pause: the same stream goes on, as when a load is resolved in-process.
+
+Open delegations stay open across the continue, so a pause nobody outside the run ever waited on leaves no trace on the wire. Call before :meth:`flush`, which would close them.
+
+##### set_toolkits
+
+```python
+set_toolkits(toolkits: dict[str, DkToolkit]) -> None
+```
+
+Replace the function -> toolkit map, e.g. after `load_manager` enlarged the tool list.
+
+Parameters:
+
+- ###### **`toolkits`**
+
+  (`dict[str, DkToolkit]`) – Function name -> owning toolkit, used to label tool calls for users.
 
 ##### to_digitalkin_events
 
@@ -2974,13 +3381,13 @@ AG-UI message conversion and event emission for the HITL flow.
 Methods:
 
 - **`agno_messages_to_agui`** – Convert Agno messages into AG-UI messages.
-- **`emit_awaiting_tool_result`** – Emit an AG-UI RunFinished with status="awaiting_tool_result".
+- **`emit_awaiting_tool_result`** – Emit an AG-UI RunFinished with an interrupt outcome.
 - **`emit_messages_snapshot`** – Emit an AG-UI MessagesSnapshot event.
 
 ##### agno_messages_to_agui
 
 ```python
-agno_messages_to_agui(agno_messages: list[Any]) -> list[Message]
+agno_messages_to_agui(agno_messages: list[Message]) -> list[Message]
 ```
 
 Convert Agno messages into AG-UI messages.
@@ -2991,7 +3398,7 @@ Parameters:
 
 - ###### **`agno_messages`**
 
-  (`list[Any]`) – Value of RunOutput.messages at pause time.
+  (`list[Message]`) – Value of RunOutput.messages at pause time.
 
 Returns:
 
@@ -3009,9 +3416,9 @@ emit_awaiting_tool_result(
 ) -> None
 ```
 
-Emit an AG-UI `RunFinished` with `status="awaiting_tool_result"`.
+Emit an AG-UI `RunFinished` with an interrupt outcome.
 
-This is the protocol signal telling the front "the run paused on a client-side tool; execute it and reply with a `ToolMessage`". It goes out via `context.callbacks.send_message` (bypassing the standard :class:`~digitalkin.mixins.agui_mixin.AgUiMixin` event mapping, which has no notion of an "awaiting" status).
+This is the protocol signal telling the front "the run paused on a client-side tool; execute it and reply with a `ToolMessage`". The standard `outcome={type: "interrupt"}` carries one interrupt per pending tool; the legacy `result.status="awaiting_tool_result"` is kept for existing clients. When an AG-UI run is open, its state first moves the tools to `awaiting_input` and the run to `interrupted`.
 
 Parameters:
 
@@ -3099,7 +3506,7 @@ Methods:
 
 - **`delete`** – Remove the paused run record for a thread.
 - **`load`** – Fetch the paused run record for a thread, or None.
-- **`save`** – Serialize and store a paused RunOutput.
+- **`save`** – Serialize and store a paused RunOutput or TeamRunOutput.
 
 ##### delete
 
@@ -3130,16 +3537,16 @@ Returns:
 ##### save
 
 ```python
-save(run_output: RunOutput, thread_id: str) -> PauseInfo
+save(run_output: RunOutput | TeamRunOutput, thread_id: str) -> PauseInfo
 ```
 
-Serialize and store a paused `RunOutput`.
+Serialize and store a paused `RunOutput` or `TeamRunOutput`.
 
 Parameters:
 
 - ###### **`run_output`**
 
-  (`RunOutput`) – The paused Agno run (is_paused=True).
+  (`RunOutput | TeamRunOutput`) – The paused Agno run (is_paused=True).
 
 - ###### **`thread_id`**
 
@@ -3169,15 +3576,12 @@ Attributes:
 - **`duration_ms`** (`float`) – Execution time in milliseconds.
 - **`cost_tracked`** (`bool`) – Whether cost metadata is available from the tool.
 - **`error`** (`str | None`) – Error message if the call failed, None otherwise.
-- **`input_kwargs`** (`dict[str, Any] | None`) – The kwargs passed to the tool (for debugging).
-- **`output_summary`** (`str | None`) – Brief summary of the output (truncated for logs).
 - **`tool_metadata`** (`ToolOutputMetadata | None`) – Metadata returned by the tool itself (cost, API calls, etc.).
 
 Methods:
 
 - **`extract_tool_metadata`** – Extract tool metadata from a tool's output if present.
-- **`to_error_dict`** – Convert metadata to dict for error responses.
-- **`to_log_dict`** – Convert metadata to dict for logging.
+- **`to_error_dict`** – Convert metadata to dict for error responses; the error itself sits beside it, not in it.
 - **`to_success_dict`** – Convert metadata to dict for successful responses.
 
 ##### extract_tool_metadata
@@ -3187,6 +3591,8 @@ extract_tool_metadata(output: dict[str, Any]) -> ToolOutputMetadata | None
 ```
 
 Extract tool metadata from a tool's output if present.
+
+An absent `api_calls_made` counts as zero calls, so it alone does not mark the cost as tracked.
 
 Parameters:
 
@@ -3204,23 +3610,11 @@ Returns:
 to_error_dict() -> dict[str, Any]
 ```
 
-Convert metadata to dict for error responses.
+Convert metadata to dict for error responses; the error itself sits beside it, not in it.
 
 Returns:
 
 - `dict[str, Any]` – Dictionary with error-relevant fields.
-
-##### to_log_dict
-
-```python
-to_log_dict() -> dict[str, Any]
-```
-
-Convert metadata to dict for logging.
-
-Returns:
-
-- `dict[str, Any]` – Dictionary suitable for log extra data, large kwargs truncated.
 
 ##### to_success_dict
 
@@ -3232,7 +3626,7 @@ Convert metadata to dict for successful responses.
 
 Returns:
 
-- `dict[str, Any]` – Dictionary with success-relevant fields (error excluded).
+- `dict[str, Any]` – Dictionary with success-relevant fields; error is excluded.
 
 #### ToolOutputMetadata
 
@@ -3272,16 +3666,24 @@ Classes:
 ##### AgnoStreamAdapter
 
 ```python
-AgnoStreamAdapter()
+AgnoStreamAdapter(toolkits: dict[str, DkToolkit] | None = None)
 ```
 
 Stateful Agno→DigitalKin event converter.
 
-Auto-wraps `run_content` deltas in TextMessage/Reasoning lifecycle events and tracks HITL pause state.
+Auto-wraps `run_content` deltas in TextMessage/Reasoning lifecycle events and tracks HITL pause state. One adapter serves one stream: its dedup state (citations, closed tool calls, completed runs) is reset on each top-level `run_started`, so it must not be shared across concurrent streams.
+
+Parameters:
+
+- ###### **`toolkits`**
+
+  (`dict[str, DkToolkit] | None`, default: `None` ) – Function name -> owning toolkit, used to label tool calls for users.
 
 Methods:
 
 - **`flush`** – Emit closing events for any active sequences at end of stream.
+- **`resume`** – Forget the pause: the same stream goes on, as when a load is resolved in-process.
+- **`set_toolkits`** – Replace the function -> toolkit map, e.g. after load_manager enlarged the tool list.
 - **`to_digitalkin_events`** – Convert one Agno event into one or more DigitalKin events.
 
 Attributes:
@@ -3322,9 +3724,35 @@ flush() -> list[BaseAgentRunEvent]
 
 Emit closing events for any active sequences at end of stream.
 
+A stream that ended paused closes its delegations as `suspended`. Only the caller knows whether a pause really goes out to the client: one it resolves itself goes through :meth:`resume` instead, and never reaches this.
+
 Returns:
 
 - `list[BaseAgentRunEvent]` – List of closing events (empty if nothing is active).
+
+###### resume
+
+```python
+resume() -> None
+```
+
+Forget the pause: the same stream goes on, as when a load is resolved in-process.
+
+Open delegations stay open across the continue, so a pause nobody outside the run ever waited on leaves no trace on the wire. Call before :meth:`flush`, which would close them.
+
+###### set_toolkits
+
+```python
+set_toolkits(toolkits: dict[str, DkToolkit]) -> None
+```
+
+Replace the function -> toolkit map, e.g. after `load_manager` enlarged the tool list.
+
+Parameters:
+
+- ###### **`toolkits`**
+
+  (`dict[str, DkToolkit]`) – Function name -> owning toolkit, used to label tool calls for users.
 
 ###### to_digitalkin_events
 
@@ -3347,6 +3775,82 @@ Returns:
 Raises:
 
 - `ImportError` – If the optional 'agno' dependency is not installed.
+
+#### agui_content
+
+AG-UI user message content to an Agno prompt and images, attachments included.
+
+Classes:
+
+- **`AgUiContent`** – Resolve an AG-UI 1.0 user message into the text and images an Agno run receives.
+
+##### AgUiContent
+
+Resolve an AG-UI 1.0 user message into the text and images an Agno run receives.
+
+Unlike :meth:`AgnoHitlRunner._content_text`, attachments are kept: image parts become Agno images (`url` as is, inline `data` decoded, a platform file resolved through the filesystem) and every attachment is surfaced as a `[... id=...]` marker the agent can reference in later turns. Legacy `binary` parts arrive already upgraded by :class:`~digitalkin.community.agno.models.AgUiStreamInput`, the file id in `metadata.fileId`.
+
+Methods:
+
+- **`extract`** – Build the prompt and images of a user message.
+- **`resolve_image`** – Turn an image part's source into an Agno image.
+
+###### extract
+
+```python
+extract(
+    content: str | list[ContentPart], context: ModuleContext
+) -> tuple[str, list[Image]]
+```
+
+Build the prompt and images of a user message.
+
+Parameters:
+
+- ###### **`content`**
+
+  (`str | list[ContentPart]`) – The UserMessage.content.
+
+- ###### **`context`**
+
+  (`ModuleContext`) – Module context for filesystem lookups.
+
+Returns:
+
+- `str` – (message, images): the attachment markers, one per line, followed by the text parts
+- `list[Image]` – joined by a space; and the resolved images.
+
+###### resolve_image
+
+```python
+resolve_image(
+    source: DataSource | UrlSource | FileSource,
+    file_id: str | None,
+    context: ModuleContext,
+) -> Image | None
+```
+
+Turn an image part's source into an Agno image.
+
+Inline data is bounded by `max_inline_b64_chars` before decoding; a provider `file` handle is never used, the platform file id is resolved to its URL instead.
+
+Parameters:
+
+- ###### **`source`**
+
+  (`DataSource | UrlSource | FileSource`) – The part's url, inline data or provider file source.
+
+- ###### **`file_id`**
+
+  (`str | None`) – The platform file id, kept on Image.id.
+
+- ###### **`context`**
+
+  (`ModuleContext`) – Module context for filesystem lookups.
+
+Returns:
+
+- `Image | None` – The image, or None when it cannot be resolved (logged).
 
 #### agui_tools
 
@@ -3416,15 +3920,1156 @@ Returns:
 - `Callable[[RunContext], list[Any]]` – A callable for Agent(tools=...). Set cache_callables=False
 - `Callable[[RunContext], list[Any]]` – so it is re-invoked every run.
 
-#### hitl
+#### cancel_guard
 
-HITL runner for Agno agents with AG-UI frontend tools.
+Agno tool hook that refuses to run a tool once the owning task has been cancelled.
 
-Pauses on external tool calls, persists the run via storage, and resumes via :meth:`Agent.acontinue_run` once the front replies. See `docs/community/agno.md` for the full flow.
+A cancelled task can keep calling tools after the module logged "cancelled": each call then fails at the gateway with "No active parent task". The guard sits under Agno's tool chain so the call is refused before any m2m round trip, and it logs which tool the leaked run was about to call.
 
 Classes:
 
-- **`AgnoHitlRunner`** – Runs an Agno agent and persists/resumes paused runs on external tools.
+- **`CancelGuard`** – Agno tool hook bound to a task-wide cancellation event.
+
+##### CancelGuard
+
+```python
+CancelGuard(event: Event, owner: str)
+```
+
+Agno tool hook bound to a task-wide cancellation event.
+
+Attach `guard.tool_hook` (the bound method) to an Agent's or Team's `tool_hooks`.
+
+Parameters:
+
+- ###### **`event`**
+
+  (`Event`) – Set by the caller when the task is cancelled.
+
+- ###### **`owner`**
+
+  (`str`) – Agent name used in the log line, e.g. leader or a member name.
+
+Methods:
+
+- **`tool_hook`** – Run the next link in the hook chain unless the task was cancelled.
+
+###### tool_hook
+
+```python
+tool_hook(
+    function_name: str, function_call: Callable[..., Any], arguments: dict[str, Any]
+) -> Any
+```
+
+Run the next link in the hook chain unless the task was cancelled.
+
+Parameters:
+
+- ###### **`function_name`**
+
+  (`str`) – Name of the tool being called.
+
+- ###### **`function_call`**
+
+  (`Callable[..., Any]`) – The next link in Agno's hook chain (sync or async).
+
+- ###### **`arguments`**
+
+  (`dict[str, Any]`) – The arguments the model supplied.
+
+Returns:
+
+- `Any` – Whatever the tool returned.
+
+Raises:
+
+- `RunCancelledException` – If the task was cancelled before this call. Agno's own cancellation signal, handled cleanly by its run loop, unlike asyncio.CancelledError.
+
+#### compaction
+
+Token-threshold history compaction at the model layer, for Agno agents and team leaders alike.
+
+Once a request's replayed history crosses a token threshold, its older part is folded into a summary and only the summary and a recent tail are sent; the summary is rewritten only on the next crossing. The persisted session is never touched: the fold lives in one compaction record per session (`StorageDb`) and is applied to each request on its way to the model (`SafeLiteLLM`).
+
+Agno's own `Agent(compaction=...)` covers neither `Team` nor an async db, so the fold reuses Agno's `Compaction` for everything but storage: the pair-safe cut, the summarizer prompt carrying the previous summary forward, and the view swapping the folded messages for the summary. Agno tags every replayed message `from_history`, which splits a request into the system prefix, the history to fold, and the current run, which is never folded.
+
+The fold is decided on Agno's local (tiktoken) token estimate, calibrated on the provider's count: a provider such as Claude adds a fixed tool-definition overhead and tokenizes some content less densely, so `provider = slope * estimate + overhead` is fitted per session and the threshold is mapped into estimate units, the units Agno sizes the kept tail in.
+
+Classes:
+
+- **`CompactionSettings`** – When a head model folds its replayed history into a summary, and which model writes it.
+- **`ContextSize`** – Share of the model's input budget the replayed history may fill before it is folded.
+- **`DkCompaction`** – Agno Compaction whose summarizer reads the fold as the agent saw it.
+- **`HistoryCompactor`** – Applies, and when the threshold is crossed renews, one session's compaction.
+- **`TokenCalibration`** – Maps a local token estimate to the provider's count: slope * estimate + overhead.
+
+Functions:
+
+- **`get_compaction_settings`** – Process-wide CompactionSettings singleton.
+
+##### CompactionSettings
+
+```
+              flowchart TD
+              digitalkin.community.agno.compaction.CompactionSettings[CompactionSettings]
+
+              
+
+              click digitalkin.community.agno.compaction.CompactionSettings href "" "digitalkin.community.agno.compaction.CompactionSettings"
+```
+
+When a head model folds its replayed history into a summary, and which model writes it.
+
+##### ContextSize
+
+```
+              flowchart TD
+              digitalkin.community.agno.compaction.ContextSize[ContextSize]
+
+              
+
+              click digitalkin.community.agno.compaction.ContextSize href "" "digitalkin.community.agno.compaction.ContextSize"
+```
+
+Share of the model's input budget the replayed history may fill before it is folded.
+
+##### DkCompaction
+
+```python
+DkCompaction(
+    summarize_char_budget: int = DEFAULT_SUMMARIZE_CHAR_BUDGET,
+    tool_result_chars: int = 150000,
+)
+```
+
+```
+              flowchart TD
+              digitalkin.community.agno.compaction.DkCompaction[DkCompaction]
+
+              
+
+              click digitalkin.community.agno.compaction.DkCompaction href "" "digitalkin.community.agno.compaction.DkCompaction"
+```
+
+Agno `Compaction` whose summarizer reads the fold as the agent saw it.
+
+Agno clips every tool result to 20k characters for the summarizer and reads at most 400k characters of the transcript, so a long delegated report reached the summary half cut. Tool results are clipped here where `SafeLiteLLM` clips them for the agent, and the read budget is a field, sized from the summarizer's window by `HistoryCompactor.build`.
+
+Attributes:
+
+- **`summarize_char_budget`** (`int`) – Characters of the folded transcript the summarizer reads, newest first.
+- **`tool_result_chars`** (`int`) – A tool result's share of the transcript; SafeLiteLLM.max_tool_result_chars.
+
+##### HistoryCompactor
+
+```python
+HistoryCompactor(
+    *,
+    compaction: DkCompaction,
+    db: StorageDb,
+    session_id: str,
+    model_id: str,
+    threshold_tokens: int | None = None,
+)
+```
+
+Applies, and when the threshold is crossed renews, one session's compaction.
+
+Built per task with its model, so the cached record and the "already measured" set live as long as the task's requests. The threshold is measured once per distinct history, i.e. once per run: within a run the replayed history does not change, only the current run grows. That growth is caught on the provider's count of each response, which folds the history mid-run.
+
+Attributes:
+
+- **`compaction`** – The fold policy, with its summarizer model.
+- **`db`** – Storage of the session's compaction record.
+- **`session_id`** – The session whose history is folded.
+- **`model_id`** – Id of the model the requests go to, which picks the token encoding.
+- **`threshold_tokens`** – Fold point in provider tokens.
+
+Parameters:
+
+- ###### **`compaction`**
+
+  (`DkCompaction`) – The fold policy, with its summarizer model set.
+
+- ###### **`db`**
+
+  (`StorageDb`) – Storage of the session's compaction record.
+
+- ###### **`session_id`**
+
+  (`str`) – The session whose history is folded.
+
+- ###### **`model_id`**
+
+  (`str`) – Id of the model the requests go to.
+
+- ###### **`threshold_tokens`**
+
+  (`int | None`, default: `None` ) – Fold point in provider tokens; compaction.compact_at_tokens when omitted. Mapped into estimate units as the calibration is learned.
+
+Methods:
+
+- **`build`** – The compactor for a head model, its threshold sized from the model's window.
+- **`for_model`** – The compactor of a head model, under CompactionSettings.
+- **`force_fold`** – Fold regardless of the threshold, after the provider rejected a request as too long.
+- **`history_kwargs`** – History settings of an Agno Agent or Team whose model compacts.
+- **`load_summary_model`** – Load the spec of the model writing the summaries (DIGITALKIN_COMPACTION_SUMMARY_MODEL).
+- **`observe`** – Record the provider's count of a request that was just sent, and calibrate on it.
+- **`split_request`** – Split a request into the system prefix, the replayed history and the current run.
+- **`summarizer`** – The model writing a session's summaries: low temperature, no compactor of its own.
+- **`threshold`** – Context size, in tokens, at which the replayed history is folded.
+- **`view`** – The messages to send: the history behind the record replaced by its summary.
+
+###### build
+
+```python
+build(
+    *,
+    summarizer: Model,
+    context_window: int,
+    summary_context_window: int,
+    db: StorageDb,
+    session_id: str,
+    model_id: str,
+    window_ratio: float,
+    uncompacted_runs: int,
+    max_output: int = 0,
+) -> HistoryCompactor
+```
+
+The compactor for a head model, its threshold sized from the model's window.
+
+The summary is stored alone: the persisted session stays complete for history tools.
+
+Parameters:
+
+- ###### **`summarizer`**
+
+  (`Model`) – Model writing the summary. Must not carry a compactor itself.
+
+- ###### **`context_window`**
+
+  (`int`) – Window of the head model, which sets the threshold.
+
+- ###### **`summary_context_window`**
+
+  (`int`) – Input window of the summarizer, which sizes what it reads (two characters per window token, never below Agno's own budget).
+
+- ###### **`db`**
+
+  (`StorageDb`) – Storage of the session's compaction record.
+
+- ###### **`session_id`**
+
+  (`str`) – The session whose history is folded.
+
+- ###### **`model_id`**
+
+  (`str`) – Id of the head model.
+
+- ###### **`window_ratio`**
+
+  (`float`) – Share of the input budget that triggers a fold (see threshold).
+
+- ###### **`uncompacted_runs`**
+
+  (`int`) – Recent runs kept verbatim after a fold.
+
+- ###### **`max_output`**
+
+  (`int`, default: `0` ) – Output the head model may request, reserved in its window: the provider rejects a request whose input plus max_tokens exceeds it.
+
+Returns:
+
+- `HistoryCompactor` – The compactor.
+
+###### for_model
+
+```python
+for_model(
+    model_spec: ModelSpec,
+    *,
+    summary_spec: ModelSpec | None,
+    db: StorageDb,
+    session_id: str,
+    mission_id: str,
+    extra_headers: dict[str, str],
+    cancel_event: Event | None = None,
+    context_size: ContextSize | None = None,
+) -> HistoryCompactor | None
+```
+
+The compactor of a head model, under `CompactionSettings`.
+
+Parameters:
+
+- ###### **`model_spec`**
+
+  (`ModelSpec`) – The head model.
+
+- ###### **`summary_spec`**
+
+  (`ModelSpec | None`) – The summary model (load_summary_model); None uses the head's.
+
+- ###### **`db`**
+
+  (`StorageDb`) – Storage of the session's compaction record.
+
+- ###### **`session_id`**
+
+  (`str`) – The session whose history is folded.
+
+- ###### **`mission_id`**
+
+  (`str`) – The mission the summaries' cost is booked to.
+
+- ###### **`extra_headers`**
+
+  (`dict[str, str]`) – The head model's proxy headers.
+
+- ###### **`cancel_event`**
+
+  (`Event | None`, default: `None` ) – Stops the summarizer with the run.
+
+- ###### **`context_size`**
+
+  (`ContextSize | None`, default: `None` ) – Fold point picked by the module's setup; window_ratio when None.
+
+Returns:
+
+- `HistoryCompactor | None` – The compactor, or None when DIGITALKIN_COMPACTION_ENABLED is off.
+
+###### force_fold
+
+```python
+force_fold(
+    messages: list[Message],
+    tools: list[Any] | None = None,
+    run_response: RunOutput | None = None,
+) -> list[Message] | None
+```
+
+Fold regardless of the threshold, after the provider rejected a request as too long.
+
+Parameters:
+
+- ###### **`messages`**
+
+  (`list[Message]`) – The messages Agno sends for one model call.
+
+- ###### **`tools`**
+
+  (`list[Any] | None`, default: `None` ) – The request's tool definitions.
+
+- ###### **`run_response`**
+
+  (`RunOutput | None`, default: `None` ) – The run being served.
+
+Returns:
+
+- `list[Message] | None` – The messages to resend, or None when nothing could be folded, so retrying is pointless.
+
+###### history_kwargs
+
+```python
+history_kwargs() -> dict[str, Any]
+```
+
+History settings of an Agno Agent or Team whose model compacts.
+
+Compaction owns the replay window: every run since the last fold is sent and the token threshold is the limit, so a message or run window or a tool-call filter would only starve it. Old tool results are cut when the session is saved (`StorageDb.tool_result_chars`). Agno's session summary would put a second summary of the same history in the context.
+
+Returns:
+
+- `dict[str, Any]` – Agent or Team kwargs.
+
+###### load_summary_model
+
+```python
+load_summary_model() -> ModelSpec | None
+```
+
+Load the spec of the model writing the summaries (`DIGITALKIN_COMPACTION_SUMMARY_MODEL`).
+
+Loaded on its own rather than with the setup's models: a summary model the proxy stops serving must cost the summaries their dedicated model, never the module its setup. Loaded with compaction off too: an archetype may have it write Agno's session summary instead.
+
+Returns:
+
+- `ModelSpec | None` – The spec, or None when no summary model is configured or the proxy cannot serve it, in
+- `ModelSpec | None` – which case the agent's own model writes the summaries.
+
+###### observe
+
+```python
+observe(
+    sent: list[Message],
+    tools: list[Any] | None,
+    provider_tokens: int,
+    *,
+    calibrate: bool = True,
+) -> None
+```
+
+Record the provider's count of a request that was just sent, and calibrate on it.
+
+Every count is kept for the mid-run fold. The calibration runs once per compactor, i.e. once per run: the first response is enough, and estimating every request of a long tool loop would cost a full tokenization each time. Never raises.
+
+Parameters:
+
+- ###### **`sent`**
+
+  (`list[Message]`) – The messages of the request, as sent.
+
+- ###### **`tools`**
+
+  (`list[Any] | None`) – The request's tool definitions.
+
+- ###### **`provider_tokens`**
+
+  (`int`) – The prompt size the provider reported for it.
+
+- ###### **`calibrate`**
+
+  (`bool`, default: `True` ) – False for a fallback model's response: its tokenizer is not the head model's, and the samples are stored with the session.
+
+###### split_request
+
+```python
+split_request(
+    messages: list[Message],
+) -> tuple[list[Message], list[Message], list[Message]]
+```
+
+Split a request into the system prefix, the replayed history and the current run.
+
+Parameters:
+
+- ###### **`messages`**
+
+  (`list[Message]`) – The messages Agno sends for one model call.
+
+Returns:
+
+- `list[Message]` – (prefix, history, current). History is empty when the request replays none, or when
+- `list[Message]` – the replayed messages are not one contiguous block after the system prefix: a shape
+- `list[Message]` – this class does not understand is sent as is.
+
+###### summarizer
+
+```python
+summarizer(
+    model_spec: ModelSpec,
+    *,
+    extra_headers: dict[str, str],
+    session_id: str,
+    mission_id: str,
+    cancel_event: Event | None = None,
+) -> SafeLiteLLM
+```
+
+The model writing a session's summaries: low temperature, no compactor of its own.
+
+It shares the head's trace headers and mission metadata, so its cost is booked with the run.
+
+Parameters:
+
+- ###### **`model_spec`**
+
+  (`ModelSpec`) – The summary model, or the agent's own when none is served.
+
+- ###### **`extra_headers`**
+
+  (`dict[str, str]`) – The head model's proxy headers.
+
+- ###### **`session_id`**
+
+  (`str`) – The session whose history is summarized.
+
+- ###### **`mission_id`**
+
+  (`str`) – The mission its cost is booked to.
+
+- ###### **`cancel_event`**
+
+  (`Event | None`, default: `None` ) – Stops the summarizer with the run.
+
+Returns:
+
+- `SafeLiteLLM` – The summarizer model.
+
+###### threshold
+
+```python
+threshold(context_window: int, window_ratio: float) -> int
+```
+
+Context size, in tokens, at which the replayed history is folded.
+
+Parameters:
+
+- ###### **`context_window`**
+
+  (`int`) – The model's input budget; 0 when unknown.
+
+- ###### **`window_ratio`**
+
+  (`float`) – Share of the budget the context may fill.
+
+Returns:
+
+- `int` – The threshold in tokens; 200k for an unknown window.
+
+###### view
+
+```python
+view(
+    messages: list[Message],
+    tools: list[Any] | None = None,
+    run_response: RunOutput | None = None,
+) -> list[Message]
+```
+
+The messages to send: the history behind the record replaced by its summary.
+
+Folds first when the replayed history has crossed the threshold. Never raises: a request that cannot be compacted is sent as it came.
+
+Parameters:
+
+- ###### **`messages`**
+
+  (`list[Message]`) – The messages Agno sends for one model call.
+
+- ###### **`tools`**
+
+  (`list[Any] | None`, default: `None` ) – The request's tool definitions, counted against the threshold.
+
+- ###### **`run_response`**
+
+  (`RunOutput | None`, default: `None` ) – The run being served, credited with the summarizer's usage.
+
+Returns:
+
+- `list[Message]` – A new list for this request only; messages and the persisted session are untouched.
+
+##### TokenCalibration
+
+```python
+TokenCalibration(samples: list[tuple[int, int]] = list())
+```
+
+Maps a local token estimate to the provider's count: `slope * estimate + overhead`.
+
+Attributes:
+
+- **`samples`** (`list[tuple[int, int]]`) – (estimated, provider) token counts of recent requests, oldest first.
+
+Methods:
+
+- **`add`** – Record one request's two counts.
+- **`estimated_tokens`** – The local estimate that corresponds to a provider count.
+- **`fit`** – Least-squares (slope, overhead); slope 1 until the samples span 25% of the largest.
+- **`from_stored`** – Rebuild from the stored token_samples, ignoring malformed entries.
+- **`provider_tokens`** – The provider's count predicted for an estimate.
+
+###### add
+
+```python
+add(estimated: int, provider: int) -> None
+```
+
+Record one request's two counts.
+
+Parameters:
+
+- ###### **`estimated`**
+
+  (`int`) – The local estimate of the request.
+
+- ###### **`provider`**
+
+  (`int`) – The prompt size the provider reported for it.
+
+###### estimated_tokens
+
+```python
+estimated_tokens(provider: int) -> int
+```
+
+The local estimate that corresponds to a provider count.
+
+Parameters:
+
+- ###### **`provider`**
+
+  (`int`) – A provider token count, such as the threshold.
+
+Returns:
+
+- `int` – The matching estimate, at least 1.
+
+###### fit
+
+```python
+fit() -> tuple[float, float]
+```
+
+Least-squares `(slope, overhead)`; slope 1 until the samples span 25% of the largest.
+
+Closer samples make the slope noise, so only the overhead is taken, from the newest sample (it carries the current tool list). A fitted slope outside [0.8, 3] is clamped.
+
+Returns:
+
+- `tuple[float, float]` – The slope and overhead; (1.0, 0.0) with no sample.
+
+###### from_stored
+
+```python
+from_stored(value: Any) -> TokenCalibration
+```
+
+Rebuild from the stored `token_samples`, ignoring malformed entries.
+
+Parameters:
+
+- ###### **`value`**
+
+  (`Any`) – The stored list of [estimated, provider] pairs, or anything else.
+
+Returns:
+
+- `TokenCalibration` – The calibration; empty when nothing usable is stored.
+
+###### provider_tokens
+
+```python
+provider_tokens(estimated: int) -> int
+```
+
+The provider's count predicted for an estimate.
+
+Parameters:
+
+- ###### **`estimated`**
+
+  (`int`) – A local estimate.
+
+Returns:
+
+- `int` – The predicted provider count.
+
+##### get_compaction_settings
+
+```python
+get_compaction_settings() -> CompactionSettings
+```
+
+Process-wide `CompactionSettings` singleton.
+
+Returns:
+
+- `CompactionSettings` – The shared CompactionSettings instance.
+
+#### db
+
+Agno `AsyncBaseDb` over a DigitalKin `StorageStrategy`: sessions, their runs, compaction records.
+
+Classes:
+
+- **`AgnoCompaction`** – The compaction in force for one session: the summary replacing its older history.
+- **`AgnoSession`** – One Agno session (AgentSession / TeamSession / WorkflowSession.to_dict()), runs inline.
+- **`StorageDb`** – Agno async db persisting sessions and compaction records through a StorageStrategy.
+
+##### AgnoCompaction
+
+```
+              flowchart TD
+              digitalkin.community.agno.db.AgnoCompaction[AgnoCompaction]
+
+              
+
+              click digitalkin.community.agno.db.AgnoCompaction href "" "digitalkin.community.agno.db.AgnoCompaction"
+```
+
+The compaction in force for one session: the summary replacing its older history.
+
+One record per session, overwritten by each fold (a fold carries the previous summary forward). Mirrors `agno.compaction.CompactionRecord`, plus the session's `TokenCalibration` samples, which can be stored before any fold (empty summary).
+
+##### AgnoSession
+
+```
+              flowchart TD
+              digitalkin.community.agno.db.AgnoSession[AgnoSession]
+
+              
+
+              click digitalkin.community.agno.db.AgnoSession href "" "digitalkin.community.agno.db.AgnoSession"
+```
+
+One Agno session (`AgentSession` / `TeamSession` / `WorkflowSession.to_dict()`), runs inline.
+
+##### StorageDb
+
+```python
+StorageDb(
+    storage: StorageStrategy,
+    collection_prefix: str = "agno",
+    tool_result_chars: int = 50000,
+    max_session_bytes: int = 4 * 1024 * 1024,
+    **kwargs: Any,
+)
+```
+
+```
+              flowchart TD
+              digitalkin.community.agno.db.StorageDb[StorageDb]
+
+              
+
+              click digitalkin.community.agno.db.StorageDb href "" "digitalkin.community.agno.db.StorageDb"
+```
+
+Agno async db persisting sessions and compaction records through a `StorageStrategy`.
+
+Register :data:`AGNO_STORAGE_CONFIG` on the module's storage service (default prefix `agno`).
+
+- Sessions: one `<prefix>_sessions` record each, runs inline. `upsert_run` keeps the base `NotImplementedError`, which Agno treats as "persist runs through `upsert_session`"; `get_run` / `get_runs` read them back from the session records. On save, every tool result older than the five most recent is cut to `tool_result_chars`, then the oldest runs are dropped until the session fits `max_session_bytes` (the storage service refuses a larger record, which would stop every later save). The newest run is never dropped.
+- Dropped runs: a compacted session sends the model its summary and the runs from the one holding the compaction anchor on, and a session without compaction its last `num_history_runs` runs, so the oldest runs are the first the model can do without. A run the model still replays is dropped only when the newer ones alone fill the cap; if that run holds the compaction anchor, the next request sends the history without the summary until the next fold, which carries the summary forward. History tools no longer find dropped runs.
+- History safety: a session that cannot be read raises instead of reading as absent (Agno would start an empty session and the next save would overwrite the stored history), and a save merges its runs into the stored ones by `run_id` under a process-wide per-session lock, so a save lacking a stored run keeps it (only the size cap drops runs) and a concurrent turn on the same session is not lost.
+- Compaction: one `<prefix>_compactions` record per session, read and written by `HistoryCompactor`. Async and not named after Agno's sync `upsert_compaction` contract on purpose: Agno enables its own Agent-only compaction for a db implementing that contract.
+- Memories, metrics, knowledge, evals, learnings, traces and spans have no collection: their methods are stubs that store nothing and return an empty result, `None` or `False`.
+
+Attributes:
+
+- **`storage`** – The module's storage strategy.
+- **`sessions_collection`** – Collection holding the sessions.
+- **`compactions_collection`** – Collection holding the compaction records.
+- **`tool_result_chars`** – Characters an old tool result keeps when a session is saved.
+- **`max_session_bytes`** – Largest session stored, in bytes of compact JSON.
+- **`continued_requests`** (`set[str]`) – Kept requests (\<run_id>:request) of the runs being continued, left out of the sessions Agno reads: a continued run holds its own request.
+
+Parameters:
+
+- ###### **`storage`**
+
+  (`StorageStrategy`) – The module's storage strategy.
+
+- ###### **`collection_prefix`**
+
+  (`str`, default: `'agno'` ) – Prefix of the collection names.
+
+- ###### **`tool_result_chars`**
+
+  (`int`, default: `50000` ) – Characters an old tool result keeps when a session is saved.
+
+- ###### **`max_session_bytes`**
+
+  (`int`, default: `4 * 1024 * 1024` ) – Largest session stored, in bytes of compact JSON: the storage service's default cap on a record payload (STORAGE_MAX_DATA_BYTES, 4 MiB).
+
+- ###### **`**kwargs`**
+
+  (`Any`, default: `{}` ) – Forwarded to AsyncBaseDb.
+
+Methods:
+
+- **`delete_session`** – Delete a session.
+- **`get_compaction_record`** – Read the compaction in force for a session.
+- **`get_run`** – Find a run in any stored session.
+- **`get_runs`** – List the stored runs matching every given filter.
+- **`get_session`** – Read a session; None only when absent or owned by another user.
+- **`get_sessions`** – List the sessions of one type; session_name and the timestamps are not filtered on.
+- **`keep_request`** – Store a run holding only the user's request while the real run is under way.
+- **`rename_session`** – Set a session's name (session_data["session_name"], where Agno reads it) and updated_at.
+- **`upsert_compaction_record`** – Replace the compaction in force for a session.
+- **`upsert_session`** – Write a session, its runs merged into the stored ones, after cutting its old tool results.
+
+###### delete_session
+
+```python
+delete_session(session_id: str, user_id: str | None = None) -> bool
+```
+
+Delete a session.
+
+Parameters:
+
+- ###### **`session_id`**
+
+  (`str`) – The session to delete.
+
+- ###### **`user_id`**
+
+  (`str | None`, default: `None` ) – When set, a session owned by another user is left in place.
+
+Returns:
+
+- `bool` – True when the session was deleted; False when absent, owned by another user, or refused.
+
+###### get_compaction_record
+
+```python
+get_compaction_record(session_id: str) -> dict[str, Any] | None
+```
+
+Read the compaction in force for a session.
+
+Parameters:
+
+- ###### **`session_id`**
+
+  (`str`) – The session whose record to read.
+
+Returns:
+
+- `dict[str, Any] | None` – The record, or None when the session was never compacted.
+
+Raises:
+
+- `StorageServiceError` – When the read failed. Read as absent, the next write would replace the stored summary with a record holding none.
+
+###### get_run
+
+```python
+get_run(
+    run_id: str, deserialize: bool | None = True
+) -> RunOutput | TeamRunOutput | WorkflowRunOutput | dict[str, Any] | None
+```
+
+Find a run in any stored session.
+
+Parameters:
+
+- ###### **`run_id`**
+
+  (`str`) – The run to find.
+
+- ###### **`deserialize`**
+
+  (`bool | None`, default: `True` ) – Return a run object rather than the stored dict.
+
+Returns:
+
+- `RunOutput | TeamRunOutput | WorkflowRunOutput | dict[str, Any] | None` – The run, its dict, or None when no session holds it.
+
+###### get_runs
+
+```python
+get_runs(
+    session_id: str | None = None,
+    user_id: str | None = None,
+    agent_id: str | None = None,
+    team_id: str | None = None,
+    workflow_id: str | None = None,
+    status: RunStatus | None = None,
+    limit: int | None = None,
+    page: int | None = None,
+    sort_by: str | None = None,
+    sort_order: str | None = None,
+    deserialize: bool | None = True,
+) -> (
+    list[RunOutput | TeamRunOutput | WorkflowRunOutput]
+    | tuple[list[dict[str, Any]], int]
+)
+```
+
+List the stored runs matching every given filter.
+
+Parameters:
+
+- ###### **`session_id`**
+
+  (`str | None`, default: `None` ) – Read only this session.
+
+- ###### **`user_id`**
+
+  (`str | None`, default: `None` ) – Keep the runs of this user's sessions.
+
+- ###### **`agent_id`**
+
+  (`str | None`, default: `None` ) – Keep this agent's runs.
+
+- ###### **`team_id`**
+
+  (`str | None`, default: `None` ) – Keep this team's runs.
+
+- ###### **`workflow_id`**
+
+  (`str | None`, default: `None` ) – Keep this workflow's runs.
+
+- ###### **`status`**
+
+  (`RunStatus | None`, default: `None` ) – Keep the runs in this status.
+
+- ###### **`limit`**
+
+  (`int | None`, default: `None` ) – Page size.
+
+- ###### **`page`**
+
+  (`int | None`, default: `None` ) – Page number, from 1.
+
+- ###### **`sort_by`**
+
+  (`str | None`, default: `None` ) – Field to sort on; session order when omitted.
+
+- ###### **`sort_order`**
+
+  (`str | None`, default: `None` ) – "desc" for descending.
+
+- ###### **`deserialize`**
+
+  (`bool | None`, default: `True` ) – Return run objects rather than (dicts, total).
+
+Returns:
+
+- `list[RunOutput | TeamRunOutput | WorkflowRunOutput] | tuple[list[dict[str, Any]], int]` – The runs, or their dicts and the total before pagination.
+
+###### get_session
+
+```python
+get_session(
+    session_id: str,
+    session_type: SessionType | None = None,
+    user_id: str | None = None,
+    deserialize: bool | None = True,
+    runs_limit: int | None = None,
+) -> Session | dict[str, Any] | None
+```
+
+Read a session; `None` only when absent or owned by another user.
+
+A deserialized session leaves out the kept request of a run being continued (:attr:`continued_requests`): Agno reads it as the run's history, and the run holds its own copy.
+
+Parameters:
+
+- ###### **`session_id`**
+
+  (`str`) – The session to read.
+
+- ###### **`session_type`**
+
+  (`SessionType | None`, default: `None` ) – Type to deserialize as; the stored type when omitted.
+
+- ###### **`user_id`**
+
+  (`str | None`, default: `None` ) – When set, a session owned by another user reads as absent.
+
+- ###### **`deserialize`**
+
+  (`bool | None`, default: `True` ) – Return a Session rather than the stored dict.
+
+- ###### **`runs_limit`**
+
+  (`int | None`, default: `None` ) – Keep only the most recent N runs. The session is one record, so the trim happens after the read.
+
+Returns:
+
+- `Session | dict[str, Any] | None` – The session, its dict, or None.
+
+Raises:
+
+- `StorageServiceError` – When the storage read failed. Agno lets it fail the run: reading it as absent would start an empty session whose save overwrites the stored history.
+- `Exception` – When the stored session cannot be deserialized, for the same reason.
+
+###### get_sessions
+
+```python
+get_sessions(
+    session_type: SessionType | None = None,
+    user_id: str | None = None,
+    component_id: str | None = None,
+    session_name: str | None = None,
+    start_timestamp: int | None = None,
+    end_timestamp: int | None = None,
+    limit: int | None = None,
+    page: int | None = None,
+    sort_by: str | None = None,
+    sort_order: str | None = None,
+    deserialize: bool | None = True,
+    include_runs: bool = True,
+) -> list[Session] | tuple[list[dict[str, Any]], int]
+```
+
+List the sessions of one type; `session_name` and the timestamps are not filtered on.
+
+Parameters:
+
+- ###### **`session_type`**
+
+  (`SessionType | None`, default: `None` ) – Type of the sessions to list; every type when omitted.
+
+- ###### **`user_id`**
+
+  (`str | None`, default: `None` ) – Keep only this user's sessions.
+
+- ###### **`component_id`**
+
+  (`str | None`, default: `None` ) – Keep only the sessions of this agent, team or workflow.
+
+- ###### **`session_name`**
+
+  (`str | None`, default: `None` ) – Ignored.
+
+- ###### **`start_timestamp`**
+
+  (`int | None`, default: `None` ) – Ignored.
+
+- ###### **`end_timestamp`**
+
+  (`int | None`, default: `None` ) – Ignored.
+
+- ###### **`limit`**
+
+  (`int | None`, default: `None` ) – Page size.
+
+- ###### **`page`**
+
+  (`int | None`, default: `None` ) – Page number, from 1.
+
+- ###### **`sort_by`**
+
+  (`str | None`, default: `None` ) – Field to sort on; a session without it sorts as 0.
+
+- ###### **`sort_order`**
+
+  (`str | None`, default: `None` ) – "desc" for descending.
+
+- ###### **`deserialize`**
+
+  (`bool | None`, default: `True` ) – Return Session objects rather than (dicts, total).
+
+- ###### **`include_runs`**
+
+  (`bool`, default: `True` ) – Keep the runs in the returned sessions.
+
+Returns:
+
+- `list[Session] | tuple[list[dict[str, Any]], int]` – The sessions, or their dicts and the total before pagination.
+
+Raises:
+
+- `StorageServiceError` – When the storage listing failed.
+
+###### keep_request
+
+```python
+keep_request(session: dict[str, Any], run: dict[str, Any]) -> None
+```
+
+Store a run holding only the user's request while the real run is under way.
+
+Agno saves a run only when it ends, and leaves an errored or cancelled run out of the history: a run cut by a timeout, a cancel or a crash took the request with it, and a retry in the mission found no history. The request run is appended to the stored session (`session` is stored when none is yet) and stays there until the real run is saved as completed (:meth:`upsert_session` drops it in that write). Not stored when the real run is already saved as completed. A failure is logged and never fails the run.
+
+Parameters:
+
+- ###### **`session`**
+
+  (`dict[str, Any]`) – The session to store when none is: its id, type and owner, no runs.
+
+- ###### **`run`**
+
+  (`dict[str, Any]`) – The request run: \<run_id>:request, status COMPLETED, the user message only.
+
+###### rename_session
+
+```python
+rename_session(
+    session_id: str,
+    session_type: SessionType | None,
+    session_name: str,
+    user_id: str | None = None,
+    deserialize: bool | None = True,
+) -> Session | dict[str, Any] | None
+```
+
+Set a session's name (`session_data["session_name"]`, where Agno reads it) and `updated_at`.
+
+Parameters:
+
+- ###### **`session_id`**
+
+  (`str`) – The session to rename.
+
+- ###### **`session_type`**
+
+  (`SessionType | None`) – Type to deserialize as; detected from the record when omitted.
+
+- ###### **`session_name`**
+
+  (`str`) – The new name.
+
+- ###### **`user_id`**
+
+  (`str | None`, default: `None` ) – Owner; a session of another user is not found, so not renamed.
+
+- ###### **`deserialize`**
+
+  (`bool | None`, default: `True` ) – Return a Session rather than the stored dict.
+
+Returns:
+
+- `Session | dict[str, Any] | None` – The renamed session, or None when it does not exist or belongs to another user.
+
+###### upsert_compaction_record
+
+```python
+upsert_compaction_record(session_id: str, record: dict[str, Any]) -> bool
+```
+
+Replace the compaction in force for a session.
+
+Parameters:
+
+- ###### **`session_id`**
+
+  (`str`) – The session the record belongs to.
+
+- ###### **`record`**
+
+  (`dict[str, Any]`) – CompactionRecord.to_dict(), plus token_samples.
+
+Returns:
+
+- `bool` – True when written. A failure costs a repeated fold on the next run, never the run, so it
+- `bool` – is logged rather than raised.
+
+###### upsert_session
+
+```python
+upsert_session(
+    session: Session, deserialize: bool | None = True
+) -> Session | dict[str, Any] | None
+```
+
+Write a session, its runs merged into the stored ones, after cutting its old tool results.
+
+An assistant message with no text and no tool call is not stored: a request drops it anyway.
+
+The stored session is read again under a process-wide per-session lock and the runs are merged by `run_id`: a session Agno rebuilt with fewer runs, or a concurrent turn's save, never drops a stored run. The merged runs are kept in creation order, so a run the size cap dropped after Agno loaded the session is dropped again first. Every tool result older than the five most recent keeps its first `tool_result_chars` characters and a note of its original length. A result already cut is left alone.
+
+Parameters:
+
+- ###### **`session`**
+
+  (`Session`) – The session to write.
+
+- ###### **`deserialize`**
+
+  (`bool | None`, default: `True` ) – Return the session rather than the stored dict.
+
+Returns:
+
+- `Session | dict[str, Any] | None` – The session or its dict; None when the write failed (logged; Agno would swallow a raise).
+
+#### hitl
+
+HITL runner for Agno agents and teams with AG-UI frontend tools.
+
+Pauses on external tool calls, persists the run via storage, and resumes via `acontinue_run` once the front replies. See `docs/community/agno.md` for the full flow.
+
+Classes:
+
+- **`AgnoHitlRunner`** – Runs an Agno agent or team and persists/resumes paused runs on external tools.
 - **`HitlEvents`** – AG-UI message conversion and event emission for the HITL flow.
 - **`PausedRunRecord`** – Snapshot of an Agno run paused on external tool execution.
 - **`PausedRunStore`** – Storage wrapper for the paused_runs collection.
@@ -3448,7 +5093,7 @@ Storage config fragment for the `paused_runs` collection.
 ```python
 AgnoHitlRunner(
     *,
-    agent: Agent,
+    agent: Agent | Team,
     storage: StorageStrategy | None = None,
     store: PausedRunStore | None = None,
     dependency_key: str = "agui_tools",
@@ -3456,13 +5101,15 @@ AgnoHitlRunner(
 )
 ```
 
-Runs an Agno agent and persists/resumes paused runs on external tools.
+Runs an Agno agent or team and persists/resumes paused runs on external tools.
+
+A `Team` host round-trips `TeamRunOutput`; a member's `load_manager` pause, which Agno lifts onto the team run as a requirement tagged with the member id, is resolved with that member's own :class:`LoadManager`.
 
 Parameters:
 
 - ###### **`agent`**
 
-  (`Agent`) – Agno agent built with tools=make_tools_factory(...) and cache_callables=False.
+  (`Agent | Team`) – Agno agent or team built with tools=make_tools_factory(...) and cache_callables=False.
 
 - ###### **`storage`**
 
@@ -3490,6 +5137,18 @@ Methods:
 - **`handle_agui_input`** – Dispatch an AG-UI RunAgentInput (resume / abandon / fresh).
 - **`run`** – Stream a fresh Agno run.
 - **`try_resume`** – Try to resume a paused run from an AG-UI input.
+
+Attributes:
+
+- **`MAX_AUTO_CONTINUES`** (`int`) – In-process load_manager continues of one run: a long task loads many tools, a reload loop
+
+###### MAX_AUTO_CONTINUES
+
+```python
+MAX_AUTO_CONTINUES: int = 100
+```
+
+In-process `load_manager` continues of one run: a long task loads many tools, a reload loop never ends, and each continue also resets Agno's `tool_call_limit`.
 
 ###### continue_paused_run
 
@@ -3537,7 +5196,7 @@ Returns:
 
 ```python
 handle_agui_input(
-    input_data: Any,
+    input_data: AgUiRunInput,
     *,
     send: Callable[[BaseAgentRunEvent], Coroutine[Any, Any, None]],
     context: ModuleContext | None = None,
@@ -3554,7 +5213,7 @@ Parameters:
 
 - ###### **`input_data`**
 
-  (`Any`) – Object exposing thread_id, messages, tools.
+  (`AgUiRunInput`) – The run input (thread_id, run_id, messages, tools).
 
 - ###### **`send`**
 
@@ -3570,7 +5229,7 @@ Parameters:
 
 - ###### **`images`**
 
-  (`list[Any] | None`, default: `None` ) – Optional multimodal inputs.
+  (`list[Any] | None`, default: `None` ) – Optional multimodal inputs; inline image parts of the last user message are appended to them.
 
 Returns:
 
@@ -3622,7 +5281,9 @@ Returns:
 
 ```python
 try_resume(
-    input_data: Any, *, send: Callable[[BaseAgentRunEvent], Coroutine[Any, Any, None]]
+    input_data: AgUiRunInput,
+    *,
+    send: Callable[[BaseAgentRunEvent], Coroutine[Any, Any, None]],
 ) -> tuple[bool, PauseInfo | None]
 ```
 
@@ -3640,13 +5301,13 @@ AG-UI message conversion and event emission for the HITL flow.
 Methods:
 
 - **`agno_messages_to_agui`** – Convert Agno messages into AG-UI messages.
-- **`emit_awaiting_tool_result`** – Emit an AG-UI RunFinished with status="awaiting_tool_result".
+- **`emit_awaiting_tool_result`** – Emit an AG-UI RunFinished with an interrupt outcome.
 - **`emit_messages_snapshot`** – Emit an AG-UI MessagesSnapshot event.
 
 ###### agno_messages_to_agui
 
 ```python
-agno_messages_to_agui(agno_messages: list[Any]) -> list[Message]
+agno_messages_to_agui(agno_messages: list[Message]) -> list[Message]
 ```
 
 Convert Agno messages into AG-UI messages.
@@ -3657,7 +5318,7 @@ Parameters:
 
 - ###### **`agno_messages`**
 
-  (`list[Any]`) – Value of RunOutput.messages at pause time.
+  (`list[Message]`) – Value of RunOutput.messages at pause time.
 
 Returns:
 
@@ -3675,9 +5336,9 @@ emit_awaiting_tool_result(
 ) -> None
 ```
 
-Emit an AG-UI `RunFinished` with `status="awaiting_tool_result"`.
+Emit an AG-UI `RunFinished` with an interrupt outcome.
 
-This is the protocol signal telling the front "the run paused on a client-side tool; execute it and reply with a `ToolMessage`". It goes out via `context.callbacks.send_message` (bypassing the standard :class:`~digitalkin.mixins.agui_mixin.AgUiMixin` event mapping, which has no notion of an "awaiting" status).
+This is the protocol signal telling the front "the run paused on a client-side tool; execute it and reply with a `ToolMessage`". The standard `outcome={type: "interrupt"}` carries one interrupt per pending tool; the legacy `result.status="awaiting_tool_result"` is kept for existing clients. When an AG-UI run is open, its state first moves the tools to `awaiting_input` and the run to `interrupted`.
 
 Parameters:
 
@@ -3748,7 +5409,7 @@ Methods:
 
 - **`delete`** – Remove the paused run record for a thread.
 - **`load`** – Fetch the paused run record for a thread, or None.
-- **`save`** – Serialize and store a paused RunOutput.
+- **`save`** – Serialize and store a paused RunOutput or TeamRunOutput.
 
 ###### delete
 
@@ -3779,16 +5440,16 @@ Returns:
 ###### save
 
 ```python
-save(run_output: RunOutput, thread_id: str) -> PauseInfo
+save(run_output: RunOutput | TeamRunOutput, thread_id: str) -> PauseInfo
 ```
 
-Serialize and store a paused `RunOutput`.
+Serialize and store a paused `RunOutput` or `TeamRunOutput`.
 
 Parameters:
 
 - ###### **`run_output`**
 
-  (`RunOutput`) – The paused Agno run (is_paused=True).
+  (`RunOutput | TeamRunOutput`) – The paused Agno run (is_paused=True).
 
 - ###### **`thread_id`**
 
@@ -3804,9 +5465,110 @@ Models for the Agno community integration.
 
 Classes:
 
+- **`AgUiRunInput`** – The RunAgentInput fields the HITL runner reads; ag_ui.core.RunAgentInput satisfies it.
+- **`AgUiStreamInput`** – AG-UI 1.0 RunAgentInput as a module input trigger.
 - **`PauseInfo`** – Summary of a paused Agno run.
 - **`ToolCallMetadata`** – Metadata from a module tool call including cost and timing information.
 - **`ToolOutputMetadata`** – Cost and execution metadata reported by a tool module itself.
+
+##### AgUiRunInput
+
+```
+              flowchart TD
+              digitalkin.community.agno.models.AgUiRunInput[AgUiRunInput]
+
+              
+
+              click digitalkin.community.agno.models.AgUiRunInput href "" "digitalkin.community.agno.models.AgUiRunInput"
+```
+
+The `RunAgentInput` fields the HITL runner reads; `ag_ui.core.RunAgentInput` satisfies it.
+
+Attributes:
+
+- **`messages`** (`list[Message]`) – Conversation messages.
+- **`run_id`** (`str`) – AG-UI run identifier.
+- **`thread_id`** (`str`) – AG-UI thread identifier.
+- **`tools`** (`list[Tool] | None`) – Frontend tools available to the agent.
+
+###### messages
+
+```python
+messages: list[Message]
+```
+
+Conversation messages.
+
+###### run_id
+
+```python
+run_id: str
+```
+
+AG-UI run identifier.
+
+###### thread_id
+
+```python
+thread_id: str
+```
+
+AG-UI thread identifier.
+
+###### tools
+
+```python
+tools: list[Tool] | None
+```
+
+Frontend tools available to the agent.
+
+##### AgUiStreamInput
+
+```
+              flowchart TD
+              digitalkin.community.agno.models.AgUiStreamInput[AgUiStreamInput]
+              digitalkin.models.module.base_types.DataTrigger[DataTrigger]
+
+                              digitalkin.models.module.base_types.DataTrigger --> digitalkin.community.agno.models.AgUiStreamInput
+                
+
+
+              click digitalkin.community.agno.models.AgUiStreamInput href "" "digitalkin.community.agno.models.AgUiStreamInput"
+              click digitalkin.models.module.base_types.DataTrigger href "" "digitalkin.models.module.base_types.DataTrigger"
+```
+
+AG-UI 1.0 `RunAgentInput` as a module input trigger.
+
+Legacy `binary` parts in user messages, which 1.0 rejects, are upgraded to media parts before validation, as `@ag-ui/client` 1.x does; the file id is kept in `metadata.fileId`.
+
+Methods:
+
+- **`__get_pydantic_json_schema__`** – Add display_name to the trigger's own schema when declared.
+
+###### __get_pydantic_json_schema__
+
+```python
+__get_pydantic_json_schema__(
+    core_schema: CoreSchema, handler: GetJsonSchemaHandler
+) -> JsonSchemaValue
+```
+
+Add `display_name` to the trigger's own schema when declared.
+
+Parameters:
+
+- ###### **`core_schema`**
+
+  (`CoreSchema`) – Pydantic core schema of the trigger.
+
+- ###### **`handler`**
+
+  (`GetJsonSchemaHandler`) – Pydantic JSON schema handler.
+
+Returns:
+
+- `JsonSchemaValue` – The trigger JSON schema.
 
 ##### PauseInfo
 
@@ -3845,15 +5607,12 @@ Attributes:
 - **`duration_ms`** (`float`) – Execution time in milliseconds.
 - **`cost_tracked`** (`bool`) – Whether cost metadata is available from the tool.
 - **`error`** (`str | None`) – Error message if the call failed, None otherwise.
-- **`input_kwargs`** (`dict[str, Any] | None`) – The kwargs passed to the tool (for debugging).
-- **`output_summary`** (`str | None`) – Brief summary of the output (truncated for logs).
 - **`tool_metadata`** (`ToolOutputMetadata | None`) – Metadata returned by the tool itself (cost, API calls, etc.).
 
 Methods:
 
 - **`extract_tool_metadata`** – Extract tool metadata from a tool's output if present.
-- **`to_error_dict`** – Convert metadata to dict for error responses.
-- **`to_log_dict`** – Convert metadata to dict for logging.
+- **`to_error_dict`** – Convert metadata to dict for error responses; the error itself sits beside it, not in it.
 - **`to_success_dict`** – Convert metadata to dict for successful responses.
 
 ###### extract_tool_metadata
@@ -3863,6 +5622,8 @@ extract_tool_metadata(output: dict[str, Any]) -> ToolOutputMetadata | None
 ```
 
 Extract tool metadata from a tool's output if present.
+
+An absent `api_calls_made` counts as zero calls, so it alone does not mark the cost as tracked.
 
 Parameters:
 
@@ -3880,23 +5641,11 @@ Returns:
 to_error_dict() -> dict[str, Any]
 ```
 
-Convert metadata to dict for error responses.
+Convert metadata to dict for error responses; the error itself sits beside it, not in it.
 
 Returns:
 
 - `dict[str, Any]` – Dictionary with error-relevant fields.
-
-###### to_log_dict
-
-```python
-to_log_dict() -> dict[str, Any]
-```
-
-Convert metadata to dict for logging.
-
-Returns:
-
-- `dict[str, Any]` – Dictionary suitable for log extra data, large kwargs truncated.
 
 ###### to_success_dict
 
@@ -3908,7 +5657,7 @@ Convert metadata to dict for successful responses.
 
 Returns:
 
-- `dict[str, Any]` – Dictionary with success-relevant fields (error excluded).
+- `dict[str, Any]` – Dictionary with success-relevant fields; error is excluded.
 
 ##### ToolOutputMetadata
 
@@ -3948,6 +5697,7 @@ Requires the optional `agno` dependency (`pip install digitalkin[agno]`).
 Classes:
 
 - **`ModuleToolkit`** – Agno Toolkit wrapper for SDK module tools.
+- **`ReportedToolFailureFilter`** – Drop agno's traceback of a tool failure the toolkit already logged and returned to the model.
 
 ##### ModuleToolkit
 
@@ -4008,11 +5758,17 @@ Parameters:
 
 - ###### **`timeout_seconds`**
 
-  (`float`, default: `DEFAULT_TOOL_TIMEOUT_SECONDS` ) – Timeout for tool calls in seconds. Default 300s.
+  (`float`, default: `DEFAULT_TOOL_TIMEOUT_SECONDS` ) – Timeout for tool calls in seconds. Default 3600s.
 
 - ###### **`allowed_tools`**
 
   (`set[str] | None`, default: `None` ) – If provided, only include tools whose name is in this set. When None, all tools from the module are included (backwards-compatible).
+
+Methods:
+
+- **`action_label`** – Label of the action a manager call selects through its action discriminator.
+- **`action_members`** – Action classes of a manager: the class itself, or the members of its discriminated union.
+- **`display_labels`** – Resolve the human labels of one call to this toolkit.
 
 ###### module_id
 
@@ -4030,9 +5786,600 @@ tool_module_info: ToolModuleInfo
 
 The ToolModuleInfo being wrapped.
 
+###### action_label
+
+```python
+action_label(tool_args: dict[str, Any] | str | None, actions: Any) -> str | None
+```
+
+Label of the action a manager call selects through its `action` discriminator.
+
+The action arrives as a dict, a JSON string of that dict, or a bare discriminator when the model flattened the call. Only a clean identifier is ever labelled, never a raw payload.
+
+Parameters:
+
+- ###### **`tool_args`**
+
+  (`dict[str, Any] | str | None`) – Call arguments of a manager tool.
+
+- ###### **`actions`**
+
+  (`Any`) – The manager's action class, or the Annotated discriminated union of them.
+
+Returns:
+
+- `str | None` – The matching action's display_name, the humanized discriminator for an unknown or
+- `str | None` – unlabelled action, or None when no discriminator resolves.
+
+###### action_members
+
+```python
+action_members(actions: Any) -> tuple[Any, ...]
+```
+
+Action classes of a manager: the class itself, or the members of its discriminated union.
+
+Parameters:
+
+- ###### **`actions`**
+
+  (`Any`) – One action class, or Annotated[A | B, Field(discriminator="action")].
+
+Returns:
+
+- `tuple[Any, ...]` – The action classes.
+
+###### display_labels
+
+```python
+display_labels(
+    function_name: str, tool_args: dict[str, Any] | str | None
+) -> tuple[str, str | None]
+```
+
+Resolve the human labels of one call to this toolkit.
+
+Parameters:
+
+- ###### **`function_name`**
+
+  (`str`) – Technical name of the called function.
+
+- ###### **`tool_args`**
+
+  (`dict[str, Any] | str | None`) – Call arguments; used by toolkits whose label depends on them.
+
+Returns:
+
+- `str` – (tool label, function label). The function label is the function's title, else its
+- `str | None` – humanized name when the toolkit has several functions, else None.
+
+##### ReportedToolFailureFilter
+
+```
+              flowchart TD
+              digitalkin.community.agno.module_toolkit.ReportedToolFailureFilter[ReportedToolFailureFilter]
+
+              
+
+              click digitalkin.community.agno.module_toolkit.ReportedToolFailureFilter href "" "digitalkin.community.agno.module_toolkit.ReportedToolFailureFilter"
+```
+
+Drop agno's traceback of a tool failure the toolkit already logged and returned to the model.
+
+agno logs any exception a tool raises as unexpected: a one-line warning, then an error with its traceback. A `ToolCallError` is the toolkit's own report of a failed call, logged once by `_handle_failure`.
+
+Methods:
+
+- **`filter`** – Keep every record but an error record of a ToolCallError.
+
+###### filter
+
+```python
+filter(record: LogRecord) -> bool
+```
+
+Keep every record but an error record of a `ToolCallError`.
+
+The error is the record's `exc_info`, else the exception being handled while it is logged.
+
+Parameters:
+
+- ###### **`record`**
+
+  (`LogRecord`) – A record of an agno logger.
+
+Returns:
+
+- `bool` – False for an ERROR or higher record of a ToolCallError.
+
+#### safe_litellm
+
+Agno LiteLLM model carrying the request-shaping fixes neither agno nor the LiteLLM proxy applies.
+
+- Empty content: agno serializes a tool-call-only assistant message with `content: ""`, which litellm's Anthropic adapter unconditionally rewrites to a `[System: Empty message content sanitised ...]` placeholder that leaks into the conversation. Empty content never reaches litellm.
+- Parameters: the Claude 5 family rejects `temperature`; Claude Opus/Fable 5 thinking is requested summarized (else it streams empty); Anthropic `cache_control` breakpoints mark the last tool definition, the system prompt and the newest turn.
+- Bounds: a tool result is cut to `max_tool_result_chars`, then litellm's `trim_messages` fits the request to 95% of the model's input window. The trim runs before the cache breakpoints: on cache-marked system blocks it fails and returns the request untrimmed.
+- History: with a `compactor` the replayed history is folded at its token threshold and a request rejected as too long is folded and resent once. A history window opening mid-exchange is prefixed with a note, giving Claude the user-first transcript it expects.
+- Recovery: an empty reply is retried once with a continuation prompt, then replaced by a notice; a 400 blaming the request's images is retried once without them and later requests drop images; a transient failure (connection error, 429, 5xx) is resent once, a timeout, a spent budget or a denied permission never (litellm resends nothing itself: a request the proxy cut at 120 s would take as long again). An SSE error frame sent after a keepalive ping is classified by its `code` the same way, an overflow frame folded like an overflow answer.
+- Diagnosis: a streamed call that fails, or lasts a minute or more, logs what it received (first chunk, longest silence, text, reasoning and tool-call argument sizes).
+- Cancellation: no request starts once `cancel_event` is set.
+- Output: a provider refusal (`finish_reason: content_filter`) raises `OutputCheckError` instead of completing empty; `url_citation` annotations (http/https only) become agno citations, which the stream adapter forwards as `source_citation` events.
+
+Classes:
+
+- **`ContentFilteredError`** – A response the provider's content filter stopped; never retried, like any output check.
+- **`ModelCallError`** – A provider failure classified into a :class:RunErrorCode.
+- **`SafeLiteLLM`** – Agno LiteLLM model carrying every request-shaping fix of the module docstring.
+
+##### ContentFilteredError
+
+```python
+ContentFilteredError(message: str)
+```
+
+```
+              flowchart TD
+              digitalkin.community.agno.safe_litellm.ContentFilteredError[ContentFilteredError]
+              digitalkin.exceptions.DigitalKinError[DigitalKinError]
+
+                              digitalkin.exceptions.DigitalKinError --> digitalkin.community.agno.safe_litellm.ContentFilteredError
+                
+
+
+              click digitalkin.community.agno.safe_litellm.ContentFilteredError href "" "digitalkin.community.agno.safe_litellm.ContentFilteredError"
+              click digitalkin.exceptions.DigitalKinError href "" "digitalkin.exceptions.DigitalKinError"
+```
+
+A response the provider's content filter stopped; never retried, like any output check.
+
+Parameters:
+
+- ###### **`message`**
+
+  (`str`) – Technical text naming the model.
+
+##### ModelCallError
+
+```python
+ModelCallError(code: RunErrorCode, message: str)
+```
+
+```
+              flowchart TD
+              digitalkin.community.agno.safe_litellm.ModelCallError[ModelCallError]
+              digitalkin.exceptions.DigitalKinError[DigitalKinError]
+
+                              digitalkin.exceptions.DigitalKinError --> digitalkin.community.agno.safe_litellm.ModelCallError
+                
+
+
+              click digitalkin.community.agno.safe_litellm.ModelCallError href "" "digitalkin.community.agno.safe_litellm.ModelCallError"
+              click digitalkin.exceptions.DigitalKinError href "" "digitalkin.exceptions.DigitalKinError"
+```
+
+A provider failure classified into a :class:`RunErrorCode`.
+
+agno's `error_type_of` reads `type`, so the code reaches `RUN_ERROR` as the event's `error_type`.
+
+Parameters:
+
+- ###### **`code`**
+
+  (`RunErrorCode`) – The classified failure.
+
+- ###### **`message`**
+
+  (`str`) – Technical text, naming the model and carrying the provider's message.
+
+##### SafeLiteLLM
+
+```python
+SafeLiteLLM(
+    send_temperature: bool = True,
+    enable_prompt_caching: bool = False,
+    cancel_event: Event | None = None,
+    max_tool_result_chars: int = 150000,
+    empty_response_notice: str
+    | None = "I could not generate a response to your last message. Please send it again or rephrase it.",
+    drop_images: bool = False,
+    drop_image_urls: bool = False,
+    compactor: HistoryCompactor | None = None,
+    cache_control: dict[str, str] = (lambda: {"type": "ephemeral"})(),
+    input_tokens: int | None = None,
+)
+```
+
+```
+              flowchart TD
+              digitalkin.community.agno.safe_litellm.SafeLiteLLM[SafeLiteLLM]
+
+              
+
+              click digitalkin.community.agno.safe_litellm.SafeLiteLLM href "" "digitalkin.community.agno.safe_litellm.SafeLiteLLM"
+```
+
+Agno LiteLLM model carrying every request-shaping fix of the module docstring.
+
+Attributes:
+
+- **`send_temperature`** (`bool`) – Send temperature; False for models that reject it.
+- **`enable_prompt_caching`** (`bool`) – Place Anthropic cache_control breakpoints.
+- **`cancel_event`** (`Event | None`) – Once set, no further request starts.
+- **`max_tool_result_chars`** (`int`) – Cap on one tool result (~37k tokens: a long page fits, six parallel results still leave most of a 1M window).
+- **`empty_response_notice`** (`str | None`) – Shown when the continuation retry is empty too; None keeps the empty reply.
+- **`drop_images`** (`bool`) – Latched when the provider rejects the images: every later request of this instance (models are built per task) is sent without images.
+- **`drop_image_urls`** (`bool`) – Latched when the provider cannot fetch an image URL: later requests of this instance keep inline images and drop only the ones sent by URL.
+- **`compactor`** (`HistoryCompactor | None`) – Folds the replayed history at its threshold. Head models only.
+- **`cache_control`** (`dict[str, str]`) – The Anthropic cache marker, with ttl when LITELLM_PROMPT_CACHE_TTL is set.
+- **`input_tokens`** (`int | None`) – Input budget: the context window minus the output reserved by max_tokens. The last-resort trim fits the request into it; None falls back to litellm's own window for the model id, unknown for most proxy model groups.
+
+Methods:
+
+- **`ainvoke`** – Send one completion request, recovering an empty reply.
+- **`ainvoke_stream`** – Stream one completion request, recovering an empty stream.
+- **`error_code`** – Classify a provider failure; subclasses are matched before their parents.
+- **`from_spec`** – Build a model routed through the LiteLLM proxy of LiteLLMRegistry.shared().
+- **`get_request_params`** – Build the litellm kwargs, minus the parameters this model rejects.
+- **`supports_temperature`** – Report whether a model group accepts temperature.
+- **`uses_anthropic_cache`** – Report whether a model group honours Anthropic cache_control markers.
+- **`wants_summarized_thinking`** – Report whether a model group must request its native thinking summarized.
+
+###### ainvoke
+
+```python
+ainvoke(
+    messages: list[Message],
+    assistant_message: Message,
+    response_format: dict | type[BaseModel] | None = None,
+    tools: list[dict[str, Any]] | None = None,
+    tool_choice: str | dict[str, Any] | None = None,
+    run_response: RunOutput | None = None,
+    compress_tool_results: bool = False,
+) -> ModelResponse
+```
+
+Send one completion request, recovering an empty reply.
+
+Parameters:
+
+- ###### **`messages`**
+
+  (`list[Message]`) – Agno messages to send.
+
+- ###### **`assistant_message`**
+
+  (`Message`) – The message agno fills with the reply and metrics.
+
+- ###### **`response_format`**
+
+  (`dict | type[BaseModel] | None`, default: `None` ) – Structured-output schema.
+
+- ###### **`tools`**
+
+  (`list[dict[str, Any]] | None`, default: `None` ) – OpenAI-format tool definitions.
+
+- ###### **`tool_choice`**
+
+  (`str | dict[str, Any] | None`, default: `None` ) – Forwarded to agno.
+
+- ###### **`run_response`**
+
+  (`RunOutput | None`, default: `None` ) – Forwarded to agno.
+
+- ###### **`compress_tool_results`**
+
+  (`bool`, default: `False` ) – Forwarded to agno.
+
+Returns:
+
+- `ModelResponse` – The parsed response; for an empty reply, the continuation retry's response, or the
+- `ModelResponse` – empty-response notice when that is empty too.
+
+###### ainvoke_stream
+
+```python
+ainvoke_stream(
+    messages: list[Message],
+    assistant_message: Message,
+    response_format: dict | type[BaseModel] | None = None,
+    tools: list[dict[str, Any]] | None = None,
+    tool_choice: str | dict[str, Any] | None = None,
+    run_response: RunOutput | None = None,
+    compress_tool_results: bool = False,
+) -> AsyncIterator[ModelResponse]
+```
+
+Stream one completion request, recovering an empty stream.
+
+Parameters:
+
+- ###### **`messages`**
+
+  (`list[Message]`) – Agno messages to send.
+
+- ###### **`assistant_message`**
+
+  (`Message`) – The message agno fills with the reply and metrics.
+
+- ###### **`response_format`**
+
+  (`dict | type[BaseModel] | None`, default: `None` ) – Structured-output schema.
+
+- ###### **`tools`**
+
+  (`list[dict[str, Any]] | None`, default: `None` ) – OpenAI-format tool definitions.
+
+- ###### **`tool_choice`**
+
+  (`str | dict[str, Any] | None`, default: `None` ) – Forwarded to agno.
+
+- ###### **`run_response`**
+
+  (`RunOutput | None`, default: `None` ) – Forwarded to agno.
+
+- ###### **`compress_tool_results`**
+
+  (`bool`, default: `False` ) – Forwarded to agno.
+
+Yields:
+
+- `AsyncIterator[ModelResponse]` – Streamed responses. An empty stream (nothing visible reached the client) is followed by
+- `AsyncIterator[ModelResponse]` – the continuation retry's stream, then by the empty-response notice when that is empty too.
+
+###### error_code
+
+```python
+error_code(exc: Exception) -> RunErrorCode | None
+```
+
+Classify a provider failure; subclasses are matched before their parents.
+
+litellm erases a 529 into a 500 `InternalServerError`, so an overload is recognised by its text. litellm has no class for a proxy's 402 or 403: they arrive as a bare `APIError` carrying the status. A spent proxy budget is recognised by its `budget_exceeded` type, whatever status the proxy answers it with (400, 422 or 429).
+
+Parameters:
+
+- ###### **`exc`**
+
+  (`Exception`) – The exception a request raised.
+
+Returns:
+
+- `RunErrorCode | None` – The code, or None when exc is not a provider failure.
+
+###### from_spec
+
+```python
+from_spec(
+    model_spec: ModelSpec,
+    *,
+    extra_headers: dict[str, str] | None = None,
+    session_id: str | None = None,
+    temperature: float | None = None,
+    mission_id: str | None = None,
+    cancel_event: Event | None = None,
+    compactor: HistoryCompactor | None = None,
+    prompt_caching: bool = True,
+) -> SafeLiteLLM
+```
+
+Build a model routed through the LiteLLM proxy of `LiteLLMRegistry.shared()`.
+
+Also routes every litellm call through the proxy (`litellm.use_litellm_proxy`) and registers :class:`CostTrackingLogger` once per process.
+
+Parameters:
+
+- ###### **`model_spec`**
+
+  (`ModelSpec`) – Spec of the proxy model group.
+
+- ###### **`extra_headers`**
+
+  (`dict[str, str] | None`, default: `None` ) – Proxy headers (e.g. Langfuse trace linking).
+
+- ###### **`session_id`**
+
+  (`str | None`, default: `None` ) – LiteLLM session id grouping the requests (typically the mission id).
+
+- ###### **`temperature`**
+
+  (`float | None`, default: `None` ) – Sampling temperature; 0.7 when None.
+
+- ###### **`mission_id`**
+
+  (`str | None`, default: `None` ) – Stamped into the request metadata so the cost callback books the call to the mission's cost service.
+
+- ###### **`cancel_event`**
+
+  (`Event | None`, default: `None` ) – Once set, the model refuses further requests.
+
+- ###### **`compactor`**
+
+  (`HistoryCompactor | None`, default: `None` ) – Folds the replayed history at its threshold. Head models only.
+
+- ###### **`prompt_caching`**
+
+  (`bool`, default: `True` ) – Place Anthropic cache breakpoints on a model that takes them. False for a one-shot call, whose cache would be written and never read back.
+
+Returns:
+
+- `SafeLiteLLM` – The configured model.
+
+###### get_request_params
+
+```python
+get_request_params(
+    tools: list[dict[str, Any]] | None = None,
+    response_format: dict | type[BaseModel] | None = None,
+) -> dict[str, Any]
+```
+
+Build the litellm kwargs, minus the parameters this model rejects.
+
+Parameters:
+
+- ###### **`tools`**
+
+  (`list[dict[str, Any]] | None`, default: `None` ) – OpenAI-format tool definitions.
+
+- ###### **`response_format`**
+
+  (`dict | type[BaseModel] | None`, default: `None` ) – Structured-output schema, forwarded to agno.
+
+Returns:
+
+- `dict[str, Any]` – agno's kwargs without temperature when disabled, tool definitions every provider
+- `dict[str, Any]` – accepts, and a cache marker on the last tool definition when caching is enabled.
+
+###### supports_temperature
+
+```python
+supports_temperature(model_id: str) -> bool
+```
+
+Report whether a model group accepts `temperature`.
+
+Parameters:
+
+- ###### **`model_id`**
+
+  (`str`) – LiteLLM model group name.
+
+Returns:
+
+- `bool` – False for the Claude 5 family (rejected on Vertex), True otherwise.
+
+###### uses_anthropic_cache
+
+```python
+uses_anthropic_cache(model_id: str) -> bool
+```
+
+Report whether a model group honours Anthropic `cache_control` markers.
+
+Parameters:
+
+- ###### **`model_id`**
+
+  (`str`) – LiteLLM model group name.
+
+Returns:
+
+- `bool` – True for Claude models on any route.
+
+###### wants_summarized_thinking
+
+```python
+wants_summarized_thinking(model_id: str) -> bool
+```
+
+Report whether a model group must request its native thinking summarized.
+
+Parameters:
+
+- ###### **`model_id`**
+
+  (`str`) – LiteLLM model group name.
+
+Returns:
+
+- `bool` – True for Claude Opus 5 and Claude Fable 5, whose thinking otherwise arrives empty.
+
+#### stream_progress
+
+What one streamed model call received, to tell why a call was slow or cut by the proxy.
+
+Classes:
+
+- **`StreamProgress`** – Counts what a streamed call received and when, for a one-line diagnosis.
+
+##### StreamProgress
+
+```python
+StreamProgress(
+    first: float | None = None,
+    last: float | None = None,
+    silence: float = 0.0,
+    chunks: int = 0,
+    text: int = 0,
+    reasoning: int = 0,
+    tools: dict[int, list[str | int]] = dict(),
+)
+```
+
+Counts what a streamed call received and when, for a one-line diagnosis.
+
+The proxy cuts a call that sends nothing for 120 s: whether the call was silent from the start (a long prompt to read, unstreamed reasoning) or was writing text, reasoning or tool-call arguments tells which lever fixes it.
+
+Attributes:
+
+- **`started`** (`float`) – Monotonic time the call started.
+- **`first`** (`float | None`) – Seconds from the start to the first chunk; None while nothing arrived.
+- **`last`** (`float | None`) – Monotonic time of the latest chunk (the start before any).
+- **`silence`** (`float`) – Longest gap between two chunks seen so far.
+- **`chunks`** (`int`) – Chunks received.
+- **`text`** (`int`) – Characters of text received.
+- **`reasoning`** (`int`) – Characters of reasoning received.
+- **`tools`** (`dict[int, list[str | int]]`) – Per tool-call index, its function name and the characters of arguments received.
+
+Methods:
+
+- **`__post_init__`** – Start the clock.
+- **`elapsed`** – Seconds since the call started.
+- **`see`** – Count one received chunk.
+- **`summary`** – Describe what the call received.
+
+###### __post_init__
+
+```python
+__post_init__() -> None
+```
+
+Start the clock.
+
+###### elapsed
+
+```python
+elapsed() -> float
+```
+
+Seconds since the call started.
+
+Returns:
+
+- `float` – The elapsed time.
+
+###### see
+
+```python
+see(chunk: ModelResponse) -> None
+```
+
+Count one received chunk.
+
+Parameters:
+
+- ###### **`chunk`**
+
+  (`ModelResponse`) – The parsed chunk.
+
+###### summary
+
+```python
+summary() -> str
+```
+
+Describe what the call received.
+
+Returns:
+
+- `str` – Elapsed time, first chunk, longest silence (the current one included), and what arrived.
+
 #### toolkits
 
 Default Agno toolkits for DigitalKin modules.
+
+Also exports :class:`ModuleToolkits` (module tool selections and runtime-loaded tools as `ModuleToolkit` instances) and :class:`MediaViewerTools` (uploaded media perception).
 
 Requires the optional `agno` dependency — importing this subpackage without `agno` installed raises ModuleNotFoundError. The parent `digitalkin.community.agno` package stays importable without agno.
 
@@ -4041,6 +6388,8 @@ Modules:
 - **`base`** – Shared base for DigitalKin agno toolkits.
 - **`chat_history`** – Toolkit for progressive chat-history access (outline first, then read by id).
 - **`defaults`** – One-call assembler for the default DigitalKin toolkits.
+- **`media_viewer`** – Toolkit letting the agent perceive uploaded media (images, audio, video).
+- **`module_toolkits`** – Build :class:ModuleToolkit instances from a module context's tool cache.
 - **`registry`** – Registry Toolkit: three agent-facing managers (Tools / Services / Kins).
 - **`user_profile`** – Toolkit exposing the current user's profile to the agent.
 
@@ -4051,7 +6400,9 @@ Classes:
 - **`DkToolkit`** – Base class for DigitalKin agno toolkits.
 - **`KinsManager`** – Manage Kin setups (ARCHETYPE): search, update, delete, change visibility, roll back a version.
 - **`LoadManager`** – Expose load_manager — an external-execution tool that loads objects into the agent.
-- **`ServicesManager`** – Manage Service setups (SERVICE): create, search, load, update, delete, visibility, versions.
+- **`MediaViewerTools`** – Load uploaded media from the filesystem so the model perceives it.
+- **`ModuleToolkits`** – Turn tool selections and runtime-loaded tools into agent toolkits.
+- **`ServicesManager`** – Manage Service setups (SERVICE): CRUD, structure reads, load, edits, update_structure, generate.
 - **`ToolsManager`** – Manage Tool setups (TOOL_MODULE): search, get, update, delete, change visibility, versions.
 - **`UserProfileTools`** – Toolkit that gives the agent access to the current user's profile.
 
@@ -4090,9 +6441,55 @@ Parameters:
 
 Methods:
 
+- **`action_label`** – Label of the action a manager call selects through its action discriminator.
+- **`action_members`** – Action classes of a manager: the class itself, or the members of its discriminated union.
 - **`bind_host`** – Late-bind the runtime Agent/Team into the ChatHistoryTools instance, if present.
+- **`display_labels`** – Resolve the human labels of one call to this toolkit.
 - **`outline_chat_history`** – List the conversation as a cheap metadata index — call this FIRST.
 - **`read_chat_messages`** – Fetch the full content of specific messages by id (from outline_chat_history).
+
+###### action_label
+
+```python
+action_label(tool_args: dict[str, Any] | str | None, actions: Any) -> str | None
+```
+
+Label of the action a manager call selects through its `action` discriminator.
+
+The action arrives as a dict, a JSON string of that dict, or a bare discriminator when the model flattened the call. Only a clean identifier is ever labelled, never a raw payload.
+
+Parameters:
+
+- ###### **`tool_args`**
+
+  (`dict[str, Any] | str | None`) – Call arguments of a manager tool.
+
+- ###### **`actions`**
+
+  (`Any`) – The manager's action class, or the Annotated discriminated union of them.
+
+Returns:
+
+- `str | None` – The matching action's display_name, the humanized discriminator for an unknown or
+- `str | None` – unlabelled action, or None when no discriminator resolves.
+
+###### action_members
+
+```python
+action_members(actions: Any) -> tuple[Any, ...]
+```
+
+Action classes of a manager: the class itself, or the members of its discriminated union.
+
+Parameters:
+
+- ###### **`actions`**
+
+  (`Any`) – One action class, or Annotated[A | B, Field(discriminator="action")].
+
+Returns:
+
+- `tuple[Any, ...]` – The action classes.
 
 ###### bind_host
 
@@ -4113,6 +6510,31 @@ Parameters:
 - ###### **`host`**
 
   (`Any`) – The constructed Agent or Team to bind as the history source.
+
+###### display_labels
+
+```python
+display_labels(
+    function_name: str, tool_args: dict[str, Any] | str | None
+) -> tuple[str, str | None]
+```
+
+Resolve the human labels of one call to this toolkit.
+
+Parameters:
+
+- ###### **`function_name`**
+
+  (`str`) – Technical name of the called function.
+
+- ###### **`tool_args`**
+
+  (`dict[str, Any] | str | None`) – Call arguments; used by toolkits whose label depends on them.
+
+Returns:
+
+- `str` – (tool label, function label). The function label is the function's title, else its
+- `str | None` – humanized name when the toolkit has several functions, else None.
 
 ###### outline_chat_history
 
@@ -4137,11 +6559,11 @@ Parameters:
 
 - ###### **`first`**
 
-  (`int | None`, default: `None` ) – Return only the first N messages (oldest). Use this to reach the start of the conversation, e.g. the user's first request.
+  (`int | None`, default: `None` ) – Return only the first N messages (oldest), at most 200. Use this to reach the start of the conversation, e.g. the user's first request.
 
 - ###### **`last`**
 
-  (`int | None`, default: `None` ) – Return only the last N messages (most recent). Mutually exclusive with first.
+  (`int | None`, default: `None` ) – Return only the last N messages (most recent), at most 200. Mutually exclusive with first.
 
 - ###### **`offset`**
 
@@ -4150,8 +6572,9 @@ Parameters:
 Returns:
 
 - `str` – JSON string: {"total", "returned", "offset", "messages": \[{"ord", "id", "role",
-- `str` – "ts", "chars", "preview", ...}\]}. "total" is the full count after filtering, so
-- `str` – an empty "messages" with "total": 0 means the thread is genuinely empty.
+- `str` – "ts", "chars", "preview", ...}\]} plus a "note" when the page was capped. "total"
+- `str` – is the full count after filtering (null when last is used). Without
+- `str` – first/last at most 50 messages are returned.
 
 ###### read_chat_messages
 
@@ -4167,22 +6590,23 @@ Parameters:
 
 - ###### **`ids`**
 
-  (`list[str]`) – The message ids to read, taken from an earlier outline_chat_history call.
+  (`list[str]`) – The message ids to read (at most 50), taken from an earlier outline_chat_history call.
 
 - ###### **`max_content_chars`**
 
-  (`int`, default: `4000` ) – Truncate each message body to this many characters (default 4000).
+  (`int`, default: `4000` ) – Truncate each message body to this many characters (default 4000, at most 20000).
 
 Returns:
 
-- `str` – JSON string: {"messages": [{"id", "role", "ts", "content", ...}], "missing": [...]}.
-- `str` – Any requested id that no longer exists is listed under "missing".
+- `str` – JSON string: {"messages": [{"id", "role", "ts", "content", ...}], "missing": [...]}
+- `str` – plus a "note" when a limit was capped. Any requested id that no longer exists is
+- `str` – listed under "missing".
 
 ##### DefaultToolkits
 
 Assemble the default DigitalKin toolkits (chat history, user profile, registry).
 
-Two-phase usage — ChatHistoryTools needs the constructed Agent/Team::
+Two-phase usage — ChatHistoryTools and LoadManager need the constructed Agent/Team::
 
 ```text
 tools = DefaultToolkits.build(context, session_id=sid)
@@ -4194,7 +6618,7 @@ In team mode call :meth:`bind_host` again with the `Team` so history reads targe
 
 Methods:
 
-- **`bind_host`** – Late-bind the constructed Agent/Team into ChatHistoryTools (delegates).
+- **`bind_host`** – Late-bind the constructed Agent/Team into ChatHistoryTools, the LoadManager and ServicesManager.
 - **`build`** – Build the default toolkits from a module context.
 
 ###### bind_host
@@ -4203,7 +6627,9 @@ Methods:
 bind_host(tools: list[Any] | Callable[..., list[Any]] | None, host: Any) -> None
 ```
 
-Late-bind the constructed Agent/Team into ChatHistoryTools (delegates).
+Late-bind the constructed Agent/Team into ChatHistoryTools, the LoadManager and ServicesManager.
+
+The LoadManager is rebound to `host.tools` when the host holds a plain list (a sub-agent, which copies the list it is given); a tools factory keeps its binding. ServicesManager gets the host's model as the writer of its `generate` sections.
 
 Parameters:
 
@@ -4218,12 +6644,18 @@ Parameters:
 ###### build
 
 ```python
-build(context: ModuleContext, session_id: str | None = None) -> list[Toolkit]
+build(
+    context: ModuleContext,
+    session_id: str | None = None,
+    *,
+    tools: list[Any] | None = None,
+    chat_history: bool = True,
+) -> list[Any]
 ```
 
 Build the default toolkits from a module context.
 
-Includes the three registry managers (Tools / Services / Kins) only when `context.setup` is wired (they combine setup CRUD with registry search). LoadManager is always added and bound to the returned list so dynamically-loaded tools land in the exact list the agent's factory splats.
+`UserProfileTools` is added only when `context.user_profile` is wired, the three registry managers (Tools / Services / Kins) only when `context.setup` is. LoadManager is always added last and bound to the returned list so dynamically-loaded tools land in the exact list the agent's factory splats.
 
 Parameters:
 
@@ -4235,9 +6667,17 @@ Parameters:
 
   (`str | None`, default: `None` ) – The Agno session whose chat history should be readable.
 
+- ###### **`tools`**
+
+  (`list[Any] | None`, default: `None` ) – Toolkits the defaults are appended to, in place; this same list is returned.
+
+- ###### **`chat_history`**
+
+  (`bool`, default: `True` ) – False for sub-agents (team members, workflow steps), which have no session of their own to read.
+
 Returns:
 
-- `list[Toolkit]` – [ChatHistoryTools, UserProfileTools, (ToolsManager, ServicesManager, KinsManager)?, LoadManager].
+- `list[Any]` – [\*tools, ChatHistoryTools?, UserProfileTools?, (ToolsManager, ServicesManager, KinsManager)?, LoadManager].
 
 ##### DkToolkit
 
@@ -4247,6 +6687,7 @@ DkToolkit(
     tools: list[Any],
     context: ModuleContext | None = None,
     external_execution_required_tools: list[str] | None = None,
+    display_name: str | None = None,
 )
 ```
 
@@ -4280,6 +6721,84 @@ Parameters:
 - ###### **`external_execution_required_tools`**
 
   (`list[str] | None`, default: `None` ) – Tool names Agno must pause on (executed outside the agent loop) instead of running their entrypoint.
+
+- ###### **`display_name`**
+
+  (`str | None`, default: `None` ) – Human label of the toolkit shown to users; defaults to the humanized name.
+
+Methods:
+
+- **`action_label`** – Label of the action a manager call selects through its action discriminator.
+- **`action_members`** – Action classes of a manager: the class itself, or the members of its discriminated union.
+- **`display_labels`** – Resolve the human labels of one call to this toolkit.
+
+###### action_label
+
+```python
+action_label(tool_args: dict[str, Any] | str | None, actions: Any) -> str | None
+```
+
+Label of the action a manager call selects through its `action` discriminator.
+
+The action arrives as a dict, a JSON string of that dict, or a bare discriminator when the model flattened the call. Only a clean identifier is ever labelled, never a raw payload.
+
+Parameters:
+
+- ###### **`tool_args`**
+
+  (`dict[str, Any] | str | None`) – Call arguments of a manager tool.
+
+- ###### **`actions`**
+
+  (`Any`) – The manager's action class, or the Annotated discriminated union of them.
+
+Returns:
+
+- `str | None` – The matching action's display_name, the humanized discriminator for an unknown or
+- `str | None` – unlabelled action, or None when no discriminator resolves.
+
+###### action_members
+
+```python
+action_members(actions: Any) -> tuple[Any, ...]
+```
+
+Action classes of a manager: the class itself, or the members of its discriminated union.
+
+Parameters:
+
+- ###### **`actions`**
+
+  (`Any`) – One action class, or Annotated[A | B, Field(discriminator="action")].
+
+Returns:
+
+- `tuple[Any, ...]` – The action classes.
+
+###### display_labels
+
+```python
+display_labels(
+    function_name: str, tool_args: dict[str, Any] | str | None
+) -> tuple[str, str | None]
+```
+
+Resolve the human labels of one call to this toolkit.
+
+Parameters:
+
+- ###### **`function_name`**
+
+  (`str`) – Technical name of the called function.
+
+- ###### **`tool_args`**
+
+  (`dict[str, Any] | str | None`) – Call arguments; used by toolkits whose label depends on them.
+
+Returns:
+
+- `str` – (tool label, function label). The function label is the function's title, else its
+- `str | None` – humanized name when the toolkit has several functions, else None.
 
 ##### KinsManager
 
@@ -4326,7 +6845,77 @@ Parameters:
 
 Methods:
 
+- **`action_label`** – Label of the action a manager call selects through its action discriminator.
+- **`action_members`** – Action classes of a manager: the class itself, or the members of its discriminated union.
+- **`display_labels`** – Label the manager and the action this call selects.
 - **`kins_manager`** – Dispatch a Kin operation (search / update / delete / change_visibility / versions).
+
+###### action_label
+
+```python
+action_label(tool_args: dict[str, Any] | str | None, actions: Any) -> str | None
+```
+
+Label of the action a manager call selects through its `action` discriminator.
+
+The action arrives as a dict, a JSON string of that dict, or a bare discriminator when the model flattened the call. Only a clean identifier is ever labelled, never a raw payload.
+
+Parameters:
+
+- ###### **`tool_args`**
+
+  (`dict[str, Any] | str | None`) – Call arguments of a manager tool.
+
+- ###### **`actions`**
+
+  (`Any`) – The manager's action class, or the Annotated discriminated union of them.
+
+Returns:
+
+- `str | None` – The matching action's display_name, the humanized discriminator for an unknown or
+- `str | None` – unlabelled action, or None when no discriminator resolves.
+
+###### action_members
+
+```python
+action_members(actions: Any) -> tuple[Any, ...]
+```
+
+Action classes of a manager: the class itself, or the members of its discriminated union.
+
+Parameters:
+
+- ###### **`actions`**
+
+  (`Any`) – One action class, or Annotated[A | B, Field(discriminator="action")].
+
+Returns:
+
+- `tuple[Any, ...]` – The action classes.
+
+###### display_labels
+
+```python
+display_labels(
+    function_name: str, tool_args: dict[str, Any] | str | None
+) -> tuple[str, str | None]
+```
+
+Label the manager and the action this call selects.
+
+Parameters:
+
+- ###### **`function_name`**
+
+  (`str`) – Technical name of the called function (the manager's single tool).
+
+- ###### **`tool_args`**
+
+  (`dict[str, Any] | str | None`) – Call arguments carrying the action discriminator.
+
+Returns:
+
+- `tuple[str, str | None]` – (manager label, action label).
 
 ###### kins_manager
 
@@ -4381,8 +6970,14 @@ Parameters:
 
 Methods:
 
+- **`action_label`** – Label of the action a manager call selects through its action discriminator.
+- **`action_members`** – Action classes of a manager: the class itself, or the members of its discriminated union.
+- **`bind_to`** – Bind to the tool list the constructed agent's runs read.
 - **`bind_tools`** – Bind the live tool list that a load appends newly-loaded tools to.
+- **`display_labels`** – Label the loader and the load action this call selects.
+- **`find`** – Locate the LoadManager in an agent's tools.
 - **`load_manager`** – Load a discovered object into the agent so it becomes usable right now.
+- **`resolve_requirement`** – Run a paused load_manager requirement with this loader and record its result.
 - **`run_paused`** – Validate a paused load_manager call and run the load (runner entry point).
 
 Attributes:
@@ -4397,6 +6992,65 @@ tool_name: str
 
 The external tool name the runner pauses on and routes to :meth:`run_paused`.
 
+###### action_label
+
+```python
+action_label(tool_args: dict[str, Any] | str | None, actions: Any) -> str | None
+```
+
+Label of the action a manager call selects through its `action` discriminator.
+
+The action arrives as a dict, a JSON string of that dict, or a bare discriminator when the model flattened the call. Only a clean identifier is ever labelled, never a raw payload.
+
+Parameters:
+
+- ###### **`tool_args`**
+
+  (`dict[str, Any] | str | None`) – Call arguments of a manager tool.
+
+- ###### **`actions`**
+
+  (`Any`) – The manager's action class, or the Annotated discriminated union of them.
+
+Returns:
+
+- `str | None` – The matching action's display_name, the humanized discriminator for an unknown or
+- `str | None` – unlabelled action, or None when no discriminator resolves.
+
+###### action_members
+
+```python
+action_members(actions: Any) -> tuple[Any, ...]
+```
+
+Action classes of a manager: the class itself, or the members of its discriminated union.
+
+Parameters:
+
+- ###### **`actions`**
+
+  (`Any`) – One action class, or Annotated[A | B, Field(discriminator="action")].
+
+Returns:
+
+- `tuple[Any, ...]` – The action classes.
+
+###### bind_to
+
+```python
+bind_to(agent: Agent | Team) -> None
+```
+
+Bind to the tool list the constructed agent's runs read.
+
+`Agent` copies a plain tools list, so a loader bound before construction would append loaded tools to a list no run sees. A tools factory keeps the binding to the list it closes over, so this is a no-op then.
+
+Parameters:
+
+- ###### **`agent`**
+
+  (`Agent | Team`) – The constructed Agent or Team carrying this loader among its tools.
+
 ###### bind_tools
 
 ```python
@@ -4410,6 +7064,48 @@ Parameters:
 - ###### **`base_tools`**
 
   (`list[Any]`) – The exact list the agent's make_tools_factory closes over, so an appended toolkit is visible on the next run.
+
+###### display_labels
+
+```python
+display_labels(
+    function_name: str, tool_args: dict[str, Any] | str | None
+) -> tuple[str, str | None]
+```
+
+Label the loader and the load action this call selects.
+
+Parameters:
+
+- ###### **`function_name`**
+
+  (`str`) – Technical name of the called function (load_manager).
+
+- ###### **`tool_args`**
+
+  (`dict[str, Any] | str | None`) – Call arguments carrying the action discriminator.
+
+Returns:
+
+- `tuple[str, str | None]` – (loader label, action label).
+
+###### find
+
+```python
+find(tools: Any) -> LoadManager | None
+```
+
+Locate the LoadManager in an agent's tools.
+
+Parameters:
+
+- ###### **`tools`**
+
+  (`Any`) – agent.tools — a tools list, or a make_tools_factory callable.
+
+Returns:
+
+- `LoadManager | None` – The first LoadManager found, or None when no loader is wired.
 
 ###### load_manager
 
@@ -4432,6 +7128,26 @@ Returns:
 - `str` – The canonical envelope; on success output names the now-callable functions, on
 - `str` – failure error carries a distinct message. Check metadata.success.
 
+###### resolve_requirement
+
+```python
+resolve_requirement(requirement: RunRequirement) -> bool
+```
+
+Run a paused `load_manager` requirement with this loader and record its result.
+
+Used for sub-agents (team members, workflow step agents), whose pause Agno lifts onto the parent run as a requirement.
+
+Parameters:
+
+- ###### **`requirement`**
+
+  (`RunRequirement`) – One requirement of the paused run.
+
+Returns:
+
+- `bool` – True when the requirement was a pending load_manager call and is now resolved.
+
 ###### run_paused
 
 ```python
@@ -4446,12 +7162,219 @@ Parameters:
 
 - ###### **`tool_args`**
 
-  (`dict[str, Any]`) – The raw tool arguments from the paused call ({"action": {...}}, or the flattened {"action": "tool", "setup_id": ...} some models send instead).
+  (`dict[str, Any]`) – The raw tool arguments from the paused call ({"action": {...}}, the flattened {"action": "tool", "setup_id": ...} or the action object as a JSON string, both of which some models send instead).
 
 Returns:
 
 - `str` – The canonical {output|error, metadata} envelope the runner writes back as the
 - `str` – tool result.
+
+##### MediaViewerTools
+
+```python
+MediaViewerTools(
+    filesystem: FilesystemStrategy, *, image: bool, audio: bool, video: bool
+)
+```
+
+```
+              flowchart TD
+              digitalkin.community.agno.toolkits.MediaViewerTools[MediaViewerTools]
+
+              
+
+              click digitalkin.community.agno.toolkits.MediaViewerTools href "" "digitalkin.community.agno.toolkits.MediaViewerTools"
+```
+
+Load uploaded media from the filesystem so the model perceives it.
+
+Only the tools the model can use are registered: pass the model's capabilities as the `image` / `audio` / `video` flags. With every flag off the toolkit has no tools.
+
+Parameters:
+
+- ###### **`filesystem`**
+
+  (`FilesystemStrategy`) – The filesystem strategy the media is fetched from.
+
+- ###### **`image`**
+
+  (`bool`) – Register view_image (the model accepts image input).
+
+- ###### **`audio`**
+
+  (`bool`) – Register listen_audio (the model accepts audio input).
+
+- ###### **`video`**
+
+  (`bool`) – Register watch_video (the model accepts video input).
+
+Methods:
+
+- **`listen_audio`** – Load an uploaded audio so you can hear it. Call this when you need to perceive the content of an audio.
+- **`media_format`** – Derive Agno's short media format (png, mp3, mov) from a MIME type.
+- **`view_image`** – Load an uploaded image so you can see it. Call this when you need to perceive the visual content of an image.
+- **`watch_video`** – Load an uploaded video so you can watch it. Call this when you need to perceive the content of a video.
+
+###### listen_audio
+
+```python
+listen_audio(file_id: str) -> ToolResult
+```
+
+Load an uploaded audio so you can hear it. Call this when you need to perceive the content of an audio.
+
+Parameters:
+
+- ###### **`file_id`**
+
+  (`str`) – The unique identifier of the audio.
+
+Returns:
+
+- `ToolResult` – The audio content for auditory perception.
+
+###### media_format
+
+```python
+media_format(content_type: str | None) -> str | None
+```
+
+Derive Agno's short media `format` (`png`, `mp3`, `mov`) from a MIME type.
+
+`FilesystemRecord.content_type` is a full MIME type; Agno's `format` expects the bare subtype, and a MIME type there yields `data:image/image/png;...`, which providers reject.
+
+Parameters:
+
+- ###### **`content_type`**
+
+  (`str | None`) – A MIME type such as image/png or audio/mpeg.
+
+Returns:
+
+- `str | None` – The short format, or None for a missing, malformed or non-media MIME type (Agno
+- `str | None` – then falls back to magic-byte detection).
+
+###### view_image
+
+```python
+view_image(file_id: str) -> ToolResult
+```
+
+Load an uploaded image so you can see it. Call this when you need to perceive the visual content of an image.
+
+Parameters:
+
+- ###### **`file_id`**
+
+  (`str`) – The unique identifier of the image.
+
+Returns:
+
+- `ToolResult` – The image content for visual perception.
+
+###### watch_video
+
+```python
+watch_video(file_id: str) -> ToolResult
+```
+
+Load an uploaded video so you can watch it. Call this when you need to perceive the content of a video.
+
+Parameters:
+
+- ###### **`file_id`**
+
+  (`str`) – The unique identifier of the video.
+
+Returns:
+
+- `ToolResult` – The video content for visual perception.
+
+##### ModuleToolkits
+
+Turn tool selections and runtime-loaded tools into agent toolkits.
+
+`tool_cache` holds one shared `ToolModuleInfo` per setup; every toolkit filters it to its own triggers without mutating it, so agents sharing a setup each see only their selection.
+
+Methods:
+
+- **`build`** – Build the selected toolkits followed by the mission's runtime-loaded ones.
+- **`for_loaded`** – Build a toolkit for each tool the agent loaded at runtime during this mission.
+- **`for_selections`** – Build one toolkit per selection, keeping only the triggers enabled in it.
+
+###### build
+
+```python
+build(
+    context: ModuleContext, selections: Collection[ToolSelection]
+) -> list[ModuleToolkit]
+```
+
+Build the selected toolkits followed by the mission's runtime-loaded ones.
+
+Parameters:
+
+- ###### **`context`**
+
+  (`ModuleContext`) – Module context carrying the tool cache.
+
+- ###### **`selections`**
+
+  (`Collection[ToolSelection]`) – The agent's tool selections.
+
+Returns:
+
+- `list[ModuleToolkit]` – meth:for_selections then :meth:for_loaded, excluding the setups a selection attached.
+
+###### for_loaded
+
+```python
+for_loaded(
+    context: ModuleContext, exclude: Collection[str] = ()
+) -> list[ModuleToolkit]
+```
+
+Build a toolkit for each tool the agent loaded at runtime during this mission.
+
+The tool cache's mission-scoped `dynamic` layer is rehydrated from storage at the start of every turn, so re-attaching it is what makes a load outlive the turn that made it. A loaded tool is loaded whole: no trigger filter applies.
+
+Parameters:
+
+- ###### **`context`**
+
+  (`ModuleContext`) – Module context carrying the tool cache.
+
+- ###### **`exclude`**
+
+  (`Collection[str]`, default: `()` ) – Setup ids already attached through a selection; loading one again would duplicate its function names.
+
+Returns:
+
+- `list[ModuleToolkit]` – The toolkits that resolved to at least one tool.
+
+###### for_selections
+
+```python
+for_selections(
+    context: ModuleContext, selections: Iterable[ToolSelection]
+) -> list[ModuleToolkit]
+```
+
+Build one toolkit per selection, keeping only the triggers enabled in it.
+
+Parameters:
+
+- ###### **`context`**
+
+  (`ModuleContext`) – Module context carrying the tool cache.
+
+- ###### **`selections`**
+
+  (`Iterable[ToolSelection]`) – The agent's tool selections (setup id + trigger flags).
+
+Returns:
+
+- `list[ModuleToolkit]` – The toolkits that resolved to at least one tool.
 
 ##### ServicesManager
 
@@ -4480,7 +7403,7 @@ ServicesManager(
               click digitalkin.community.agno.toolkits.base.DkToolkit href "" "digitalkin.community.agno.toolkits.base.DkToolkit"
 ```
 
-Manage Service setups (SERVICE): create, search, load, update, delete, visibility, versions.
+Manage Service setups (SERVICE): CRUD, structure reads, load, edits, update_structure, generate.
 
 Parameters:
 
@@ -4498,7 +7421,94 @@ Parameters:
 
 Methods:
 
-- **`services_manager`** – Dispatch a Service operation (create / search / load / update / delete / visibility / versions).
+- **`action_label`** – Label of the action a manager call selects through its action discriminator.
+- **`action_members`** – Action classes of a manager: the class itself, or the members of its discriminated union.
+- **`bind_writer`** – Take a copy of model as the writer of generate sections.
+- **`display_labels`** – Label the manager and the action this call selects.
+- **`services_manager`** – Dispatch a Service operation (create, search, structure, search_structure, load, update, patch, append, ...).
+
+###### action_label
+
+```python
+action_label(tool_args: dict[str, Any] | str | None, actions: Any) -> str | None
+```
+
+Label of the action a manager call selects through its `action` discriminator.
+
+The action arrives as a dict, a JSON string of that dict, or a bare discriminator when the model flattened the call. Only a clean identifier is ever labelled, never a raw payload.
+
+Parameters:
+
+- ###### **`tool_args`**
+
+  (`dict[str, Any] | str | None`) – Call arguments of a manager tool.
+
+- ###### **`actions`**
+
+  (`Any`) – The manager's action class, or the Annotated discriminated union of them.
+
+Returns:
+
+- `str | None` – The matching action's display_name, the humanized discriminator for an unknown or
+- `str | None` – unlabelled action, or None when no discriminator resolves.
+
+###### action_members
+
+```python
+action_members(actions: Any) -> tuple[Any, ...]
+```
+
+Action classes of a manager: the class itself, or the members of its discriminated union.
+
+Parameters:
+
+- ###### **`actions`**
+
+  (`Any`) – One action class, or Annotated[A | B, Field(discriminator="action")].
+
+Returns:
+
+- `tuple[Any, ...]` – The action classes.
+
+###### bind_writer
+
+```python
+bind_writer(model: Model) -> None
+```
+
+Take a copy of `model` as the writer of `generate` sections.
+
+A copy, so a section never shares the agent's per-request state, and without the agent's history compactor: a section request carries no history. Every other setting, reasoning included, stays the agent's.
+
+Parameters:
+
+- ###### **`model`**
+
+  (`Model`) – The model of the agent or team this toolkit serves.
+
+###### display_labels
+
+```python
+display_labels(
+    function_name: str, tool_args: dict[str, Any] | str | None
+) -> tuple[str, str | None]
+```
+
+Label the manager and the action this call selects.
+
+Parameters:
+
+- ###### **`function_name`**
+
+  (`str`) – Technical name of the called function (the manager's single tool).
+
+- ###### **`tool_args`**
+
+  (`dict[str, Any] | str | None`) – Call arguments carrying the action discriminator.
+
+Returns:
+
+- `tuple[str, str | None]` – (manager label, action label).
 
 ###### services_manager
 
@@ -4506,7 +7516,7 @@ Methods:
 services_manager(action: ServiceActions | None = None, **fields: Any) -> str
 ```
 
-Dispatch a Service operation (create / search / load / update / delete / visibility / versions).
+Dispatch a Service operation (create, search, structure, search_structure, load, update, patch, append, ...).
 
 Parameters:
 
@@ -4567,7 +7577,77 @@ Parameters:
 
 Methods:
 
+- **`action_label`** – Label of the action a manager call selects through its action discriminator.
+- **`action_members`** – Action classes of a manager: the class itself, or the members of its discriminated union.
+- **`display_labels`** – Label the manager and the action this call selects.
 - **`tools_manager`** – Administer tool setups (search / get / update / delete / change_visibility).
+
+###### action_label
+
+```python
+action_label(tool_args: dict[str, Any] | str | None, actions: Any) -> str | None
+```
+
+Label of the action a manager call selects through its `action` discriminator.
+
+The action arrives as a dict, a JSON string of that dict, or a bare discriminator when the model flattened the call. Only a clean identifier is ever labelled, never a raw payload.
+
+Parameters:
+
+- ###### **`tool_args`**
+
+  (`dict[str, Any] | str | None`) – Call arguments of a manager tool.
+
+- ###### **`actions`**
+
+  (`Any`) – The manager's action class, or the Annotated discriminated union of them.
+
+Returns:
+
+- `str | None` – The matching action's display_name, the humanized discriminator for an unknown or
+- `str | None` – unlabelled action, or None when no discriminator resolves.
+
+###### action_members
+
+```python
+action_members(actions: Any) -> tuple[Any, ...]
+```
+
+Action classes of a manager: the class itself, or the members of its discriminated union.
+
+Parameters:
+
+- ###### **`actions`**
+
+  (`Any`) – One action class, or Annotated[A | B, Field(discriminator="action")].
+
+Returns:
+
+- `tuple[Any, ...]` – The action classes.
+
+###### display_labels
+
+```python
+display_labels(
+    function_name: str, tool_args: dict[str, Any] | str | None
+) -> tuple[str, str | None]
+```
+
+Label the manager and the action this call selects.
+
+Parameters:
+
+- ###### **`function_name`**
+
+  (`str`) – Technical name of the called function (the manager's single tool).
+
+- ###### **`tool_args`**
+
+  (`dict[str, Any] | str | None`) – Call arguments carrying the action discriminator.
+
+Returns:
+
+- `tuple[str, str | None]` – (manager label, action label).
 
 ###### tools_manager
 
@@ -4628,7 +7708,78 @@ Parameters:
 
 Methods:
 
+- **`action_label`** – Label of the action a manager call selects through its action discriminator.
+- **`action_members`** – Action classes of a manager: the class itself, or the members of its discriminated union.
+- **`display_labels`** – Resolve the human labels of one call to this toolkit.
 - **`get_user_profile`** – Retrieve the current user's profile: name, email, subscription plan, remaining credits, and mission cost.
+
+###### action_label
+
+```python
+action_label(tool_args: dict[str, Any] | str | None, actions: Any) -> str | None
+```
+
+Label of the action a manager call selects through its `action` discriminator.
+
+The action arrives as a dict, a JSON string of that dict, or a bare discriminator when the model flattened the call. Only a clean identifier is ever labelled, never a raw payload.
+
+Parameters:
+
+- ###### **`tool_args`**
+
+  (`dict[str, Any] | str | None`) – Call arguments of a manager tool.
+
+- ###### **`actions`**
+
+  (`Any`) – The manager's action class, or the Annotated discriminated union of them.
+
+Returns:
+
+- `str | None` – The matching action's display_name, the humanized discriminator for an unknown or
+- `str | None` – unlabelled action, or None when no discriminator resolves.
+
+###### action_members
+
+```python
+action_members(actions: Any) -> tuple[Any, ...]
+```
+
+Action classes of a manager: the class itself, or the members of its discriminated union.
+
+Parameters:
+
+- ###### **`actions`**
+
+  (`Any`) – One action class, or Annotated[A | B, Field(discriminator="action")].
+
+Returns:
+
+- `tuple[Any, ...]` – The action classes.
+
+###### display_labels
+
+```python
+display_labels(
+    function_name: str, tool_args: dict[str, Any] | str | None
+) -> tuple[str, str | None]
+```
+
+Resolve the human labels of one call to this toolkit.
+
+Parameters:
+
+- ###### **`function_name`**
+
+  (`str`) – Technical name of the called function.
+
+- ###### **`tool_args`**
+
+  (`dict[str, Any] | str | None`) – Call arguments; used by toolkits whose label depends on them.
+
+Returns:
+
+- `str` – (tool label, function label). The function label is the function's title, else its
+- `str | None` – humanized name when the toolkit has several functions, else None.
 
 ###### get_user_profile
 
@@ -4666,6 +7817,7 @@ DkToolkit(
     tools: list[Any],
     context: ModuleContext | None = None,
     external_execution_required_tools: list[str] | None = None,
+    display_name: str | None = None,
 )
 ```
 
@@ -4699,6 +7851,84 @@ Parameters:
 - ###### **`external_execution_required_tools`**
 
   (`list[str] | None`, default: `None` ) – Tool names Agno must pause on (executed outside the agent loop) instead of running their entrypoint.
+
+- ###### **`display_name`**
+
+  (`str | None`, default: `None` ) – Human label of the toolkit shown to users; defaults to the humanized name.
+
+Methods:
+
+- **`action_label`** – Label of the action a manager call selects through its action discriminator.
+- **`action_members`** – Action classes of a manager: the class itself, or the members of its discriminated union.
+- **`display_labels`** – Resolve the human labels of one call to this toolkit.
+
+###### action_label
+
+```python
+action_label(tool_args: dict[str, Any] | str | None, actions: Any) -> str | None
+```
+
+Label of the action a manager call selects through its `action` discriminator.
+
+The action arrives as a dict, a JSON string of that dict, or a bare discriminator when the model flattened the call. Only a clean identifier is ever labelled, never a raw payload.
+
+Parameters:
+
+- ###### **`tool_args`**
+
+  (`dict[str, Any] | str | None`) – Call arguments of a manager tool.
+
+- ###### **`actions`**
+
+  (`Any`) – The manager's action class, or the Annotated discriminated union of them.
+
+Returns:
+
+- `str | None` – The matching action's display_name, the humanized discriminator for an unknown or
+- `str | None` – unlabelled action, or None when no discriminator resolves.
+
+###### action_members
+
+```python
+action_members(actions: Any) -> tuple[Any, ...]
+```
+
+Action classes of a manager: the class itself, or the members of its discriminated union.
+
+Parameters:
+
+- ###### **`actions`**
+
+  (`Any`) – One action class, or Annotated[A | B, Field(discriminator="action")].
+
+Returns:
+
+- `tuple[Any, ...]` – The action classes.
+
+###### display_labels
+
+```python
+display_labels(
+    function_name: str, tool_args: dict[str, Any] | str | None
+) -> tuple[str, str | None]
+```
+
+Resolve the human labels of one call to this toolkit.
+
+Parameters:
+
+- ###### **`function_name`**
+
+  (`str`) – Technical name of the called function.
+
+- ###### **`tool_args`**
+
+  (`dict[str, Any] | str | None`) – Call arguments; used by toolkits whose label depends on them.
+
+Returns:
+
+- `str` – (tool label, function label). The function label is the function's title, else its
+- `str | None` – humanized name when the toolkit has several functions, else None.
 
 ##### chat_history
 
@@ -4752,9 +7982,55 @@ Parameters:
 
 Methods:
 
+- **`action_label`** – Label of the action a manager call selects through its action discriminator.
+- **`action_members`** – Action classes of a manager: the class itself, or the members of its discriminated union.
 - **`bind_host`** – Late-bind the runtime Agent/Team into the ChatHistoryTools instance, if present.
+- **`display_labels`** – Resolve the human labels of one call to this toolkit.
 - **`outline_chat_history`** – List the conversation as a cheap metadata index — call this FIRST.
 - **`read_chat_messages`** – Fetch the full content of specific messages by id (from outline_chat_history).
+
+###### action_label
+
+```python
+action_label(tool_args: dict[str, Any] | str | None, actions: Any) -> str | None
+```
+
+Label of the action a manager call selects through its `action` discriminator.
+
+The action arrives as a dict, a JSON string of that dict, or a bare discriminator when the model flattened the call. Only a clean identifier is ever labelled, never a raw payload.
+
+Parameters:
+
+- ###### **`tool_args`**
+
+  (`dict[str, Any] | str | None`) – Call arguments of a manager tool.
+
+- ###### **`actions`**
+
+  (`Any`) – The manager's action class, or the Annotated discriminated union of them.
+
+Returns:
+
+- `str | None` – The matching action's display_name, the humanized discriminator for an unknown or
+- `str | None` – unlabelled action, or None when no discriminator resolves.
+
+###### action_members
+
+```python
+action_members(actions: Any) -> tuple[Any, ...]
+```
+
+Action classes of a manager: the class itself, or the members of its discriminated union.
+
+Parameters:
+
+- ###### **`actions`**
+
+  (`Any`) – One action class, or Annotated[A | B, Field(discriminator="action")].
+
+Returns:
+
+- `tuple[Any, ...]` – The action classes.
 
 ###### bind_host
 
@@ -4775,6 +8051,31 @@ Parameters:
 - ###### **`host`**
 
   (`Any`) – The constructed Agent or Team to bind as the history source.
+
+###### display_labels
+
+```python
+display_labels(
+    function_name: str, tool_args: dict[str, Any] | str | None
+) -> tuple[str, str | None]
+```
+
+Resolve the human labels of one call to this toolkit.
+
+Parameters:
+
+- ###### **`function_name`**
+
+  (`str`) – Technical name of the called function.
+
+- ###### **`tool_args`**
+
+  (`dict[str, Any] | str | None`) – Call arguments; used by toolkits whose label depends on them.
+
+Returns:
+
+- `str` – (tool label, function label). The function label is the function's title, else its
+- `str | None` – humanized name when the toolkit has several functions, else None.
 
 ###### outline_chat_history
 
@@ -4799,11 +8100,11 @@ Parameters:
 
 - ###### **`first`**
 
-  (`int | None`, default: `None` ) – Return only the first N messages (oldest). Use this to reach the start of the conversation, e.g. the user's first request.
+  (`int | None`, default: `None` ) – Return only the first N messages (oldest), at most 200. Use this to reach the start of the conversation, e.g. the user's first request.
 
 - ###### **`last`**
 
-  (`int | None`, default: `None` ) – Return only the last N messages (most recent). Mutually exclusive with first.
+  (`int | None`, default: `None` ) – Return only the last N messages (most recent), at most 200. Mutually exclusive with first.
 
 - ###### **`offset`**
 
@@ -4812,8 +8113,9 @@ Parameters:
 Returns:
 
 - `str` – JSON string: {"total", "returned", "offset", "messages": \[{"ord", "id", "role",
-- `str` – "ts", "chars", "preview", ...}\]}. "total" is the full count after filtering, so
-- `str` – an empty "messages" with "total": 0 means the thread is genuinely empty.
+- `str` – "ts", "chars", "preview", ...}\]} plus a "note" when the page was capped. "total"
+- `str` – is the full count after filtering (null when last is used). Without
+- `str` – first/last at most 50 messages are returned.
 
 ###### read_chat_messages
 
@@ -4829,16 +8131,17 @@ Parameters:
 
 - ###### **`ids`**
 
-  (`list[str]`) – The message ids to read, taken from an earlier outline_chat_history call.
+  (`list[str]`) – The message ids to read (at most 50), taken from an earlier outline_chat_history call.
 
 - ###### **`max_content_chars`**
 
-  (`int`, default: `4000` ) – Truncate each message body to this many characters (default 4000).
+  (`int`, default: `4000` ) – Truncate each message body to this many characters (default 4000, at most 20000).
 
 Returns:
 
-- `str` – JSON string: {"messages": [{"id", "role", "ts", "content", ...}], "missing": [...]}.
-- `str` – Any requested id that no longer exists is listed under "missing".
+- `str` – JSON string: {"messages": [{"id", "role", "ts", "content", ...}], "missing": [...]}
+- `str` – plus a "note" when a limit was capped. Any requested id that no longer exists is
+- `str` – listed under "missing".
 
 ##### defaults
 
@@ -4852,7 +8155,7 @@ Classes:
 
 Assemble the default DigitalKin toolkits (chat history, user profile, registry).
 
-Two-phase usage — ChatHistoryTools needs the constructed Agent/Team::
+Two-phase usage — ChatHistoryTools and LoadManager need the constructed Agent/Team::
 
 ```text
 tools = DefaultToolkits.build(context, session_id=sid)
@@ -4864,7 +8167,7 @@ In team mode call :meth:`bind_host` again with the `Team` so history reads targe
 
 Methods:
 
-- **`bind_host`** – Late-bind the constructed Agent/Team into ChatHistoryTools (delegates).
+- **`bind_host`** – Late-bind the constructed Agent/Team into ChatHistoryTools, the LoadManager and ServicesManager.
 - **`build`** – Build the default toolkits from a module context.
 
 ###### bind_host
@@ -4873,7 +8176,9 @@ Methods:
 bind_host(tools: list[Any] | Callable[..., list[Any]] | None, host: Any) -> None
 ```
 
-Late-bind the constructed Agent/Team into ChatHistoryTools (delegates).
+Late-bind the constructed Agent/Team into ChatHistoryTools, the LoadManager and ServicesManager.
+
+The LoadManager is rebound to `host.tools` when the host holds a plain list (a sub-agent, which copies the list it is given); a tools factory keeps its binding. ServicesManager gets the host's model as the writer of its `generate` sections.
 
 Parameters:
 
@@ -4888,12 +8193,18 @@ Parameters:
 ###### build
 
 ```python
-build(context: ModuleContext, session_id: str | None = None) -> list[Toolkit]
+build(
+    context: ModuleContext,
+    session_id: str | None = None,
+    *,
+    tools: list[Any] | None = None,
+    chat_history: bool = True,
+) -> list[Any]
 ```
 
 Build the default toolkits from a module context.
 
-Includes the three registry managers (Tools / Services / Kins) only when `context.setup` is wired (they combine setup CRUD with registry search). LoadManager is always added and bound to the returned list so dynamically-loaded tools land in the exact list the agent's factory splats.
+`UserProfileTools` is added only when `context.user_profile` is wired, the three registry managers (Tools / Services / Kins) only when `context.setup` is. LoadManager is always added last and bound to the returned list so dynamically-loaded tools land in the exact list the agent's factory splats.
 
 Parameters:
 
@@ -4905,9 +8216,240 @@ Parameters:
 
   (`str | None`, default: `None` ) – The Agno session whose chat history should be readable.
 
+- ###### **`tools`**
+
+  (`list[Any] | None`, default: `None` ) – Toolkits the defaults are appended to, in place; this same list is returned.
+
+- ###### **`chat_history`**
+
+  (`bool`, default: `True` ) – False for sub-agents (team members, workflow steps), which have no session of their own to read.
+
 Returns:
 
-- `list[Toolkit]` – [ChatHistoryTools, UserProfileTools, (ToolsManager, ServicesManager, KinsManager)?, LoadManager].
+- `list[Any]` – [\*tools, ChatHistoryTools?, UserProfileTools?, (ToolsManager, ServicesManager, KinsManager)?, LoadManager].
+
+##### media_viewer
+
+Toolkit letting the agent perceive uploaded media (images, audio, video).
+
+Classes:
+
+- **`MediaViewerTools`** – Load uploaded media from the filesystem so the model perceives it.
+
+###### MediaViewerTools
+
+```python
+MediaViewerTools(
+    filesystem: FilesystemStrategy, *, image: bool, audio: bool, video: bool
+)
+```
+
+```
+              flowchart TD
+              digitalkin.community.agno.toolkits.media_viewer.MediaViewerTools[MediaViewerTools]
+
+              
+
+              click digitalkin.community.agno.toolkits.media_viewer.MediaViewerTools href "" "digitalkin.community.agno.toolkits.media_viewer.MediaViewerTools"
+```
+
+Load uploaded media from the filesystem so the model perceives it.
+
+Only the tools the model can use are registered: pass the model's capabilities as the `image` / `audio` / `video` flags. With every flag off the toolkit has no tools.
+
+Parameters:
+
+- ###### **`filesystem`**
+
+  (`FilesystemStrategy`) – The filesystem strategy the media is fetched from.
+
+- ###### **`image`**
+
+  (`bool`) – Register view_image (the model accepts image input).
+
+- ###### **`audio`**
+
+  (`bool`) – Register listen_audio (the model accepts audio input).
+
+- ###### **`video`**
+
+  (`bool`) – Register watch_video (the model accepts video input).
+
+Methods:
+
+- **`listen_audio`** – Load an uploaded audio so you can hear it. Call this when you need to perceive the content of an audio.
+- **`media_format`** – Derive Agno's short media format (png, mp3, mov) from a MIME type.
+- **`view_image`** – Load an uploaded image so you can see it. Call this when you need to perceive the visual content of an image.
+- **`watch_video`** – Load an uploaded video so you can watch it. Call this when you need to perceive the content of a video.
+
+###### listen_audio
+
+```python
+listen_audio(file_id: str) -> ToolResult
+```
+
+Load an uploaded audio so you can hear it. Call this when you need to perceive the content of an audio.
+
+Parameters:
+
+- ###### **`file_id`**
+
+  (`str`) – The unique identifier of the audio.
+
+Returns:
+
+- `ToolResult` – The audio content for auditory perception.
+
+###### media_format
+
+```python
+media_format(content_type: str | None) -> str | None
+```
+
+Derive Agno's short media `format` (`png`, `mp3`, `mov`) from a MIME type.
+
+`FilesystemRecord.content_type` is a full MIME type; Agno's `format` expects the bare subtype, and a MIME type there yields `data:image/image/png;...`, which providers reject.
+
+Parameters:
+
+- ###### **`content_type`**
+
+  (`str | None`) – A MIME type such as image/png or audio/mpeg.
+
+Returns:
+
+- `str | None` – The short format, or None for a missing, malformed or non-media MIME type (Agno
+- `str | None` – then falls back to magic-byte detection).
+
+###### view_image
+
+```python
+view_image(file_id: str) -> ToolResult
+```
+
+Load an uploaded image so you can see it. Call this when you need to perceive the visual content of an image.
+
+Parameters:
+
+- ###### **`file_id`**
+
+  (`str`) – The unique identifier of the image.
+
+Returns:
+
+- `ToolResult` – The image content for visual perception.
+
+###### watch_video
+
+```python
+watch_video(file_id: str) -> ToolResult
+```
+
+Load an uploaded video so you can watch it. Call this when you need to perceive the content of a video.
+
+Parameters:
+
+- ###### **`file_id`**
+
+  (`str`) – The unique identifier of the video.
+
+Returns:
+
+- `ToolResult` – The video content for visual perception.
+
+##### module_toolkits
+
+Build :class:`ModuleToolkit` instances from a module context's tool cache.
+
+Classes:
+
+- **`ModuleToolkits`** – Turn tool selections and runtime-loaded tools into agent toolkits.
+
+###### ModuleToolkits
+
+Turn tool selections and runtime-loaded tools into agent toolkits.
+
+`tool_cache` holds one shared `ToolModuleInfo` per setup; every toolkit filters it to its own triggers without mutating it, so agents sharing a setup each see only their selection.
+
+Methods:
+
+- **`build`** – Build the selected toolkits followed by the mission's runtime-loaded ones.
+- **`for_loaded`** – Build a toolkit for each tool the agent loaded at runtime during this mission.
+- **`for_selections`** – Build one toolkit per selection, keeping only the triggers enabled in it.
+
+###### build
+
+```python
+build(
+    context: ModuleContext, selections: Collection[ToolSelection]
+) -> list[ModuleToolkit]
+```
+
+Build the selected toolkits followed by the mission's runtime-loaded ones.
+
+Parameters:
+
+- ###### **`context`**
+
+  (`ModuleContext`) – Module context carrying the tool cache.
+
+- ###### **`selections`**
+
+  (`Collection[ToolSelection]`) – The agent's tool selections.
+
+Returns:
+
+- `list[ModuleToolkit]` – meth:for_selections then :meth:for_loaded, excluding the setups a selection attached.
+
+###### for_loaded
+
+```python
+for_loaded(
+    context: ModuleContext, exclude: Collection[str] = ()
+) -> list[ModuleToolkit]
+```
+
+Build a toolkit for each tool the agent loaded at runtime during this mission.
+
+The tool cache's mission-scoped `dynamic` layer is rehydrated from storage at the start of every turn, so re-attaching it is what makes a load outlive the turn that made it. A loaded tool is loaded whole: no trigger filter applies.
+
+Parameters:
+
+- ###### **`context`**
+
+  (`ModuleContext`) – Module context carrying the tool cache.
+
+- ###### **`exclude`**
+
+  (`Collection[str]`, default: `()` ) – Setup ids already attached through a selection; loading one again would duplicate its function names.
+
+Returns:
+
+- `list[ModuleToolkit]` – The toolkits that resolved to at least one tool.
+
+###### for_selections
+
+```python
+for_selections(
+    context: ModuleContext, selections: Iterable[ToolSelection]
+) -> list[ModuleToolkit]
+```
+
+Build one toolkit per selection, keeping only the triggers enabled in it.
+
+Parameters:
+
+- ###### **`context`**
+
+  (`ModuleContext`) – Module context carrying the tool cache.
+
+- ###### **`selections`**
+
+  (`Iterable[ToolSelection]`) – The agent's tool selections (setup id + trigger flags).
+
+Returns:
+
+- `list[ModuleToolkit]` – The toolkits that resolved to at least one tool.
 
 ##### registry
 
@@ -4961,6 +8503,8 @@ Classes:
 
 Change who can see and use an instance.
 
+Scope: only who can see and use the instance. No new version; the configuration is untouched.
+
 Methods:
 
 - **`execute`** – Change the setup's visibility scope.
@@ -5006,6 +8550,8 @@ Only instances of this manager's own object type can be deleted — deleting a s
 - once deleted, the id is **no longer retrievable** via `get` or `load`.
 
 A setup whose backing module the registry cannot resolve has no knowable type, so every other action refuses it. Delete accepts it anyway — otherwise such a record could never be removed by anyone.
+
+Scope: the whole instance (soft delete). Its configuration and versions are not edited.
 
 Methods:
 
@@ -5060,7 +8606,7 @@ Read the setup (always its current version), refusing a foreign object type.
 
 Returns:
 
-- `Any` – The setup with its current version, status and visibility.
+- `Any` – The setup with its current version, status and visibility, and a service's key map.
 
 ###### ListVersionsAction
 
@@ -5131,6 +8677,7 @@ Every filter the registry accepts is exposed here except the object type, which 
 Methods:
 
 - **`execute`** – Search invocable setups of the manager's type and trim each row for the LLM.
+- **`reject_unfilterable_statuses`** – Refuse the statuses the registry cannot filter on.
 
 ###### execute
 
@@ -5143,6 +8690,32 @@ Search invocable setups of the manager's type and trim each row for the LLM.
 Returns:
 
 - `Any` – {"total_returned", "truncated", "offset", "setups": [...]}.
+
+###### reject_unfilterable_statuses
+
+```python
+reject_unfilterable_statuses(
+    statuses: list[RegistrySetupStatus] | None,
+) -> list[RegistrySetupStatus] | None
+```
+
+Refuse the statuses the registry cannot filter on.
+
+`UNSPECIFIED` has no proto name to encode and the registry refuses `VALIDATING`.
+
+Parameters:
+
+- ###### **`statuses`**
+
+  (`list[RegistrySetupStatus] | None`) – The requested status filter.
+
+Returns:
+
+- `list[RegistrySetupStatus] | None` – The filter, unchanged.
+
+Raises:
+
+- `ValueError` – If the filter holds unspecified or validating.
 
 ###### SetVersionAction
 
@@ -5166,6 +8739,8 @@ Returns:
 Activate one of an instance's existing versions — the way to undo a bad `update`.
 
 Takes a `setup_version_id` from `list_versions`; it does not create anything, so rolling forward again is just another `set_version` on the newer id. Nothing is lost either way.
+
+Scope: only which existing version is active. No version is created or edited.
 
 Methods:
 
@@ -5259,7 +8834,7 @@ Classes:
 
 Base for every manager's discriminated actions.
 
-Each concrete action declares an `action` `Literal` discriminator, carries its parameters as fields, and implements :meth:`execute`, which runs it against its manager's context `CtxT` and returns the raw result. Abstract, so it is never a valid discriminator target and is never instantiated.
+Each concrete action declares an `action` `Literal` discriminator, carries its parameters as fields, and implements :meth:`execute`, which runs it against its manager's context `CtxT` and returns the raw result. Abstract, so it is never a valid discriminator target and is never instantiated. `display_name` is the action's user-facing label; it is a class variable, so it never enters the schema sent to the LLM.
 
 Methods:
 
@@ -5338,6 +8913,7 @@ RegistryActionCtx(
     registry: RegistryStrategy,
     module_type: RegistryModuleType,
     context: ModuleContext | None = None,
+    writer: Model | None = None,
 )
 ```
 
@@ -5362,21 +8938,28 @@ Attributes:
 - **`registry`** (`RegistryStrategy`) – The registry service strategy (search + service load).
 - **`module_type`** (`RegistryModuleType`) – The manager's object type, used to filter searches and tag creates.
 - **`context`** (`ModuleContext | None`) – Module context; enables pre-write content validation against the module's config schema. None outside a running job — validation is then skipped.
+- **`writer`** (`Model | None`) – The model that writes generate sections; None until the toolkit is bound to a host.
+- **`locks`** (`WeakValueDictionary[str, Lock]`) – One lock per setup id, shared by every manager of the process; an entry lives as long as a write holds or awaits it.
+- **`kinds`** (`dict[str, tuple[RegistryModuleType, float]]`) – The type of each module resolved in this process, with when it was read: a module never changes type, so the entry only ages out (10 min) to drop a removed module.
 
 Methods:
 
-- **`ensure_kind`** – Resolve a setup by id and assert its backing module is this manager's type.
+- **`ensure_kind`** – Read a setup by id and assert its backing module is this manager's type.
+- **`lock`** – Return the lock that serializes the read-modify-writes of one setup in this process.
 - **`validate_content`** – Validate content against the module's config schema before a write (best-effort).
+- **`written_version`** – Return the version a revision cut: the one saved serves, or, staged, the newest one holding content.
 
 ###### ensure_kind
 
 ```python
-ensure_kind(setup_id: str, *, orphan_ok: bool = False) -> SetupData
+ensure_kind(
+    setup_id: str, *, orphan_ok: bool = False, key: str | None = None
+) -> SetupData
 ```
 
-Resolve a setup by id and assert its backing module is this manager's type.
+Read a setup by id and assert its backing module is this manager's type.
 
-The three managers share one `SetupService` backend, so an id resolves whatever its kind — a raw `get`/`update`/`delete` would let `kins_manager` read a tool or `tools_manager` delete a service. This gate reads the setup (immediately consistent, and the backend excludes deleted ids — so it doubles as the guard that refuses writes on a deleted resource), then resolves the backing module's type and refuses on mismatch. Id-targeting actions call it before acting; read actions reuse the returned setup instead of fetching twice.
+The three managers share one `SetupService` backend, so an id resolves whatever its kind — a raw `get`/`update`/`delete` would let `kins_manager` read a tool or `tools_manager` delete a service. The read is the one the action needs (`key` narrows it to one part, carrying the setup's `module_id` all the same) and refuses a deleted id; the module's type comes from :attr:`kinds` or the registry. A keyed read the setup service refuses is followed by the whole read, kind-checked: a foreign setup gets the same refusal whatever keys it holds, and the key is resolved here, a dotted list index (`items.0.title`) read the grammar's way (`items[0].title`).
 
 Parameters:
 
@@ -5388,14 +8971,37 @@ Parameters:
 
   (`bool`, default: `False` ) – Accept a setup whose backing module the registry cannot resolve at all. Only delete sets this — see below.
 
+- ###### **`key`**
+
+  (`str | None`, default: `None` ) – Read only this structure key of the configuration.
+
 Returns:
 
-- `SetupData` – The resolved setup.
+- `SetupData` – The resolved setup, its content narrowed to {key: part} when key is given.
 
 Raises:
 
 - `ValueError` – The setup's backing module is not of this manager's type.
 - `RegistryModuleNotFoundError` – The backing module cannot be resolved and orphan_ok is not set.
+- `SetupServiceError` – The setup does not exist, or key names nothing in its configuration.
+
+###### lock
+
+```python
+lock(setup_id: str) -> Lock
+```
+
+Return the lock that serializes the read-modify-writes of one setup in this process.
+
+Parameters:
+
+- ###### **`setup_id`**
+
+  (`str`) – The setup a write is about to read and rewrite.
+
+Returns:
+
+- `Lock` – The setup's lock, created on first use.
 
 ###### validate_content
 
@@ -5405,7 +9011,7 @@ validate_content(module_id: str, content: dict[str, Any]) -> None
 
 Validate `content` against the module's config schema before a write (best-effort).
 
-No-op when no context is wired or the schema can't be fetched (the module's own `ConfigSetupModule` stays the authoritative backstop). When the schema IS available and the content doesn't match, raises so the dispatcher returns a correctable fail envelope.
+No-op when no context is wired, for a service, or when the schema can't be fetched (the module's own `ConfigSetupModule` stays the authoritative backstop). When the schema IS available and the content doesn't match, raises so the dispatcher returns a correctable fail envelope.
 
 Parameters:
 
@@ -5421,6 +9027,40 @@ Raises:
 
 - `ValueError` – The content is missing a required field or has a wrong-typed one.
 
+###### written_version
+
+```python
+written_version(
+    saved: SetupData, content: dict[str, Any], *, current: bool
+) -> SetupVersionData
+```
+
+Return the version a revision cut: the one `saved` serves, or, staged, the newest one holding `content`.
+
+The lock holds within one process only: another gateway may stage a version of the same setup in between, so a staged version is found by its content, never as the newest one.
+
+Parameters:
+
+- ###### **`saved`**
+
+  (`SetupData`) – The setup update_setup returned.
+
+- ###### **`content`**
+
+  (`dict[str, Any]`) – The content the revision wrote.
+
+- ###### **`current`**
+
+  (`bool`) – Whether the revision was activated (set_as_current).
+
+Returns:
+
+- `SetupVersionData` – The version the revision cut.
+
+Raises:
+
+- `SetupServiceError` – A staged revision that the recent version history does not show; the write itself is saved.
+
 ###### RegistryObjectToolKit
 
 ```python
@@ -5433,6 +9073,7 @@ RegistryObjectToolKit(
     actions: Any,
     description: str,
     entrypoint: Any,
+    display_name: str,
 )
 ```
 
@@ -5484,6 +9125,83 @@ Parameters:
 - ###### **`entrypoint`**
 
   (`Any`) – The bound manage\_\* method Agno calls (delegates to :meth:\_run).
+
+- ###### **`display_name`**
+
+  (`str`) – The manager's user-facing label.
+
+Methods:
+
+- **`action_label`** – Label of the action a manager call selects through its action discriminator.
+- **`action_members`** – Action classes of a manager: the class itself, or the members of its discriminated union.
+- **`display_labels`** – Label the manager and the action this call selects.
+
+###### action_label
+
+```python
+action_label(tool_args: dict[str, Any] | str | None, actions: Any) -> str | None
+```
+
+Label of the action a manager call selects through its `action` discriminator.
+
+The action arrives as a dict, a JSON string of that dict, or a bare discriminator when the model flattened the call. Only a clean identifier is ever labelled, never a raw payload.
+
+Parameters:
+
+- ###### **`tool_args`**
+
+  (`dict[str, Any] | str | None`) – Call arguments of a manager tool.
+
+- ###### **`actions`**
+
+  (`Any`) – The manager's action class, or the Annotated discriminated union of them.
+
+Returns:
+
+- `str | None` – The matching action's display_name, the humanized discriminator for an unknown or
+- `str | None` – unlabelled action, or None when no discriminator resolves.
+
+###### action_members
+
+```python
+action_members(actions: Any) -> tuple[Any, ...]
+```
+
+Action classes of a manager: the class itself, or the members of its discriminated union.
+
+Parameters:
+
+- ###### **`actions`**
+
+  (`Any`) – One action class, or Annotated[A | B, Field(discriminator="action")].
+
+Returns:
+
+- `tuple[Any, ...]` – The action classes.
+
+###### display_labels
+
+```python
+display_labels(
+    function_name: str, tool_args: dict[str, Any] | str | None
+) -> tuple[str, str | None]
+```
+
+Label the manager and the action this call selects.
+
+Parameters:
+
+- ###### **`function_name`**
+
+  (`str`) – Technical name of the called function (the manager's single tool).
+
+- ###### **`tool_args`**
+
+  (`dict[str, Any] | str | None`) – Call arguments carrying the action discriminator.
+
+Returns:
+
+- `tuple[str, str | None]` – (manager label, action label).
 
 ###### kins
 
@@ -5553,7 +9271,77 @@ Parameters:
 
 Methods:
 
+- **`action_label`** – Label of the action a manager call selects through its action discriminator.
+- **`action_members`** – Action classes of a manager: the class itself, or the members of its discriminated union.
+- **`display_labels`** – Label the manager and the action this call selects.
 - **`kins_manager`** – Dispatch a Kin operation (search / update / delete / change_visibility / versions).
+
+###### action_label
+
+```python
+action_label(tool_args: dict[str, Any] | str | None, actions: Any) -> str | None
+```
+
+Label of the action a manager call selects through its `action` discriminator.
+
+The action arrives as a dict, a JSON string of that dict, or a bare discriminator when the model flattened the call. Only a clean identifier is ever labelled, never a raw payload.
+
+Parameters:
+
+- ###### **`tool_args`**
+
+  (`dict[str, Any] | str | None`) – Call arguments of a manager tool.
+
+- ###### **`actions`**
+
+  (`Any`) – The manager's action class, or the Annotated discriminated union of them.
+
+Returns:
+
+- `str | None` – The matching action's display_name, the humanized discriminator for an unknown or
+- `str | None` – unlabelled action, or None when no discriminator resolves.
+
+###### action_members
+
+```python
+action_members(actions: Any) -> tuple[Any, ...]
+```
+
+Action classes of a manager: the class itself, or the members of its discriminated union.
+
+Parameters:
+
+- ###### **`actions`**
+
+  (`Any`) – One action class, or Annotated[A | B, Field(discriminator="action")].
+
+Returns:
+
+- `tuple[Any, ...]` – The action classes.
+
+###### display_labels
+
+```python
+display_labels(
+    function_name: str, tool_args: dict[str, Any] | str | None
+) -> tuple[str, str | None]
+```
+
+Label the manager and the action this call selects.
+
+Parameters:
+
+- ###### **`function_name`**
+
+  (`str`) – Technical name of the called function (the manager's single tool).
+
+- ###### **`tool_args`**
+
+  (`dict[str, Any] | str | None`) – Call arguments carrying the action discriminator.
+
+Returns:
+
+- `tuple[str, str | None]` – (manager label, action label).
 
 ###### kins_manager
 
@@ -5726,7 +9514,7 @@ execute(ctx: LoadActionCtx) -> LoadOutcome
 
 Resolve the setup into a ModuleToolkit and append it to the live tool list.
 
-Idempotent per `setup_id`; never raises. The setup's family is read first so a service/kin setup gets a distinct "not a tool" message instead of the generic resolution error shared with a never-existed id. Every failure returns a distinct message the model can tell apart (bad family, already loaded, not found, …).
+Idempotent per `setup_id`; never raises. The setup's family is read first so a service/kin setup gets a distinct "not a tool" message instead of the generic resolution error shared with a never-existed id. Every failure returns a distinct message the model can tell apart (bad family, already loaded, not found, registry failure, …).
 
 Returns:
 
@@ -5776,8 +9564,14 @@ Parameters:
 
 Methods:
 
+- **`action_label`** – Label of the action a manager call selects through its action discriminator.
+- **`action_members`** – Action classes of a manager: the class itself, or the members of its discriminated union.
+- **`bind_to`** – Bind to the tool list the constructed agent's runs read.
 - **`bind_tools`** – Bind the live tool list that a load appends newly-loaded tools to.
+- **`display_labels`** – Label the loader and the load action this call selects.
+- **`find`** – Locate the LoadManager in an agent's tools.
 - **`load_manager`** – Load a discovered object into the agent so it becomes usable right now.
+- **`resolve_requirement`** – Run a paused load_manager requirement with this loader and record its result.
 - **`run_paused`** – Validate a paused load_manager call and run the load (runner entry point).
 
 Attributes:
@@ -5792,6 +9586,65 @@ tool_name: str
 
 The external tool name the runner pauses on and routes to :meth:`run_paused`.
 
+###### action_label
+
+```python
+action_label(tool_args: dict[str, Any] | str | None, actions: Any) -> str | None
+```
+
+Label of the action a manager call selects through its `action` discriminator.
+
+The action arrives as a dict, a JSON string of that dict, or a bare discriminator when the model flattened the call. Only a clean identifier is ever labelled, never a raw payload.
+
+Parameters:
+
+- ###### **`tool_args`**
+
+  (`dict[str, Any] | str | None`) – Call arguments of a manager tool.
+
+- ###### **`actions`**
+
+  (`Any`) – The manager's action class, or the Annotated discriminated union of them.
+
+Returns:
+
+- `str | None` – The matching action's display_name, the humanized discriminator for an unknown or
+- `str | None` – unlabelled action, or None when no discriminator resolves.
+
+###### action_members
+
+```python
+action_members(actions: Any) -> tuple[Any, ...]
+```
+
+Action classes of a manager: the class itself, or the members of its discriminated union.
+
+Parameters:
+
+- ###### **`actions`**
+
+  (`Any`) – One action class, or Annotated[A | B, Field(discriminator="action")].
+
+Returns:
+
+- `tuple[Any, ...]` – The action classes.
+
+###### bind_to
+
+```python
+bind_to(agent: Agent | Team) -> None
+```
+
+Bind to the tool list the constructed agent's runs read.
+
+`Agent` copies a plain tools list, so a loader bound before construction would append loaded tools to a list no run sees. A tools factory keeps the binding to the list it closes over, so this is a no-op then.
+
+Parameters:
+
+- ###### **`agent`**
+
+  (`Agent | Team`) – The constructed Agent or Team carrying this loader among its tools.
+
 ###### bind_tools
 
 ```python
@@ -5805,6 +9658,48 @@ Parameters:
 - ###### **`base_tools`**
 
   (`list[Any]`) – The exact list the agent's make_tools_factory closes over, so an appended toolkit is visible on the next run.
+
+###### display_labels
+
+```python
+display_labels(
+    function_name: str, tool_args: dict[str, Any] | str | None
+) -> tuple[str, str | None]
+```
+
+Label the loader and the load action this call selects.
+
+Parameters:
+
+- ###### **`function_name`**
+
+  (`str`) – Technical name of the called function (load_manager).
+
+- ###### **`tool_args`**
+
+  (`dict[str, Any] | str | None`) – Call arguments carrying the action discriminator.
+
+Returns:
+
+- `tuple[str, str | None]` – (loader label, action label).
+
+###### find
+
+```python
+find(tools: Any) -> LoadManager | None
+```
+
+Locate the LoadManager in an agent's tools.
+
+Parameters:
+
+- ###### **`tools`**
+
+  (`Any`) – agent.tools — a tools list, or a make_tools_factory callable.
+
+Returns:
+
+- `LoadManager | None` – The first LoadManager found, or None when no loader is wired.
 
 ###### load_manager
 
@@ -5827,6 +9722,26 @@ Returns:
 - `str` – The canonical envelope; on success output names the now-callable functions, on
 - `str` – failure error carries a distinct message. Check metadata.success.
 
+###### resolve_requirement
+
+```python
+resolve_requirement(requirement: RunRequirement) -> bool
+```
+
+Run a paused `load_manager` requirement with this loader and record its result.
+
+Used for sub-agents (team members, workflow step agents), whose pause Agno lifts onto the parent run as a requirement.
+
+Parameters:
+
+- ###### **`requirement`**
+
+  (`RunRequirement`) – One requirement of the paused run.
+
+Returns:
+
+- `bool` – True when the requirement was a pending load_manager call and is now resolved.
+
 ###### run_paused
 
 ```python
@@ -5841,7 +9756,7 @@ Parameters:
 
 - ###### **`tool_args`**
 
-  (`dict[str, Any]`) – The raw tool arguments from the paused call ({"action": {...}}, or the flattened {"action": "tool", "setup_id": ...} some models send instead).
+  (`dict[str, Any]`) – The raw tool arguments from the paused call ({"action": {...}}, the flattened {"action": "tool", "setup_id": ...} or the action object as a JSON string, both of which some models send instead).
 
 Returns:
 
@@ -5861,18 +9776,120 @@ Modules:
 
 Actions for the `services_manager` dispatcher.
 
-Adds the two service-specific actions to the shared CRUD + search set:
+Adds the service-specific actions to the shared CRUD + search set:
 
 - `create` — create a shareable service from a name + configuration JSON;
 - `structure` — show a service's key paths and what lives at each, without its content;
-- `load` — return the service's stored JSON configuration content, whole or one key of it (distinct from Tool.load, which loads a live tool into the agent).
+- `load` — return the service's stored JSON configuration content, whole or one key of it (distinct from Tool.load, which loads a live tool into the agent);
+- `patch` / `append` / `remove` — change one existing element, add one (or several list items, or text at the end of a text), or take one out, without resending the whole configuration; each cuts a new version like `update`;
+- `generate` — write a large configuration part by part, each part by its own model call, and save it as one version.
+
+`get` answers a service without its configuration, and `load` pages a large list or text. Every read-modify-write and `set_version` runs under a per-service lock, so parallel writes within one process never overwrite each other.
+
+Every write (`create`, `update`, `patch`, `append`, `remove`, `generate`) answers a :class:`ServiceReceipt`, never the configuration: echoing a large service after each write of an edit loop would fill the model's context.
 
 Classes:
 
+- **`AppendServiceAction`** – Add to a service's configuration, without resending the rest.
 - **`CreateServiceAction`** – Create a shareable service other kins can discover.
-- **`LoadServiceAction`** – Load a service's configuration — one key from its structure, or the whole document.
+- **`DescribedContent`** – Check that every structure key of a call carrying a whole configuration names an element of it.
+- **`GenerateReceipt`** – What generate answers: the receipt of the saved version, each written part, and each failed one.
+- **`GenerateServiceAction`** – Write a large configuration part by part, each by its own model call, and save it as one version.
+- **`GetServiceAction`** – Fetch one service by id, with its current version, status and visibility, without its configuration.
+- **`LiteralEscapes`** – Refuse a written text a model escaped twice, unless the call says its backslashes are meant.
+- **`LoadServiceAction`** – Load a service's configuration — one key from its structure, or the whole document — or a page of it.
+- **`PatchServiceAction`** – Change one existing element of a service's configuration, without resending the rest.
+- **`RemoveServiceAction`** – Remove one element of a service's configuration — a key or a list item — without resending the rest.
+- **`SearchStructureServiceAction`** – Find the entries of a service's structure map by the words of their key path or description.
+- **`ServiceEditAction`** – Base of patch, append and remove: edit the one element at path.
+- **`ServiceReceipt`** – What a service write answers instead of the service: where it wrote, not what.
+- **`ServiceRevisionAction`** – Base of every partial service write: change part of a version and cut a new version from it.
+- **`ServiceSection`** – One part of a configuration that generate has written by its own model call.
+- **`ServiceWriteAction`** – Base of patch and append: write value at path, with the map entries describing it.
+- **`SetServiceVersionAction`** – Activate one of a service's existing versions — the way to undo a bad write.
 - **`StructureServiceAction`** – Show a service's shape — key paths and what lives at each — without its content.
 - **`UpdateServiceAction`** – Update a service, refreshing the key map alongside the configuration.
+- **`UpdateStructureServiceAction`** – Complete or correct a service's structure map without touching its configuration.
+
+###### AppendServiceAction
+
+```
+              flowchart TD
+              digitalkin.community.agno.toolkits.registry.services.action.AppendServiceAction[AppendServiceAction]
+              digitalkin.community.agno.toolkits.registry.services.action.ServiceWriteAction[ServiceWriteAction]
+              digitalkin.community.agno.toolkits.registry.services.action.ServiceEditAction[ServiceEditAction]
+              digitalkin.community.agno.toolkits.registry.services.action.ServiceRevisionAction[ServiceRevisionAction]
+              digitalkin.community.agno.toolkits.registry.base.RegistryAction[RegistryAction]
+              digitalkin.community.agno.toolkits.registry.base.BaseAction[BaseAction]
+              digitalkin.community.agno.toolkits.registry.services.action.LiteralEscapes[LiteralEscapes]
+
+                              digitalkin.community.agno.toolkits.registry.services.action.ServiceWriteAction --> digitalkin.community.agno.toolkits.registry.services.action.AppendServiceAction
+                                digitalkin.community.agno.toolkits.registry.services.action.ServiceEditAction --> digitalkin.community.agno.toolkits.registry.services.action.ServiceWriteAction
+                                digitalkin.community.agno.toolkits.registry.services.action.ServiceRevisionAction --> digitalkin.community.agno.toolkits.registry.services.action.ServiceEditAction
+                                digitalkin.community.agno.toolkits.registry.base.RegistryAction --> digitalkin.community.agno.toolkits.registry.services.action.ServiceRevisionAction
+                                digitalkin.community.agno.toolkits.registry.base.BaseAction --> digitalkin.community.agno.toolkits.registry.base.RegistryAction
+                
+
+
+
+                digitalkin.community.agno.toolkits.registry.services.action.LiteralEscapes --> digitalkin.community.agno.toolkits.registry.services.action.ServiceWriteAction
+                
+
+
+
+              click digitalkin.community.agno.toolkits.registry.services.action.AppendServiceAction href "" "digitalkin.community.agno.toolkits.registry.services.action.AppendServiceAction"
+              click digitalkin.community.agno.toolkits.registry.services.action.ServiceWriteAction href "" "digitalkin.community.agno.toolkits.registry.services.action.ServiceWriteAction"
+              click digitalkin.community.agno.toolkits.registry.services.action.ServiceEditAction href "" "digitalkin.community.agno.toolkits.registry.services.action.ServiceEditAction"
+              click digitalkin.community.agno.toolkits.registry.services.action.ServiceRevisionAction href "" "digitalkin.community.agno.toolkits.registry.services.action.ServiceRevisionAction"
+              click digitalkin.community.agno.toolkits.registry.base.RegistryAction href "" "digitalkin.community.agno.toolkits.registry.base.RegistryAction"
+              click digitalkin.community.agno.toolkits.registry.base.BaseAction href "" "digitalkin.community.agno.toolkits.registry.base.BaseAction"
+              click digitalkin.community.agno.toolkits.registry.services.action.LiteralEscapes href "" "digitalkin.community.agno.toolkits.registry.services.action.LiteralEscapes"
+```
+
+Add to a service's configuration, without resending the rest.
+
+A `path` naming a list adds `value` at its end, or each of `items` in order. A text `value` on a `path` holding a text is added at its end. Otherwise `path` must not exist yet: it is created, with any missing parent objects (a list holding `items`). To change an element that already exists use `patch`.
+
+Scope: the configuration at `path` only (a new key, list items, or text added at the end of a text) and the structure map entries describing what is added. Never changes an existing value; the name, the documentation, the rest of the configuration and the other map entries are kept. Cuts a new version.
+
+Methods:
+
+- **`check_one_payload`** – Require exactly one of value and items.
+- **`execute`** – Edit the base version and cut a new version from it.
+
+###### check_one_payload
+
+```python
+check_one_payload() -> AppendServiceAction
+```
+
+Require exactly one of `value` and `items`.
+
+Returns:
+
+- `AppendServiceAction` – The validated action.
+
+Raises:
+
+- `ValueError` – Both or neither are given.
+
+###### execute
+
+```python
+execute(ctx: RegistryActionCtx) -> Any
+```
+
+Edit the base version and cut a new version from it.
+
+The read and the write run under the service's lock, so a parallel edit of this process starts from this one's result.
+
+Returns:
+
+- `Any` – The receipt of the new version.
+
+Raises:
+
+- `ValueError` – setup_version_id belongs to another setup, or the edit is refused.
 
 ###### CreateServiceAction
 
@@ -5881,21 +9898,31 @@ Classes:
               digitalkin.community.agno.toolkits.registry.services.action.CreateServiceAction[CreateServiceAction]
               digitalkin.community.agno.toolkits.registry.base.RegistryAction[RegistryAction]
               digitalkin.community.agno.toolkits.registry.base.BaseAction[BaseAction]
+              digitalkin.community.agno.toolkits.registry.services.action.LiteralEscapes[LiteralEscapes]
+              digitalkin.community.agno.toolkits.registry.services.action.DescribedContent[DescribedContent]
 
                               digitalkin.community.agno.toolkits.registry.base.RegistryAction --> digitalkin.community.agno.toolkits.registry.services.action.CreateServiceAction
                                 digitalkin.community.agno.toolkits.registry.base.BaseAction --> digitalkin.community.agno.toolkits.registry.base.RegistryAction
                 
 
+                digitalkin.community.agno.toolkits.registry.services.action.LiteralEscapes --> digitalkin.community.agno.toolkits.registry.services.action.CreateServiceAction
+                
+                digitalkin.community.agno.toolkits.registry.services.action.DescribedContent --> digitalkin.community.agno.toolkits.registry.services.action.CreateServiceAction
+                
 
 
               click digitalkin.community.agno.toolkits.registry.services.action.CreateServiceAction href "" "digitalkin.community.agno.toolkits.registry.services.action.CreateServiceAction"
               click digitalkin.community.agno.toolkits.registry.base.RegistryAction href "" "digitalkin.community.agno.toolkits.registry.base.RegistryAction"
               click digitalkin.community.agno.toolkits.registry.base.BaseAction href "" "digitalkin.community.agno.toolkits.registry.base.BaseAction"
+              click digitalkin.community.agno.toolkits.registry.services.action.LiteralEscapes href "" "digitalkin.community.agno.toolkits.registry.services.action.LiteralEscapes"
+              click digitalkin.community.agno.toolkits.registry.services.action.DescribedContent href "" "digitalkin.community.agno.toolkits.registry.services.action.DescribedContent"
 ```
 
 Create a shareable service other kins can discover.
 
 Only a name and the configuration JSON are needed — owner, organisation and kind are derived server-side. Once created it is discoverable via `search` and readable via `load`. The service is always created *private* (owner only): visibility is not a creation parameter. Widening it to `internal` (whole organisation) or `public` (everyone) requires a separate `change_visibility` call.
+
+Scope: creates a new service: its name, its documentation, its whole configuration and its structure map, as its first version.
 
 Methods:
 
@@ -5911,7 +9938,190 @@ Create the service setup from its name, content, documentation and authored key 
 
 Returns:
 
-- `Any` – The created service setup.
+- `Any` – The receipt of the created service.
+
+###### DescribedContent
+
+```
+              flowchart TD
+              digitalkin.community.agno.toolkits.registry.services.action.DescribedContent[DescribedContent]
+
+              
+
+              click digitalkin.community.agno.toolkits.registry.services.action.DescribedContent href "" "digitalkin.community.agno.toolkits.registry.services.action.DescribedContent"
+```
+
+Check that every `structure` key of a call carrying a whole configuration names an element of it.
+
+###### GenerateReceipt
+
+```
+              flowchart TD
+              digitalkin.community.agno.toolkits.registry.services.action.GenerateReceipt[GenerateReceipt]
+              digitalkin.community.agno.toolkits.registry.services.action.ServiceReceipt[ServiceReceipt]
+
+                              digitalkin.community.agno.toolkits.registry.services.action.ServiceReceipt --> digitalkin.community.agno.toolkits.registry.services.action.GenerateReceipt
+                
+
+
+              click digitalkin.community.agno.toolkits.registry.services.action.GenerateReceipt href "" "digitalkin.community.agno.toolkits.registry.services.action.GenerateReceipt"
+              click digitalkin.community.agno.toolkits.registry.services.action.ServiceReceipt href "" "digitalkin.community.agno.toolkits.registry.services.action.ServiceReceipt"
+```
+
+What `generate` answers: the receipt of the saved version, each written part, and each failed one.
+
+Attributes:
+
+- **`sections`** (`list[dict[str, Any]]`) – Per written part, its section index, path, JSON chars and items (a list reply's length).
+- **`failed`** (`list[dict[str, Any]]`) – Per failed part, its section index, path, instructions, reason and at (where a list slice belonged, None for any other part), so the parts to redo are known without reading the service back.
+- **`hint`** (`str | None`) – What to do about the failed parts; None when none failed.
+
+Methods:
+
+- **`of`** – Describe a saved write.
+
+###### of
+
+```python
+of(
+    setup: SetupData, path: str, version: SetupVersionData | None = None
+) -> ServiceReceipt
+```
+
+Describe a saved write.
+
+`content_chars` counts the version as the setup service answers it, as `get` does: a number sent as `1.0` is saved and read back as `1`.
+
+Parameters:
+
+- ###### **`setup`**
+
+  (`SetupData`) – The setup the write returned.
+
+- ###### **`path`**
+
+  (`str`) – The written element's key path; empty for the whole configuration.
+
+- ###### **`version`**
+
+  (`SetupVersionData | None`, default: `None` ) – The version the write cut, when it is not the one the setup serves (a staged write).
+
+Returns:
+
+- `ServiceReceipt` – The receipt.
+
+###### GenerateServiceAction
+
+```
+              flowchart TD
+              digitalkin.community.agno.toolkits.registry.services.action.GenerateServiceAction[GenerateServiceAction]
+              digitalkin.community.agno.toolkits.registry.base.RegistryAction[RegistryAction]
+              digitalkin.community.agno.toolkits.registry.base.BaseAction[BaseAction]
+              digitalkin.community.agno.toolkits.registry.services.action.LiteralEscapes[LiteralEscapes]
+
+                              digitalkin.community.agno.toolkits.registry.base.RegistryAction --> digitalkin.community.agno.toolkits.registry.services.action.GenerateServiceAction
+                                digitalkin.community.agno.toolkits.registry.base.BaseAction --> digitalkin.community.agno.toolkits.registry.base.RegistryAction
+                
+
+                digitalkin.community.agno.toolkits.registry.services.action.LiteralEscapes --> digitalkin.community.agno.toolkits.registry.services.action.GenerateServiceAction
+                
+
+
+              click digitalkin.community.agno.toolkits.registry.services.action.GenerateServiceAction href "" "digitalkin.community.agno.toolkits.registry.services.action.GenerateServiceAction"
+              click digitalkin.community.agno.toolkits.registry.base.RegistryAction href "" "digitalkin.community.agno.toolkits.registry.base.RegistryAction"
+              click digitalkin.community.agno.toolkits.registry.base.BaseAction href "" "digitalkin.community.agno.toolkits.registry.base.BaseAction"
+              click digitalkin.community.agno.toolkits.registry.services.action.LiteralEscapes href "" "digitalkin.community.agno.toolkits.registry.services.action.LiteralEscapes"
+```
+
+Write a large configuration part by part, each by its own model call, and save it as one version.
+
+For a service too large for one call: describe it once in `brief` and split it into `sections`. Each section is written by a separate model call that sees only the brief, the outline of all sections and its own instructions, so every call stays small; the parts are merged into the current version and saved once.
+
+Scope: the configuration at each section's `path` (pushed onto a list, replaced, or created) and one structure map entry per section. The name, the documentation, the rest of the configuration and the other map entries are kept. Cuts one new version for all sections.
+
+Methods:
+
+- **`execute`** – Write every section concurrently, then merge them into the current version and save it once.
+
+###### execute
+
+```python
+execute(ctx: RegistryActionCtx) -> Any
+```
+
+Write every section concurrently, then merge them into the current version and save it once.
+
+Sections are written at most `DIGITALKIN_SERVICES_MANAGER_WRITER_CONCURRENCY` at a time. The merge runs under the service's lock (held within one process) on the version current at save time, so an edit made meanwhile is kept. A failed section is reported and logged, never dropped in silence; a cancelled mission saves nothing.
+
+Returns:
+
+- `Any` – The receipt of the new version, each written section and each failed one.
+
+Raises:
+
+- `ValueError` – No writer model is bound, or every section failed.
+
+###### GetServiceAction
+
+```
+              flowchart TD
+              digitalkin.community.agno.toolkits.registry.services.action.GetServiceAction[GetServiceAction]
+              digitalkin.community.agno.toolkits.registry.action.GetAction[GetAction]
+              digitalkin.community.agno.toolkits.registry.base.RegistryAction[RegistryAction]
+              digitalkin.community.agno.toolkits.registry.base.BaseAction[BaseAction]
+
+                              digitalkin.community.agno.toolkits.registry.action.GetAction --> digitalkin.community.agno.toolkits.registry.services.action.GetServiceAction
+                                digitalkin.community.agno.toolkits.registry.base.RegistryAction --> digitalkin.community.agno.toolkits.registry.action.GetAction
+                                digitalkin.community.agno.toolkits.registry.base.BaseAction --> digitalkin.community.agno.toolkits.registry.base.RegistryAction
+                
+
+
+
+
+              click digitalkin.community.agno.toolkits.registry.services.action.GetServiceAction href "" "digitalkin.community.agno.toolkits.registry.services.action.GetServiceAction"
+              click digitalkin.community.agno.toolkits.registry.action.GetAction href "" "digitalkin.community.agno.toolkits.registry.action.GetAction"
+              click digitalkin.community.agno.toolkits.registry.base.RegistryAction href "" "digitalkin.community.agno.toolkits.registry.base.RegistryAction"
+              click digitalkin.community.agno.toolkits.registry.base.BaseAction href "" "digitalkin.community.agno.toolkits.registry.base.BaseAction"
+```
+
+Fetch one service by id, with its current version, status and visibility, without its configuration.
+
+Methods:
+
+- **`execute`** – Read the service and replace its configuration by its size, and its map by its count on request.
+
+###### execute
+
+```python
+execute(ctx: RegistryActionCtx) -> Any
+```
+
+Read the service and replace its configuration by its size, and its map by its count on request.
+
+A large service's configuration would fill the model's context; `load` reads it, by key or by page.
+
+Returns:
+
+- `Any` – The setup as get answers it, its current_setup_version carrying content_chars
+- `Any` – instead of content, and structure_entries instead of structure when structure
+- `Any` – is false.
+
+Raises:
+
+- `ValueError` – structure is true and the map is larger than structure_max_chars.
+
+###### LiteralEscapes
+
+```
+              flowchart TD
+              digitalkin.community.agno.toolkits.registry.services.action.LiteralEscapes[LiteralEscapes]
+
+              
+
+              click digitalkin.community.agno.toolkits.registry.services.action.LiteralEscapes href "" "digitalkin.community.agno.toolkits.registry.services.action.LiteralEscapes"
+```
+
+Refuse a written text a model escaped twice, unless the call says its backslashes are meant.
 
 ###### LoadServiceAction
 
@@ -5932,11 +10142,11 @@ Returns:
               click digitalkin.community.agno.toolkits.registry.base.BaseAction href "" "digitalkin.community.agno.toolkits.registry.base.BaseAction"
 ```
 
-Load a service's configuration — one key from its structure, or the whole document.
+Load a service's configuration — one key from its structure, or the whole document — or a page of it.
 
 Methods:
 
-- **`execute`** – Return the service's configuration content, or the part key names.
+- **`execute`** – Return the service's configuration, the part key names, or a page of it.
 
 ###### execute
 
@@ -5944,13 +10154,438 @@ Methods:
 execute(ctx: RegistryActionCtx) -> Any
 ```
 
-Return the service's configuration content, or the part `key` names.
+Return the service's configuration, the part `key` names, or a page of it.
 
-Guards the object type first: without it `load` would happily return a tool's internal configuration — the most dangerous type-confusion, since the response carries no field the caller could use to notice it read the wrong kind. The read itself passes `key` to the setup service, so the narrowing happens where the document lives; a key the configuration does not have returns the whole document rather than an error, which is what the wire does.
+Guards the object type on the read itself: without it `load` would happily return a tool's internal configuration — the most dangerous type-confusion, since the response carries no field the caller could use to notice it read the wrong kind. The read passes `key` to the setup service, so the narrowing happens where the document lives; a key the configuration does not have is refused as not found, which is what the wire does. A part larger than one page (`load_page_chars` of `ServicesManagerSettings`) is refused unless the call pages it. A text page ends at the most natural boundary that fits (paragraph, sentence, word) and shares its end with the start of the next page (`text_overlap_chars`).
 
 Returns:
 
-- `Any` – {key: value} for a key that resolves, otherwise the whole configuration.
+- `Any` – The part of the configuration key names, the whole configuration without one, or a
+- `Any` – {page, offset, total, next_offset} page of a list or an object, or of a text with a
+- `Any` – part saying which characters it holds and what follows.
+
+Raises:
+
+- `ValueError` – An unpaged part larger than one page, a list item or object value larger than one page, or offset / limit on a scalar.
+
+###### PatchServiceAction
+
+```
+              flowchart TD
+              digitalkin.community.agno.toolkits.registry.services.action.PatchServiceAction[PatchServiceAction]
+              digitalkin.community.agno.toolkits.registry.services.action.ServiceWriteAction[ServiceWriteAction]
+              digitalkin.community.agno.toolkits.registry.services.action.ServiceEditAction[ServiceEditAction]
+              digitalkin.community.agno.toolkits.registry.services.action.ServiceRevisionAction[ServiceRevisionAction]
+              digitalkin.community.agno.toolkits.registry.base.RegistryAction[RegistryAction]
+              digitalkin.community.agno.toolkits.registry.base.BaseAction[BaseAction]
+              digitalkin.community.agno.toolkits.registry.services.action.LiteralEscapes[LiteralEscapes]
+
+                              digitalkin.community.agno.toolkits.registry.services.action.ServiceWriteAction --> digitalkin.community.agno.toolkits.registry.services.action.PatchServiceAction
+                                digitalkin.community.agno.toolkits.registry.services.action.ServiceEditAction --> digitalkin.community.agno.toolkits.registry.services.action.ServiceWriteAction
+                                digitalkin.community.agno.toolkits.registry.services.action.ServiceRevisionAction --> digitalkin.community.agno.toolkits.registry.services.action.ServiceEditAction
+                                digitalkin.community.agno.toolkits.registry.base.RegistryAction --> digitalkin.community.agno.toolkits.registry.services.action.ServiceRevisionAction
+                                digitalkin.community.agno.toolkits.registry.base.BaseAction --> digitalkin.community.agno.toolkits.registry.base.RegistryAction
+                
+
+
+
+                digitalkin.community.agno.toolkits.registry.services.action.LiteralEscapes --> digitalkin.community.agno.toolkits.registry.services.action.ServiceWriteAction
+                
+
+
+
+              click digitalkin.community.agno.toolkits.registry.services.action.PatchServiceAction href "" "digitalkin.community.agno.toolkits.registry.services.action.PatchServiceAction"
+              click digitalkin.community.agno.toolkits.registry.services.action.ServiceWriteAction href "" "digitalkin.community.agno.toolkits.registry.services.action.ServiceWriteAction"
+              click digitalkin.community.agno.toolkits.registry.services.action.ServiceEditAction href "" "digitalkin.community.agno.toolkits.registry.services.action.ServiceEditAction"
+              click digitalkin.community.agno.toolkits.registry.services.action.ServiceRevisionAction href "" "digitalkin.community.agno.toolkits.registry.services.action.ServiceRevisionAction"
+              click digitalkin.community.agno.toolkits.registry.base.RegistryAction href "" "digitalkin.community.agno.toolkits.registry.base.RegistryAction"
+              click digitalkin.community.agno.toolkits.registry.base.BaseAction href "" "digitalkin.community.agno.toolkits.registry.base.BaseAction"
+              click digitalkin.community.agno.toolkits.registry.services.action.LiteralEscapes href "" "digitalkin.community.agno.toolkits.registry.services.action.LiteralEscapes"
+```
+
+Change one existing element of a service's configuration, without resending the rest.
+
+`path` must already exist — a key, a whole section or a list item; it is replaced by `value`. To add something new use `append`; to rewrite the whole configuration use `update`.
+
+Scope: the configuration at `path` only (the element is replaced) and the structure map entries at or under `path`. The name, the documentation, the rest of the configuration and the other map entries are kept. Cuts a new version.
+
+Methods:
+
+- **`execute`** – Edit the base version and cut a new version from it.
+
+###### execute
+
+```python
+execute(ctx: RegistryActionCtx) -> Any
+```
+
+Edit the base version and cut a new version from it.
+
+The read and the write run under the service's lock, so a parallel edit of this process starts from this one's result.
+
+Returns:
+
+- `Any` – The receipt of the new version.
+
+Raises:
+
+- `ValueError` – setup_version_id belongs to another setup, or the edit is refused.
+
+###### RemoveServiceAction
+
+```
+              flowchart TD
+              digitalkin.community.agno.toolkits.registry.services.action.RemoveServiceAction[RemoveServiceAction]
+              digitalkin.community.agno.toolkits.registry.services.action.ServiceEditAction[ServiceEditAction]
+              digitalkin.community.agno.toolkits.registry.services.action.ServiceRevisionAction[ServiceRevisionAction]
+              digitalkin.community.agno.toolkits.registry.base.RegistryAction[RegistryAction]
+              digitalkin.community.agno.toolkits.registry.base.BaseAction[BaseAction]
+
+                              digitalkin.community.agno.toolkits.registry.services.action.ServiceEditAction --> digitalkin.community.agno.toolkits.registry.services.action.RemoveServiceAction
+                                digitalkin.community.agno.toolkits.registry.services.action.ServiceRevisionAction --> digitalkin.community.agno.toolkits.registry.services.action.ServiceEditAction
+                                digitalkin.community.agno.toolkits.registry.base.RegistryAction --> digitalkin.community.agno.toolkits.registry.services.action.ServiceRevisionAction
+                                digitalkin.community.agno.toolkits.registry.base.BaseAction --> digitalkin.community.agno.toolkits.registry.base.RegistryAction
+                
+
+
+
+
+
+              click digitalkin.community.agno.toolkits.registry.services.action.RemoveServiceAction href "" "digitalkin.community.agno.toolkits.registry.services.action.RemoveServiceAction"
+              click digitalkin.community.agno.toolkits.registry.services.action.ServiceEditAction href "" "digitalkin.community.agno.toolkits.registry.services.action.ServiceEditAction"
+              click digitalkin.community.agno.toolkits.registry.services.action.ServiceRevisionAction href "" "digitalkin.community.agno.toolkits.registry.services.action.ServiceRevisionAction"
+              click digitalkin.community.agno.toolkits.registry.base.RegistryAction href "" "digitalkin.community.agno.toolkits.registry.base.RegistryAction"
+              click digitalkin.community.agno.toolkits.registry.base.BaseAction href "" "digitalkin.community.agno.toolkits.registry.base.BaseAction"
+```
+
+Remove one element of a service's configuration — a key or a list item — without resending the rest.
+
+`path` must exist. Its structure map entries go with it; removing a list item moves the later items down one index, and their entries follow. To remove the whole service use `delete`.
+
+Scope: the configuration at `path` only (the key or list item is removed) and its structure map entries; the entries of the later items of a list are renumbered. The name, the documentation and the rest of the configuration are kept. Cuts a new version.
+
+Methods:
+
+- **`execute`** – Edit the base version and cut a new version from it.
+
+###### execute
+
+```python
+execute(ctx: RegistryActionCtx) -> Any
+```
+
+Edit the base version and cut a new version from it.
+
+The read and the write run under the service's lock, so a parallel edit of this process starts from this one's result.
+
+Returns:
+
+- `Any` – The receipt of the new version.
+
+Raises:
+
+- `ValueError` – setup_version_id belongs to another setup, or the edit is refused.
+
+###### SearchStructureServiceAction
+
+```
+              flowchart TD
+              digitalkin.community.agno.toolkits.registry.services.action.SearchStructureServiceAction[SearchStructureServiceAction]
+              digitalkin.community.agno.toolkits.registry.base.RegistryAction[RegistryAction]
+              digitalkin.community.agno.toolkits.registry.base.BaseAction[BaseAction]
+
+                              digitalkin.community.agno.toolkits.registry.base.RegistryAction --> digitalkin.community.agno.toolkits.registry.services.action.SearchStructureServiceAction
+                                digitalkin.community.agno.toolkits.registry.base.BaseAction --> digitalkin.community.agno.toolkits.registry.base.RegistryAction
+                
+
+
+
+              click digitalkin.community.agno.toolkits.registry.services.action.SearchStructureServiceAction href "" "digitalkin.community.agno.toolkits.registry.services.action.SearchStructureServiceAction"
+              click digitalkin.community.agno.toolkits.registry.base.RegistryAction href "" "digitalkin.community.agno.toolkits.registry.base.RegistryAction"
+              click digitalkin.community.agno.toolkits.registry.base.BaseAction href "" "digitalkin.community.agno.toolkits.registry.base.BaseAction"
+```
+
+Find the entries of a service's structure map by the words of their key path or description.
+
+Methods:
+
+- **`execute`** – Return one page of the map entries matching every word of query.
+
+###### execute
+
+```python
+execute(ctx: RegistryActionCtx) -> Any
+```
+
+Return one page of the map entries matching every word of `query`.
+
+Returns:
+
+- `Any` – {entries, offset, total, next_offset}, entries sorted by path, total the number of matches.
+
+###### ServiceEditAction
+
+```
+              flowchart TD
+              digitalkin.community.agno.toolkits.registry.services.action.ServiceEditAction[ServiceEditAction]
+              digitalkin.community.agno.toolkits.registry.services.action.ServiceRevisionAction[ServiceRevisionAction]
+              digitalkin.community.agno.toolkits.registry.base.RegistryAction[RegistryAction]
+              digitalkin.community.agno.toolkits.registry.base.BaseAction[BaseAction]
+
+                              digitalkin.community.agno.toolkits.registry.services.action.ServiceRevisionAction --> digitalkin.community.agno.toolkits.registry.services.action.ServiceEditAction
+                                digitalkin.community.agno.toolkits.registry.base.RegistryAction --> digitalkin.community.agno.toolkits.registry.services.action.ServiceRevisionAction
+                                digitalkin.community.agno.toolkits.registry.base.BaseAction --> digitalkin.community.agno.toolkits.registry.base.RegistryAction
+                
+
+
+
+
+              click digitalkin.community.agno.toolkits.registry.services.action.ServiceEditAction href "" "digitalkin.community.agno.toolkits.registry.services.action.ServiceEditAction"
+              click digitalkin.community.agno.toolkits.registry.services.action.ServiceRevisionAction href "" "digitalkin.community.agno.toolkits.registry.services.action.ServiceRevisionAction"
+              click digitalkin.community.agno.toolkits.registry.base.RegistryAction href "" "digitalkin.community.agno.toolkits.registry.base.RegistryAction"
+              click digitalkin.community.agno.toolkits.registry.base.BaseAction href "" "digitalkin.community.agno.toolkits.registry.base.BaseAction"
+```
+
+Base of `patch`, `append` and `remove`: edit the one element at `path`.
+
+Methods:
+
+- **`execute`** – Edit the base version and cut a new version from it.
+
+###### execute
+
+```python
+execute(ctx: RegistryActionCtx) -> Any
+```
+
+Edit the base version and cut a new version from it.
+
+The read and the write run under the service's lock, so a parallel edit of this process starts from this one's result.
+
+Returns:
+
+- `Any` – The receipt of the new version.
+
+Raises:
+
+- `ValueError` – setup_version_id belongs to another setup, or the edit is refused.
+
+###### ServiceReceipt
+
+```
+              flowchart TD
+              digitalkin.community.agno.toolkits.registry.services.action.ServiceReceipt[ServiceReceipt]
+
+              
+
+              click digitalkin.community.agno.toolkits.registry.services.action.ServiceReceipt href "" "digitalkin.community.agno.toolkits.registry.services.action.ServiceReceipt"
+```
+
+What a service write answers instead of the service: where it wrote, not what.
+
+Attributes:
+
+- **`setup_id`** (`str`) – The written service.
+- **`setup_version_id`** (`str`) – The version the write cut: the one the service serves, or the staged one.
+- **`version`** (`str`) – That version's label.
+- **`path`** (`str`) – The written element's key path (products[3] for an item pushed onto products); empty for a write of the whole configuration.
+- **`content_chars`** (`int`) – Size of the saved configuration, in JSON characters.
+
+Methods:
+
+- **`of`** – Describe a saved write.
+
+###### of
+
+```python
+of(
+    setup: SetupData, path: str, version: SetupVersionData | None = None
+) -> ServiceReceipt
+```
+
+Describe a saved write.
+
+`content_chars` counts the version as the setup service answers it, as `get` does: a number sent as `1.0` is saved and read back as `1`.
+
+Parameters:
+
+- ###### **`setup`**
+
+  (`SetupData`) – The setup the write returned.
+
+- ###### **`path`**
+
+  (`str`) – The written element's key path; empty for the whole configuration.
+
+- ###### **`version`**
+
+  (`SetupVersionData | None`, default: `None` ) – The version the write cut, when it is not the one the setup serves (a staged write).
+
+Returns:
+
+- `ServiceReceipt` – The receipt.
+
+###### ServiceRevisionAction
+
+```
+              flowchart TD
+              digitalkin.community.agno.toolkits.registry.services.action.ServiceRevisionAction[ServiceRevisionAction]
+              digitalkin.community.agno.toolkits.registry.base.RegistryAction[RegistryAction]
+              digitalkin.community.agno.toolkits.registry.base.BaseAction[BaseAction]
+
+                              digitalkin.community.agno.toolkits.registry.base.RegistryAction --> digitalkin.community.agno.toolkits.registry.services.action.ServiceRevisionAction
+                                digitalkin.community.agno.toolkits.registry.base.BaseAction --> digitalkin.community.agno.toolkits.registry.base.RegistryAction
+                
+
+
+
+              click digitalkin.community.agno.toolkits.registry.services.action.ServiceRevisionAction href "" "digitalkin.community.agno.toolkits.registry.services.action.ServiceRevisionAction"
+              click digitalkin.community.agno.toolkits.registry.base.RegistryAction href "" "digitalkin.community.agno.toolkits.registry.base.RegistryAction"
+              click digitalkin.community.agno.toolkits.registry.base.BaseAction href "" "digitalkin.community.agno.toolkits.registry.base.BaseAction"
+```
+
+Base of every partial service write: change part of a version and cut a new version from it.
+
+The new version inherits everything the call does not change — the rest of the content, the name, the documentation and the key map entries the call does not touch — so the caller sends only what changes. Abstract: each subclass edits the content and the map its own way.
+
+Methods:
+
+- **`execute`** – Edit the base version and cut a new version from it.
+
+###### execute
+
+```python
+execute(ctx: RegistryActionCtx) -> Any
+```
+
+Edit the base version and cut a new version from it.
+
+The read and the write run under the service's lock, so a parallel edit of this process starts from this one's result.
+
+Returns:
+
+- `Any` – The receipt of the new version.
+
+Raises:
+
+- `ValueError` – setup_version_id belongs to another setup, or the edit is refused.
+
+###### ServiceSection
+
+```
+              flowchart TD
+              digitalkin.community.agno.toolkits.registry.services.action.ServiceSection[ServiceSection]
+
+              
+
+              click digitalkin.community.agno.toolkits.registry.services.action.ServiceSection href "" "digitalkin.community.agno.toolkits.registry.services.action.ServiceSection"
+```
+
+One part of a configuration that `generate` has written by its own model call.
+
+###### ServiceWriteAction
+
+```
+              flowchart TD
+              digitalkin.community.agno.toolkits.registry.services.action.ServiceWriteAction[ServiceWriteAction]
+              digitalkin.community.agno.toolkits.registry.services.action.ServiceEditAction[ServiceEditAction]
+              digitalkin.community.agno.toolkits.registry.services.action.ServiceRevisionAction[ServiceRevisionAction]
+              digitalkin.community.agno.toolkits.registry.base.RegistryAction[RegistryAction]
+              digitalkin.community.agno.toolkits.registry.base.BaseAction[BaseAction]
+              digitalkin.community.agno.toolkits.registry.services.action.LiteralEscapes[LiteralEscapes]
+
+                              digitalkin.community.agno.toolkits.registry.services.action.ServiceEditAction --> digitalkin.community.agno.toolkits.registry.services.action.ServiceWriteAction
+                                digitalkin.community.agno.toolkits.registry.services.action.ServiceRevisionAction --> digitalkin.community.agno.toolkits.registry.services.action.ServiceEditAction
+                                digitalkin.community.agno.toolkits.registry.base.RegistryAction --> digitalkin.community.agno.toolkits.registry.services.action.ServiceRevisionAction
+                                digitalkin.community.agno.toolkits.registry.base.BaseAction --> digitalkin.community.agno.toolkits.registry.base.RegistryAction
+                
+
+
+
+                digitalkin.community.agno.toolkits.registry.services.action.LiteralEscapes --> digitalkin.community.agno.toolkits.registry.services.action.ServiceWriteAction
+                
+
+
+              click digitalkin.community.agno.toolkits.registry.services.action.ServiceWriteAction href "" "digitalkin.community.agno.toolkits.registry.services.action.ServiceWriteAction"
+              click digitalkin.community.agno.toolkits.registry.services.action.ServiceEditAction href "" "digitalkin.community.agno.toolkits.registry.services.action.ServiceEditAction"
+              click digitalkin.community.agno.toolkits.registry.services.action.ServiceRevisionAction href "" "digitalkin.community.agno.toolkits.registry.services.action.ServiceRevisionAction"
+              click digitalkin.community.agno.toolkits.registry.base.RegistryAction href "" "digitalkin.community.agno.toolkits.registry.base.RegistryAction"
+              click digitalkin.community.agno.toolkits.registry.base.BaseAction href "" "digitalkin.community.agno.toolkits.registry.base.BaseAction"
+              click digitalkin.community.agno.toolkits.registry.services.action.LiteralEscapes href "" "digitalkin.community.agno.toolkits.registry.services.action.LiteralEscapes"
+```
+
+Base of `patch` and `append`: write `value` at `path`, with the map entries describing it.
+
+Abstract: each subclass decides how `value` lands in the content.
+
+Methods:
+
+- **`execute`** – Edit the base version and cut a new version from it.
+
+###### execute
+
+```python
+execute(ctx: RegistryActionCtx) -> Any
+```
+
+Edit the base version and cut a new version from it.
+
+The read and the write run under the service's lock, so a parallel edit of this process starts from this one's result.
+
+Returns:
+
+- `Any` – The receipt of the new version.
+
+Raises:
+
+- `ValueError` – setup_version_id belongs to another setup, or the edit is refused.
+
+###### SetServiceVersionAction
+
+```
+              flowchart TD
+              digitalkin.community.agno.toolkits.registry.services.action.SetServiceVersionAction[SetServiceVersionAction]
+              digitalkin.community.agno.toolkits.registry.action.SetVersionAction[SetVersionAction]
+              digitalkin.community.agno.toolkits.registry.base.RegistryAction[RegistryAction]
+              digitalkin.community.agno.toolkits.registry.base.BaseAction[BaseAction]
+
+                              digitalkin.community.agno.toolkits.registry.action.SetVersionAction --> digitalkin.community.agno.toolkits.registry.services.action.SetServiceVersionAction
+                                digitalkin.community.agno.toolkits.registry.base.RegistryAction --> digitalkin.community.agno.toolkits.registry.action.SetVersionAction
+                                digitalkin.community.agno.toolkits.registry.base.BaseAction --> digitalkin.community.agno.toolkits.registry.base.RegistryAction
+                
+
+
+
+
+              click digitalkin.community.agno.toolkits.registry.services.action.SetServiceVersionAction href "" "digitalkin.community.agno.toolkits.registry.services.action.SetServiceVersionAction"
+              click digitalkin.community.agno.toolkits.registry.action.SetVersionAction href "" "digitalkin.community.agno.toolkits.registry.action.SetVersionAction"
+              click digitalkin.community.agno.toolkits.registry.base.RegistryAction href "" "digitalkin.community.agno.toolkits.registry.base.RegistryAction"
+              click digitalkin.community.agno.toolkits.registry.base.BaseAction href "" "digitalkin.community.agno.toolkits.registry.base.BaseAction"
+```
+
+Activate one of a service's existing versions — the way to undo a bad write.
+
+Takes a `setup_version_id` from `list_versions`; it creates nothing, so rolling forward again is just another `set_version` on the newer id. Nothing is lost either way.
+
+Scope: only which existing version is active. No version is created or edited.
+
+Methods:
+
+- **`execute`** – Make an existing version the current one, then describe it instead of echoing its configuration.
+
+###### execute
+
+```python
+execute(ctx: RegistryActionCtx) -> Any
+```
+
+Make an existing version the current one, then describe it instead of echoing its configuration.
+
+Runs under the service's lock (held within one process), so it never lands inside another write.
+
+Returns:
+
+- `Any` – The receipt of the activated version.
 
 ###### StructureServiceAction
 
@@ -5973,11 +10608,11 @@ Returns:
 
 Show a service's shape — key paths and what lives at each — without its content.
 
-Use it on a setup id you already hold; `search` already returns the same map on every row, so there is no need to call this straight after a search. Feed a key from it to `load` to read just that part of the configuration.
+Use it on a setup id you already hold; `search` already returns the same map on every row, so there is no need to call this straight after a search. Feed a key from it to `load` to read just that part of the configuration. A large map is read page by page, or one branch at a time with `prefix`.
 
 Methods:
 
-- **`execute`** – Return the stored {key path: summary} map, with no configuration content.
+- **`execute`** – Return the stored {key path: summary} map, one branch of it, or a page of it.
 
 ###### execute
 
@@ -5985,13 +10620,18 @@ Methods:
 execute(ctx: RegistryActionCtx) -> Any
 ```
 
-Return the stored `{key path: summary}` map, with no configuration content.
+Return the stored `{key path: summary}` map, one branch of it, or a page of it.
 
-The map is written by whoever created or updated the setup, and the only read that carries it is the setup search — so this restates a search for one id rather than deriving a map locally, which would discard the written summaries. A setup stored before the map existed returns an empty one.
+The map is the one written by whoever created or updated the setup, read from the current version rather than from the search index, which may lag a write. A setup stored before the map existed has an empty one.
 
 Returns:
 
-- `Any` – The key map, or an empty dict when the setup carries none.
+- `Any` – The map (or its branch) when it fits structure_max_chars of ServicesManagerSettings,
+- `Any` – else with offset / limit a {entries, offset, total, next_offset} page sorted by path.
+
+Raises:
+
+- `ValueError` – An unpaged map (or branch) larger than one page.
 
 ###### UpdateServiceAction
 
@@ -6001,6 +10641,8 @@ Returns:
               digitalkin.community.agno.toolkits.registry.action.UpdateAction[UpdateAction]
               digitalkin.community.agno.toolkits.registry.base.RegistryAction[RegistryAction]
               digitalkin.community.agno.toolkits.registry.base.BaseAction[BaseAction]
+              digitalkin.community.agno.toolkits.registry.services.action.LiteralEscapes[LiteralEscapes]
+              digitalkin.community.agno.toolkits.registry.services.action.DescribedContent[DescribedContent]
 
                               digitalkin.community.agno.toolkits.registry.action.UpdateAction --> digitalkin.community.agno.toolkits.registry.services.action.UpdateServiceAction
                                 digitalkin.community.agno.toolkits.registry.base.RegistryAction --> digitalkin.community.agno.toolkits.registry.action.UpdateAction
@@ -6008,21 +10650,29 @@ Returns:
                 
 
 
+                digitalkin.community.agno.toolkits.registry.services.action.LiteralEscapes --> digitalkin.community.agno.toolkits.registry.services.action.UpdateServiceAction
+                
+                digitalkin.community.agno.toolkits.registry.services.action.DescribedContent --> digitalkin.community.agno.toolkits.registry.services.action.UpdateServiceAction
+                
 
 
               click digitalkin.community.agno.toolkits.registry.services.action.UpdateServiceAction href "" "digitalkin.community.agno.toolkits.registry.services.action.UpdateServiceAction"
               click digitalkin.community.agno.toolkits.registry.action.UpdateAction href "" "digitalkin.community.agno.toolkits.registry.action.UpdateAction"
               click digitalkin.community.agno.toolkits.registry.base.RegistryAction href "" "digitalkin.community.agno.toolkits.registry.base.RegistryAction"
               click digitalkin.community.agno.toolkits.registry.base.BaseAction href "" "digitalkin.community.agno.toolkits.registry.base.BaseAction"
+              click digitalkin.community.agno.toolkits.registry.services.action.LiteralEscapes href "" "digitalkin.community.agno.toolkits.registry.services.action.LiteralEscapes"
+              click digitalkin.community.agno.toolkits.registry.services.action.DescribedContent href "" "digitalkin.community.agno.toolkits.registry.services.action.DescribedContent"
 ```
 
 Update a service, refreshing the key map alongside the configuration.
 
-The map belongs to the content it describes, so a new revision needs a new one; the stored map is replaced by whatever this call carries.
+The map belongs to the content it describes, and an update rewrites all of it, so the call carries a new map, as create does; the stored one is replaced by it.
+
+Scope: rewrites the whole configuration and the whole structure map, and sets the name (required: send the current one to keep it); the documentation changes only when given. Cuts a new version; visibility and history are kept.
 
 Methods:
 
-- **`execute`** – Cut a new version of the setup's content and rename it.
+- **`execute`** – Cut the new version under the service's lock (held within one process), then describe it.
 
 ###### execute
 
@@ -6030,13 +10680,62 @@ Methods:
 execute(ctx: RegistryActionCtx) -> Any
 ```
 
-Cut a new version of the setup's content and rename it.
-
-Guards the object type first (which also refuses a deleted target, since the setup service excludes deleted ids), then validates `content` against the module's config schema so a missing/wrong field is refused with a correctable message before the write.
+Cut the new version under the service's lock (held within one process), then describe it.
 
 Returns:
 
-- `Any` – The updated setup.
+- `Any` – The receipt of the new version.
+
+###### UpdateStructureServiceAction
+
+```
+              flowchart TD
+              digitalkin.community.agno.toolkits.registry.services.action.UpdateStructureServiceAction[UpdateStructureServiceAction]
+              digitalkin.community.agno.toolkits.registry.services.action.ServiceRevisionAction[ServiceRevisionAction]
+              digitalkin.community.agno.toolkits.registry.base.RegistryAction[RegistryAction]
+              digitalkin.community.agno.toolkits.registry.base.BaseAction[BaseAction]
+
+                              digitalkin.community.agno.toolkits.registry.services.action.ServiceRevisionAction --> digitalkin.community.agno.toolkits.registry.services.action.UpdateStructureServiceAction
+                                digitalkin.community.agno.toolkits.registry.base.RegistryAction --> digitalkin.community.agno.toolkits.registry.services.action.ServiceRevisionAction
+                                digitalkin.community.agno.toolkits.registry.base.BaseAction --> digitalkin.community.agno.toolkits.registry.base.RegistryAction
+                
+
+
+
+
+              click digitalkin.community.agno.toolkits.registry.services.action.UpdateStructureServiceAction href "" "digitalkin.community.agno.toolkits.registry.services.action.UpdateStructureServiceAction"
+              click digitalkin.community.agno.toolkits.registry.services.action.ServiceRevisionAction href "" "digitalkin.community.agno.toolkits.registry.services.action.ServiceRevisionAction"
+              click digitalkin.community.agno.toolkits.registry.base.RegistryAction href "" "digitalkin.community.agno.toolkits.registry.base.RegistryAction"
+              click digitalkin.community.agno.toolkits.registry.base.BaseAction href "" "digitalkin.community.agno.toolkits.registry.base.BaseAction"
+```
+
+Complete or correct a service's structure map without touching its configuration.
+
+The entries are merged into the stored map: a key already described gets the new description, the others are kept, and an empty description removes the entry. Every described path must exist in the configuration. Send large maps in batches of about 100 entries; each call cuts a new version with the same content.
+
+Scope: only the structure map. The configuration, the name and the documentation are copied unchanged into the new version.
+
+Methods:
+
+- **`execute`** – Edit the base version and cut a new version from it.
+
+###### execute
+
+```python
+execute(ctx: RegistryActionCtx) -> Any
+```
+
+Edit the base version and cut a new version from it.
+
+The read and the write run under the service's lock, so a parallel edit of this process starts from this one's result.
+
+Returns:
+
+- `Any` – The receipt of the new version.
+
+Raises:
+
+- `ValueError` – setup_version_id belongs to another setup, or the edit is refused.
 
 ###### kit
 
@@ -6044,7 +10743,7 @@ Returns:
 
 Classes:
 
-- **`ServicesManager`** – Manage Service setups (SERVICE): create, search, load, update, delete, visibility, versions.
+- **`ServicesManager`** – Manage Service setups (SERVICE): CRUD, structure reads, load, edits, update_structure, generate.
 
 ###### ServicesManager
 
@@ -6073,7 +10772,7 @@ ServicesManager(
               click digitalkin.community.agno.toolkits.base.DkToolkit href "" "digitalkin.community.agno.toolkits.base.DkToolkit"
 ```
 
-Manage Service setups (SERVICE): create, search, load, update, delete, visibility, versions.
+Manage Service setups (SERVICE): CRUD, structure reads, load, edits, update_structure, generate.
 
 Parameters:
 
@@ -6091,7 +10790,94 @@ Parameters:
 
 Methods:
 
-- **`services_manager`** – Dispatch a Service operation (create / search / load / update / delete / visibility / versions).
+- **`action_label`** – Label of the action a manager call selects through its action discriminator.
+- **`action_members`** – Action classes of a manager: the class itself, or the members of its discriminated union.
+- **`bind_writer`** – Take a copy of model as the writer of generate sections.
+- **`display_labels`** – Label the manager and the action this call selects.
+- **`services_manager`** – Dispatch a Service operation (create, search, structure, search_structure, load, update, patch, append, ...).
+
+###### action_label
+
+```python
+action_label(tool_args: dict[str, Any] | str | None, actions: Any) -> str | None
+```
+
+Label of the action a manager call selects through its `action` discriminator.
+
+The action arrives as a dict, a JSON string of that dict, or a bare discriminator when the model flattened the call. Only a clean identifier is ever labelled, never a raw payload.
+
+Parameters:
+
+- ###### **`tool_args`**
+
+  (`dict[str, Any] | str | None`) – Call arguments of a manager tool.
+
+- ###### **`actions`**
+
+  (`Any`) – The manager's action class, or the Annotated discriminated union of them.
+
+Returns:
+
+- `str | None` – The matching action's display_name, the humanized discriminator for an unknown or
+- `str | None` – unlabelled action, or None when no discriminator resolves.
+
+###### action_members
+
+```python
+action_members(actions: Any) -> tuple[Any, ...]
+```
+
+Action classes of a manager: the class itself, or the members of its discriminated union.
+
+Parameters:
+
+- ###### **`actions`**
+
+  (`Any`) – One action class, or Annotated[A | B, Field(discriminator="action")].
+
+Returns:
+
+- `tuple[Any, ...]` – The action classes.
+
+###### bind_writer
+
+```python
+bind_writer(model: Model) -> None
+```
+
+Take a copy of `model` as the writer of `generate` sections.
+
+A copy, so a section never shares the agent's per-request state, and without the agent's history compactor: a section request carries no history. Every other setting, reasoning included, stays the agent's.
+
+Parameters:
+
+- ###### **`model`**
+
+  (`Model`) – The model of the agent or team this toolkit serves.
+
+###### display_labels
+
+```python
+display_labels(
+    function_name: str, tool_args: dict[str, Any] | str | None
+) -> tuple[str, str | None]
+```
+
+Label the manager and the action this call selects.
+
+Parameters:
+
+- ###### **`function_name`**
+
+  (`str`) – Technical name of the called function (the manager's single tool).
+
+- ###### **`tool_args`**
+
+  (`dict[str, Any] | str | None`) – Call arguments carrying the action discriminator.
+
+Returns:
+
+- `tuple[str, str | None]` – (manager label, action label).
 
 ###### services_manager
 
@@ -6099,7 +10885,7 @@ Methods:
 services_manager(action: ServiceActions | None = None, **fields: Any) -> str
 ```
 
-Dispatch a Service operation (create / search / load / update / delete / visibility / versions).
+Dispatch a Service operation (create, search, structure, search_structure, load, update, patch, append, ...).
 
 Parameters:
 
@@ -6185,7 +10971,77 @@ Parameters:
 
 Methods:
 
+- **`action_label`** – Label of the action a manager call selects through its action discriminator.
+- **`action_members`** – Action classes of a manager: the class itself, or the members of its discriminated union.
+- **`display_labels`** – Label the manager and the action this call selects.
 - **`tools_manager`** – Administer tool setups (search / get / update / delete / change_visibility).
+
+###### action_label
+
+```python
+action_label(tool_args: dict[str, Any] | str | None, actions: Any) -> str | None
+```
+
+Label of the action a manager call selects through its `action` discriminator.
+
+The action arrives as a dict, a JSON string of that dict, or a bare discriminator when the model flattened the call. Only a clean identifier is ever labelled, never a raw payload.
+
+Parameters:
+
+- ###### **`tool_args`**
+
+  (`dict[str, Any] | str | None`) – Call arguments of a manager tool.
+
+- ###### **`actions`**
+
+  (`Any`) – The manager's action class, or the Annotated discriminated union of them.
+
+Returns:
+
+- `str | None` – The matching action's display_name, the humanized discriminator for an unknown or
+- `str | None` – unlabelled action, or None when no discriminator resolves.
+
+###### action_members
+
+```python
+action_members(actions: Any) -> tuple[Any, ...]
+```
+
+Action classes of a manager: the class itself, or the members of its discriminated union.
+
+Parameters:
+
+- ###### **`actions`**
+
+  (`Any`) – One action class, or Annotated[A | B, Field(discriminator="action")].
+
+Returns:
+
+- `tuple[Any, ...]` – The action classes.
+
+###### display_labels
+
+```python
+display_labels(
+    function_name: str, tool_args: dict[str, Any] | str | None
+) -> tuple[str, str | None]
+```
+
+Label the manager and the action this call selects.
+
+Parameters:
+
+- ###### **`function_name`**
+
+  (`str`) – Technical name of the called function (the manager's single tool).
+
+- ###### **`tool_args`**
+
+  (`dict[str, Any] | str | None`) – Call arguments carrying the action discriminator.
+
+Returns:
+
+- `tuple[str, str | None]` – (manager label, action label).
 
 ###### tools_manager
 
@@ -6254,7 +11110,78 @@ Parameters:
 
 Methods:
 
+- **`action_label`** – Label of the action a manager call selects through its action discriminator.
+- **`action_members`** – Action classes of a manager: the class itself, or the members of its discriminated union.
+- **`display_labels`** – Resolve the human labels of one call to this toolkit.
 - **`get_user_profile`** – Retrieve the current user's profile: name, email, subscription plan, remaining credits, and mission cost.
+
+###### action_label
+
+```python
+action_label(tool_args: dict[str, Any] | str | None, actions: Any) -> str | None
+```
+
+Label of the action a manager call selects through its `action` discriminator.
+
+The action arrives as a dict, a JSON string of that dict, or a bare discriminator when the model flattened the call. Only a clean identifier is ever labelled, never a raw payload.
+
+Parameters:
+
+- ###### **`tool_args`**
+
+  (`dict[str, Any] | str | None`) – Call arguments of a manager tool.
+
+- ###### **`actions`**
+
+  (`Any`) – The manager's action class, or the Annotated discriminated union of them.
+
+Returns:
+
+- `str | None` – The matching action's display_name, the humanized discriminator for an unknown or
+- `str | None` – unlabelled action, or None when no discriminator resolves.
+
+###### action_members
+
+```python
+action_members(actions: Any) -> tuple[Any, ...]
+```
+
+Action classes of a manager: the class itself, or the members of its discriminated union.
+
+Parameters:
+
+- ###### **`actions`**
+
+  (`Any`) – One action class, or Annotated[A | B, Field(discriminator="action")].
+
+Returns:
+
+- `tuple[Any, ...]` – The action classes.
+
+###### display_labels
+
+```python
+display_labels(
+    function_name: str, tool_args: dict[str, Any] | str | None
+) -> tuple[str, str | None]
+```
+
+Resolve the human labels of one call to this toolkit.
+
+Parameters:
+
+- ###### **`function_name`**
+
+  (`str`) – Technical name of the called function.
+
+- ###### **`tool_args`**
+
+  (`dict[str, Any] | str | None`) – Call arguments; used by toolkits whose label depends on them.
+
+Returns:
+
+- `str` – (tool label, function label). The function label is the function's title, else its
+- `str | None` – humanized name when the toolkit has several functions, else None.
 
 ###### get_user_profile
 
@@ -6273,6 +11200,2312 @@ You do NOT know what credits represent, how they are consumed, or what they corr
 Returns:
 
 - `str` – The canonical envelope: {"output": <profile>, ...} or {"error": ...}.
+
+### langfuse
+
+Langfuse tracing over OpenTelemetry (optional `langfuse` extra).
+
+- :class:`LangfuseSettings`, :func:`get_langfuse_settings` — credentials, endpoint, environment tag.
+- :class:`LangfuseTracing` — tracer provider, `kin.run` span and LiteLLM proxy trace headers.
+
+Modules:
+
+- **`settings`** – Langfuse tracing settings.
+- **`tracing`** – OpenTelemetry export to Langfuse for agno runs and LiteLLM proxy trace linking.
+
+Classes:
+
+- **`LangfuseSettings`** – Langfuse credentials, endpoint and environment tag for OTEL tracing.
+- **`LangfuseTracing`** – Process-wide Langfuse tracer provider, run span and LiteLLM proxy headers.
+
+Functions:
+
+- **`get_langfuse_settings`** – Process-wide LangfuseSettings singleton.
+
+#### LangfuseSettings
+
+```
+              flowchart TD
+              digitalkin.community.langfuse.LangfuseSettings[LangfuseSettings]
+
+              
+
+              click digitalkin.community.langfuse.LangfuseSettings href "" "digitalkin.community.langfuse.LangfuseSettings"
+```
+
+Langfuse credentials, endpoint and environment tag for OTEL tracing.
+
+Attributes:
+
+- **`enabled`** (`bool`) – Whether both credentials are present.
+
+##### enabled
+
+```python
+enabled: bool
+```
+
+Whether both credentials are present.
+
+#### LangfuseTracing
+
+Process-wide Langfuse tracer provider, run span and LiteLLM proxy headers.
+
+Methods:
+
+- **`init_tracer_provider`** – Install the OTLP tracer provider exporting to Langfuse and instrument agno, once.
+- **`proxy_headers`** – Langfuse headers the LiteLLM proxy reads to attribute its generations.
+- **`run_span`** – Open the kin.run span of one run, with Langfuse user/session baggage for child spans.
+- **`trace_headers`** – Headers linking LiteLLM proxy generations to the current OTEL span.
+
+##### init_tracer_provider
+
+```python
+init_tracer_provider() -> None
+```
+
+Install the OTLP tracer provider exporting to Langfuse and instrument agno, once.
+
+A no-op until both Langfuse keys are set.
+
+##### proxy_headers
+
+```python
+proxy_headers(
+    session_id: str,
+    user_id: str,
+    trace_name: str,
+    tags: Iterable[str],
+    trace_headers: Mapping[str, str] | None = None,
+) -> dict[str, str]
+```
+
+Langfuse headers the LiteLLM proxy reads to attribute its generations.
+
+Parameters:
+
+- ###### **`session_id`**
+
+  (`str`) – Langfuse session (typically the mission id).
+
+- ###### **`user_id`**
+
+  (`str`) – Langfuse trace user.
+
+- ###### **`trace_name`**
+
+  (`str`) – Langfuse trace name.
+
+- ###### **`tags`**
+
+  (`Iterable[str]`) – Langfuse trace tags.
+
+- ###### **`trace_headers`**
+
+  (`Mapping[str, str] | None`, default: `None` ) – :meth:trace_headers of the run span, linking the generations to it.
+
+Returns:
+
+- `dict[str, str]` – The headers.
+
+##### run_span
+
+```python
+run_span(
+    *,
+    trace_name: str,
+    tags: Iterable[str],
+    user_id: str,
+    session_id: str,
+    metadata: Mapping[str, str | None] | None = None,
+    input_text: str | None = None,
+) -> Generator[dict[str, str], None, None]
+```
+
+Open the `kin.run` span of one run, with Langfuse user/session baggage for child spans.
+
+Initializes the tracer provider first. The deployment environment is appended to the tags (`env:<environment>`) and to the metadata (`env`).
+
+Parameters:
+
+- ###### **`trace_name`**
+
+  (`str`) – Langfuse trace name.
+
+- ###### **`tags`**
+
+  (`Iterable[str]`) – Langfuse trace tags.
+
+- ###### **`user_id`**
+
+  (`str`) – Langfuse trace user.
+
+- ###### **`session_id`**
+
+  (`str`) – Langfuse session (typically the mission id).
+
+- ###### **`metadata`**
+
+  (`Mapping[str, str | None] | None`, default: `None` ) – Langfuse trace metadata; None values are skipped.
+
+- ###### **`input_text`**
+
+  (`str | None`, default: `None` ) – Run input; its first 1000 characters become the trace input.
+
+Yields:
+
+- `dict[str, str]` – meth:trace_headers of the span, for :meth:proxy_headers.
+
+##### trace_headers
+
+```python
+trace_headers() -> dict[str, str]
+```
+
+Headers linking LiteLLM proxy generations to the current OTEL span.
+
+Returns:
+
+- `dict[str, str]` – langfuse_existing_trace_id and langfuse_parent_observation_id, or an empty dict
+- `dict[str, str]` – outside a valid span.
+
+#### get_langfuse_settings
+
+```python
+get_langfuse_settings() -> LangfuseSettings
+```
+
+Process-wide `LangfuseSettings` singleton.
+
+Returns:
+
+- `LangfuseSettings` – The shared LangfuseSettings instance.
+
+#### settings
+
+Langfuse tracing settings.
+
+Classes:
+
+- **`LangfuseSettings`** – Langfuse credentials, endpoint and environment tag for OTEL tracing.
+
+Functions:
+
+- **`get_langfuse_settings`** – Process-wide LangfuseSettings singleton.
+
+##### LangfuseSettings
+
+```
+              flowchart TD
+              digitalkin.community.langfuse.settings.LangfuseSettings[LangfuseSettings]
+
+              
+
+              click digitalkin.community.langfuse.settings.LangfuseSettings href "" "digitalkin.community.langfuse.settings.LangfuseSettings"
+```
+
+Langfuse credentials, endpoint and environment tag for OTEL tracing.
+
+Attributes:
+
+- **`enabled`** (`bool`) – Whether both credentials are present.
+
+###### enabled
+
+```python
+enabled: bool
+```
+
+Whether both credentials are present.
+
+##### get_langfuse_settings
+
+```python
+get_langfuse_settings() -> LangfuseSettings
+```
+
+Process-wide `LangfuseSettings` singleton.
+
+Returns:
+
+- `LangfuseSettings` – The shared LangfuseSettings instance.
+
+#### tracing
+
+OpenTelemetry export to Langfuse for agno runs and LiteLLM proxy trace linking.
+
+Classes:
+
+- **`LangfuseTracing`** – Process-wide Langfuse tracer provider, run span and LiteLLM proxy headers.
+
+##### LangfuseTracing
+
+Process-wide Langfuse tracer provider, run span and LiteLLM proxy headers.
+
+Methods:
+
+- **`init_tracer_provider`** – Install the OTLP tracer provider exporting to Langfuse and instrument agno, once.
+- **`proxy_headers`** – Langfuse headers the LiteLLM proxy reads to attribute its generations.
+- **`run_span`** – Open the kin.run span of one run, with Langfuse user/session baggage for child spans.
+- **`trace_headers`** – Headers linking LiteLLM proxy generations to the current OTEL span.
+
+###### init_tracer_provider
+
+```python
+init_tracer_provider() -> None
+```
+
+Install the OTLP tracer provider exporting to Langfuse and instrument agno, once.
+
+A no-op until both Langfuse keys are set.
+
+###### proxy_headers
+
+```python
+proxy_headers(
+    session_id: str,
+    user_id: str,
+    trace_name: str,
+    tags: Iterable[str],
+    trace_headers: Mapping[str, str] | None = None,
+) -> dict[str, str]
+```
+
+Langfuse headers the LiteLLM proxy reads to attribute its generations.
+
+Parameters:
+
+- ###### **`session_id`**
+
+  (`str`) – Langfuse session (typically the mission id).
+
+- ###### **`user_id`**
+
+  (`str`) – Langfuse trace user.
+
+- ###### **`trace_name`**
+
+  (`str`) – Langfuse trace name.
+
+- ###### **`tags`**
+
+  (`Iterable[str]`) – Langfuse trace tags.
+
+- ###### **`trace_headers`**
+
+  (`Mapping[str, str] | None`, default: `None` ) – :meth:trace_headers of the run span, linking the generations to it.
+
+Returns:
+
+- `dict[str, str]` – The headers.
+
+###### run_span
+
+```python
+run_span(
+    *,
+    trace_name: str,
+    tags: Iterable[str],
+    user_id: str,
+    session_id: str,
+    metadata: Mapping[str, str | None] | None = None,
+    input_text: str | None = None,
+) -> Generator[dict[str, str], None, None]
+```
+
+Open the `kin.run` span of one run, with Langfuse user/session baggage for child spans.
+
+Initializes the tracer provider first. The deployment environment is appended to the tags (`env:<environment>`) and to the metadata (`env`).
+
+Parameters:
+
+- ###### **`trace_name`**
+
+  (`str`) – Langfuse trace name.
+
+- ###### **`tags`**
+
+  (`Iterable[str]`) – Langfuse trace tags.
+
+- ###### **`user_id`**
+
+  (`str`) – Langfuse trace user.
+
+- ###### **`session_id`**
+
+  (`str`) – Langfuse session (typically the mission id).
+
+- ###### **`metadata`**
+
+  (`Mapping[str, str | None] | None`, default: `None` ) – Langfuse trace metadata; None values are skipped.
+
+- ###### **`input_text`**
+
+  (`str | None`, default: `None` ) – Run input; its first 1000 characters become the trace input.
+
+Yields:
+
+- `dict[str, str]` – meth:trace_headers of the span, for :meth:proxy_headers.
+
+###### trace_headers
+
+```python
+trace_headers() -> dict[str, str]
+```
+
+Headers linking LiteLLM proxy generations to the current OTEL span.
+
+Returns:
+
+- `dict[str, str]` – langfuse_existing_trace_id and langfuse_parent_observation_id, or an empty dict
+- `dict[str, str]` – outside a valid span.
+
+### litellm
+
+LiteLLM proxy integration (optional `litellm` extra).
+
+- :class:`LiteLLMSettings`, :func:`get_litellm_settings` — proxy endpoint and token.
+- :class:`ModelSpec` and its parts, :class:`Provider`, :class:`ProviderMapper` — model specifications.
+- :class:`LiteLLMRegistry` (`LiteLLMRegistry.shared()`), :class:`LiteLLMConfig`, :class:`LiteLLMClient`, :class:`ModelParser` — the proxy catalogue and the setup-form model picker.
+- :class:`CostTrackingLogger`, :class:`CostRegistry`, :data:`LLM_COST_CONFIG` — per-mission cost booking of every proxied call.
+
+The agno model routed through the proxy is `digitalkin.community.agno.safe_litellm.SafeLiteLLM`.
+
+Modules:
+
+- **`cost`** – Book the cost of every LLM call routed through the LiteLLM proxy.
+- **`model_specs`** – Model specifications parsed from the LiteLLM proxy catalogue.
+- **`registry`** – LiteLLM proxy catalogue: fetch, parse and serve model specifications.
+- **`settings`** – LiteLLM proxy settings.
+
+Classes:
+
+- **`CapacityInfo`** – Context and output token limits.
+- **`CostInfo`** – Prices, in dollars per million units (tokens unless the field says otherwise).
+- **`CostRegistry`** – Process-wide map from mission id to the cost services of its running turns.
+- **`CostTrackingLogger`** – LiteLLM success callback booking per-category token costs to the mission's cost service.
+- **`LiteLLMClient`** – HTTP client for the proxy's /model/info endpoint.
+- **`LiteLLMConfig`** – Connection to the LiteLLM proxy; defaults are read from the environment when built.
+- **`LiteLLMRegistry`** – Model specifications served by the proxy, loaded on demand, plus the setup-form model picker.
+- **`LiteLLMSettings`** – LiteLLM proxy endpoint and bearer token.
+- **`ModelParser`** – Turns one /model/info entry into a :class:ModelSpec.
+- **`ModelSpec`** – Specification of one LiteLLM proxy model group.
+- **`Provider`** – Model providers.
+- **`ProviderMapper`** – Maps the provider prefix of a LiteLLM model path to a :class:Provider.
+- **`SupportInfo`** – Feature support flags.
+- **`ThoughtCapacity`** – Reasoning capacity of a model.
+
+Functions:
+
+- **`get_litellm_settings`** – Process-wide LiteLLMSettings singleton.
+
+#### CapacityInfo
+
+```
+              flowchart TD
+              digitalkin.community.litellm.CapacityInfo[CapacityInfo]
+
+              
+
+              click digitalkin.community.litellm.CapacityInfo href "" "digitalkin.community.litellm.CapacityInfo"
+```
+
+Context and output token limits.
+
+Attributes:
+
+- **`input_budget`** (`int`) – Tokens a request's input may use: the window minus the output a request may ask for.
+- **`total_capacity`** (`int`) – Context window plus max output tokens.
+
+##### input_budget
+
+```python
+input_budget: int
+```
+
+Tokens a request's input may use: the window minus the output a request may ask for.
+
+Providers such as Anthropic and OpenAI count `max_tokens` against the same window as the input. A max output as large as the window means a separate output budget (Gemini as the proxy reports it), so nothing is reserved then.
+
+Returns:
+
+- `int` – The input budget; 0 when the window is unknown.
+
+##### total_capacity
+
+```python
+total_capacity: int
+```
+
+Context window plus max output tokens.
+
+#### CostInfo
+
+```
+              flowchart TD
+              digitalkin.community.litellm.CostInfo[CostInfo]
+
+              
+
+              click digitalkin.community.litellm.CostInfo href "" "digitalkin.community.litellm.CostInfo"
+```
+
+Prices, in dollars per million units (tokens unless the field says otherwise).
+
+Attributes:
+
+- **`cost_per_million_tokens`** (`dict[str, Decimal | None]`) – Input and output token prices per million tokens, as stored; None when unpriced.
+- **`has_tiered_pricing`** (`bool`) – Whether any above-128k/200k tier is priced.
+
+##### cost_per_million_tokens
+
+```python
+cost_per_million_tokens: dict[str, Decimal | None]
+```
+
+Input and output token prices per million tokens, as stored; None when unpriced.
+
+##### has_tiered_pricing
+
+```python
+has_tiered_pricing: bool
+```
+
+Whether any above-128k/200k tier is priced.
+
+#### CostRegistry
+
+Process-wide map from mission id to the cost services of its running turns.
+
+Each turn registers its own entry and removes only that one: two turns can run on one mission (a HITL resume and a new message), and the first to end must not stop the other's billing.
+
+Methods:
+
+- **`get`** – Resolve the cost service and multiplier of a mission's latest running turn.
+- **`register`** – Register a turn's cost context on its mission.
+- **`unregister`** – Drop the cost context one turn registered, leaving the mission's other turns billed.
+
+##### get
+
+```python
+get(mission_id: str) -> tuple[CostStrategy, Decimal] | None
+```
+
+Resolve the cost service and multiplier of a mission's latest running turn.
+
+Parameters:
+
+- ###### **`mission_id`**
+
+  (`str`) – Mission id to look up.
+
+Returns:
+
+- `tuple[CostStrategy, Decimal] | None` – (cost, multiplier), or None if no turn of the mission is registered.
+
+##### register
+
+```python
+register(
+    mission_id: str, cost: CostStrategy, price_multiplier: Decimal | float
+) -> None
+```
+
+Register a turn's cost context on its mission.
+
+Parameters:
+
+- ###### **`mission_id`**
+
+  (`str`) – Mission id used as the routing key.
+
+- ###### **`cost`**
+
+  (`CostStrategy`) – The turn's cost service; pass the same object to :meth:unregister.
+
+- ###### **`price_multiplier`**
+
+  (`Decimal | float`) – Coefficient applied to every token cost; clamped to >= 1.0.
+
+##### unregister
+
+```python
+unregister(mission_id: str, cost: CostStrategy) -> None
+```
+
+Drop the cost context one turn registered, leaving the mission's other turns billed.
+
+Parameters:
+
+- ###### **`mission_id`**
+
+  (`str`) – Mission id the turn registered on.
+
+- ###### **`cost`**
+
+  (`CostStrategy`) – The cost service the turn registered.
+
+#### CostTrackingLogger
+
+```
+              flowchart TD
+              digitalkin.community.litellm.CostTrackingLogger[CostTrackingLogger]
+
+              
+
+              click digitalkin.community.litellm.CostTrackingLogger href "" "digitalkin.community.litellm.CostTrackingLogger"
+```
+
+LiteLLM success callback booking per-category token costs to the mission's cost service.
+
+Methods:
+
+- **`async_log_success_event`** – Book the token cost of one completed call; never raises.
+- **`count_toward_run`** – Count one call toward the AG-UI run of the task that made it; never raises, so billing goes on.
+- **`register`** – Append one instance to litellm.callbacks unless one is already there.
+- **`token_to_dk_credit`** – Convert tokens to DK$ credits (1 DK$ = 0.02 EUR).
+- **`token_usage`** – Convert a LiteLLM Usage to the AG-UI TokenUsage of one call.
+
+##### async_log_success_event
+
+```python
+async_log_success_event(
+    kwargs: dict[str, Any], response_obj: Any, start_time: Any, end_time: Any
+) -> None
+```
+
+Book the token cost of one completed call; never raises.
+
+Parameters:
+
+- ###### **`kwargs`**
+
+  (`dict[str, Any]`) – LiteLLM call details (model, litellm_params, metadata, ...).
+
+- ###### **`response_obj`**
+
+  (`Any`) – The completed response (aggregated usage for streamed calls).
+
+- ###### **`start_time`**
+
+  (`Any`) – Call start time (datetime), to tell a late report from a call made after the run.
+
+- ###### **`end_time`**
+
+  (`Any`) – Call end time (unused).
+
+##### count_toward_run
+
+```python
+count_toward_run(
+    usage: Any, model: str | None, spec: ModelSpec | None, start_time: Any
+) -> None
+```
+
+Count one call toward the AG-UI run of the task that made it; never raises, so billing goes on.
+
+The callback task inherits the calling task's context, so the ambient task id is the caller's.
+
+Parameters:
+
+- ###### **`usage`**
+
+  (`Any`) – LiteLLM Usage of the response.
+
+- ###### **`model`**
+
+  (`str | None`) – The model that answered.
+
+- ###### **`spec`**
+
+  (`ModelSpec | None`) – Its spec, for the provider label.
+
+- ###### **`start_time`**
+
+  (`Any`) – Call start time (datetime), to tell a late report from a call made after the run.
+
+##### register
+
+```python
+register() -> None
+```
+
+Append one instance to `litellm.callbacks` unless one is already there.
+
+##### token_to_dk_credit
+
+```python
+token_to_dk_credit(
+    tokens: int, price: Decimal, price_multiplier: Decimal = Decimal("1.0")
+) -> float
+```
+
+Convert tokens to DK$ credits (1 DK$ = 0.02 EUR).
+
+Parameters:
+
+- ###### **`tokens`**
+
+  (`int`) – Number of tokens.
+
+- ###### **`price`**
+
+  (`Decimal`) – Price in dollars per million tokens.
+
+- ###### **`price_multiplier`**
+
+  (`Decimal`, default: `Decimal('1.0')` ) – Coefficient applied to the cost.
+
+Returns:
+
+- `float` – The cost in DK$.
+
+##### token_usage
+
+```python
+token_usage(usage: Any, model: str | None, spec: ModelSpec | None) -> TokenUsage
+```
+
+Convert a LiteLLM `Usage` to the AG-UI `TokenUsage` of one call.
+
+LiteLLM's `prompt_tokens` already counts cache reads and writes and `completion_tokens` reasoning, which is AG-UI's accounting: the detail counts are parts of the totals.
+
+Parameters:
+
+- ###### **`usage`**
+
+  (`Any`) – LiteLLM Usage of the response.
+
+- ###### **`model`**
+
+  (`str | None`) – The model that answered (the requested one when the route is unknown).
+
+- ###### **`spec`**
+
+  (`ModelSpec | None`) – Its spec, for the provider label; None leaves the provider out.
+
+Returns:
+
+- `TokenUsage` – The call's token counts.
+
+#### LiteLLMClient
+
+```python
+LiteLLMClient(config: LiteLLMConfig)
+```
+
+HTTP client for the proxy's `/model/info` endpoint.
+
+Parameters:
+
+- ##### **`config`**
+
+  (`LiteLLMConfig`) – Proxy connection settings.
+
+Methods:
+
+- **`fetch_model`** – Fetch one model entry.
+- **`fetch_raw_models`** – Fetch every model entry the proxy serves.
+
+##### fetch_model
+
+```python
+fetch_model(model_name: str, timeout: int | None = None) -> dict[str, Any]
+```
+
+Fetch one model entry.
+
+`/model/info` takes no filter, so the whole catalogue is fetched; prefer `LiteLLMRegistry.initialize_many` when several names are known.
+
+Parameters:
+
+- ###### **`model_name`**
+
+  (`str`) – Model group name.
+
+- ###### **`timeout`**
+
+  (`int | None`, default: `None` ) – Timeout override in seconds.
+
+Returns:
+
+- `dict[str, Any]` – The raw model entry.
+
+Raises:
+
+- `ValueError` – If the proxy does not serve the model.
+
+##### fetch_raw_models
+
+```python
+fetch_raw_models(timeout: int | None = None) -> list[dict[str, Any]]
+```
+
+Fetch every model entry the proxy serves.
+
+Parameters:
+
+- ###### **`timeout`**
+
+  (`int | None`, default: `None` ) – Timeout override in seconds.
+
+Returns:
+
+- `list[dict[str, Any]]` – Raw model entries.
+
+#### LiteLLMConfig
+
+```
+              flowchart TD
+              digitalkin.community.litellm.LiteLLMConfig[LiteLLMConfig]
+
+              
+
+              click digitalkin.community.litellm.LiteLLMConfig href "" "digitalkin.community.litellm.LiteLLMConfig"
+```
+
+Connection to the LiteLLM proxy; defaults are read from the environment when built.
+
+#### LiteLLMRegistry
+
+```python
+LiteLLMRegistry(config: LiteLLMConfig | None = None)
+```
+
+Model specifications served by the proxy, loaded on demand, plus the setup-form model picker.
+
+Parameters:
+
+- ##### **`config`**
+
+  (`LiteLLMConfig | None`, default: `None` ) – Proxy connection settings; read from the environment when omitted.
+
+Methods:
+
+- **`__deepcopy__`** – Return the registry itself: it is a shared resource, never copied.
+- **`__len__`** – Number of loaded models.
+- **`build_model_groups`** – Group the served models by creator, with logos, for GroupedIconSelectWidget.
+- **`deployment_group`** – Model group a proxy deployment belongs to.
+- **`fetch_default_model_name`** – Pick the setup form's pre-selected model from the proxy's current catalogue.
+- **`fetch_model_groups_options`** – ui:options fetcher of the model picker.
+- **`fetch_model_names`** – Fetch the served model names, priority models first, each half sorted.
+- **`get`** – Return a loaded model.
+- **`initialize`** – Load one model, or the whole catalogue once.
+- **`initialize_many`** – Load several models in a single /model/info round trip.
+- **`model_picker`** – DynamicField of a setup field choosing a proxy model.
+- **`served_route`** – The proxy model group and deployment that answered a call, from its response headers.
+- **`shared`** – Process-wide registry, built from the environment on first use.
+- **`try_get`** – Return a loaded model, or None.
+
+Attributes:
+
+- **`config`** (`LiteLLMConfig`) – Proxy connection settings.
+
+##### config
+
+```python
+config: LiteLLMConfig
+```
+
+Proxy connection settings.
+
+##### __deepcopy__
+
+```python
+__deepcopy__(memo: dict[int, Any]) -> LiteLLMRegistry
+```
+
+Return the registry itself: it is a shared resource, never copied.
+
+Setup resolution deep-copies field metadata, which holds the registry's bound fetchers (see :meth:`model_picker`); copying would duplicate its `asyncio.Lock`.
+
+Parameters:
+
+- ###### **`memo`**
+
+  (`dict[int, Any]`) – The deepcopy memo.
+
+Returns:
+
+- `LiteLLMRegistry` – This registry.
+
+##### __len__
+
+```python
+__len__() -> int
+```
+
+Number of loaded models.
+
+Returns:
+
+- `int` – The count.
+
+##### build_model_groups
+
+```python
+build_model_groups() -> list[dict[str, Any]]
+```
+
+Group the served models by creator, with logos, for `GroupedIconSelectWidget`.
+
+Returns:
+
+- `list[dict[str, Any]]` – \[{"label": "OpenAI", "options": [{"value": ..., "label": ..., "image": ...}]}\].
+
+##### deployment_group
+
+```python
+deployment_group(deployment_id: str) -> str | None
+```
+
+Model group a proxy deployment belongs to.
+
+Parameters:
+
+- ###### **`deployment_id`**
+
+  (`str`) – The model_info.id the proxy returns as x-litellm-model-id.
+
+Returns:
+
+- `str | None` – The group name, or None for a deployment no /model/info read has listed.
+
+##### fetch_default_model_name
+
+```python
+fetch_default_model_name() -> str
+```
+
+Pick the setup form's pre-selected model from the proxy's current catalogue.
+
+Returns:
+
+- `str` – The first served DEFAULT_MODEL_CANDIDATES entry, else the first served name.
+
+Raises:
+
+- `LookupError` – If the proxy serves no model.
+
+##### fetch_model_groups_options
+
+```python
+fetch_model_groups_options() -> dict[str, Any]
+```
+
+`ui:options` fetcher of the model picker.
+
+Returns:
+
+- `dict[str, Any]` – {"groups": build_model_groups()}.
+
+##### fetch_model_names
+
+```python
+fetch_model_names() -> list[str]
+```
+
+Fetch the served model names, priority models first, each half sorted.
+
+Returns:
+
+- `list[str]` – The names.
+
+##### get
+
+```python
+get(name: str) -> ModelSpec
+```
+
+Return a loaded model.
+
+Parameters:
+
+- ###### **`name`**
+
+  (`str`) – Model name.
+
+Returns:
+
+- `ModelSpec` – The model spec.
+
+Raises:
+
+- `ValueError` – If the model is not loaded.
+
+##### initialize
+
+```python
+initialize(model_name: str | None = None) -> None
+```
+
+Load one model, or the whole catalogue once.
+
+Parameters:
+
+- ###### **`model_name`**
+
+  (`str | None`, default: `None` ) – Model to load; None loads every model (unparseable entries are skipped).
+
+Raises:
+
+- `ValueError` – If model_name is not served.
+
+##### initialize_many
+
+```python
+initialize_many(names: Iterable[str]) -> None
+```
+
+Load several models in a single `/model/info` round trip.
+
+Parameters:
+
+- ###### **`names`**
+
+  (`Iterable[str]`) – Model names; empty and already loaded names are skipped.
+
+Raises:
+
+- `ValueError` – If any requested name is not served.
+
+##### model_picker
+
+```python
+model_picker() -> DynamicField
+```
+
+`DynamicField` of a setup field choosing a proxy model.
+
+Use as `Annotated[str, LiteLLMRegistry.model_picker()]`; the enum, the default and the grouped options are fetched from the proxy when the schema is resolved. Each fetch resolves :meth:`shared` then, so declaring the field at import time reads no proxy setting yet.
+
+Returns:
+
+- `DynamicField` – The dynamic field metadata.
+
+##### served_route
+
+```python
+served_route(response: Any) -> tuple[str | None, str | None]
+```
+
+The proxy model group and deployment that answered a call, from its response headers.
+
+litellm keeps the proxy headers, `llm_provider-` prefixed, in `_hidden_params`. A stream from a proxy before litellm 1.88 names only its deployment; the group is then resolved here.
+
+Parameters:
+
+- ###### **`response`**
+
+  (`Any`) – A litellm completion or streaming chunk.
+
+Returns:
+
+- `tuple[str | None, str | None]` – (group, deployment_id); None for what the response does not carry.
+
+##### shared
+
+```python
+shared() -> LiteLLMRegistry
+```
+
+Process-wide registry, built from the environment on first use.
+
+Returns:
+
+- `LiteLLMRegistry` – The shared instance.
+
+##### try_get
+
+```python
+try_get(name: str) -> ModelSpec | None
+```
+
+Return a loaded model, or None.
+
+Parameters:
+
+- ###### **`name`**
+
+  (`str`) – Model name.
+
+Returns:
+
+- `ModelSpec | None` – The model spec, or None if not loaded.
+
+#### LiteLLMSettings
+
+```
+              flowchart TD
+              digitalkin.community.litellm.LiteLLMSettings[LiteLLMSettings]
+
+              
+
+              click digitalkin.community.litellm.LiteLLMSettings href "" "digitalkin.community.litellm.LiteLLMSettings"
+```
+
+LiteLLM proxy endpoint and bearer token.
+
+#### ModelParser
+
+```python
+ModelParser(data: dict[str, Any])
+```
+
+Turns one `/model/info` entry into a :class:`ModelSpec`.
+
+Parameters:
+
+- ##### **`data`**
+
+  (`dict[str, Any]`) – Raw entry carrying model_name, model_info and litellm_params.
+
+Methods:
+
+- **`parse_capacity`** – Read the token limits.
+- **`parse_costs`** – Read every price, converted from per-unit to per-million.
+- **`parse_model_id`** – Read the unique model identifier.
+- **`parse_name`** – Read the model group name.
+- **`parse_provider`** – Normalize the provider prefix of the LiteLLM model path.
+- **`parse_support`** – Read the feature flags; string flags are true for true, yes and 1.
+- **`parse_thought_capacity`** – Derive the reasoning capacity.
+- **`to_model_spec`** – Build the full specification.
+
+##### parse_capacity
+
+```python
+parse_capacity() -> CapacityInfo
+```
+
+Read the token limits.
+
+The context size falls back through `max_input_tokens`, `max_tokens` and `context_window`, since proxy entries declare it under different keys.
+
+Returns:
+
+- `CapacityInfo` – The capacity; zeros when the values are not integers.
+
+##### parse_costs
+
+```python
+parse_costs() -> CostInfo
+```
+
+Read every price, converted from per-unit to per-million.
+
+Returns:
+
+- `CostInfo` – The costs.
+
+##### parse_model_id
+
+```python
+parse_model_id() -> str
+```
+
+Read the unique model identifier.
+
+Returns:
+
+- `str` – The identifier, empty when absent.
+
+##### parse_name
+
+```python
+parse_name() -> str
+```
+
+Read the model group name.
+
+Returns:
+
+- `str` – The stripped name.
+
+Raises:
+
+- `TypeError` – If the name is missing or not a string.
+
+##### parse_provider
+
+```python
+parse_provider() -> Provider
+```
+
+Normalize the provider prefix of the LiteLLM model path.
+
+Returns:
+
+- `Provider` – The provider.
+
+##### parse_support
+
+```python
+parse_support() -> SupportInfo
+```
+
+Read the feature flags; string flags are true for `true`, `yes` and `1`.
+
+Returns:
+
+- `SupportInfo` – The support flags.
+
+##### parse_thought_capacity
+
+```python
+parse_thought_capacity(support: SupportInfo) -> ThoughtCapacity
+```
+
+Derive the reasoning capacity.
+
+Parameters:
+
+- ###### **`support`**
+
+  (`SupportInfo`) – Parsed support flags.
+
+Returns:
+
+- `ThoughtCapacity` – none without reasoning support, high when reasoning tokens are priced, the
+- `ThoughtCapacity` – declared reasoning_level when present, else medium.
+
+##### to_model_spec
+
+```python
+to_model_spec() -> ModelSpec
+```
+
+Build the full specification.
+
+Returns:
+
+- `ModelSpec` – The model spec.
+
+Raises:
+
+- `TypeError` – If any part fails to parse.
+
+#### ModelSpec
+
+```
+              flowchart TD
+              digitalkin.community.litellm.ModelSpec[ModelSpec]
+
+              
+
+              click digitalkin.community.litellm.ModelSpec href "" "digitalkin.community.litellm.ModelSpec"
+```
+
+Specification of one LiteLLM proxy model group.
+
+Methods:
+
+- **`serialize_provider`** – Serialize the provider as its string value for protobuf compatibility.
+
+Attributes:
+
+- **`has_native_reasoning`** (`bool`) – Whether the model reasons natively (a reasoning capacity other than none).
+- **`total_capacity`** (`int`) – Context window plus max output tokens.
+
+##### has_native_reasoning
+
+```python
+has_native_reasoning: bool
+```
+
+Whether the model reasons natively (a reasoning capacity other than `none`).
+
+##### total_capacity
+
+```python
+total_capacity: int
+```
+
+Context window plus max output tokens.
+
+##### serialize_provider
+
+```python
+serialize_provider(value: Provider) -> str
+```
+
+Serialize the provider as its string value for protobuf compatibility.
+
+Parameters:
+
+- ###### **`value`**
+
+  (`Provider`) – The provider.
+
+Returns:
+
+- `str` – The provider's value.
+
+#### Provider
+
+```
+              flowchart TD
+              digitalkin.community.litellm.Provider[Provider]
+
+              
+
+              click digitalkin.community.litellm.Provider href "" "digitalkin.community.litellm.Provider"
+```
+
+Model providers.
+
+#### ProviderMapper
+
+Maps the provider prefix of a LiteLLM model path to a :class:`Provider`.
+
+Methods:
+
+- **`normalize`** – Normalize a raw provider string.
+
+##### normalize
+
+```python
+normalize(provider_str: str | None) -> Provider
+```
+
+Normalize a raw provider string.
+
+Parameters:
+
+- ###### **`provider_str`**
+
+  (`str | None`) – Raw provider string.
+
+Returns:
+
+- `Provider` – The exact match, else the first key contained in the string, else Provider.OTHER.
+
+#### SupportInfo
+
+```
+              flowchart TD
+              digitalkin.community.litellm.SupportInfo[SupportInfo]
+
+              
+
+              click digitalkin.community.litellm.SupportInfo href "" "digitalkin.community.litellm.SupportInfo"
+```
+
+Feature support flags.
+
+Attributes:
+
+- **`is_multimodal`** (`bool`) – Whether the model supports any multimodal input or output.
+
+##### is_multimodal
+
+```python
+is_multimodal: bool
+```
+
+Whether the model supports any multimodal input or output.
+
+#### ThoughtCapacity
+
+```
+              flowchart TD
+              digitalkin.community.litellm.ThoughtCapacity[ThoughtCapacity]
+
+              
+
+              click digitalkin.community.litellm.ThoughtCapacity href "" "digitalkin.community.litellm.ThoughtCapacity"
+```
+
+Reasoning capacity of a model.
+
+#### get_litellm_settings
+
+```python
+get_litellm_settings() -> LiteLLMSettings
+```
+
+Process-wide `LiteLLMSettings` singleton.
+
+Returns:
+
+- `LiteLLMSettings` – The shared LiteLLMSettings instance.
+
+#### cost
+
+Book the cost of every LLM call routed through the LiteLLM proxy.
+
+A single :class:`CostTrackingLogger` on `litellm.callbacks` sees every completed call exactly once (agents, team members, workflow steps, agno's session summaries; a stream fires once with the aggregated usage), which per-agent post-hooks cannot guarantee. The callback is process-wide while a server runs several missions, so each request carries its mission id in the LiteLLM `metadata` (:attr:`CostTrackingLogger.MISSION_METADATA_KEY`, set by `SafeLiteLLM.from_spec`) and the callback resolves the mission's cost service and price multiplier through :class:`CostRegistry`.
+
+Classes:
+
+- **`CostRegistry`** – Process-wide map from mission id to the cost services of its running turns.
+- **`CostTrackingLogger`** – LiteLLM success callback booking per-category token costs to the mission's cost service.
+
+##### CostRegistry
+
+Process-wide map from mission id to the cost services of its running turns.
+
+Each turn registers its own entry and removes only that one: two turns can run on one mission (a HITL resume and a new message), and the first to end must not stop the other's billing.
+
+Methods:
+
+- **`get`** – Resolve the cost service and multiplier of a mission's latest running turn.
+- **`register`** – Register a turn's cost context on its mission.
+- **`unregister`** – Drop the cost context one turn registered, leaving the mission's other turns billed.
+
+###### get
+
+```python
+get(mission_id: str) -> tuple[CostStrategy, Decimal] | None
+```
+
+Resolve the cost service and multiplier of a mission's latest running turn.
+
+Parameters:
+
+- ###### **`mission_id`**
+
+  (`str`) – Mission id to look up.
+
+Returns:
+
+- `tuple[CostStrategy, Decimal] | None` – (cost, multiplier), or None if no turn of the mission is registered.
+
+###### register
+
+```python
+register(
+    mission_id: str, cost: CostStrategy, price_multiplier: Decimal | float
+) -> None
+```
+
+Register a turn's cost context on its mission.
+
+Parameters:
+
+- ###### **`mission_id`**
+
+  (`str`) – Mission id used as the routing key.
+
+- ###### **`cost`**
+
+  (`CostStrategy`) – The turn's cost service; pass the same object to :meth:unregister.
+
+- ###### **`price_multiplier`**
+
+  (`Decimal | float`) – Coefficient applied to every token cost; clamped to >= 1.0.
+
+###### unregister
+
+```python
+unregister(mission_id: str, cost: CostStrategy) -> None
+```
+
+Drop the cost context one turn registered, leaving the mission's other turns billed.
+
+Parameters:
+
+- ###### **`mission_id`**
+
+  (`str`) – Mission id the turn registered on.
+
+- ###### **`cost`**
+
+  (`CostStrategy`) – The cost service the turn registered.
+
+##### CostTrackingLogger
+
+```
+              flowchart TD
+              digitalkin.community.litellm.cost.CostTrackingLogger[CostTrackingLogger]
+
+              
+
+              click digitalkin.community.litellm.cost.CostTrackingLogger href "" "digitalkin.community.litellm.cost.CostTrackingLogger"
+```
+
+LiteLLM success callback booking per-category token costs to the mission's cost service.
+
+Methods:
+
+- **`async_log_success_event`** – Book the token cost of one completed call; never raises.
+- **`count_toward_run`** – Count one call toward the AG-UI run of the task that made it; never raises, so billing goes on.
+- **`register`** – Append one instance to litellm.callbacks unless one is already there.
+- **`token_to_dk_credit`** – Convert tokens to DK$ credits (1 DK$ = 0.02 EUR).
+- **`token_usage`** – Convert a LiteLLM Usage to the AG-UI TokenUsage of one call.
+
+###### async_log_success_event
+
+```python
+async_log_success_event(
+    kwargs: dict[str, Any], response_obj: Any, start_time: Any, end_time: Any
+) -> None
+```
+
+Book the token cost of one completed call; never raises.
+
+Parameters:
+
+- ###### **`kwargs`**
+
+  (`dict[str, Any]`) – LiteLLM call details (model, litellm_params, metadata, ...).
+
+- ###### **`response_obj`**
+
+  (`Any`) – The completed response (aggregated usage for streamed calls).
+
+- ###### **`start_time`**
+
+  (`Any`) – Call start time (datetime), to tell a late report from a call made after the run.
+
+- ###### **`end_time`**
+
+  (`Any`) – Call end time (unused).
+
+###### count_toward_run
+
+```python
+count_toward_run(
+    usage: Any, model: str | None, spec: ModelSpec | None, start_time: Any
+) -> None
+```
+
+Count one call toward the AG-UI run of the task that made it; never raises, so billing goes on.
+
+The callback task inherits the calling task's context, so the ambient task id is the caller's.
+
+Parameters:
+
+- ###### **`usage`**
+
+  (`Any`) – LiteLLM Usage of the response.
+
+- ###### **`model`**
+
+  (`str | None`) – The model that answered.
+
+- ###### **`spec`**
+
+  (`ModelSpec | None`) – Its spec, for the provider label.
+
+- ###### **`start_time`**
+
+  (`Any`) – Call start time (datetime), to tell a late report from a call made after the run.
+
+###### register
+
+```python
+register() -> None
+```
+
+Append one instance to `litellm.callbacks` unless one is already there.
+
+###### token_to_dk_credit
+
+```python
+token_to_dk_credit(
+    tokens: int, price: Decimal, price_multiplier: Decimal = Decimal("1.0")
+) -> float
+```
+
+Convert tokens to DK$ credits (1 DK$ = 0.02 EUR).
+
+Parameters:
+
+- ###### **`tokens`**
+
+  (`int`) – Number of tokens.
+
+- ###### **`price`**
+
+  (`Decimal`) – Price in dollars per million tokens.
+
+- ###### **`price_multiplier`**
+
+  (`Decimal`, default: `Decimal('1.0')` ) – Coefficient applied to the cost.
+
+Returns:
+
+- `float` – The cost in DK$.
+
+###### token_usage
+
+```python
+token_usage(usage: Any, model: str | None, spec: ModelSpec | None) -> TokenUsage
+```
+
+Convert a LiteLLM `Usage` to the AG-UI `TokenUsage` of one call.
+
+LiteLLM's `prompt_tokens` already counts cache reads and writes and `completion_tokens` reasoning, which is AG-UI's accounting: the detail counts are parts of the totals.
+
+Parameters:
+
+- ###### **`usage`**
+
+  (`Any`) – LiteLLM Usage of the response.
+
+- ###### **`model`**
+
+  (`str | None`) – The model that answered (the requested one when the route is unknown).
+
+- ###### **`spec`**
+
+  (`ModelSpec | None`) – Its spec, for the provider label; None leaves the provider out.
+
+Returns:
+
+- `TokenUsage` – The call's token counts.
+
+#### model_specs
+
+Model specifications parsed from the LiteLLM proxy catalogue.
+
+Classes:
+
+- **`CapacityInfo`** – Context and output token limits.
+- **`CostInfo`** – Prices, in dollars per million units (tokens unless the field says otherwise).
+- **`ModelSpec`** – Specification of one LiteLLM proxy model group.
+- **`Provider`** – Model providers.
+- **`ProviderMapper`** – Maps the provider prefix of a LiteLLM model path to a :class:Provider.
+- **`SupportInfo`** – Feature support flags.
+- **`ThoughtCapacity`** – Reasoning capacity of a model.
+
+##### CapacityInfo
+
+```
+              flowchart TD
+              digitalkin.community.litellm.model_specs.CapacityInfo[CapacityInfo]
+
+              
+
+              click digitalkin.community.litellm.model_specs.CapacityInfo href "" "digitalkin.community.litellm.model_specs.CapacityInfo"
+```
+
+Context and output token limits.
+
+Attributes:
+
+- **`input_budget`** (`int`) – Tokens a request's input may use: the window minus the output a request may ask for.
+- **`total_capacity`** (`int`) – Context window plus max output tokens.
+
+###### input_budget
+
+```python
+input_budget: int
+```
+
+Tokens a request's input may use: the window minus the output a request may ask for.
+
+Providers such as Anthropic and OpenAI count `max_tokens` against the same window as the input. A max output as large as the window means a separate output budget (Gemini as the proxy reports it), so nothing is reserved then.
+
+Returns:
+
+- `int` – The input budget; 0 when the window is unknown.
+
+###### total_capacity
+
+```python
+total_capacity: int
+```
+
+Context window plus max output tokens.
+
+##### CostInfo
+
+```
+              flowchart TD
+              digitalkin.community.litellm.model_specs.CostInfo[CostInfo]
+
+              
+
+              click digitalkin.community.litellm.model_specs.CostInfo href "" "digitalkin.community.litellm.model_specs.CostInfo"
+```
+
+Prices, in dollars per million units (tokens unless the field says otherwise).
+
+Attributes:
+
+- **`cost_per_million_tokens`** (`dict[str, Decimal | None]`) – Input and output token prices per million tokens, as stored; None when unpriced.
+- **`has_tiered_pricing`** (`bool`) – Whether any above-128k/200k tier is priced.
+
+###### cost_per_million_tokens
+
+```python
+cost_per_million_tokens: dict[str, Decimal | None]
+```
+
+Input and output token prices per million tokens, as stored; None when unpriced.
+
+###### has_tiered_pricing
+
+```python
+has_tiered_pricing: bool
+```
+
+Whether any above-128k/200k tier is priced.
+
+##### ModelSpec
+
+```
+              flowchart TD
+              digitalkin.community.litellm.model_specs.ModelSpec[ModelSpec]
+
+              
+
+              click digitalkin.community.litellm.model_specs.ModelSpec href "" "digitalkin.community.litellm.model_specs.ModelSpec"
+```
+
+Specification of one LiteLLM proxy model group.
+
+Methods:
+
+- **`serialize_provider`** – Serialize the provider as its string value for protobuf compatibility.
+
+Attributes:
+
+- **`has_native_reasoning`** (`bool`) – Whether the model reasons natively (a reasoning capacity other than none).
+- **`total_capacity`** (`int`) – Context window plus max output tokens.
+
+###### has_native_reasoning
+
+```python
+has_native_reasoning: bool
+```
+
+Whether the model reasons natively (a reasoning capacity other than `none`).
+
+###### total_capacity
+
+```python
+total_capacity: int
+```
+
+Context window plus max output tokens.
+
+###### serialize_provider
+
+```python
+serialize_provider(value: Provider) -> str
+```
+
+Serialize the provider as its string value for protobuf compatibility.
+
+Parameters:
+
+- ###### **`value`**
+
+  (`Provider`) – The provider.
+
+Returns:
+
+- `str` – The provider's value.
+
+##### Provider
+
+```
+              flowchart TD
+              digitalkin.community.litellm.model_specs.Provider[Provider]
+
+              
+
+              click digitalkin.community.litellm.model_specs.Provider href "" "digitalkin.community.litellm.model_specs.Provider"
+```
+
+Model providers.
+
+##### ProviderMapper
+
+Maps the provider prefix of a LiteLLM model path to a :class:`Provider`.
+
+Methods:
+
+- **`normalize`** – Normalize a raw provider string.
+
+###### normalize
+
+```python
+normalize(provider_str: str | None) -> Provider
+```
+
+Normalize a raw provider string.
+
+Parameters:
+
+- ###### **`provider_str`**
+
+  (`str | None`) – Raw provider string.
+
+Returns:
+
+- `Provider` – The exact match, else the first key contained in the string, else Provider.OTHER.
+
+##### SupportInfo
+
+```
+              flowchart TD
+              digitalkin.community.litellm.model_specs.SupportInfo[SupportInfo]
+
+              
+
+              click digitalkin.community.litellm.model_specs.SupportInfo href "" "digitalkin.community.litellm.model_specs.SupportInfo"
+```
+
+Feature support flags.
+
+Attributes:
+
+- **`is_multimodal`** (`bool`) – Whether the model supports any multimodal input or output.
+
+###### is_multimodal
+
+```python
+is_multimodal: bool
+```
+
+Whether the model supports any multimodal input or output.
+
+##### ThoughtCapacity
+
+```
+              flowchart TD
+              digitalkin.community.litellm.model_specs.ThoughtCapacity[ThoughtCapacity]
+
+              
+
+              click digitalkin.community.litellm.model_specs.ThoughtCapacity href "" "digitalkin.community.litellm.model_specs.ThoughtCapacity"
+```
+
+Reasoning capacity of a model.
+
+#### registry
+
+LiteLLM proxy catalogue: fetch, parse and serve model specifications.
+
+Classes:
+
+- **`LiteLLMClient`** – HTTP client for the proxy's /model/info endpoint.
+- **`LiteLLMConfig`** – Connection to the LiteLLM proxy; defaults are read from the environment when built.
+- **`LiteLLMRegistry`** – Model specifications served by the proxy, loaded on demand, plus the setup-form model picker.
+- **`ModelParser`** – Turns one /model/info entry into a :class:ModelSpec.
+
+##### LiteLLMClient
+
+```python
+LiteLLMClient(config: LiteLLMConfig)
+```
+
+HTTP client for the proxy's `/model/info` endpoint.
+
+Parameters:
+
+- ###### **`config`**
+
+  (`LiteLLMConfig`) – Proxy connection settings.
+
+Methods:
+
+- **`fetch_model`** – Fetch one model entry.
+- **`fetch_raw_models`** – Fetch every model entry the proxy serves.
+
+###### fetch_model
+
+```python
+fetch_model(model_name: str, timeout: int | None = None) -> dict[str, Any]
+```
+
+Fetch one model entry.
+
+`/model/info` takes no filter, so the whole catalogue is fetched; prefer `LiteLLMRegistry.initialize_many` when several names are known.
+
+Parameters:
+
+- ###### **`model_name`**
+
+  (`str`) – Model group name.
+
+- ###### **`timeout`**
+
+  (`int | None`, default: `None` ) – Timeout override in seconds.
+
+Returns:
+
+- `dict[str, Any]` – The raw model entry.
+
+Raises:
+
+- `ValueError` – If the proxy does not serve the model.
+
+###### fetch_raw_models
+
+```python
+fetch_raw_models(timeout: int | None = None) -> list[dict[str, Any]]
+```
+
+Fetch every model entry the proxy serves.
+
+Parameters:
+
+- ###### **`timeout`**
+
+  (`int | None`, default: `None` ) – Timeout override in seconds.
+
+Returns:
+
+- `list[dict[str, Any]]` – Raw model entries.
+
+##### LiteLLMConfig
+
+```
+              flowchart TD
+              digitalkin.community.litellm.registry.LiteLLMConfig[LiteLLMConfig]
+
+              
+
+              click digitalkin.community.litellm.registry.LiteLLMConfig href "" "digitalkin.community.litellm.registry.LiteLLMConfig"
+```
+
+Connection to the LiteLLM proxy; defaults are read from the environment when built.
+
+##### LiteLLMRegistry
+
+```python
+LiteLLMRegistry(config: LiteLLMConfig | None = None)
+```
+
+Model specifications served by the proxy, loaded on demand, plus the setup-form model picker.
+
+Parameters:
+
+- ###### **`config`**
+
+  (`LiteLLMConfig | None`, default: `None` ) – Proxy connection settings; read from the environment when omitted.
+
+Methods:
+
+- **`__deepcopy__`** – Return the registry itself: it is a shared resource, never copied.
+- **`__len__`** – Number of loaded models.
+- **`build_model_groups`** – Group the served models by creator, with logos, for GroupedIconSelectWidget.
+- **`deployment_group`** – Model group a proxy deployment belongs to.
+- **`fetch_default_model_name`** – Pick the setup form's pre-selected model from the proxy's current catalogue.
+- **`fetch_model_groups_options`** – ui:options fetcher of the model picker.
+- **`fetch_model_names`** – Fetch the served model names, priority models first, each half sorted.
+- **`get`** – Return a loaded model.
+- **`initialize`** – Load one model, or the whole catalogue once.
+- **`initialize_many`** – Load several models in a single /model/info round trip.
+- **`model_picker`** – DynamicField of a setup field choosing a proxy model.
+- **`served_route`** – The proxy model group and deployment that answered a call, from its response headers.
+- **`shared`** – Process-wide registry, built from the environment on first use.
+- **`try_get`** – Return a loaded model, or None.
+
+Attributes:
+
+- **`config`** (`LiteLLMConfig`) – Proxy connection settings.
+
+###### config
+
+```python
+config: LiteLLMConfig
+```
+
+Proxy connection settings.
+
+###### __deepcopy__
+
+```python
+__deepcopy__(memo: dict[int, Any]) -> LiteLLMRegistry
+```
+
+Return the registry itself: it is a shared resource, never copied.
+
+Setup resolution deep-copies field metadata, which holds the registry's bound fetchers (see :meth:`model_picker`); copying would duplicate its `asyncio.Lock`.
+
+Parameters:
+
+- ###### **`memo`**
+
+  (`dict[int, Any]`) – The deepcopy memo.
+
+Returns:
+
+- `LiteLLMRegistry` – This registry.
+
+###### __len__
+
+```python
+__len__() -> int
+```
+
+Number of loaded models.
+
+Returns:
+
+- `int` – The count.
+
+###### build_model_groups
+
+```python
+build_model_groups() -> list[dict[str, Any]]
+```
+
+Group the served models by creator, with logos, for `GroupedIconSelectWidget`.
+
+Returns:
+
+- `list[dict[str, Any]]` – \[{"label": "OpenAI", "options": [{"value": ..., "label": ..., "image": ...}]}\].
+
+###### deployment_group
+
+```python
+deployment_group(deployment_id: str) -> str | None
+```
+
+Model group a proxy deployment belongs to.
+
+Parameters:
+
+- ###### **`deployment_id`**
+
+  (`str`) – The model_info.id the proxy returns as x-litellm-model-id.
+
+Returns:
+
+- `str | None` – The group name, or None for a deployment no /model/info read has listed.
+
+###### fetch_default_model_name
+
+```python
+fetch_default_model_name() -> str
+```
+
+Pick the setup form's pre-selected model from the proxy's current catalogue.
+
+Returns:
+
+- `str` – The first served DEFAULT_MODEL_CANDIDATES entry, else the first served name.
+
+Raises:
+
+- `LookupError` – If the proxy serves no model.
+
+###### fetch_model_groups_options
+
+```python
+fetch_model_groups_options() -> dict[str, Any]
+```
+
+`ui:options` fetcher of the model picker.
+
+Returns:
+
+- `dict[str, Any]` – {"groups": build_model_groups()}.
+
+###### fetch_model_names
+
+```python
+fetch_model_names() -> list[str]
+```
+
+Fetch the served model names, priority models first, each half sorted.
+
+Returns:
+
+- `list[str]` – The names.
+
+###### get
+
+```python
+get(name: str) -> ModelSpec
+```
+
+Return a loaded model.
+
+Parameters:
+
+- ###### **`name`**
+
+  (`str`) – Model name.
+
+Returns:
+
+- `ModelSpec` – The model spec.
+
+Raises:
+
+- `ValueError` – If the model is not loaded.
+
+###### initialize
+
+```python
+initialize(model_name: str | None = None) -> None
+```
+
+Load one model, or the whole catalogue once.
+
+Parameters:
+
+- ###### **`model_name`**
+
+  (`str | None`, default: `None` ) – Model to load; None loads every model (unparseable entries are skipped).
+
+Raises:
+
+- `ValueError` – If model_name is not served.
+
+###### initialize_many
+
+```python
+initialize_many(names: Iterable[str]) -> None
+```
+
+Load several models in a single `/model/info` round trip.
+
+Parameters:
+
+- ###### **`names`**
+
+  (`Iterable[str]`) – Model names; empty and already loaded names are skipped.
+
+Raises:
+
+- `ValueError` – If any requested name is not served.
+
+###### model_picker
+
+```python
+model_picker() -> DynamicField
+```
+
+`DynamicField` of a setup field choosing a proxy model.
+
+Use as `Annotated[str, LiteLLMRegistry.model_picker()]`; the enum, the default and the grouped options are fetched from the proxy when the schema is resolved. Each fetch resolves :meth:`shared` then, so declaring the field at import time reads no proxy setting yet.
+
+Returns:
+
+- `DynamicField` – The dynamic field metadata.
+
+###### served_route
+
+```python
+served_route(response: Any) -> tuple[str | None, str | None]
+```
+
+The proxy model group and deployment that answered a call, from its response headers.
+
+litellm keeps the proxy headers, `llm_provider-` prefixed, in `_hidden_params`. A stream from a proxy before litellm 1.88 names only its deployment; the group is then resolved here.
+
+Parameters:
+
+- ###### **`response`**
+
+  (`Any`) – A litellm completion or streaming chunk.
+
+Returns:
+
+- `tuple[str | None, str | None]` – (group, deployment_id); None for what the response does not carry.
+
+###### shared
+
+```python
+shared() -> LiteLLMRegistry
+```
+
+Process-wide registry, built from the environment on first use.
+
+Returns:
+
+- `LiteLLMRegistry` – The shared instance.
+
+###### try_get
+
+```python
+try_get(name: str) -> ModelSpec | None
+```
+
+Return a loaded model, or None.
+
+Parameters:
+
+- ###### **`name`**
+
+  (`str`) – Model name.
+
+Returns:
+
+- `ModelSpec | None` – The model spec, or None if not loaded.
+
+##### ModelParser
+
+```python
+ModelParser(data: dict[str, Any])
+```
+
+Turns one `/model/info` entry into a :class:`ModelSpec`.
+
+Parameters:
+
+- ###### **`data`**
+
+  (`dict[str, Any]`) – Raw entry carrying model_name, model_info and litellm_params.
+
+Methods:
+
+- **`parse_capacity`** – Read the token limits.
+- **`parse_costs`** – Read every price, converted from per-unit to per-million.
+- **`parse_model_id`** – Read the unique model identifier.
+- **`parse_name`** – Read the model group name.
+- **`parse_provider`** – Normalize the provider prefix of the LiteLLM model path.
+- **`parse_support`** – Read the feature flags; string flags are true for true, yes and 1.
+- **`parse_thought_capacity`** – Derive the reasoning capacity.
+- **`to_model_spec`** – Build the full specification.
+
+###### parse_capacity
+
+```python
+parse_capacity() -> CapacityInfo
+```
+
+Read the token limits.
+
+The context size falls back through `max_input_tokens`, `max_tokens` and `context_window`, since proxy entries declare it under different keys.
+
+Returns:
+
+- `CapacityInfo` – The capacity; zeros when the values are not integers.
+
+###### parse_costs
+
+```python
+parse_costs() -> CostInfo
+```
+
+Read every price, converted from per-unit to per-million.
+
+Returns:
+
+- `CostInfo` – The costs.
+
+###### parse_model_id
+
+```python
+parse_model_id() -> str
+```
+
+Read the unique model identifier.
+
+Returns:
+
+- `str` – The identifier, empty when absent.
+
+###### parse_name
+
+```python
+parse_name() -> str
+```
+
+Read the model group name.
+
+Returns:
+
+- `str` – The stripped name.
+
+Raises:
+
+- `TypeError` – If the name is missing or not a string.
+
+###### parse_provider
+
+```python
+parse_provider() -> Provider
+```
+
+Normalize the provider prefix of the LiteLLM model path.
+
+Returns:
+
+- `Provider` – The provider.
+
+###### parse_support
+
+```python
+parse_support() -> SupportInfo
+```
+
+Read the feature flags; string flags are true for `true`, `yes` and `1`.
+
+Returns:
+
+- `SupportInfo` – The support flags.
+
+###### parse_thought_capacity
+
+```python
+parse_thought_capacity(support: SupportInfo) -> ThoughtCapacity
+```
+
+Derive the reasoning capacity.
+
+Parameters:
+
+- ###### **`support`**
+
+  (`SupportInfo`) – Parsed support flags.
+
+Returns:
+
+- `ThoughtCapacity` – none without reasoning support, high when reasoning tokens are priced, the
+- `ThoughtCapacity` – declared reasoning_level when present, else medium.
+
+###### to_model_spec
+
+```python
+to_model_spec() -> ModelSpec
+```
+
+Build the full specification.
+
+Returns:
+
+- `ModelSpec` – The model spec.
+
+Raises:
+
+- `TypeError` – If any part fails to parse.
+
+#### settings
+
+LiteLLM proxy settings.
+
+Classes:
+
+- **`LiteLLMSettings`** – LiteLLM proxy endpoint and bearer token.
+
+Functions:
+
+- **`get_litellm_settings`** – Process-wide LiteLLMSettings singleton.
+
+##### LiteLLMSettings
+
+```
+              flowchart TD
+              digitalkin.community.litellm.settings.LiteLLMSettings[LiteLLMSettings]
+
+              
+
+              click digitalkin.community.litellm.settings.LiteLLMSettings href "" "digitalkin.community.litellm.settings.LiteLLMSettings"
+```
+
+LiteLLM proxy endpoint and bearer token.
+
+##### get_litellm_settings
+
+```python
+get_litellm_settings() -> LiteLLMSettings
+```
+
+Process-wide `LiteLLMSettings` singleton.
+
+Returns:
+
+- `LiteLLMSettings` – The shared LiteLLMSettings instance.
 
 ## core
 
@@ -6535,34 +13768,22 @@ Exceptions for the DigitalKin core package.
 
 Classes:
 
-- **`BackpressureTimeoutError`** – Producer's XADD throttled past the backpressure timeout.
 - **`BulkheadFullError`** – Raised when a bulkhead semaphore cannot be acquired within timeout.
 - **`RedisUnreachableError`** – Raised at gateway boot when Redis ping fails.
-
-#### BackpressureTimeoutError
-
-```
-              flowchart TD
-              digitalkin.core.exceptions.BackpressureTimeoutError[BackpressureTimeoutError]
-
-              
-
-              click digitalkin.core.exceptions.BackpressureTimeoutError href "" "digitalkin.core.exceptions.BackpressureTimeoutError"
-```
-
-Producer's XADD throttled past the backpressure timeout.
-
-Throttled past `JobManagerSettings.backpressure_timeout`. Caller (typically the module's `_on_output` callback) must surface this as `stream.error(code=BACKPRESSURE_TIMEOUT)` via the `_emit_fatal_to_redis` path so the consumer sees a typed sentinel instead of a silent stall.
 
 #### BulkheadFullError
 
 ```
               flowchart TD
               digitalkin.core.exceptions.BulkheadFullError[BulkheadFullError]
+              digitalkin.exceptions.DigitalKinError[DigitalKinError]
 
-              
+                              digitalkin.exceptions.DigitalKinError --> digitalkin.core.exceptions.BulkheadFullError
+                
+
 
               click digitalkin.core.exceptions.BulkheadFullError href "" "digitalkin.core.exceptions.BulkheadFullError"
+              click digitalkin.exceptions.DigitalKinError href "" "digitalkin.exceptions.DigitalKinError"
 ```
 
 Raised when a bulkhead semaphore cannot be acquired within timeout.
@@ -6576,10 +13797,14 @@ RedisUnreachableError(masked_url: str)
 ```
               flowchart TD
               digitalkin.core.exceptions.RedisUnreachableError[RedisUnreachableError]
+              digitalkin.exceptions.DigitalKinError[DigitalKinError]
 
-              
+                              digitalkin.exceptions.DigitalKinError --> digitalkin.core.exceptions.RedisUnreachableError
+                
+
 
               click digitalkin.core.exceptions.RedisUnreachableError href "" "digitalkin.core.exceptions.RedisUnreachableError"
+              click digitalkin.exceptions.DigitalKinError href "" "digitalkin.exceptions.DigitalKinError"
 ```
 
 Raised at gateway boot when Redis ping fails.
@@ -6702,11 +13927,11 @@ Parameters:
 
 - ###### **`timeout`**
 
-  (`float | None`, default: `None` ) – Optional timeout in seconds to wait for the cancellation to complete.
+  (`float | None`, default: `None` ) – Optional timeout in seconds of each of the two waits (graceful, then forced), so the call lasts at most twice this.
 
 Returns:
 
-- **`bool`** ( `bool` ) – True if the task was successfully cancelled, False otherwise.
+- **`bool`** ( `bool` ) – True if the task ended and its session and slot were released; False if it still runs after the forced cancel (it swallows the cancel): its session and slot stay until its own end.
 
 ###### create_config_setup_instance_job
 
@@ -7022,8 +14247,8 @@ Methods:
 - **`run_instance`** – Run a pre-prepared module instance with input.
 - **`send_signal`** – Send signal to a task.
 - **`shutdown`** – Shutdown all tasks.
-- **`start`** – Start manager (no-op, no external connections needed).
-- **`stop`** – Stop the job manager and clean up resources.
+- **`start`** – Start resending, in the background, the costs a stopped process left in the outbox.
+- **`stop`** – Stop the outbox recovery, cancel every running task, then release the shared Redis signal listener.
 
 Attributes:
 
@@ -7056,7 +14281,7 @@ Add output data to the queue for a specific job.
 
 Behavior depends on the configured backpressure strategy:
 
-- BLOCK: await with timeout, raise TimeoutError if queue stays full.
+- BLOCK: await with timeout, raise a `BACKPRESSURE_TIMEOUT` ToolError if the queue stays full.
 - DROP_OLDEST: wait briefly, then drop oldest message to make room.
 - REJECT: attempt non-blocking put, discard new message if full.
 
@@ -7074,7 +14299,7 @@ Parameters:
 
 Raises:
 
-- `TimeoutError` – When using BLOCK strategy and the queue remains full past the timeout.
+- `ToolError` – BACKPRESSURE_TIMEOUT (retryable) when using BLOCK strategy and the queue remains full past the timeout.
 
 ###### cancel_task
 
@@ -7096,11 +14321,11 @@ Parameters:
 
 - ###### **`timeout`**
 
-  (`float | None`, default: `None` ) – Optional timeout in seconds to wait for the cancellation to complete.
+  (`float | None`, default: `None` ) – Optional timeout in seconds of each of the two waits (graceful, then forced), so the call lasts at most twice this.
 
 Returns:
 
-- **`bool`** ( `bool` ) – True if the task was successfully cancelled, False otherwise.
+- **`bool`** ( `bool` ) – True if the task ended and its session and slot were released; False if it still runs after the forced cancel (it swallows the cancel): its session and slot stay until its own end.
 
 ###### create_config_setup_instance_job
 
@@ -7399,7 +14624,7 @@ Shutdown all tasks.
 start() -> None
 ```
 
-Start manager (no-op, no external connections needed).
+Start resending, in the background, the costs a stopped process left in the outbox.
 
 ###### stop
 
@@ -7407,9 +14632,7 @@ Start manager (no-op, no external connections needed).
 stop() -> None
 ```
 
-Stop the job manager and clean up resources.
-
-Default no-op. Subclasses with external connections override.
+Stop the outbox recovery, cancel every running task, then release the shared Redis signal listener.
 
 ### profiling
 
@@ -7484,6 +14707,8 @@ stop() -> None
 ```
 
 Stop the profiler, log summary, and save output. No-op when mode is NONE.
+
+The output directory is then trimmed to `profiler_keep_n` files of the backend's extension.
 
 #### step_timer
 
@@ -7636,6 +14861,8 @@ stop() -> None
 
 Stop the profiler, log summary, and save output. No-op when mode is NONE.
 
+The output directory is then trimmed to `profiler_keep_n` files of the backend's extension.
+
 ### resilience
 
 Resilience patterns for fault tolerance.
@@ -7770,10 +14997,14 @@ Remove a specific bulkhead instance.
 ```
               flowchart TD
               digitalkin.core.resilience.BulkheadFullError[BulkheadFullError]
+              digitalkin.exceptions.DigitalKinError[DigitalKinError]
 
-              
+                              digitalkin.exceptions.DigitalKinError --> digitalkin.core.resilience.BulkheadFullError
+                
+
 
               click digitalkin.core.resilience.BulkheadFullError href "" "digitalkin.core.resilience.BulkheadFullError"
+              click digitalkin.exceptions.DigitalKinError href "" "digitalkin.exceptions.DigitalKinError"
 ```
 
 Raised when a bulkhead semaphore cannot be acquired within timeout.
@@ -8088,7 +15319,7 @@ Parameters:
 
 Returns:
 
-- `dict[str, bool | BaseException]` – Dictionary mapping task_id to cancellation success status
+- `dict[str, bool | BaseException]` – Dictionary mapping task_id to True (ended, session released) or False (abandoned, or the cancel raised)
 
 ###### cancel_task
 
@@ -8097,6 +15328,8 @@ cancel_task(task_id: str, mission_id: str, timeout: float | None = None) -> bool
 ```
 
 Cancel a task with graceful shutdown and fallback.
+
+The cancel signal is published first; a task still running after `timeout` is cancelled locally and recorded as `TIMEOUT` unless a cause was already set, then waited for at most `timeout` again. A signal that cannot be published cancels the task locally at once. A task that swallows the cancel is abandoned: its session and slot stay, and its own end releases them.
 
 Parameters:
 
@@ -8110,11 +15343,12 @@ Parameters:
 
 - ###### **`timeout`**
 
-  (`float | None`, default: `None` ) – Optional timeout for cancellation
+  (`float | None`, default: `None` ) – Optional timeout of each of the two waits, so the call lasts at most twice this
 
 Returns:
 
-- `bool` – True if the task was cancelled successfully, False otherwise
+- `bool` – True once the task ended (or was unknown) and its session and slot were released; False when the
+- `bool` – task still runs 2 x timeout after the request.
 
 ###### clean_session
 
@@ -8136,7 +15370,8 @@ Parameters:
 
 Returns:
 
-- `bool` – True if the task session was cleaned successfully, False otherwise.
+- `bool` – True if the session was cleaned; False when the task is unknown, or when it swallowed the cancel and
+- `bool` – was abandoned (cancel_task returned False): its own end then releases the session.
 
 ###### create_task
 
@@ -8250,7 +15485,7 @@ LocalTaskManager(default_timeout: float = 10.0)
 
 Task manager for local execution in the same process.
 
-Executes tasks locally using TaskExecutor with the supervisor pattern. Suitable for single-server deployments and development.
+Executes each task as a single asyncio task via TaskExecutor. Suitable for single-server deployments and development.
 
 Parameters:
 
@@ -8359,7 +15594,7 @@ Parameters:
 
 Returns:
 
-- `dict[str, bool | BaseException]` – Dictionary mapping task_id to cancellation success status
+- `dict[str, bool | BaseException]` – Dictionary mapping task_id to True (ended, session released) or False (abandoned, or the cancel raised)
 
 ###### cancel_task
 
@@ -8368,6 +15603,8 @@ cancel_task(task_id: str, mission_id: str, timeout: float | None = None) -> bool
 ```
 
 Cancel a task with graceful shutdown and fallback.
+
+The cancel signal is published first; a task still running after `timeout` is cancelled locally and recorded as `TIMEOUT` unless a cause was already set, then waited for at most `timeout` again. A signal that cannot be published cancels the task locally at once. A task that swallows the cancel is abandoned: its session and slot stay, and its own end releases them.
 
 Parameters:
 
@@ -8381,11 +15618,12 @@ Parameters:
 
 - ###### **`timeout`**
 
-  (`float | None`, default: `None` ) – Optional timeout for cancellation
+  (`float | None`, default: `None` ) – Optional timeout of each of the two waits, so the call lasts at most twice this
 
 Returns:
 
-- `bool` – True if the task was cancelled successfully, False otherwise
+- `bool` – True once the task ended (or was unknown) and its session and slot were released; False when the
+- `bool` – task still runs 2 x timeout after the request.
 
 ###### clean_session
 
@@ -8407,7 +15645,8 @@ Parameters:
 
 Returns:
 
-- `bool` – True if the task session was cleaned successfully, False otherwise.
+- `bool` – True if the session was cleaned; False when the task is unknown, or when it swallowed the cancel and
+- `bool` – was abandoned (cancel_task returned False): its own end then releases the session.
 
 ###### create_task
 
@@ -8518,7 +15757,36 @@ Parameters:
 
 Methods:
 
+- **`cancel`** – Cancel a task running in this process, recording reason as its cause.
 - **`run`** – Execute one module task to completion.
+
+###### cancel
+
+```python
+cancel(task_id: str, reason: CancellationReason, *, stream_ended: bool = False) -> bool
+```
+
+Cancel a task running in this process, recording `reason` as its cause.
+
+A later cancel signal for the task is a no-op, as after any signalled cancel.
+
+Parameters:
+
+- ###### **`task_id`**
+
+  (`str`) – Task to cancel.
+
+- ###### **`reason`**
+
+  (`CancellationReason`) – Cause carried by the task's stream.cancelled.
+
+- ###### **`stream_ended`**
+
+  (`bool`, default: `False` ) – The gateway already wrote the stream's terminator: the task's last outputs (stream.cancelled, stream.end) are dropped instead of following it.
+
+Returns:
+
+- `bool` – True when a running task was cancelled; False when none runs here or it is already being cancelled.
 
 ###### run
 
@@ -8529,7 +15797,7 @@ run(
     task_id: str,
     setup_id: str,
     mission_id: str,
-    on_fatal: Callable[[str, str], Awaitable[None]],
+    on_fatal: Callable[[StreamErrorCode, str], Awaitable[None]],
 ) -> None
 ```
 
@@ -8555,13 +15823,17 @@ Parameters:
 
 - ###### **`on_fatal`**
 
-  (`Callable[[str, str], Awaitable[None]]`) – Async callback (code, message) invoked on unhandled exception; the caller writes stream.error + EOS.
+  (`Callable[[StreamErrorCode, str], Awaitable[None]]`) – Async callback (code, message) invoked on unhandled exception; the caller writes stream.error + EOS.
+
+Raises:
+
+- `CancelledError` – The runner was cancelled; re-raised after cleanup.
 
 #### redis
 
 Redis infrastructure for core task management.
 
-Provides durable state persistence and lossless token streaming. These are core infrastructure concerns, not swappable service strategies.
+Provides lossless token streaming, idempotency claims and signal delivery. These are core infrastructure concerns, not swappable service strategies.
 
 The `RedisClient` singleton manages connection pooling. All other classes depend on it for Redis access.
 
@@ -8570,15 +15842,14 @@ Modules:
 - **`proto_streams`** – Zero-copy proto binary stream reader for Redis.
 - **`redis_client`** – Redis connection pool manager with split read/write pools.
 - **`redis_idempotency`** – At-most-once task-execution guard backed by an atomic Redis claim.
-- **`redis_signal`** – Redis signal transport: SharedRedisListener (pub/sub receive) + RedisSendBuffer (batched publish).
-- **`redis_state`** – Redis-backed lifecycle state manager.
+- **`redis_outbox`** – Durable copy, in Redis, of the writes no answer confirmed.
+- **`redis_signal`** – Redis signal transport: SharedRedisListener (pub/sub receive and dispatch).
 
 Classes:
 
 - **`ClaimResult`** – Result of an idempotency claim attempt.
 - **`RedisClient`** – Redis connection pool manager with split read/write pools.
 - **`RedisIdempotency`** – Atomic idem:{task_id} claim guarding at-most-once execution.
-- **`RedisStateManager`** – Persists task lifecycle state to Redis hashes.
 - **`SharedRedisListener`** – One PubSub connection per Redis URL; direct-dispatches signals to tasks.
 
 ##### ClaimResult
@@ -8620,8 +15891,10 @@ Methods:
 - **`decr`** – Decrement a key's integer value by 1.
 - **`delete`** – Delete one or more keys.
 - **`eval`** – Execute a Lua script on Redis.
+- **`exists`** – Count how many of the given keys exist.
 - **`expire`** – Set a TTL on a key.
 - **`get`** – Get the value of a key.
+- **`hdel`** – Delete fields of a Redis hash.
 - **`hgetall`** – Get all fields and values in a Redis hash.
 - **`hset`** – Set fields in a Redis hash.
 - **`ping`** – Health check.
@@ -8648,6 +15921,8 @@ close() -> None
 ```
 
 Close both connection pools.
+
+The blocking pool is closed even when closing the default pool raises; that error then propagates.
 
 ###### decr
 
@@ -8688,7 +15963,7 @@ Returns:
 ###### eval
 
 ```python
-eval(script: str, keys: list[str], args: list[str]) -> int | str | bytes | None
+eval(script: str, keys: list[str], args: list[str]) -> Any
 ```
 
 Execute a Lua script on Redis.
@@ -8709,7 +15984,25 @@ Parameters:
 
 Returns:
 
-- `int | str | bytes | None` – Script return value.
+- `Any` – Script return value.
+
+###### exists
+
+```python
+exists(*names: str) -> int
+```
+
+Count how many of the given keys exist.
+
+Parameters:
+
+- ###### **`*names`**
+
+  (`str`, default: `()` ) – Keys to check.
+
+Returns:
+
+- `int` – Number of existing keys.
 
 ###### expire
 
@@ -8750,6 +16043,28 @@ Parameters:
 Returns:
 
 - `bytes | None` – Value as bytes, or None if key does not exist.
+
+###### hdel
+
+```python
+hdel(name: str, *keys: str) -> int
+```
+
+Delete fields of a Redis hash.
+
+Parameters:
+
+- ###### **`name`**
+
+  (`str`) – Redis hash key.
+
+- ###### **`*keys`**
+
+  (`str`, default: `()` ) – Fields to delete.
+
+Returns:
+
+- `int` – Number of fields deleted.
 
 ###### hgetall
 
@@ -9151,12 +16466,12 @@ Methods:
 ###### claim
 
 ```python
-claim(task_id: str, instance_id: str) -> ClaimResult
+claim(task_id: str, instance_id: str, mission_id: str) -> ClaimResult
 ```
 
 Atomically claim execution of `task_id`.
 
-`CLAIMED` on the first claim; `RECLAIMED` if `instance_id` already owns it (same replica retrying); `TAKEN` if another replica owns it. The GET/SET is a single Lua eval so concurrent callers can never both win. The script returns the `ClaimResult` integer value (0/1/2) — a Redis integer reply.
+The claim stores `{instance_id}|{mission_id}` so `SendSignal` can tie a cancel to the owning mission. `CLAIMED` on the first claim; `RECLAIMED` if the same owner already holds it (same replica retrying, TTL left untouched); `TAKEN` if another replica owns it. The GET/SET is a single Lua eval so concurrent callers can never both win. The script returns the `ClaimResult` integer value (0/1/2) — a Redis integer reply.
 
 Parameters:
 
@@ -9167,6 +16482,10 @@ Parameters:
 - ###### **`instance_id`**
 
   (`str`) – Stable per-process identifier of the claimer.
+
+- ###### **`mission_id`**
+
+  (`str`) – Mission that owns the task.
 
 Returns:
 
@@ -9180,132 +16499,13 @@ release(task_id: str) -> None
 
 Drop the claim so the task can be retried immediately.
 
-Used when a claim was acquired but execution could not start (e.g. the session was rejected at capacity), so the TTL doesn't block a legitimate retry.
+Used when a claim was acquired but execution never started (capacity rejection, seed failure, dial failed before the runner spawned), so the TTL doesn't block a legitimate retry.
 
 Parameters:
 
 - ###### **`task_id`**
 
   (`str`) – Task whose claim is released.
-
-##### RedisStateManager
-
-```python
-RedisStateManager(redis_client: RedisClient)
-```
-
-Persists task lifecycle state to Redis hashes.
-
-Each task's state is stored at `task:{task_id}` with fields: status, created_at, started_at, completed_at, cancellation_reason, error_message, exception_traceback.
-
-TTL comes from `RedisSettings.task_ttl` (env `DIGITALKIN_REDIS_TASK_TTL`).
-
-Parameters:
-
-- ###### **`redis_client`**
-
-  (`RedisClient`) – Shared Redis connection.
-
-Methods:
-
-- **`get_status`** – Read current task state from Redis.
-- **`record_exception`** – Persist exception info alongside task state.
-- **`register_task`** – Register a new task with initial pending status.
-- **`set_status`** – Write a status transition to Redis.
-
-###### get_status
-
-```python
-get_status(task_id: str) -> dict[str, str]
-```
-
-Read current task state from Redis.
-
-Parameters:
-
-- ###### **`task_id`**
-
-  (`str`) – Unique task identifier.
-
-Returns:
-
-- `dict[str, str]` – Dict of field-value pairs, empty if task not found.
-
-###### record_exception
-
-```python
-record_exception(
-    task_id: str, error_message: str, exception_traceback: str | None = None
-) -> None
-```
-
-Persist exception info alongside task state.
-
-Parameters:
-
-- ###### **`task_id`**
-
-  (`str`) – Unique task identifier.
-
-- ###### **`error_message`**
-
-  (`str`) – Error message.
-
-- ###### **`exception_traceback`**
-
-  (`str | None`, default: `None` ) – Optional traceback string.
-
-###### register_task
-
-```python
-register_task(
-    task_id: str, mission_id: str, setup_id: str = "", setup_version_id: str = ""
-) -> None
-```
-
-Register a new task with initial pending status.
-
-Parameters:
-
-- ###### **`task_id`**
-
-  (`str`) – Unique task identifier.
-
-- ###### **`mission_id`**
-
-  (`str`) – Mission this task belongs to.
-
-- ###### **`setup_id`**
-
-  (`str`, default: `''` ) – Setup configuration ID.
-
-- ###### **`setup_version_id`**
-
-  (`str`, default: `''` ) – Setup version ID.
-
-###### set_status
-
-```python
-set_status(task_id: str, status: str, **fields: Any) -> None
-```
-
-Write a status transition to Redis.
-
-Writes atomically via HSET before the caller updates in-memory state.
-
-Parameters:
-
-- ###### **`task_id`**
-
-  (`str`) – Unique task identifier.
-
-- ###### **`status`**
-
-  (`str`) – New status value.
-
-- ###### **`**fields`**
-
-  (`Any`, default: `{}` ) – Additional fields to write (started_at, completed_at, etc.).
 
 ##### SharedRedisListener
 
@@ -9322,7 +16522,7 @@ Methods:
 - **`get_or_create`** – Reuse the listener for this Redis URL or create one; bumps refcount.
 - **`register`** – Store session + task refs; sub-millisecond, never awaits.
 - **`release`** – Drop one refcount; close + drop the instance at zero.
-- **`set_cache_invalidator`** – Register the (action_name, setup_id) handler invoked for invalidate\_\* signals.
+- **`set_cache_invalidator`** – Register the (scope_name, setup_id) handler invoked for invalidate\_<scope> signals.
 - **`singleton_or_none`** – Return the single active listener; None if absent.
 - **`start`** – Open PubSub, PSUBSCRIBE signal_ch:\*, and start the listen loop. Idempotent under concurrent callers.
 - **`unregister`** – Drop the task_id. Loop lifetime is process-wide; close() is the only stop site.
@@ -9397,7 +16597,7 @@ Drop one refcount; close + drop the instance at zero.
 set_cache_invalidator(handler: CacheInvalidator) -> None
 ```
 
-Register the `(action_name, setup_id)` handler invoked for `invalidate_*` signals.
+Register the `(scope_name, setup_id)` handler invoked for `invalidate_<scope>` signals.
 
 ###### singleton_or_none
 
@@ -9426,10 +16626,20 @@ Open PubSub, PSUBSCRIBE `signal_ch:*`, and start the listen loop. Idempotent und
 ###### unregister
 
 ```python
-unregister(task_id: str) -> None
+unregister(task_id: str, task: Task[None] | None = None) -> None
 ```
 
 Drop the task_id. Loop lifetime is process-wide; `close()` is the only stop site.
+
+Parameters:
+
+- ###### **`task_id`**
+
+  (`str`) – The id to drop.
+
+- ###### **`task`**
+
+  (`Task[None] | None`, default: `None` ) – When given, drop only while task is the one registered under task_id.
 
 ##### proto_streams
 
@@ -9453,8 +16663,6 @@ Reads proto Struct binary bytes from a Redis Stream.
 
 Zero-copy read: bytes → `ParseFromString()` → proto Struct. No JSON parsing, no dict intermediate.
 
-Cursor TTL comes from `GatewayStreamSettings.redis_cursor_ttl` (env `DIGITALKIN_GATEWAY_STREAM_REDIS_CURSOR_TTL`).
-
 Parameters:
 
 - ###### **`task_id`**
@@ -9468,21 +16676,18 @@ Parameters:
 Methods:
 
 - **`read_structs`** – Read proto Structs from the stream until EOS.
-- **`restore_cursor`** – Restore the read cursor from Redis.
 
 ###### read_structs
 
 ```python
 read_structs(
-    count: int = 50, cursor_save_interval: int = 100, skip_to_seq: int | None = None
+    count: int = 50, skip_to_seq: int | None = None
 ) -> AsyncGenerator[Struct, None]
 ```
 
 Read proto Structs from the stream until EOS.
 
-Blocks on `XREAD` for up to `block_ms` per iteration. Entries are deserialized via `ParseFromString()` (zero-copy from Redis bytes). Terminates when an entry with `eos=true` is read.
-
-Cursor is saved every `cursor_save_interval` entries (not every XREAD batch) to reduce Redis SET ops under high concurrency. Worst-case crash re-reads up to `cursor_save_interval` entries.
+Blocks on `XREAD` for up to `block_ms` per iteration. Entries are deserialized via `ParseFromString()` (zero-copy from Redis bytes). Terminates when an entry with `eos=true` is read. The read position lives in this reader only: a resume passes `skip_to_seq`.
 
 Parameters:
 
@@ -9490,25 +16695,13 @@ Parameters:
 
   (`int`, default: `50` ) – Max entries per XREAD call.
 
-- ###### **`cursor_save_interval`**
-
-  (`int`, default: `100` ) – Save cursor every N entries (default 100).
-
 - ###### **`skip_to_seq`**
 
-  (`int | None`, default: `None` ) – If set, entries with stored seq \<= skip_to_seq are consumed (cursor and gap detection advance) but not yielded, so a resumed reader starts past the consumer's cursor.
+  (`int | None`, default: `None` ) – If set, entries with stored seq \<= skip_to_seq are consumed (gap detection advances) but not yielded, so a resumed reader starts past the consumer's cursor.
 
 Yields:
 
 - `AsyncGenerator[Struct, None]` – Proto Struct objects from the stream.
-
-###### restore_cursor
-
-```python
-restore_cursor() -> None
-```
-
-Restore the read cursor from Redis.
 
 ##### redis_client
 
@@ -9548,8 +16741,10 @@ Methods:
 - **`decr`** – Decrement a key's integer value by 1.
 - **`delete`** – Delete one or more keys.
 - **`eval`** – Execute a Lua script on Redis.
+- **`exists`** – Count how many of the given keys exist.
 - **`expire`** – Set a TTL on a key.
 - **`get`** – Get the value of a key.
+- **`hdel`** – Delete fields of a Redis hash.
 - **`hgetall`** – Get all fields and values in a Redis hash.
 - **`hset`** – Set fields in a Redis hash.
 - **`ping`** – Health check.
@@ -9576,6 +16771,8 @@ close() -> None
 ```
 
 Close both connection pools.
+
+The blocking pool is closed even when closing the default pool raises; that error then propagates.
 
 ###### decr
 
@@ -9616,7 +16813,7 @@ Returns:
 ###### eval
 
 ```python
-eval(script: str, keys: list[str], args: list[str]) -> int | str | bytes | None
+eval(script: str, keys: list[str], args: list[str]) -> Any
 ```
 
 Execute a Lua script on Redis.
@@ -9637,7 +16834,25 @@ Parameters:
 
 Returns:
 
-- `int | str | bytes | None` – Script return value.
+- `Any` – Script return value.
+
+###### exists
+
+```python
+exists(*names: str) -> int
+```
+
+Count how many of the given keys exist.
+
+Parameters:
+
+- ###### **`*names`**
+
+  (`str`, default: `()` ) – Keys to check.
+
+Returns:
+
+- `int` – Number of existing keys.
 
 ###### expire
 
@@ -9678,6 +16893,28 @@ Parameters:
 Returns:
 
 - `bytes | None` – Value as bytes, or None if key does not exist.
+
+###### hdel
+
+```python
+hdel(name: str, *keys: str) -> int
+```
+
+Delete fields of a Redis hash.
+
+Parameters:
+
+- ###### **`name`**
+
+  (`str`) – Redis hash key.
+
+- ###### **`*keys`**
+
+  (`str`, default: `()` ) – Fields to delete.
+
+Returns:
+
+- `int` – Number of fields deleted.
 
 ###### hgetall
 
@@ -10089,12 +17326,12 @@ Methods:
 ###### claim
 
 ```python
-claim(task_id: str, instance_id: str) -> ClaimResult
+claim(task_id: str, instance_id: str, mission_id: str) -> ClaimResult
 ```
 
 Atomically claim execution of `task_id`.
 
-`CLAIMED` on the first claim; `RECLAIMED` if `instance_id` already owns it (same replica retrying); `TAKEN` if another replica owns it. The GET/SET is a single Lua eval so concurrent callers can never both win. The script returns the `ClaimResult` integer value (0/1/2) — a Redis integer reply.
+The claim stores `{instance_id}|{mission_id}` so `SendSignal` can tie a cancel to the owning mission. `CLAIMED` on the first claim; `RECLAIMED` if the same owner already holds it (same replica retrying, TTL left untouched); `TAKEN` if another replica owns it. The GET/SET is a single Lua eval so concurrent callers can never both win. The script returns the `ClaimResult` integer value (0/1/2) — a Redis integer reply.
 
 Parameters:
 
@@ -10105,6 +17342,10 @@ Parameters:
 - ###### **`instance_id`**
 
   (`str`) – Stable per-process identifier of the claimer.
+
+- ###### **`mission_id`**
+
+  (`str`) – Mission that owns the task.
 
 Returns:
 
@@ -10118,7 +17359,7 @@ release(task_id: str) -> None
 
 Drop the claim so the task can be retried immediately.
 
-Used when a claim was acquired but execution could not start (e.g. the session was rejected at capacity), so the TTL doesn't block a legitimate retry.
+Used when a claim was acquired but execution never started (capacity rejection, seed failure, dial failed before the runner spawned), so the TTL doesn't block a legitimate retry.
 
 Parameters:
 
@@ -10126,9 +17367,130 @@ Parameters:
 
   (`str`) – Task whose claim is released.
 
+##### redis_outbox
+
+Durable copy, in Redis, of the writes no answer confirmed.
+
+Classes:
+
+- **`RedisOutbox`** – Durable copy, in Redis, of the writes no answer confirmed.
+
+###### RedisOutbox
+
+```python
+RedisOutbox(redis_client: RedisClient)
+```
+
+Durable copy, in Redis, of the writes no answer confirmed.
+
+A strategy that parks a write in memory keeps a copy here, so the write outlives the process. One hash per service, `outbox:{service}`: field = the write's idempotency key, value = the entry the strategy serialized. A write the backend confirms is released; one it refuses for good moves to `outbox:dead:{service}` with the refusal, for reconciliation. A process that starts resends what a stopped one left, under the same keys: a write sent twice is applied once by a backend that reads the key. Both hashes keep `DIGITALKIN_REDIS_OUTBOX_TTL` (7 days) from their last write.
+
+Redis failing never fails the write it backs: the in-memory copy still holds it, and the error is logged.
+
+Parameters:
+
+- ###### **`redis_client`**
+
+  (`RedisClient`) – Shared Redis connection pool.
+
+Methods:
+
+- **`bury`** – Move a write the backend refused for good to the dead letters, with the refusal.
+- **`entries`** – Read every write still waiting for a confirmation.
+- **`keep`** – Store a write no answer confirmed; storing it again changes nothing.
+- **`release`** – Drop a write the backend confirmed.
+
+###### bury
+
+```python
+bury(service: str, key: str, entry: str, reason: str) -> None
+```
+
+Move a write the backend refused for good to the dead letters, with the refusal.
+
+Parameters:
+
+- ###### **`service`**
+
+  (`str`) – The service the write went to.
+
+- ###### **`key`**
+
+  (`str`) – The write's idempotency key.
+
+- ###### **`entry`**
+
+  (`str`) – The write, serialized by its strategy.
+
+- ###### **`reason`**
+
+  (`str`) – The refusal.
+
+###### entries
+
+```python
+entries(service: str) -> dict[str, str]
+```
+
+Read every write still waiting for a confirmation.
+
+Parameters:
+
+- ###### **`service`**
+
+  (`str`) – The service the writes go to.
+
+Returns:
+
+- `dict[str, str]` – Idempotency key to serialized write; empty when Redis cannot be read.
+
+###### keep
+
+```python
+keep(service: str, key: str, entry: str) -> bool
+```
+
+Store a write no answer confirmed; storing it again changes nothing.
+
+Parameters:
+
+- ###### **`service`**
+
+  (`str`) – The service the write goes to, e.g. cost.
+
+- ###### **`key`**
+
+  (`str`) – The write's idempotency key.
+
+- ###### **`entry`**
+
+  (`str`) – The write, serialized by its strategy.
+
+Returns:
+
+- `bool` – Whether Redis holds the write.
+
+###### release
+
+```python
+release(service: str, key: str) -> None
+```
+
+Drop a write the backend confirmed.
+
+Parameters:
+
+- ###### **`service`**
+
+  (`str`) – The service the write went to.
+
+- ###### **`key`**
+
+  (`str`) – The write's idempotency key.
+
 ##### redis_signal
 
-Redis signal transport: SharedRedisListener (pub/sub receive) + RedisSendBuffer (batched publish).
+Redis signal transport: SharedRedisListener (pub/sub receive and dispatch).
 
 Classes:
 
@@ -10149,7 +17511,7 @@ Methods:
 - **`get_or_create`** – Reuse the listener for this Redis URL or create one; bumps refcount.
 - **`register`** – Store session + task refs; sub-millisecond, never awaits.
 - **`release`** – Drop one refcount; close + drop the instance at zero.
-- **`set_cache_invalidator`** – Register the (action_name, setup_id) handler invoked for invalidate\_\* signals.
+- **`set_cache_invalidator`** – Register the (scope_name, setup_id) handler invoked for invalidate\_<scope> signals.
 - **`singleton_or_none`** – Return the single active listener; None if absent.
 - **`start`** – Open PubSub, PSUBSCRIBE signal_ch:\*, and start the listen loop. Idempotent under concurrent callers.
 - **`unregister`** – Drop the task_id. Loop lifetime is process-wide; close() is the only stop site.
@@ -10224,7 +17586,7 @@ Drop one refcount; close + drop the instance at zero.
 set_cache_invalidator(handler: CacheInvalidator) -> None
 ```
 
-Register the `(action_name, setup_id)` handler invoked for `invalidate_*` signals.
+Register the `(scope_name, setup_id)` handler invoked for `invalidate_<scope>` signals.
 
 ###### singleton_or_none
 
@@ -10253,139 +17615,20 @@ Open PubSub, PSUBSCRIBE `signal_ch:*`, and start the listen loop. Idempotent und
 ###### unregister
 
 ```python
-unregister(task_id: str) -> None
+unregister(task_id: str, task: Task[None] | None = None) -> None
 ```
 
 Drop the task_id. Loop lifetime is process-wide; `close()` is the only stop site.
 
-##### redis_state
-
-Redis-backed lifecycle state manager.
-
-Writes task status transitions to Redis before updating in-memory state, enforcing the P1 invariant: if the process is killed after the Redis write but before the memory update, the system is consistent.
-
-Classes:
-
-- **`RedisStateManager`** – Persists task lifecycle state to Redis hashes.
-
-###### RedisStateManager
-
-```python
-RedisStateManager(redis_client: RedisClient)
-```
-
-Persists task lifecycle state to Redis hashes.
-
-Each task's state is stored at `task:{task_id}` with fields: status, created_at, started_at, completed_at, cancellation_reason, error_message, exception_traceback.
-
-TTL comes from `RedisSettings.task_ttl` (env `DIGITALKIN_REDIS_TASK_TTL`).
-
-Parameters:
-
-- ###### **`redis_client`**
-
-  (`RedisClient`) – Shared Redis connection.
-
-Methods:
-
-- **`get_status`** – Read current task state from Redis.
-- **`record_exception`** – Persist exception info alongside task state.
-- **`register_task`** – Register a new task with initial pending status.
-- **`set_status`** – Write a status transition to Redis.
-
-###### get_status
-
-```python
-get_status(task_id: str) -> dict[str, str]
-```
-
-Read current task state from Redis.
-
 Parameters:
 
 - ###### **`task_id`**
 
-  (`str`) – Unique task identifier.
+  (`str`) – The id to drop.
 
-Returns:
+- ###### **`task`**
 
-- `dict[str, str]` – Dict of field-value pairs, empty if task not found.
-
-###### record_exception
-
-```python
-record_exception(
-    task_id: str, error_message: str, exception_traceback: str | None = None
-) -> None
-```
-
-Persist exception info alongside task state.
-
-Parameters:
-
-- ###### **`task_id`**
-
-  (`str`) – Unique task identifier.
-
-- ###### **`error_message`**
-
-  (`str`) – Error message.
-
-- ###### **`exception_traceback`**
-
-  (`str | None`, default: `None` ) – Optional traceback string.
-
-###### register_task
-
-```python
-register_task(
-    task_id: str, mission_id: str, setup_id: str = "", setup_version_id: str = ""
-) -> None
-```
-
-Register a new task with initial pending status.
-
-Parameters:
-
-- ###### **`task_id`**
-
-  (`str`) – Unique task identifier.
-
-- ###### **`mission_id`**
-
-  (`str`) – Mission this task belongs to.
-
-- ###### **`setup_id`**
-
-  (`str`, default: `''` ) – Setup configuration ID.
-
-- ###### **`setup_version_id`**
-
-  (`str`, default: `''` ) – Setup version ID.
-
-###### set_status
-
-```python
-set_status(task_id: str, status: str, **fields: Any) -> None
-```
-
-Write a status transition to Redis.
-
-Writes atomically via HSET before the caller updates in-memory state.
-
-Parameters:
-
-- ###### **`task_id`**
-
-  (`str`) – Unique task identifier.
-
-- ###### **`status`**
-
-  (`str`) – New status value.
-
-- ###### **`**fields`**
-
-  (`Any`, default: `{}` ) – Additional fields to write (started_at, completed_at, etc.).
+  (`Task[None] | None`, default: `None` ) – When given, drop only while task is the one registered under task_id.
 
 #### remote_task_manager
 
@@ -10525,7 +17768,7 @@ Parameters:
 
 Returns:
 
-- `dict[str, bool | BaseException]` – Dictionary mapping task_id to cancellation success status
+- `dict[str, bool | BaseException]` – Dictionary mapping task_id to True (ended, session released) or False (abandoned, or the cancel raised)
 
 ###### cancel_task
 
@@ -10534,6 +17777,8 @@ cancel_task(task_id: str, mission_id: str, timeout: float | None = None) -> bool
 ```
 
 Cancel a task with graceful shutdown and fallback.
+
+The cancel signal is published first; a task still running after `timeout` is cancelled locally and recorded as `TIMEOUT` unless a cause was already set, then waited for at most `timeout` again. A signal that cannot be published cancels the task locally at once. A task that swallows the cancel is abandoned: its session and slot stay, and its own end releases them.
 
 Parameters:
 
@@ -10547,11 +17792,12 @@ Parameters:
 
 - ###### **`timeout`**
 
-  (`float | None`, default: `None` ) – Optional timeout for cancellation
+  (`float | None`, default: `None` ) – Optional timeout of each of the two waits, so the call lasts at most twice this
 
 Returns:
 
-- `bool` – True if the task was cancelled successfully, False otherwise
+- `bool` – True once the task ended (or was unknown) and its session and slot were released; False when the
+- `bool` – task still runs 2 x timeout after the request.
 
 ###### clean_session
 
@@ -10573,7 +17819,8 @@ Parameters:
 
 Returns:
 
-- `bool` – True if the task session was cleaned successfully, False otherwise.
+- `bool` – True if the session was cleaned; False when the task is unknown, or when it swallowed the cancel and
+- `bool` – was abandoned (cancel_task returned False): its own end then releases the session.
 
 ###### create_task
 
@@ -10662,7 +17909,7 @@ Parameters:
 
 Task executor — runs module as a single asyncio task.
 
-Signal cancellation: `SharedRedisListener.dispatch_signal` writes the side channel (`pending_signal_action` + `last_signal_published_ns`) on the `TaskSession` and calls `task.cancel()`. The `except asyncio.CancelledError` block below reads `pending_signal_action` and invokes `_handle_stop` / `_handle_cancel` so ACK + audit fire on the live path.
+Signal cancellation: `SharedRedisListener.dispatch_signal` writes the side channel (`pending_signal_action` + `last_signal_published_ns`) on the `TaskSession` and calls `task.cancel()`. The `except asyncio.CancelledError` block below reads `pending_signal_action` and invokes `_handle_cancel`; `stop` is a hard cancel that only changes the recorded reason.
 
 Classes:
 
@@ -10670,9 +17917,13 @@ Classes:
 
 ##### TaskExecutor
 
+```python
+TaskExecutor()
+```
+
 Runs module coroutine as a single asyncio task.
 
-Signal cancellation: SharedRedisListener calls task.cancel() directly when a cancel/stop signal arrives via Redis pub/sub. No supervisor, no signal listener task — just the module coroutine.
+Signal cancellation: SharedRedisListener calls task.cancel() directly when a cancel/stop signal arrives via Redis pub/sub.
 
 Methods:
 
@@ -10688,13 +17939,12 @@ execute_task(
     session: TaskSession,
     *,
     on_finalize: Callable[[], Awaitable[None]] | None = None,
-    stream_drain_timeout: float = 2.0,
 ) -> Task[None]
 ```
 
 Execute a task as a single asyncio task.
 
-Cleanup is folded into the supervisor's `finally` so no separate fire-and-forget cleanup task is spawned (one fewer task per message).
+Cleanup is folded into the task's `finally`; a done-callback backstop runs it when the task is cancelled before its first step.
 
 Parameters:
 
@@ -10716,11 +17966,7 @@ Parameters:
 
 - ###### **`on_finalize`**
 
-  (`Callable[[], Awaitable[None]] | None`, default: `None` ) – Optional async callable invoked at the end of the supervisor's finally after stream drain — typically manager.\_cleanup_task(task_id, mission_id).
-
-- ###### **`stream_drain_timeout`**
-
-  (`float`, default: `2.0` ) – Max seconds to wait for session.stream_closed_event before forcing finalize.
+  (`Callable[[], Awaitable[None]] | None`, default: `None` ) – Optional async callable invoked at the end of the task's finally — typically manager.\_cleanup_task(task_id, mission_id).
 
 Returns:
 
@@ -10732,21 +17978,17 @@ Task session lifecycle: status, cancellation, cleanup.
 
 Classes:
 
-- **`TaskSession`** – Ephemeral lifecycle context for one task, optionally persisted to Redis.
+- **`TaskSession`** – Ephemeral in-memory lifecycle context for one task.
 
 ##### TaskSession
 
 ```python
 TaskSession(
-    task_id: str,
-    mission_id: str,
-    module: BaseModule,
-    queue_maxsize: int = 1000,
-    state_manager: RedisStateManager | None = None,
+    task_id: str, mission_id: str, module: BaseModule, queue_maxsize: int = 1000
 )
 ```
 
-Ephemeral lifecycle context for one task, optionally persisted to Redis.
+Ephemeral in-memory lifecycle context for one task.
 
 Parameters:
 
@@ -10766,16 +18008,13 @@ Parameters:
 
   (`int`, default: `1000` ) – Maximum size for the queue (0 = unlimited)
 
-- ###### **`state_manager`**
-
-  (`RedisStateManager | None`, default: `None` ) – Optional Redis state manager for persistent status tracking
-
 Methods:
 
-- **`cleanup`** – Drain queue, release services, stop the module. Idempotent.
+- **`cancel_cause`** – Why the task is being cancelled, readable while its coroutine still unwinds.
+- **`cleanup`** – Drain queue, stop the module, then release its services. Idempotent once it completes.
 - **`close_stream`** – Signal that the stream should terminate.
 - **`record_exception`** – Record exception details for logging.
-- **`set_status`** – Set status; persist to Redis if a state_manager is configured.
+- **`set_status`** – Set status.
 
 Attributes:
 
@@ -10834,13 +18073,27 @@ stream_closed: bool
 
 Check if stream termination was signaled.
 
+###### cancel_cause
+
+```python
+cancel_cause() -> CancellationReason
+```
+
+Why the task is being cancelled, readable while its coroutine still unwinds.
+
+`cancellation_reason` is only final once the task has ended, after the module stopped; this reads the same inputs in the same order: a `stop` signal, a reason the manager set (timeout, shutdown), then a `cancel` signal.
+
+Returns:
+
+- `CancellationReason` – The cause, UNKNOWN when nothing recorded one.
+
 ###### cleanup
 
 ```python
 cleanup() -> None
 ```
 
-Drain queue, release services, stop the module. Idempotent.
+Drain queue, stop the module, then release its services. Idempotent once it completes.
 
 ###### close_stream
 
@@ -10870,7 +18123,7 @@ Parameters:
 set_status(value: str) -> None
 ```
 
-Set status; persist to Redis if a state_manager is configured.
+Set status.
 
 Parameters:
 
@@ -10930,16 +18183,21 @@ Classes:
 - **`ServerError`** – Base class for server-related errors.
 - **`ServerStateError`** – Error related to server state (e.g., already started, not started).
 - **`ServicerError`** – Error related to servicer operations.
+- **`TransientServerError`** – A call no peer answered: the circuit was open, or every attempt ended on a transient status.
 
 #### CircuitOpenError
 
 ```
               flowchart TD
               digitalkin.grpc_servers.exceptions.CircuitOpenError[CircuitOpenError]
+              digitalkin.exceptions.DigitalKinError[DigitalKinError]
 
-              
+                              digitalkin.exceptions.DigitalKinError --> digitalkin.grpc_servers.exceptions.CircuitOpenError
+                
+
 
               click digitalkin.grpc_servers.exceptions.CircuitOpenError href "" "digitalkin.grpc_servers.exceptions.CircuitOpenError"
+              click digitalkin.exceptions.DigitalKinError href "" "digitalkin.exceptions.DigitalKinError"
 ```
 
 Raised when a call is attempted on an open circuit.
@@ -10970,10 +18228,14 @@ Error related to server configuration.
 ```
               flowchart TD
               digitalkin.grpc_servers.exceptions.M2MAtCapacityError[M2MAtCapacityError]
+              digitalkin.exceptions.DigitalKinError[DigitalKinError]
 
-              
+                              digitalkin.exceptions.DigitalKinError --> digitalkin.grpc_servers.exceptions.M2MAtCapacityError
+                
+
 
               click digitalkin.grpc_servers.exceptions.M2MAtCapacityError href "" "digitalkin.grpc_servers.exceptions.M2MAtCapacityError"
+              click digitalkin.exceptions.DigitalKinError href "" "digitalkin.exceptions.DigitalKinError"
 ```
 
 Concurrency slot couldn't be acquired before timeout.
@@ -11100,6 +18362,29 @@ Error related to server state (e.g., already started, not started).
 
 Error related to servicer operations.
 
+#### TransientServerError
+
+```
+              flowchart TD
+              digitalkin.grpc_servers.exceptions.TransientServerError[TransientServerError]
+              digitalkin.grpc_servers.exceptions.ServerError[ServerError]
+              digitalkin.exceptions.DigitalKinError[DigitalKinError]
+
+                              digitalkin.grpc_servers.exceptions.ServerError --> digitalkin.grpc_servers.exceptions.TransientServerError
+                                digitalkin.exceptions.DigitalKinError --> digitalkin.grpc_servers.exceptions.ServerError
+                
+
+
+
+              click digitalkin.grpc_servers.exceptions.TransientServerError href "" "digitalkin.grpc_servers.exceptions.TransientServerError"
+              click digitalkin.grpc_servers.exceptions.ServerError href "" "digitalkin.grpc_servers.exceptions.ServerError"
+              click digitalkin.exceptions.DigitalKinError href "" "digitalkin.exceptions.DigitalKinError"
+```
+
+A call no peer answered: the circuit was open, or every attempt ended on a transient status.
+
+For a write, nothing proves the server did not apply it. Only a resend under the same `x-idempotency-key` is safe; a resend under a new key can apply the write twice.
+
 ### gateway_servicer
 
 GatewayService gRPC servicer: StartStream, Stream, SendSignal.
@@ -11142,9 +18427,9 @@ Parameters:
 Methods:
 
 - **`AssociateTask`** – Not served by the SDK — the backend mints sub-tasks.
-- **`SendSignal`** – Forward control signal via Redis pub/sub or dispatch cache invalidation.
+- **`SendSignal`** – Forward a cancel via Redis pub/sub or dispatch a cache invalidation.
 - **`StartStream`** – Register a task session and schedule the dial-back.
-- **`Stream`** – BiDi: receive StreamServer from client, yield StreamClient back.
+- **`Stream`** – BiDi: replay or attach to a task's output, or receive the dial-back of an outbound M2M call.
 - **`start`** – Start the M2M call-registry TTL sweeper and PSUBSCRIBE the signal listener.
 - **`stop`** – Shut down registries and cancel the M2M sweeper. Does not close the borrowed RedisClient.
 
@@ -11176,13 +18461,15 @@ Present only so the generated `add_GatewayServiceServicer_to_server` finds all f
 SendSignal(request: Any, context: ServicerContext) -> Any
 ```
 
-Forward control signal via Redis pub/sub or dispatch cache invalidation.
+Forward a cancel via Redis pub/sub or dispatch a cache invalidation.
+
+A `SETUP` / `TOOLS` invalidation targets the caller's `x-setup-id`.
 
 Parameters:
 
 - ###### **`request`**
 
-  (`Any`) – ClientSignalRequest proto.
+  (`Any`) – SendSignalRequest proto.
 
 - ###### **`context`**
 
@@ -11190,7 +18477,7 @@ Parameters:
 
 Returns:
 
-- `Any` – ClientSignalResponse proto.
+- `Any` – SendSignalResponse proto.
 
 ##### StartStream
 
@@ -11222,15 +18509,15 @@ Stream(
 ) -> AsyncGenerator[Any, None]
 ```
 
-BiDi: receive StreamServer from client, yield StreamClient back.
+BiDi: replay or attach to a task's output, or receive the dial-back of an outbound M2M call.
 
-First StreamServer carries `task_id`, resume cursor in `seq`, and the query in `data`. Errors flow as `stream.error` + `stream.end` sentinels — never via `context.abort`.
+A first frame carrying `stream.init` or `stream.resume` is a remote gateway dialing back an outbound call. Any other first frame carries `task_id` and the resume cursor in `from_seq`; its `data` is dropped, since only the dial-back starts a task. Errors flow as `stream.error` + `stream.end` sentinels — never via `context.abort`.
 
 Parameters:
 
 - ###### **`request_iterator`**
 
-  (`AsyncIterator[Any]`) – BiDi stream of StreamServer from the client.
+  (`AsyncIterator[Any]`) – BiDi stream of StreamRequest from the client.
 
 - ###### **`context`**
 
@@ -11238,7 +18525,7 @@ Parameters:
 
 Yields:
 
-- `AsyncGenerator[Any, None]` – StreamClient — sentinels and module output.
+- `AsyncGenerator[Any, None]` – StreamResponse — sentinels and module output.
 
 ##### start
 
@@ -11270,6 +18557,7 @@ Modules:
 
 - **`permission`** – Client-side permission middleware for gRPC service-data access.
 - **`request_ids`** – Request-ID propagation across gRPC via ambient context + interceptors.
+- **`validation`** – Inbound request validation against the protocol's buf.validate rules.
 
 #### permission
 
@@ -11328,7 +18616,8 @@ Parameters:
 
 Returns:
 
-- `Any` – The downstream call, or a terminal call raising PermissionDeniedError on await.
+- `Any` – The downstream call (a failed one raises its own error when the caller awaits it), or a terminal call
+- `Any` – raising PermissionDeniedError on await.
 
 #### request_ids
 
@@ -11424,20 +18713,39 @@ Parameters:
 ```
               flowchart TD
               digitalkin.grpc_servers.interceptors.request_ids.RequestIdClientInterceptor[RequestIdClientInterceptor]
+              digitalkin.grpc_servers.interceptors.request_ids._RequestIdInjector[_RequestIdInjector]
 
-              
+                              digitalkin.grpc_servers.interceptors.request_ids._RequestIdInjector --> digitalkin.grpc_servers.interceptors.request_ids.RequestIdClientInterceptor
+                
+
 
               click digitalkin.grpc_servers.interceptors.request_ids.RequestIdClientInterceptor href "" "digitalkin.grpc_servers.interceptors.request_ids.RequestIdClientInterceptor"
+              click digitalkin.grpc_servers.interceptors.request_ids._RequestIdInjector href "" "digitalkin.grpc_servers.interceptors.request_ids._RequestIdInjector"
 ```
 
 Append ambient request IDs as `x-*` metadata on every outbound call.
 
+grpc.aio files a channel interceptor under the first call kind its class matches, so one instance covers unary-unary calls only: give a channel `for_every_call()`.
+
 Methods:
 
+- **`for_every_call`** – Return one request-ID interceptor per call kind, for a channel's interceptors.
 - **`intercept_stream_stream`** – Inject IDs on a stream-stream call.
 - **`intercept_stream_unary`** – Inject IDs on a stream-unary call.
 - **`intercept_unary_stream`** – Inject IDs on a unary-stream call.
 - **`intercept_unary_unary`** – Inject IDs on a unary-unary call.
+
+###### for_every_call
+
+```python
+for_every_call() -> list[ClientInterceptor]
+```
+
+Return one request-ID interceptor per call kind, for a channel's `interceptors`.
+
+Returns:
+
+- `list[ClientInterceptor]` – The unary-unary, unary-stream, stream-unary and stream-stream interceptors.
 
 ###### intercept_stream_stream
 
@@ -11603,6 +18911,62 @@ Returns:
 
 - `RpcMethodHandler[Any, Any] | None` – The handler, wrapped to bind/reset the ambient IDs when IDs are present.
 
+#### validation
+
+Inbound request validation against the protocol's `buf.validate` rules.
+
+Classes:
+
+- **`ValidationServerInterceptor`** – Reject a unary request that breaks its buf.validate rules with INVALID_ARGUMENT.
+
+##### ValidationServerInterceptor
+
+```
+              flowchart TD
+              digitalkin.grpc_servers.interceptors.validation.ValidationServerInterceptor[ValidationServerInterceptor]
+
+              
+
+              click digitalkin.grpc_servers.interceptors.validation.ValidationServerInterceptor href "" "digitalkin.grpc_servers.interceptors.validation.ValidationServerInterceptor"
+```
+
+Reject a unary request that breaks its `buf.validate` rules with `INVALID_ARGUMENT`.
+
+A validator failure (rule compilation or evaluation) aborts with `INTERNAL`.
+
+Request-streaming RPCs pass through untouched: the gateway `Stream` reports failures in-band as `stream.error` and never aborts. Synchronous handlers (e.g. the `grpc_health` `HealthServicer`) also pass through untouched: `grpc.aio` runs them on its migration thread pool, which an `async` wrapper would bypass by awaiting their plain return value.
+
+Methods:
+
+- **`intercept_service`** – Wrap unary-request handlers so the request is validated before the servicer runs.
+
+###### intercept_service
+
+```python
+intercept_service(
+    continuation: Callable[
+        [HandlerCallDetails], Awaitable[RpcMethodHandler[Any, Any] | None]
+    ],
+    handler_call_details: HandlerCallDetails,
+) -> RpcMethodHandler[Any, Any] | None
+```
+
+Wrap unary-request handlers so the request is validated before the servicer runs.
+
+Parameters:
+
+- ###### **`continuation`**
+
+  (`Callable[[HandlerCallDetails], Awaitable[RpcMethodHandler[Any, Any] | None]]`) – Resolves the next handler.
+
+- ###### **`handler_call_details`**
+
+  (`HandlerCallDetails`) – Inbound call details.
+
+Returns:
+
+- `RpcMethodHandler[Any, Any] | None` – The handler, wrapped when its request is unary.
+
 ### m2m_call_registry
 
 Process-singleton state for in-flight M2M outbound calls.
@@ -11630,8 +18994,8 @@ Methods:
 - **`register`** – Register a fresh outbound call (caller must hold a slot).
 - **`release_slot`** – Release one outbound concurrency slot.
 - **`start`** – Spawn the TTL sweeper task.
-- **`stop`** – Cancel the TTL sweeper task.
-- **`unregister`** – Remove the call entry.
+- **`stop`** – Cancel the TTL sweeper task and the resume windows still open.
+- **`unregister`** – Remove the call entry and its dial-back state.
 
 Attributes:
 
@@ -11679,7 +19043,8 @@ effective_advertise_address() -> str
 
 Returns:
 
-- `str` – host:port string from channel settings (advertise_host falls back to host).
+- `str` – host:port string from channel settings (advertise_host / advertise_port fall back to
+- `str` – host / port).
 
 ##### get
 
@@ -11697,17 +19062,31 @@ Returns:
 
 ```python
 handle_dial_back_receive(
-    task_id: str, request_iterator: AsyncIterator[Any]
+    task_id: str, request_iterator: AsyncIterator[Any], *, resume: bool = False
 ) -> AsyncGenerator[Any, None]
 ```
 
 Serve a dial-back BiDi initiated by a remote gateway.
 
-Yields the cached query first, then pushes inbound Structs onto the registered `output_queue` until `stream.end` or fatal `stream.error`.
+Answers `stream.init` with the cached query and `stream.resume` with the last seq received, then pushes inbound Structs onto the registered `output_queue` until `stream.end` or fatal `stream.error`, then `None`. A leg cut before either keeps the call for `call_resume_grace_s`: a re-dial resumes it, else the call gets `None`.
+
+Parameters:
+
+- ###### **`task_id`**
+
+  (`str`) – The outbound call the dial-back belongs to.
+
+- ###### **`request_iterator`**
+
+  (`AsyncIterator[Any]`) – The remote gateway's frames after its handshake.
+
+- ###### **`resume`**
+
+  (`bool`, default: `False` ) – The handshake was stream.resume.
 
 Yields:
 
-- `AsyncGenerator[Any, None]` – StreamClient (the cached query).
+- **`StreamResponse`** ( `AsyncGenerator[Any, None]` ) – the cached query, or the cursor in seq on a resume.
 
 ##### has
 
@@ -11751,7 +19130,7 @@ Spawn the TTL sweeper task.
 stop() -> None
 ```
 
-Cancel the TTL sweeper task.
+Cancel the TTL sweeper task and the resume windows still open.
 
 ##### unregister
 
@@ -11759,7 +19138,7 @@ Cancel the TTL sweeper task.
 unregister(task_id: str) -> _M2MCallEntry | None
 ```
 
-Remove the call entry.
+Remove the call entry and its dial-back state.
 
 Returns:
 
@@ -11827,7 +19206,7 @@ Methods:
 - **`start`** – Start the gRPC server (sync or async per settings).
 - **`start_async`** – Start the module server.
 - **`stop`** – Stop the gRPC server and close cached client channels.
-- **`stop_async`** – Stop the module server with async cleanup.
+- **`stop_async`** – Stop the module server.
 - **`wait_for_termination`** – Block until the sync server terminates; warn on async mode.
 
 ##### await_termination
@@ -11917,7 +19296,15 @@ Parameters:
 stop_async(grace: float | None = None) -> None
 ```
 
-Stop the module server with async cleanup.
+Stop the module server.
+
+Order: stop accepting RPCs (health NOT_SERVING, deregister, server stop within `grace`), cancel running tasks, stop the gateway, close Redis clients, then close channels.
+
+Parameters:
+
+- ###### **`grace`**
+
+  (`float | None`, default: `None` ) – Seconds in-flight RPCs get before they are aborted.
 
 ##### wait_for_termination
 
@@ -11956,6 +19343,8 @@ ModuleServicer(module_class: type[BaseModule])
 
 gRPC ModuleService implementation.
 
+`ModuleResult.identifier` is the request `module_id` for the schema RPCs and the `setup_version.id` for `ConfigSetupModule`; the request validation bounds both to 256 characters. A failure aborts with its `grpc.StatusCode` instead of an `OperationError`.
+
 Parameters:
 
 - ##### **`module_class`**
@@ -11983,7 +19372,7 @@ Methods:
 - **`get_or_build_tool_cache`** – Singleflight TTL'd lookup; builder() runs at most once per miss.
 - **`get_tool_cache`** – TTL'd lookup; None on miss or expiry.
 - **`invalidate_setup_cache`** – Clear setup cache. Next request re-fetches from services-provider.
-- **`invalidate_tool_cache`** – Clear tool cache. Next request re-resolves tool definitions.
+- **`invalidate_tool_cache`** – Clear tool cache and drop in-flight builds. Next request re-resolves tool definitions.
 - **`resolve_setup`** – Return setup version data from cache or remote service.
 - **`set_tool_cache`** – Insert value with TTL GatewayQueueSettings.toolkit_cache_ttl_s.
 - **`shutdown`** – Release servicer-level resources (GrpcSetup channel, registry cache, Redis pools).
@@ -12028,6 +19417,8 @@ ConfigSetupModule(
 
 Configure the module setup.
 
+Aborts with PERMISSION_DENIED (setup access refused), NOT_FOUND (the setup unknown to the access check), INVALID_ARGUMENT (setup content not matching the setup model), the status the failed job names (DEADLINE_EXCEEDED when the module does not answer in time, NOT_FOUND when its session is gone) or INTERNAL (access check failed, module failed to start, or failed with a free-form code).
+
 Parameters:
 
 - ###### **`request`**
@@ -12040,11 +19431,7 @@ Parameters:
 
 Returns:
 
-- `ConfigSetupModuleResponse` – A response indicating success or failure.
-
-Raises:
-
-- `ServicerError` – if the setup data is not returned or job creation fails.
+- `ConfigSetupModuleResponse` – The configured setup version, identified by its setup_version.id.
 
 ##### GetConfigSetupModule
 
@@ -12055,6 +19442,8 @@ GetConfigSetupModule(
 ```
 
 Get information about the module's setup and configuration.
+
+Aborts with UNIMPLEMENTED when the module has no config setup format, INTERNAL on any other failure.
 
 Parameters:
 
@@ -12080,6 +19469,8 @@ GetModuleCost(
 
 Get information about the module's cost configuration.
 
+A module that declares no cost answers OK with an empty `cost_schema`: no costs is a valid state, not a missing method. Aborts with UNIMPLEMENTED when an overridden `get_cost_format` raises `NotImplementedError`, INTERNAL on any other failure.
+
 Parameters:
 
 - ###### **`request`**
@@ -12103,6 +19494,8 @@ GetModuleInput(
 ```
 
 Get information about the module's expected input.
+
+Aborts with NOT_FOUND when `module_id` is not this module's id (`DIGITALKIN_MODULE_ID`), UNIMPLEMENTED when the module has no input format, INTERNAL on any other failure.
 
 Parameters:
 
@@ -12128,6 +19521,8 @@ GetModuleOutput(
 
 Get information about the module's expected output.
 
+Aborts with UNIMPLEMENTED when the module has no output format, INTERNAL on any other failure.
+
 Parameters:
 
 - ###### **`request`**
@@ -12151,6 +19546,8 @@ GetModuleSecret(
 ```
 
 Get information about the module's secrets.
+
+Aborts with UNIMPLEMENTED when the module has no secret format, INTERNAL on any other failure.
 
 Parameters:
 
@@ -12176,6 +19573,8 @@ GetModuleSelectInput(
 
 Get the trigger selection schema for the module.
 
+Aborts with INTERNAL on failure.
+
 Parameters:
 
 - ###### **`request`**
@@ -12200,6 +19599,8 @@ GetModuleSetup(
 
 Get information about the module's setup and configuration.
 
+Aborts with UNIMPLEMENTED when the module has no setup format, INTERNAL on any other failure.
+
 Parameters:
 
 - ###### **`request`**
@@ -12222,6 +19623,8 @@ get_or_build_tool_cache(setup_id: str, builder: Callable[[], Awaitable[Any]]) ->
 
 Singleflight TTL'd lookup; `builder()` runs at most once per miss.
 
+A build started before an invalidation answers its callers but is not cached. A build whose caller is cancelled fails the callers waiting on it with `RuntimeError` instead of leaving them waiting.
+
 Parameters:
 
 - ###### **`setup_id`**
@@ -12235,6 +19638,11 @@ Parameters:
 Returns:
 
 - `Any` – Cached or freshly-built tool cache value.
+
+Raises:
+
+- `RuntimeError` – The build this call joined was cancelled with the caller that ran it.
+- `CancelledError` – This caller was cancelled.
 
 ##### get_tool_cache
 
@@ -12268,7 +19676,7 @@ Clear setup cache. Next request re-fetches from services-provider.
 invalidate_tool_cache() -> None
 ```
 
-Clear tool cache. Next request re-resolves tool definitions.
+Clear tool cache and drop in-flight builds. Next request re-resolves tool definitions.
 
 ##### resolve_setup
 
@@ -12277,6 +19685,8 @@ resolve_setup(setup_id: str, mission_id: str) -> SetupVersionData
 ```
 
 Return setup version data from cache or remote service.
+
+Callers of one setup share a single fetch. A caller cancelled while it waits leaves the fetch to the others; a fetch started before an invalidation answers its callers but is not cached.
 
 Parameters:
 
@@ -12294,8 +19704,9 @@ Returns:
 
 Raises:
 
-- `LookupError` – No setup data found for setup_id.
+- `SetupNotFoundError` – The setup is missing or archived (a LookupError).
 - `PermissionDeniedError` – If the caller may not access this setup.
+- `CancelledError` – This caller was cancelled; the fetch goes on for the callers sharing it.
 
 ##### set_tool_cache
 
@@ -12329,7 +19740,7 @@ Stream registry: per-instance session tracking + dial-back asyncio task supervis
 
 Sessions are tracked in a local bounded LRU cache. Session lifecycle is bound to the dial-back asyncio task: the task's `finally` calls `unregister` on normal completion; if it doesn't run (process killed, `BaseException` propagated past finally), the task done-callback force-unregisters as a backstop.
 
-No Redis I/O on register/unregister — the gateway is fully local for session lifecycle. The previous Redis session-state mirror had no readers once the heartbeat reaper was retired.
+No Redis I/O on register/unregister — the gateway is fully local for session lifecycle.
 
 Classes:
 
@@ -12338,7 +19749,7 @@ Classes:
 #### StreamRegistry
 
 ```python
-StreamRegistry(redis_client: RedisClient | None = None)
+StreamRegistry()
 ```
 
 Tracks active stream sessions per-instance + supervises spawned tasks.
@@ -12346,12 +19757,6 @@ Tracks active stream sessions per-instance + supervises spawned tasks.
 Local dict is a bounded LRU cache of sessions with active BiDi connections on this gateway instance. Capacity is enforced process-locally against `max_streams`.
 
 Capacity comes from `GatewaySettings` (env `DIGITALKIN_GATEWAY_MAX_STREAMS`).
-
-Parameters:
-
-- ##### **`redis_client`**
-
-  (`RedisClient | None`, default: `None` ) – Unused (kept for back-compat); the registry no longer touches Redis on register/unregister.
 
 Methods:
 
@@ -12414,7 +19819,7 @@ Parameters:
 ##### register
 
 ```python
-register(session: StreamSession, setup_id: str = '', mission_id: str = '') -> bool
+register(session: StreamSession) -> bool
 ```
 
 Register a new session. Capacity is enforced process-locally.
@@ -12424,14 +19829,6 @@ Parameters:
 - ###### **`session`**
 
   (`StreamSession`) – The stream session to register.
-
-- ###### **`setup_id`**
-
-  (`str`, default: `''` ) – Accepted for back-compat; no longer persisted to Redis.
-
-- ###### **`mission_id`**
-
-  (`str`, default: `''` ) – Accepted for back-compat; no longer persisted to Redis.
 
 Returns:
 
@@ -12453,7 +19850,7 @@ Order matters:
 ##### unregister
 
 ```python
-unregister(task_id: str) -> StreamSession | None
+unregister(task_id: str, only: StreamSession | None = None) -> StreamSession | None
 ```
 
 Unregister a session from the local cache.
@@ -12464,15 +19861,19 @@ Parameters:
 
   (`str`) – Session to remove.
 
+- ###### **`only`**
+
+  (`StreamSession | None`, default: `None` ) – When given, remove the entry only if it is this very session (compare-and-delete): a session registered again for the same task_id meanwhile is kept.
+
 Returns:
 
-- `StreamSession | None` – The removed session, or None if not found locally.
+- `StreamSession | None` – The removed session, or None if not found locally (or if only is no longer the registered one).
 
 ### stream_session
 
 Per-task session descriptor for Gateway inter-module brokering.
 
-The session is a thin descriptor: all stream data (consumer→module input, module→consumer output) flows through Redis Streams. The session only carries identity and a stop event for graceful cancellation.
+The session is a thin descriptor: module output flows through the Redis stream `task:{task_id}:stream`. The session only carries identity, a stop event for graceful cancellation and the count of clients reading the task through `Stream`.
 
 Classes:
 
@@ -12486,11 +19887,12 @@ StreamSession(task_id: str)
 
 Per-task session descriptor in the Gateway.
 
-No queues. Input and output both flow through Redis Streams (`task:{task_id}:input` and `task:{task_id}:stream`).
+No queues. Output flows through the Redis stream `task:{task_id}:stream`.
 
 Attributes:
 
 - **`task_id`** (`str`) – Client-provided reference ID (universal key).
+- **`readers`** (`int`) – Clients reading the task through Stream; while any is attached, a dial-back that gives up leaves the module running.
 
 Parameters:
 
@@ -12601,10 +20003,14 @@ Current circuit state, auto-transitioning OPEN -> HALF_OPEN on timeout.
 ###### check
 
 ```python
-check() -> None
+check() -> bool
 ```
 
 Check if a call is allowed. Must be called before each outbound call.
+
+Returns:
+
+- `bool` – True if this call took the half-open probe slot: only it may release_probe.
 
 Raises:
 
@@ -12712,12 +20118,31 @@ Channels are cached at the class level and ref-counted. gRPC HTTP/2 channels nat
 
 Methods:
 
+- **`channel_cache_key`** – Return the channel cache key for a config.
 - **`close`** – Release this instance's gRPC channel ref. Subclasses override to release extra resources.
 - **`close_all_cached_channels`** – Close all cached channels, reset cache, and clear circuit breakers.
 - **`close_channel`** – Release this instance's ref on the cached channel.
-- **`evict_cached_channel`** – Force-close and remove a cached channel regardless of refcount.
+- **`evict_cached_channel`** – Drop a cached channel so the next dial to key opens a fresh connection.
 - **`exec_grpc_query`** – Execute a gRPC query with circuit breaker protection and retry.
-- **`release_cached_channel`** – Decrement refcount for a cache key and close channel when last ref is released.
+- **`release_cached_channel`** – Release one ref on channel and close it when the last ref is released.
+
+###### channel_cache_key
+
+```python
+channel_cache_key(config: ClientConfig) -> str
+```
+
+Return the channel cache key for a config.
+
+Parameters:
+
+- ###### **`config`**
+
+  (`ClientConfig`) – Client configuration for the channel.
+
+Returns:
+
+- `str` – address:security:compression.
 
 ###### close
 
@@ -12745,7 +20170,7 @@ close_channel() -> None
 
 Release this instance's ref on the cached channel.
 
-The underlying channel is only closed when the last ref is released. When the last ref is released, the corresponding circuit breaker singleton is also removed to prevent unbounded accumulation.
+The underlying channel is only closed when the last ref is released. The service's circuit breaker and bulkhead are removed with it, unless another holder of the same `service_name` (on another channel) still serves the service.
 
 ###### evict_cached_channel
 
@@ -12753,9 +20178,9 @@ The underlying channel is only closed when the last ref is released. When the la
 evict_cached_channel(key: str) -> None
 ```
 
-Force-close and remove a cached channel regardless of refcount.
+Drop a cached channel so the next dial to `key` opens a fresh connection.
 
-Guarantees a fresh connection on re-dial: a channel left cached after a peer died can be wedged mid-reconnect, so a resume must not reuse it. A missing key is a no-op.
+A channel left cached after a peer died can be wedged mid-reconnect, so a resume must not reuse it. Current holders keep the evicted channel until they release it; it is closed on their last release. A missing key is a no-op.
 
 Parameters:
 
@@ -12771,6 +20196,8 @@ exec_grpc_query(
     request: Any,
     timeout: float | None = None,
     metadata: tuple[tuple[str, str], ...] | None = None,
+    *,
+    retry: bool = True,
 ) -> Any
 ```
 
@@ -12796,7 +20223,11 @@ Parameters:
 
 - ###### **`metadata`**
 
-  (`tuple[tuple[str, str], ...] | None`, default: `None` ) – Optional gRPC metadata pairs (e.g. an idempotency key); the same metadata is sent on every retry attempt.
+  (`tuple[tuple[str, str], ...] | None`, default: `None` ) – Optional gRPC metadata pairs; the same metadata is sent on every retry attempt. Without an x-idempotency-key among them, one is minted for this call: a resend the server already applied is recognised by a backend that reads it. A caller that sends the same write again later (a parked cost) passes its own.
+
+- ###### **`retry`**
+
+  (`bool`, default: `True` ) – Resend on a transient status. False sends the call once: for a write the backend cannot recognise as a resend.
 
 Returns:
 
@@ -12804,21 +20235,33 @@ Returns:
 
 Raises:
 
-- `ServerError` – gRPC error with status code and details for caller to handle.
+- `PermissionDeniedError` – The peer answered PERMISSION_DENIED (counted as an answer by the breaker).
+- `TransientServerError` – The circuit is open, or every attempt ended on a retryable status.
+- `ServerError` – The peer answered any other status, final for this request.
 
 ###### release_cached_channel
 
 ```python
-release_cached_channel(key: str) -> None
+release_cached_channel(key: str, channel: Channel) -> bool
 ```
 
-Decrement refcount for a cache key and close channel when last ref is released.
+Release one ref on `channel` and close it when the last ref is released.
+
+The ref is matched by channel identity: a holder of a channel that was evicted (and replaced under the same key) never decrements the replacement's refcount.
 
 Parameters:
 
 - ###### **`key`**
 
-  (`str`) – Channel cache key to release.
+  (`str`) – Channel cache key the channel was acquired under.
+
+- ###### **`channel`**
+
+  (`Channel`) – The channel the caller holds.
+
+Returns:
+
+- `bool` – True when this released the last ref and the channel was closed.
 
 #### grpc_error_handler
 
@@ -12832,9 +20275,15 @@ Classes:
 
 Mixin class providing common gRPC error handling functionality.
 
+Attributes:
+
+- **`failed_call_as_service_error`** (`bool`) – Raise service_error_class for a failed call too, instead of ServerError, for a client whose methods document their own error class only.
+
 Methods:
 
 - **`handle_grpc_errors`** – Handle gRPC errors for the given operation.
+- **`raise_on_error`** – Raise when a <Domain>Result outcome holds an OperationError.
+- **`successful_results`** – Keep the <Domain>Result items of a bulk response that hold an item.
 
 ###### handle_grpc_errors
 
@@ -12863,8 +20312,55 @@ Yields:
 Raises:
 
 - `PermissionDeniedError` – Re-raised as-is so the authz status is never masked.
-- `ServerError` – For gRPC-related errors.
+- `TransientServerError` – No answer confirmed the call, unless failed_call_as_service_error is set.
+- `ServerError` – For gRPC-related errors, unless failed_call_as_service_error is set.
 - `service_error_class` – For service-specific errors if provided.
+
+###### raise_on_error
+
+```python
+raise_on_error(result: Any, service_error_class: type[Exception]) -> None
+```
+
+Raise when a `<Domain>Result` outcome holds an `OperationError`.
+
+Parameters:
+
+- ###### **`result`**
+
+  (`Any`) – A <Domain>Result message (oneof outcome with an error branch).
+
+- ###### **`service_error_class`**
+
+  (`type[Exception]`) – Exception raised with the error code and message.
+
+Raises:
+
+- `service_error_class` – When the outcome is an OperationError.
+
+###### successful_results
+
+```python
+successful_results(operation: str, results: Iterable[Any]) -> list[Any]
+```
+
+Keep the `<Domain>Result` items of a bulk response that hold an item.
+
+Every item holding an `OperationError` is dropped and logged with its content.
+
+Parameters:
+
+- ###### **`operation`**
+
+  (`str`) – RPC name, for the log line.
+
+- ###### **`results`**
+
+  (`Iterable[Any]`) – The results of a list or batch response.
+
+Returns:
+
+- `list[Any]` – The results whose outcome is not an OperationError, in order.
 
 #### utility_schema_extender
 
@@ -12951,6 +20447,8 @@ mask_redis_url(url: str) -> str
 ```
 
 Mask the password in a Redis URL for safe logging.
+
+Covers `user:pwd@host` and `:pwd@host` (a password holding `@` included) and `?password=pwd` query values.
 
 Parameters:
 
@@ -13236,7 +20734,7 @@ AgUiMixin()
 
 Mixin for converting agent events to AG-UI protocol and sending them.
 
-This mixin is a stateless emitter: each handler reads IDs from the event and emits the corresponding AG-UI event(s). The adapter is responsible for generating IDs and managing event lifecycle (start/complete sequences).
+Each handler reads IDs from the event and emits the corresponding AG-UI event(s), plus the `STATE_DELTA` that keeps `context.agui_run` in sync. The adapter is responsible for generating IDs and managing event lifecycle (start/complete sequences).
 
 Usage::
 
@@ -13244,12 +20742,13 @@ Usage::
 class MyTrigger(BaseTrigger, AgUiMixin):
     async def execute(self, context, input_data):
         async for event in agent.run(input_data.message, stream=True):
-            await self.agui_send_message(context, event)
+            await self.send_message(context, event)
 ```
 
 Methods:
 
 - **`__init_subclass__`** – Build dispatch table from unbound method references.
+- **`mission_title`** – Title to propose for the mission, emitted once as a mission_title custom event.
 - **`send_message`** – Convert agent event to AG-UI protocol and send via context callbacks.
 
 #### __init_subclass__
@@ -13259,6 +20758,27 @@ __init_subclass__(**kwargs: Any) -> None
 ```
 
 Build dispatch table from unbound method references.
+
+#### mission_title
+
+```python
+mission_title(context: ModuleContext) -> str | None
+```
+
+Title to propose for the mission, emitted once as a `mission_title` custom event.
+
+Override it in the trigger to name the mission; without an override no title task runs. Called as a background task on each `RUN_STARTED` until the mission has a title, so it runs alongside the agent; `RUN_FINISHED` waits for it and `RUN_ERROR` cancels it. Return None while the conversation does not say enough: after `mission_title_attempts` such runs the SDK emits a null title and stops asking.
+
+Parameters:
+
+- ##### **`context`**
+
+  (`ModuleContext`) – Module context of the run being started.
+
+Returns:
+
+- `str | None` – The title to emit, already cleaned, or None (or an empty string) when there is not
+- `str | None` – enough context yet.
 
 #### send_message
 
@@ -13322,8 +20842,8 @@ Methods:
 - **`__init_subclass__`** – Build dispatch table from unbound method references.
 - **`add_cost`** – Add a cost entry using the cost strategy.
 - **`append_files_history`** – Append files to file history.
-- **`clear_fh_mission_cache`** – Remove a mission's entries from in-memory caches after flush.
-- **`flush_file_history`** – Flush the current mission's dirty file history to storage.
+- **`clear_fh_mission_cache`** – Remove a mission's view and this handler's pending state from in-memory caches after flush.
+- **`flush_file_history`** – Flush this handler's pending files of context's mission to storage.
 - **`get_cost`** – Get cost entries for a specific name.
 - **`get_costs`** – Get filtered cost entries.
 - **`load_file_history`** – Load file history for the current session.
@@ -13331,6 +20851,7 @@ Methods:
 - **`log_error`** – Log error message using the callbacks strategy.
 - **`log_info`** – Log info message using the callbacks strategy.
 - **`log_warning`** – Log warning message using the callbacks strategy.
+- **`mission_title`** – Title to propose for the mission, emitted once as a mission_title custom event.
 - **`read_storage`** – Read data from storage.
 - **`send_message`** – Convert agent event to AG-UI protocol and send via context callbacks.
 - **`store_storage`** – Store data using the storage strategy.
@@ -13381,7 +20902,7 @@ append_files_history(context: ModuleContext, files: list[FileMetadata]) -> None
 
 Append files to file history.
 
-Files are added to the in-memory cache immediately. A storage write is deferred until the batch threshold is reached (default 10, env: DIGITALKIN_MODULE_FILE_HISTORY_FLUSH_THRESHOLD) or flush_file_history().
+Files are added to the in-memory cache immediately. A storage write is deferred until the pending files reach the batch threshold (default 10, env: DIGITALKIN_MODULE_FILE_HISTORY_FLUSH_THRESHOLD) or flush_file_history().
 
 Parameters:
 
@@ -13393,13 +20914,17 @@ Parameters:
 
   (`list[FileMetadata]`) – Files to append.
 
+Raises:
+
+- `StorageServiceError` – When the history cannot be read from storage; the files are not recorded.
+
 #### clear_fh_mission_cache
 
 ```python
 clear_fh_mission_cache(context: ModuleContext) -> None
 ```
 
-Remove a mission's entries from in-memory caches after flush.
+Remove a mission's view and this handler's pending state from in-memory caches after flush.
 
 Parameters:
 
@@ -13413,9 +20938,9 @@ Parameters:
 flush_file_history(context: ModuleContext) -> None
 ```
 
-Flush the current mission's dirty file history to storage.
+Flush this handler's pending files of context's mission to storage.
 
-Only flushes the key belonging to context's mission_id, preventing cross-mission contamination when handlers are shared.
+Only flushes the record of context's mission, preventing cross-mission contamination when handlers are shared.
 
 Parameters:
 
@@ -13486,7 +21011,7 @@ load_file_history(context: ModuleContext) -> FileHistory
 
 Load file history for the current session.
 
-Returns cached history on subsequent calls to avoid gRPC reads.
+Returns cached history on subsequent calls to avoid gRPC reads. A failed load is not cached: the next call reads again.
 
 Parameters:
 
@@ -13585,6 +21110,27 @@ Parameters:
 - ##### **`*args`**
 
   (`Any`, default: `()` ) – Format arguments for lazy string interpolation
+
+#### mission_title
+
+```python
+mission_title(context: ModuleContext) -> str | None
+```
+
+Title to propose for the mission, emitted once as a `mission_title` custom event.
+
+Override it in the trigger to name the mission; without an override no title task runs. Called as a background task on each `RUN_STARTED` until the mission has a title, so it runs alongside the agent; `RUN_FINISHED` waits for it and `RUN_ERROR` cancels it. Return None while the conversation does not say enough: after `mission_title_attempts` such runs the SDK emits a null title and stops asking.
+
+Parameters:
+
+- ##### **`context`**
+
+  (`ModuleContext`) – Module context of the run being started.
+
+Returns:
+
+- `str | None` – The title to emit, already cleaned, or None (or an empty string) when there is not
+- `str | None` – enough context yet.
 
 #### read_storage
 
@@ -13865,7 +21411,7 @@ Methods:
 
 - **`delete_file`** – Delete a file.
 - **`get_file`** – Retrieve a file by ID, with its content by default.
-- **`get_files`** – List files matching the given filters.
+- **`get_files`** – List the first page of files matching the given filters (100 files, the service's maximum).
 - **`resolve_files`** – Backfill empty fields from what the filesystem service holds.
 - **`set_visibility`** – Change the read-access scope of an already uploaded file.
 - **`upload_file`** – Upload a single file, inferring its type from the MIME type when not given.
@@ -13955,7 +21501,9 @@ get_files(
 ) -> list[FilesystemRecord]
 ```
 
-List files matching the given filters.
+List the first page of files matching the given filters (100 files, the service's maximum).
+
+A match past the first page is left out with a warning naming both counts; read every match, one page in memory at a time, with `context.filesystem.iter_files(filters)`.
 
 Parameters:
 
@@ -13973,7 +21521,7 @@ Parameters:
 
 Returns:
 
-- `list[FilesystemRecord]` – Matching file records, empty when the lookup fails.
+- `list[FilesystemRecord]` – Matching file records of the first page, empty when the lookup fails.
 
 #### resolve_files
 
@@ -14029,11 +21577,15 @@ Parameters:
 
 - ##### **`visibility`**
 
-  (`Visibility`) – The new read-access scope; UNSPECIFIED leaves it unchanged
+  (`Visibility`) – The new read-access scope
 
 Returns:
 
 - `FilesystemRecord` – The updated file record.
+
+Raises:
+
+- `FilesystemServiceError` – The update failed, or visibility is UNSPECIFIED: no change is requested, which the filesystem service refuses.
 
 #### upload_file
 
@@ -14390,11 +21942,12 @@ AG-UI event streaming mixin for DigitalKin modules.
 
 This mixin provides utilities to convert framework-agnostic agent events into AG-UI protocol events and send them through the module context callbacks.
 
-The mixin is a stateless emitter: it receives events with all necessary info (including IDs) and emits the corresponding AG-UI protocol events. All state management (ID generation, lifecycle tracking) belongs in the adapter layer.
+The mixin receives events with all necessary info (including IDs) and emits the corresponding AG-UI protocol events. Event-sequence bookkeeping belongs in the adapter; the only state kept here is the SDK-owned pipeline view (`AgUiRunState`) mirrored to the front as `STATE_SNAPSHOT` + `STATE_DELTA`. See `docs/agui_events.md`.
 
 Classes:
 
 - **`AgUiMixin`** – Mixin for converting agent events to AG-UI protocol and sending them.
+- **`AgUiRunState`** – SDK-owned pipeline state of one task's AG-UI run.
 
 #### AgUiMixin
 
@@ -14404,7 +21957,7 @@ AgUiMixin()
 
 Mixin for converting agent events to AG-UI protocol and sending them.
 
-This mixin is a stateless emitter: each handler reads IDs from the event and emits the corresponding AG-UI event(s). The adapter is responsible for generating IDs and managing event lifecycle (start/complete sequences).
+Each handler reads IDs from the event and emits the corresponding AG-UI event(s), plus the `STATE_DELTA` that keeps `context.agui_run` in sync. The adapter is responsible for generating IDs and managing event lifecycle (start/complete sequences).
 
 Usage::
 
@@ -14412,12 +21965,13 @@ Usage::
 class MyTrigger(BaseTrigger, AgUiMixin):
     async def execute(self, context, input_data):
         async for event in agent.run(input_data.message, stream=True):
-            await self.agui_send_message(context, event)
+            await self.send_message(context, event)
 ```
 
 Methods:
 
 - **`__init_subclass__`** – Build dispatch table from unbound method references.
+- **`mission_title`** – Title to propose for the mission, emitted once as a mission_title custom event.
 - **`send_message`** – Convert agent event to AG-UI protocol and send via context callbacks.
 
 ##### __init_subclass__
@@ -14427,6 +21981,27 @@ __init_subclass__(**kwargs: Any) -> None
 ```
 
 Build dispatch table from unbound method references.
+
+##### mission_title
+
+```python
+mission_title(context: ModuleContext) -> str | None
+```
+
+Title to propose for the mission, emitted once as a `mission_title` custom event.
+
+Override it in the trigger to name the mission; without an override no title task runs. Called as a background task on each `RUN_STARTED` until the mission has a title, so it runs alongside the agent; `RUN_FINISHED` waits for it and `RUN_ERROR` cancels it. Return None while the conversation does not say enough: after `mission_title_attempts` such runs the SDK emits a null title and stops asking.
+
+Parameters:
+
+- ###### **`context`**
+
+  (`ModuleContext`) – Module context of the run being started.
+
+Returns:
+
+- `str | None` – The title to emit, already cleaned, or None (or an empty string) when there is not
+- `str | None` – enough context yet.
 
 ##### send_message
 
@@ -14445,6 +22020,246 @@ Parameters:
 - ###### **`event`**
 
   (`BaseAgentRunEvent`) – Agent run event to process and convert.
+
+#### AgUiRunState
+
+```python
+AgUiRunState(thread_id: str = '', run_id: str = '', task_id: str | None = None)
+```
+
+SDK-owned pipeline state of one task's AG-UI run.
+
+The front only renders it: `snapshot` replaces its state, `update` sends the matching JSON Patch. Shape: `run` (status, error, heartbeatAt), `tools` and `subagents` keyed by id (name, status, startedAt, error), `interrupts`.
+
+It is also the single writer of the run's `sources` activity messages: one per owner (the agent, or each subagent), so a subagent's list never replaces its parent's.
+
+A run started for a task collects the token usage the LiteLLM cost callback reports for that task (:meth:`record_usage`) and sends it on its terminal event.
+
+Parameters:
+
+- ##### **`thread_id`**
+
+  (`str`, default: `''` ) – AG-UI thread of the run, echoed on the RUN_FINISHED a cancel sends.
+
+- ##### **`run_id`**
+
+  (`str`, default: `''` ) – AG-UI run id, echoed likewise.
+
+- ##### **`task_id`**
+
+  (`str | None`, default: `None` ) – Task whose LLM calls count toward this run's usage; None counts none.
+
+Methods:
+
+- **`cancel`** – Close the run once as stopped by the user: RUN_FINISHED with the cancelled outcome.
+- **`cite`** – Merge one source into owner's list and re-snapshot that list when it changed.
+- **`close`** – Mark the run closed and stop counting usage toward it.
+- **`error_fields`** – Add the retryable hint of code to a RUN_ERROR's metadata.
+- **`fail`** – Close the run once: record it failed with message in state, then emit RUN_ERROR.
+- **`now_ms`** – Wall-clock epoch milliseconds, the unit of every \*At field.
+- **`record_usage`** – Count one LLM call toward the open run of the task that made it.
+- **`snapshot`** – Emit the full state as STATE_SNAPSHOT.
+- **`title`** – Title the mission once: emit a mission_title custom event and record it.
+- **`update`** – Set each (key path, value) in the state and emit them as one STATE_DELTA.
+
+##### cancel
+
+```python
+cancel(context: ModuleContext, reason: str) -> None
+```
+
+Close the run once as stopped by the user: `RUN_FINISHED` with the `cancelled` outcome.
+
+`RUN_FINISHED` requires everything the run opened to be closed first: open text and reasoning messages end, running tool calls end with an error result, running subagents end with `SUBAGENT_ERROR` `RUN_CANCELLED`.
+
+Parameters:
+
+- ###### **`context`**
+
+  (`ModuleContext`) – Module context whose callbacks carry the events.
+
+- ###### **`reason`**
+
+  (`str`) – Cancellation reason, logged.
+
+##### cite
+
+```python
+cite(context: ModuleContext, citation: SourceCitation, owner: str | None) -> None
+```
+
+Merge one source into `owner`'s list and re-snapshot that list when it changed.
+
+Deduplicated on the URL without fragment; a later citation of a known URL only fills the fields it lacked. Over the per-run cap, or once the run has ended, the source is dropped; overlong text is truncated.
+
+Parameters:
+
+- ###### **`context`**
+
+  (`ModuleContext`) – Module context whose callbacks carry the event.
+
+- ###### **`citation`**
+
+  (`SourceCitation`) – The validated source (http/https only).
+
+- ###### **`owner`**
+
+  (`str | None`) – subagent_run_id of the invocation that cited it, None or empty for the agent.
+
+##### close
+
+```python
+close() -> list[TokenUsage] | None
+```
+
+Mark the run closed and stop counting usage toward it.
+
+Returns:
+
+- `list[TokenUsage] | None` – The run's usage, one entry per provider and model, or None when no call reported any.
+
+##### error_fields
+
+```python
+error_fields(code: RunErrorCode, fields: dict[str, Any]) -> dict[str, Any]
+```
+
+Add the `retryable` hint of `code` to a `RUN_ERROR`'s `metadata`.
+
+`RUN_ERROR` is a closed object in AG-UI 1.0, so the hint rides in `metadata`, beside the `digitalkin` key and the model labels.
+
+Parameters:
+
+- ###### **`code`**
+
+  (`RunErrorCode`) – The error code; no hint is added when the SDK cannot tell.
+
+- ###### **`fields`**
+
+  (`dict[str, Any]`) – Event fields, updated in place.
+
+Returns:
+
+- `dict[str, Any]` – fields.
+
+##### fail
+
+```python
+fail(context: ModuleContext, message: str, code: RunErrorCode, **fields: Any) -> None
+```
+
+Close the run once: record it failed with `message` in state, then emit `RUN_ERROR`.
+
+Nothing still open is closed: per AG-UI 1.0, `RUN_ERROR` abandons it.
+
+Parameters:
+
+- ###### **`context`**
+
+  (`ModuleContext`) – Module context whose callbacks carry the events.
+
+- ###### **`message`**
+
+  (`str`) – Human-readable error.
+
+- ###### **`code`**
+
+  (`RunErrorCode`) – RUN_ERROR code; its retryable hint is sent unless the SDK cannot tell.
+
+- ###### **`**fields`**
+
+  (`Any`, default: `{}` ) – Extra AG-UI event fields (metadata).
+
+##### now_ms
+
+```python
+now_ms() -> int
+```
+
+Wall-clock epoch milliseconds, the unit of every `*At` field.
+
+Returns:
+
+- `int` – Current time in epoch milliseconds.
+
+##### record_usage
+
+```python
+record_usage(task_id: str, usage: TokenUsage, started_at: float) -> None
+```
+
+Count one LLM call toward the open run of the task that made it.
+
+A call made after the run closed (a session summary, say) belongs to no run. One that started while the run was open but was reported after it closed is missing from its usage and is logged.
+
+Parameters:
+
+- ###### **`task_id`**
+
+  (`str`) – Task the call was made in.
+
+- ###### **`usage`**
+
+  (`TokenUsage`) – The call's token counts.
+
+- ###### **`started_at`**
+
+  (`float`) – When the call started, epoch seconds.
+
+##### snapshot
+
+```python
+snapshot(context: ModuleContext) -> None
+```
+
+Emit the full state as `STATE_SNAPSHOT`.
+
+Parameters:
+
+- ###### **`context`**
+
+  (`ModuleContext`) – Module context whose callbacks carry the event.
+
+##### title
+
+```python
+title(
+    context: ModuleContext,
+    mission_title: Callable[[ModuleContext], Awaitable[str | None]],
+) -> None
+```
+
+Title the mission once: emit a `mission_title` custom event and record it.
+
+A mission that has a title, or has used all its attempts, is left alone. An empty result, an invalid title, a raising hook or one slower than `mission_title_timeout` counts as one attempt; the attempt that reaches `mission_title_attempts` emits a null title so the back knows none will come. Runs as `title_task` alongside the run and never raises.
+
+Parameters:
+
+- ###### **`context`**
+
+  (`ModuleContext`) – Module context whose callbacks carry the event.
+
+- ###### **`mission_title`**
+
+  (`Callable[[ModuleContext], Awaitable[str | None]]`) – The mixin's mission_title hook.
+
+##### update
+
+```python
+update(context: ModuleContext, *changes: tuple[tuple[str, ...], Any]) -> None
+```
+
+Set each `(key path, value)` in the state and emit them as one `STATE_DELTA`.
+
+Parameters:
+
+- ###### **`context`**
+
+  (`ModuleContext`) – Module context whose callbacks carry the event.
+
+- ###### **`*changes`**
+
+  (`tuple[tuple[str, ...], Any]`, default: `()` ) – Key path into the state and the value to set there.
 
 ### base_mixin
 
@@ -14498,8 +22313,8 @@ Methods:
 - **`__init_subclass__`** – Build dispatch table from unbound method references.
 - **`add_cost`** – Add a cost entry using the cost strategy.
 - **`append_files_history`** – Append files to file history.
-- **`clear_fh_mission_cache`** – Remove a mission's entries from in-memory caches after flush.
-- **`flush_file_history`** – Flush the current mission's dirty file history to storage.
+- **`clear_fh_mission_cache`** – Remove a mission's view and this handler's pending state from in-memory caches after flush.
+- **`flush_file_history`** – Flush this handler's pending files of context's mission to storage.
 - **`get_cost`** – Get cost entries for a specific name.
 - **`get_costs`** – Get filtered cost entries.
 - **`load_file_history`** – Load file history for the current session.
@@ -14507,6 +22322,7 @@ Methods:
 - **`log_error`** – Log error message using the callbacks strategy.
 - **`log_info`** – Log info message using the callbacks strategy.
 - **`log_warning`** – Log warning message using the callbacks strategy.
+- **`mission_title`** – Title to propose for the mission, emitted once as a mission_title custom event.
 - **`read_storage`** – Read data from storage.
 - **`send_message`** – Convert agent event to AG-UI protocol and send via context callbacks.
 - **`store_storage`** – Store data using the storage strategy.
@@ -14557,7 +22373,7 @@ append_files_history(context: ModuleContext, files: list[FileMetadata]) -> None
 
 Append files to file history.
 
-Files are added to the in-memory cache immediately. A storage write is deferred until the batch threshold is reached (default 10, env: DIGITALKIN_MODULE_FILE_HISTORY_FLUSH_THRESHOLD) or flush_file_history().
+Files are added to the in-memory cache immediately. A storage write is deferred until the pending files reach the batch threshold (default 10, env: DIGITALKIN_MODULE_FILE_HISTORY_FLUSH_THRESHOLD) or flush_file_history().
 
 Parameters:
 
@@ -14569,13 +22385,17 @@ Parameters:
 
   (`list[FileMetadata]`) – Files to append.
 
+Raises:
+
+- `StorageServiceError` – When the history cannot be read from storage; the files are not recorded.
+
 ##### clear_fh_mission_cache
 
 ```python
 clear_fh_mission_cache(context: ModuleContext) -> None
 ```
 
-Remove a mission's entries from in-memory caches after flush.
+Remove a mission's view and this handler's pending state from in-memory caches after flush.
 
 Parameters:
 
@@ -14589,9 +22409,9 @@ Parameters:
 flush_file_history(context: ModuleContext) -> None
 ```
 
-Flush the current mission's dirty file history to storage.
+Flush this handler's pending files of context's mission to storage.
 
-Only flushes the key belonging to context's mission_id, preventing cross-mission contamination when handlers are shared.
+Only flushes the record of context's mission, preventing cross-mission contamination when handlers are shared.
 
 Parameters:
 
@@ -14662,7 +22482,7 @@ load_file_history(context: ModuleContext) -> FileHistory
 
 Load file history for the current session.
 
-Returns cached history on subsequent calls to avoid gRPC reads.
+Returns cached history on subsequent calls to avoid gRPC reads. A failed load is not cached: the next call reads again.
 
 Parameters:
 
@@ -14761,6 +22581,27 @@ Parameters:
 - ###### **`*args`**
 
   (`Any`, default: `()` ) – Format arguments for lazy string interpolation
+
+##### mission_title
+
+```python
+mission_title(context: ModuleContext) -> str | None
+```
+
+Title to propose for the mission, emitted once as a `mission_title` custom event.
+
+Override it in the trigger to name the mission; without an override no title task runs. Called as a background task on each `RUN_STARTED` until the mission has a title, so it runs alongside the agent; `RUN_FINISHED` waits for it and `RUN_ERROR` cancels it. Return None while the conversation does not say enough: after `mission_title_attempts` such runs the SDK emits a null title and stops asking.
+
+Parameters:
+
+- ###### **`context`**
+
+  (`ModuleContext`) – Module context of the run being started.
+
+Returns:
+
+- `str | None` – The title to emit, already cleaned, or None (or an empty string) when there is not
+- `str | None` – enough context yet.
 
 ##### read_storage
 
@@ -15074,15 +22915,19 @@ FileHistoryMixin()
 
 Mixin providing file history operations through storage strategy.
 
-File histories are cached in memory after first load to avoid redundant gRPC reads. Known-persisted keys use update_storage (1 call) instead of upsert_storage (2 calls).
+File histories are cached in memory after first load to avoid redundant gRPC reads; concurrent first loads of a mission share one read.
 
 Writes are batched: files accumulate in the cache and are flushed when the batch threshold is reached or flush_file_history() is called.
+
+Layout: one record per mission, `{history_key}`: the storage service keeps at most 10 records per collection and 50 per mission, so a record per task would be refused from the 11th task on. Several tasks of a mission write that record, each through its own handler (a HITL resume and a new message run at once), and the service has no compare-and-set. So a flush reads the record again right before its write and merges by file id: this handler's entries win, then the stored ones, then the rest of its view. Two flushes within the same round trip can still drop the entries of the first writer. So a write leaves the handler pending: its next flush (at the latest the one `stop()` runs) reads the record again and writes only if one of its entries is missing. A write landing after that last read can still drop them.
+
+Cost: one read per mission and handler for the view, one read and one update per flush, and one read by the flush after the last write.
 
 Methods:
 
 - **`append_files_history`** – Append files to file history.
-- **`clear_fh_mission_cache`** – Remove a mission's entries from in-memory caches after flush.
-- **`flush_file_history`** – Flush the current mission's dirty file history to storage.
+- **`clear_fh_mission_cache`** – Remove a mission's view and this handler's pending state from in-memory caches after flush.
+- **`flush_file_history`** – Flush this handler's pending files of context's mission to storage.
 - **`load_file_history`** – Load file history for the current session.
 - **`log_debug`** – Log debug message using the callbacks strategy.
 - **`log_error`** – Log error message using the callbacks strategy.
@@ -15101,7 +22946,7 @@ append_files_history(context: ModuleContext, files: list[FileMetadata]) -> None
 
 Append files to file history.
 
-Files are added to the in-memory cache immediately. A storage write is deferred until the batch threshold is reached (default 10, env: DIGITALKIN_MODULE_FILE_HISTORY_FLUSH_THRESHOLD) or flush_file_history().
+Files are added to the in-memory cache immediately. A storage write is deferred until the pending files reach the batch threshold (default 10, env: DIGITALKIN_MODULE_FILE_HISTORY_FLUSH_THRESHOLD) or flush_file_history().
 
 Parameters:
 
@@ -15113,13 +22958,17 @@ Parameters:
 
   (`list[FileMetadata]`) – Files to append.
 
+Raises:
+
+- `StorageServiceError` – When the history cannot be read from storage; the files are not recorded.
+
 ##### clear_fh_mission_cache
 
 ```python
 clear_fh_mission_cache(context: ModuleContext) -> None
 ```
 
-Remove a mission's entries from in-memory caches after flush.
+Remove a mission's view and this handler's pending state from in-memory caches after flush.
 
 Parameters:
 
@@ -15133,9 +22982,9 @@ Parameters:
 flush_file_history(context: ModuleContext) -> None
 ```
 
-Flush the current mission's dirty file history to storage.
+Flush this handler's pending files of context's mission to storage.
 
-Only flushes the key belonging to context's mission_id, preventing cross-mission contamination when handlers are shared.
+Only flushes the record of context's mission, preventing cross-mission contamination when handlers are shared.
 
 Parameters:
 
@@ -15151,7 +23000,7 @@ load_file_history(context: ModuleContext) -> FileHistory
 
 Load file history for the current session.
 
-Returns cached history on subsequent calls to avoid gRPC reads.
+Returns cached history on subsequent calls to avoid gRPC reads. A failed load is not cached: the next call reads again.
 
 Parameters:
 
@@ -15425,7 +23274,7 @@ Methods:
 
 - **`delete_file`** – Delete a file.
 - **`get_file`** – Retrieve a file by ID, with its content by default.
-- **`get_files`** – List files matching the given filters.
+- **`get_files`** – List the first page of files matching the given filters (100 files, the service's maximum).
 - **`resolve_files`** – Backfill empty fields from what the filesystem service holds.
 - **`set_visibility`** – Change the read-access scope of an already uploaded file.
 - **`upload_file`** – Upload a single file, inferring its type from the MIME type when not given.
@@ -15515,7 +23364,9 @@ get_files(
 ) -> list[FilesystemRecord]
 ```
 
-List files matching the given filters.
+List the first page of files matching the given filters (100 files, the service's maximum).
+
+A match past the first page is left out with a warning naming both counts; read every match, one page in memory at a time, with `context.filesystem.iter_files(filters)`.
 
 Parameters:
 
@@ -15533,7 +23384,7 @@ Parameters:
 
 Returns:
 
-- `list[FilesystemRecord]` – Matching file records, empty when the lookup fails.
+- `list[FilesystemRecord]` – Matching file records of the first page, empty when the lookup fails.
 
 ##### resolve_files
 
@@ -15589,11 +23440,15 @@ Parameters:
 
 - ###### **`visibility`**
 
-  (`Visibility`) – The new read-access scope; UNSPECIFIED leaves it unchanged
+  (`Visibility`) – The new read-access scope
 
 Returns:
 
 - `FilesystemRecord` – The updated file record.
+
+Raises:
+
+- `FilesystemServiceError` – The update failed, or visibility is UNSPECIFIED: no change is requested, which the filesystem service refuses.
 
 ##### upload_file
 
@@ -16341,6 +24196,30 @@ Pydantic configuration.
 
 Information about a tool call.
 
+`tool_name` stays technical (LLM function name); the two `*_display_name` fields are the user-facing labels of the tool and of the called function.
+
+Methods:
+
+- **`humanize`** – Turn a technical tool or function name into a readable label.
+
+#### humanize
+
+```python
+humanize(name: str) -> str
+```
+
+Turn a technical tool or function name into a readable label.
+
+Parameters:
+
+- ##### **`name`**
+
+  (`str`) – Technical name, e.g. rag\_\_search or ask_form.
+
+Returns:
+
+- `str` – The part after the last \_\_, underscores as spaces, first letter capitalized.
+
 ### core
 
 Core models.
@@ -16451,20 +24330,27 @@ This module provides framework-agnostic event models for agent runs. These model
 Modules:
 
 - **`agent_events`** – Framework-agnostic agent run event models.
+- **`run_error_code`** – Stable codes carried in RUN_ERROR.code and SUBAGENT_ERROR.code.
 
 Classes:
 
 - **`AgentRunEvent`** – Agent run event types.
 - **`BaseAgentRunEvent`** – Base class for all agent run events.
 - **`CustomEvent`** – Event emitted for application-defined custom events.
+- **`MissionTitle`** – Title proposed for the current mission.
+- **`MissionTitleEvent`** – Custom event proposing a title for the current mission.
+- **`ModelInfo`** – The LLM that produced a message, reasoning phase or tool call.
 - **`ReasoningCompletedEvent`** – Event emitted when a reasoning phase completes.
 - **`ReasoningContentDeltaEvent`** – Event emitted during extended thinking/reasoning phases.
 - **`ReasoningStartedEvent`** – Event emitted when a reasoning phase starts.
 - **`ReasoningStepEvent`** – Event emitted for intermediate reasoning steps.
 - **`RunCompletedEvent`** – Event emitted when an agent run completes successfully.
 - **`RunContentEvent`** – Event emitted when the agent produces content (text, reasoning, etc.).
+- **`RunErrorCode`** – Why a run, or a delegated run, failed.
 - **`RunErrorEvent`** – Event emitted when an agent run encounters an error.
 - **`RunStartedEvent`** – Event emitted when an agent run starts.
+- **`SourceCitation`** – A source the agent used to answer; url/title mirror agno's UrlCitation.
+- **`SourceCitationEvent`** – Custom event citing one source the agent used.
 - **`SubagentErrorEvent`** – Event emitted when a delegated run fails.
 - **`SubagentFinishedEvent`** – Event emitted when a delegated run completes.
 - **`SubagentStartedEvent`** – Event emitted when the agent delegates work to a child agent.
@@ -16535,6 +24421,63 @@ Classes:
 ##### Config
 
 Pydantic configuration.
+
+#### MissionTitle
+
+```
+              flowchart TD
+              digitalkin.models.events.MissionTitle[MissionTitle]
+
+              
+
+              click digitalkin.models.events.MissionTitle href "" "digitalkin.models.events.MissionTitle"
+```
+
+Title proposed for the current mission.
+
+#### MissionTitleEvent
+
+```
+              flowchart TD
+              digitalkin.models.events.MissionTitleEvent[MissionTitleEvent]
+              digitalkin.models.events.agent_events.CustomEvent[CustomEvent]
+              digitalkin.models.events.agent_events.BaseAgentRunEvent[BaseAgentRunEvent]
+
+                              digitalkin.models.events.agent_events.CustomEvent --> digitalkin.models.events.MissionTitleEvent
+                                digitalkin.models.events.agent_events.BaseAgentRunEvent --> digitalkin.models.events.agent_events.CustomEvent
+                
+
+
+
+              click digitalkin.models.events.MissionTitleEvent href "" "digitalkin.models.events.MissionTitleEvent"
+              click digitalkin.models.events.agent_events.CustomEvent href "" "digitalkin.models.events.agent_events.CustomEvent"
+              click digitalkin.models.events.agent_events.BaseAgentRunEvent href "" "digitalkin.models.events.agent_events.BaseAgentRunEvent"
+```
+
+Custom event proposing a title for the current mission.
+
+Classes:
+
+- **`Config`** – Pydantic configuration.
+
+##### Config
+
+Pydantic configuration.
+
+#### ModelInfo
+
+```
+              flowchart TD
+              digitalkin.models.events.ModelInfo[ModelInfo]
+
+              
+
+              click digitalkin.models.events.ModelInfo href "" "digitalkin.models.events.ModelInfo"
+```
+
+The LLM that produced a message, reasoning phase or tool call.
+
+`name` is the model that actually answered. Behind the LiteLLM proxy a model group can fall back to another one; `requested_name` is then the model that was asked for, and stays None when the requested model answered itself.
 
 #### ReasoningCompletedEvent
 
@@ -16686,6 +24629,40 @@ Classes:
 
 Pydantic configuration.
 
+#### RunErrorCode
+
+```
+              flowchart TD
+              digitalkin.models.events.RunErrorCode[RunErrorCode]
+
+              
+
+              click digitalkin.models.events.RunErrorCode href "" "digitalkin.models.events.RunErrorCode"
+```
+
+Why a run, or a delegated run, failed.
+
+Values are UPPER_SNAKE_CASE, at most 63 characters (AIP-193 `reason`), and equal to their name. The set is append-only: a value is never renamed or reused, since consumers switch on it. `message` stays free-form technical text.
+
+Attributes:
+
+- **`retryable`** (`bool | None`) – Report whether a new attempt, started later by the user or the platform, can succeed.
+
+##### retryable
+
+```python
+retryable: bool | None
+```
+
+Report whether a new attempt, started later by the user or the platform, can succeed.
+
+The SDK's own retries (proxy, litellm client, stream resend) are already spent when a code is emitted; this is a hint about a later attempt, not about retrying now.
+
+Returns:
+
+- `bool | None` – True for transient failures, False when the same request fails again, None when the
+- `bool | None` – SDK cannot tell.
+
 #### RunErrorEvent
 
 ```
@@ -16727,6 +24704,48 @@ Pydantic configuration.
 ```
 
 Event emitted when an agent run starts.
+
+Classes:
+
+- **`Config`** – Pydantic configuration.
+
+##### Config
+
+Pydantic configuration.
+
+#### SourceCitation
+
+```
+              flowchart TD
+              digitalkin.models.events.SourceCitation[SourceCitation]
+
+              
+
+              click digitalkin.models.events.SourceCitation href "" "digitalkin.models.events.SourceCitation"
+```
+
+A source the agent used to answer; `url`/`title` mirror agno's `UrlCitation`.
+
+#### SourceCitationEvent
+
+```
+              flowchart TD
+              digitalkin.models.events.SourceCitationEvent[SourceCitationEvent]
+              digitalkin.models.events.agent_events.CustomEvent[CustomEvent]
+              digitalkin.models.events.agent_events.BaseAgentRunEvent[BaseAgentRunEvent]
+
+                              digitalkin.models.events.agent_events.CustomEvent --> digitalkin.models.events.SourceCitationEvent
+                                digitalkin.models.events.agent_events.BaseAgentRunEvent --> digitalkin.models.events.agent_events.CustomEvent
+                
+
+
+
+              click digitalkin.models.events.SourceCitationEvent href "" "digitalkin.models.events.SourceCitationEvent"
+              click digitalkin.models.events.agent_events.CustomEvent href "" "digitalkin.models.events.agent_events.CustomEvent"
+              click digitalkin.models.events.agent_events.BaseAgentRunEvent href "" "digitalkin.models.events.agent_events.BaseAgentRunEvent"
+```
+
+Custom event citing one source the agent used.
 
 Classes:
 
@@ -16953,6 +24972,30 @@ Pydantic configuration.
 
 Information about a tool call.
 
+`tool_name` stays technical (LLM function name); the two `*_display_name` fields are the user-facing labels of the tool and of the called function.
+
+Methods:
+
+- **`humanize`** – Turn a technical tool or function name into a readable label.
+
+##### humanize
+
+```python
+humanize(name: str) -> str
+```
+
+Turn a technical tool or function name into a readable label.
+
+Parameters:
+
+- ###### **`name`**
+
+  (`str`) – Technical name, e.g. rag\_\_search or ask_form.
+
+Returns:
+
+- `str` – The part after the last \_\_, underscores as spaces, first letter capitalized.
+
 #### agent_events
 
 Framework-agnostic agent run event models.
@@ -16964,6 +25007,9 @@ Classes:
 - **`AgentRunEvent`** – Agent run event types.
 - **`BaseAgentRunEvent`** – Base class for all agent run events.
 - **`CustomEvent`** – Event emitted for application-defined custom events.
+- **`MissionTitle`** – Title proposed for the current mission.
+- **`MissionTitleEvent`** – Custom event proposing a title for the current mission.
+- **`ModelInfo`** – The LLM that produced a message, reasoning phase or tool call.
 - **`ReasoningCompletedEvent`** – Event emitted when a reasoning phase completes.
 - **`ReasoningContentDeltaEvent`** – Event emitted during extended thinking/reasoning phases.
 - **`ReasoningStartedEvent`** – Event emitted when a reasoning phase starts.
@@ -16972,6 +25018,8 @@ Classes:
 - **`RunContentEvent`** – Event emitted when the agent produces content (text, reasoning, etc.).
 - **`RunErrorEvent`** – Event emitted when an agent run encounters an error.
 - **`RunStartedEvent`** – Event emitted when an agent run starts.
+- **`SourceCitation`** – A source the agent used to answer; url/title mirror agno's UrlCitation.
+- **`SourceCitationEvent`** – Custom event citing one source the agent used.
 - **`SubagentErrorEvent`** – Event emitted when a delegated run fails.
 - **`SubagentFinishedEvent`** – Event emitted when a delegated run completes.
 - **`SubagentStartedEvent`** – Event emitted when the agent delegates work to a child agent.
@@ -17042,6 +25090,63 @@ Classes:
 ###### Config
 
 Pydantic configuration.
+
+##### MissionTitle
+
+```
+              flowchart TD
+              digitalkin.models.events.agent_events.MissionTitle[MissionTitle]
+
+              
+
+              click digitalkin.models.events.agent_events.MissionTitle href "" "digitalkin.models.events.agent_events.MissionTitle"
+```
+
+Title proposed for the current mission.
+
+##### MissionTitleEvent
+
+```
+              flowchart TD
+              digitalkin.models.events.agent_events.MissionTitleEvent[MissionTitleEvent]
+              digitalkin.models.events.agent_events.CustomEvent[CustomEvent]
+              digitalkin.models.events.agent_events.BaseAgentRunEvent[BaseAgentRunEvent]
+
+                              digitalkin.models.events.agent_events.CustomEvent --> digitalkin.models.events.agent_events.MissionTitleEvent
+                                digitalkin.models.events.agent_events.BaseAgentRunEvent --> digitalkin.models.events.agent_events.CustomEvent
+                
+
+
+
+              click digitalkin.models.events.agent_events.MissionTitleEvent href "" "digitalkin.models.events.agent_events.MissionTitleEvent"
+              click digitalkin.models.events.agent_events.CustomEvent href "" "digitalkin.models.events.agent_events.CustomEvent"
+              click digitalkin.models.events.agent_events.BaseAgentRunEvent href "" "digitalkin.models.events.agent_events.BaseAgentRunEvent"
+```
+
+Custom event proposing a title for the current mission.
+
+Classes:
+
+- **`Config`** – Pydantic configuration.
+
+###### Config
+
+Pydantic configuration.
+
+##### ModelInfo
+
+```
+              flowchart TD
+              digitalkin.models.events.agent_events.ModelInfo[ModelInfo]
+
+              
+
+              click digitalkin.models.events.agent_events.ModelInfo href "" "digitalkin.models.events.agent_events.ModelInfo"
+```
+
+The LLM that produced a message, reasoning phase or tool call.
+
+`name` is the model that actually answered. Behind the LiteLLM proxy a model group can fall back to another one; `requested_name` is then the model that was asked for, and stays None when the requested model answered itself.
 
 ##### ReasoningCompletedEvent
 
@@ -17234,6 +25339,48 @@ Pydantic configuration.
 ```
 
 Event emitted when an agent run starts.
+
+Classes:
+
+- **`Config`** – Pydantic configuration.
+
+###### Config
+
+Pydantic configuration.
+
+##### SourceCitation
+
+```
+              flowchart TD
+              digitalkin.models.events.agent_events.SourceCitation[SourceCitation]
+
+              
+
+              click digitalkin.models.events.agent_events.SourceCitation href "" "digitalkin.models.events.agent_events.SourceCitation"
+```
+
+A source the agent used to answer; `url`/`title` mirror agno's `UrlCitation`.
+
+##### SourceCitationEvent
+
+```
+              flowchart TD
+              digitalkin.models.events.agent_events.SourceCitationEvent[SourceCitationEvent]
+              digitalkin.models.events.agent_events.CustomEvent[CustomEvent]
+              digitalkin.models.events.agent_events.BaseAgentRunEvent[BaseAgentRunEvent]
+
+                              digitalkin.models.events.agent_events.CustomEvent --> digitalkin.models.events.agent_events.SourceCitationEvent
+                                digitalkin.models.events.agent_events.BaseAgentRunEvent --> digitalkin.models.events.agent_events.CustomEvent
+                
+
+
+
+              click digitalkin.models.events.agent_events.SourceCitationEvent href "" "digitalkin.models.events.agent_events.SourceCitationEvent"
+              click digitalkin.models.events.agent_events.CustomEvent href "" "digitalkin.models.events.agent_events.CustomEvent"
+              click digitalkin.models.events.agent_events.BaseAgentRunEvent href "" "digitalkin.models.events.agent_events.BaseAgentRunEvent"
+```
+
+Custom event citing one source the agent used.
 
 Classes:
 
@@ -17459,6 +25606,72 @@ Pydantic configuration.
 ```
 
 Information about a tool call.
+
+`tool_name` stays technical (LLM function name); the two `*_display_name` fields are the user-facing labels of the tool and of the called function.
+
+Methods:
+
+- **`humanize`** – Turn a technical tool or function name into a readable label.
+
+###### humanize
+
+```python
+humanize(name: str) -> str
+```
+
+Turn a technical tool or function name into a readable label.
+
+Parameters:
+
+- ###### **`name`**
+
+  (`str`) – Technical name, e.g. rag\_\_search or ask_form.
+
+Returns:
+
+- `str` – The part after the last \_\_, underscores as spaces, first letter capitalized.
+
+#### run_error_code
+
+Stable codes carried in `RUN_ERROR.code` and `SUBAGENT_ERROR.code`.
+
+Classes:
+
+- **`RunErrorCode`** – Why a run, or a delegated run, failed.
+
+##### RunErrorCode
+
+```
+              flowchart TD
+              digitalkin.models.events.run_error_code.RunErrorCode[RunErrorCode]
+
+              
+
+              click digitalkin.models.events.run_error_code.RunErrorCode href "" "digitalkin.models.events.run_error_code.RunErrorCode"
+```
+
+Why a run, or a delegated run, failed.
+
+Values are UPPER_SNAKE_CASE, at most 63 characters (AIP-193 `reason`), and equal to their name. The set is append-only: a value is never renamed or reused, since consumers switch on it. `message` stays free-form technical text.
+
+Attributes:
+
+- **`retryable`** (`bool | None`) – Report whether a new attempt, started later by the user or the platform, can succeed.
+
+###### retryable
+
+```python
+retryable: bool | None
+```
+
+Report whether a new attempt, started later by the user or the platform, can succeed.
+
+The SDK's own retries (proxy, litellm client, stream resend) are already spent when a code is emitted; this is a hint about a later attempt, not about retrying now.
+
+Returns:
+
+- `bool | None` – True for transient failures, False when the same request fails again, None when the
+- `bool | None` – SDK cannot tell.
 
 ### grpc_servers
 
@@ -17815,7 +26028,7 @@ Every code identifies a distinct failure point in the dial-back protocol. Consum
 
 Classes:
 
-- **`StreamErrorCode`** – Codes carried in stream.error.code for the dial-back path.
+- **`StreamErrorCode`** – Codes carried in stream.error.code; append-only.
 
 ##### StreamErrorCode
 
@@ -17828,7 +26041,7 @@ Classes:
               click digitalkin.models.grpc_servers.stream_error_codes.StreamErrorCode href "" "digitalkin.models.grpc_servers.stream_error_codes.StreamErrorCode"
 ```
 
-Codes carried in `stream.error.code` for the dial-back path.
+Codes carried in `stream.error.code`; append-only.
 
 #### types
 
@@ -17897,6 +26110,9 @@ Classes:
 - **`RequestMetadata`** – Immutable container for gRPC request metadata (headers).
 - **`SelectSchema`** – Base class for generating trigger selection schema.
 - **`SetupModel`** – Base setup model with dynamic schema and tool cache support.
+- **`StreamCancelledOutput`** – Signal that the task was cancelled; always followed by stream.end.
+- **`StreamErrorOutput`** – Failure event; fatal is always followed by stream.end.
+- **`StreamFrame`** – Single parser of gateway stream frames: stream.\* sentinel, module failure or domain frame.
 - **`ToolCache`** – Two-layer cache of resolved tool references, keyed by setup_id.
 - **`ToolDefinition`** – Complete definition of an LLM tool with resolved JSON Schema parameters.
 - **`ToolModuleInfo`** – Module info for tool modules.
@@ -17966,6 +26182,36 @@ class MyInput(DataModel): root: DataTrigger user_define_data: Any
 
 my_input = MyInput(root=DataTrigger(protocol="message")) print(my_input.root.protocol) # Output: message
 
+A trigger shown to users sets `display_name = "Search documents"`; the label is published on the trigger's schema definition, outside `properties`, so it never reaches the LLM parameters.
+
+Methods:
+
+- **`__get_pydantic_json_schema__`** – Add display_name to the trigger's own schema when declared.
+
+##### __get_pydantic_json_schema__
+
+```python
+__get_pydantic_json_schema__(
+    core_schema: CoreSchema, handler: GetJsonSchemaHandler
+) -> JsonSchemaValue
+```
+
+Add `display_name` to the trigger's own schema when declared.
+
+Parameters:
+
+- ###### **`core_schema`**
+
+  (`CoreSchema`) – Pydantic core schema of the trigger.
+
+- ###### **`handler`**
+
+  (`GetJsonSchemaHandler`) – Pydantic JSON schema handler.
+
+Returns:
+
+- `JsonSchemaValue` – The trigger JSON schema.
+
 #### EndOfStreamOutput
 
 ```
@@ -17987,15 +26233,73 @@ my_input = MyInput(root=DataTrigger(protocol="message")) print(my_input.root.pro
 
 Signal that the stream has ended.
 
+Methods:
+
+- **`__get_pydantic_json_schema__`** – Add display_name to the trigger's own schema when declared.
+- **`protocols`** – Name the SDK utility protocols (stream.\*, healthcheck\_\*), which never reach a model.
+- **`to_struct`** – Wire Struct {"root": {...}} of a gateway-built sentinel, without created_at.
+
+##### __get_pydantic_json_schema__
+
+```python
+__get_pydantic_json_schema__(
+    core_schema: CoreSchema, handler: GetJsonSchemaHandler
+) -> JsonSchemaValue
+```
+
+Add `display_name` to the trigger's own schema when declared.
+
+Parameters:
+
+- ###### **`core_schema`**
+
+  (`CoreSchema`) – Pydantic core schema of the trigger.
+
+- ###### **`handler`**
+
+  (`GetJsonSchemaHandler`) – Pydantic JSON schema handler.
+
+Returns:
+
+- `JsonSchemaValue` – The trigger JSON schema.
+
+##### protocols
+
+```python
+protocols() -> set[str]
+```
+
+Name the SDK utility protocols (`stream.*`, `healthcheck_*`), which never reach a model.
+
+Returns:
+
+- `set[str]` – The protocol value of every utility input and output.
+
+##### to_struct
+
+```python
+to_struct() -> Struct
+```
+
+Wire Struct `{"root": {...}}` of a gateway-built sentinel, without `created_at`.
+
+Returns:
+
+- `Struct` – The sentinel as a StreamRequest/StreamResponse data Struct.
+
 #### KnowledgeFileFormatError
 
 ```
               flowchart TD
               digitalkin.models.module.KnowledgeFileFormatError[KnowledgeFileFormatError]
+              digitalkin.exceptions.DigitalKinError[DigitalKinError]
 
-              
+                              digitalkin.exceptions.DigitalKinError --> digitalkin.models.module.KnowledgeFileFormatError
+                
+
 
               click digitalkin.models.module.KnowledgeFileFormatError href "" "digitalkin.models.module.KnowledgeFileFormatError"
+              click digitalkin.exceptions.DigitalKinError href "" "digitalkin.exceptions.DigitalKinError"
 ```
 
 A submitted file is not in a format the module accepts.
@@ -18056,6 +26360,8 @@ list_setup_ids() -> list[str]
 ```
 
 List the tool setup ids loaded so far in this mission.
+
+Pages are read until `list_page` reports no next page: a page of records this client cannot read comes back short, or empty, and still has a next one.
 
 Returns:
 
@@ -18154,7 +26460,7 @@ Parameters:
 
 - ##### **`metadata`**
 
-  (`dict[str, Any] | None`, default: `None` ) – dict defining differents Module metadata.
+  (`dict[str, Any] | None`, default: `None` ) – Static facts about the module; BaseModule sets name (the module's name).
 
 - ##### **`helpers`**
 
@@ -18203,7 +26509,7 @@ cleanup() -> None
 
 Close owned service strategies and release their resources.
 
-Borrowed strategies (shared singletons) are skipped — they are closed at server shutdown, not per-request.
+Borrowed strategies (shared singletons) are skipped — they are closed at server shutdown, not per-request. An AG-UI run left open stops counting usage.
 
 ##### create_openai_style_tools
 
@@ -18642,7 +26948,215 @@ Parameters:
 
 Returns:
 
-- `type[SetupModelT]` – New BaseModel subclass with filtered fields.
+- `type[SetupModelT]` – Subclass of the setup class without the filtered fields.
+
+#### StreamCancelledOutput
+
+```
+              flowchart TD
+              digitalkin.models.module.StreamCancelledOutput[StreamCancelledOutput]
+              digitalkin.models.module.utility.UtilityProtocol[UtilityProtocol]
+              digitalkin.models.module.base_types.DataTrigger[DataTrigger]
+
+                              digitalkin.models.module.utility.UtilityProtocol --> digitalkin.models.module.StreamCancelledOutput
+                                digitalkin.models.module.base_types.DataTrigger --> digitalkin.models.module.utility.UtilityProtocol
+                
+
+
+
+              click digitalkin.models.module.StreamCancelledOutput href "" "digitalkin.models.module.StreamCancelledOutput"
+              click digitalkin.models.module.utility.UtilityProtocol href "" "digitalkin.models.module.utility.UtilityProtocol"
+              click digitalkin.models.module.base_types.DataTrigger href "" "digitalkin.models.module.base_types.DataTrigger"
+```
+
+Signal that the task was cancelled; always followed by `stream.end`.
+
+Methods:
+
+- **`__get_pydantic_json_schema__`** – Add display_name to the trigger's own schema when declared.
+- **`failure_text`** – Agent-facing text of the cancellation.
+- **`protocols`** – Name the SDK utility protocols (stream.\*, healthcheck\_\*), which never reach a model.
+- **`to_struct`** – Wire Struct {"root": {...}} of a gateway-built sentinel, without created_at.
+
+##### __get_pydantic_json_schema__
+
+```python
+__get_pydantic_json_schema__(
+    core_schema: CoreSchema, handler: GetJsonSchemaHandler
+) -> JsonSchemaValue
+```
+
+Add `display_name` to the trigger's own schema when declared.
+
+Parameters:
+
+- ###### **`core_schema`**
+
+  (`CoreSchema`) – Pydantic core schema of the trigger.
+
+- ###### **`handler`**
+
+  (`GetJsonSchemaHandler`) – Pydantic JSON schema handler.
+
+Returns:
+
+- `JsonSchemaValue` – The trigger JSON schema.
+
+##### failure_text
+
+```python
+failure_text() -> str
+```
+
+Agent-facing text of the cancellation.
+
+Returns:
+
+- `str` – [CANCELLED] reason.
+
+##### protocols
+
+```python
+protocols() -> set[str]
+```
+
+Name the SDK utility protocols (`stream.*`, `healthcheck_*`), which never reach a model.
+
+Returns:
+
+- `set[str]` – The protocol value of every utility input and output.
+
+##### to_struct
+
+```python
+to_struct() -> Struct
+```
+
+Wire Struct `{"root": {...}}` of a gateway-built sentinel, without `created_at`.
+
+Returns:
+
+- `Struct` – The sentinel as a StreamRequest/StreamResponse data Struct.
+
+#### StreamErrorOutput
+
+```
+              flowchart TD
+              digitalkin.models.module.StreamErrorOutput[StreamErrorOutput]
+              digitalkin.models.module.utility.UtilityProtocol[UtilityProtocol]
+              digitalkin.models.module.base_types.DataTrigger[DataTrigger]
+
+                              digitalkin.models.module.utility.UtilityProtocol --> digitalkin.models.module.StreamErrorOutput
+                                digitalkin.models.module.base_types.DataTrigger --> digitalkin.models.module.utility.UtilityProtocol
+                
+
+
+
+              click digitalkin.models.module.StreamErrorOutput href "" "digitalkin.models.module.StreamErrorOutput"
+              click digitalkin.models.module.utility.UtilityProtocol href "" "digitalkin.models.module.utility.UtilityProtocol"
+              click digitalkin.models.module.base_types.DataTrigger href "" "digitalkin.models.module.base_types.DataTrigger"
+```
+
+Failure event; `fatal` is always followed by `stream.end`.
+
+A frame without `fatal` is a diagnostic, as older peers send it: only `fatal=true` ends the stream, so every emitter sets it.
+
+Methods:
+
+- **`__get_pydantic_json_schema__`** – Add display_name to the trigger's own schema when declared.
+- **`failure_text`** – Agent-facing text of the error.
+- **`protocols`** – Name the SDK utility protocols (stream.\*, healthcheck\_\*), which never reach a model.
+- **`to_struct`** – Wire Struct {"root": {...}} of a gateway-built sentinel, without created_at.
+
+##### __get_pydantic_json_schema__
+
+```python
+__get_pydantic_json_schema__(
+    core_schema: CoreSchema, handler: GetJsonSchemaHandler
+) -> JsonSchemaValue
+```
+
+Add `display_name` to the trigger's own schema when declared.
+
+Parameters:
+
+- ###### **`core_schema`**
+
+  (`CoreSchema`) – Pydantic core schema of the trigger.
+
+- ###### **`handler`**
+
+  (`GetJsonSchemaHandler`) – Pydantic JSON schema handler.
+
+Returns:
+
+- `JsonSchemaValue` – The trigger JSON schema.
+
+##### failure_text
+
+```python
+failure_text() -> str
+```
+
+Agent-facing text of the error.
+
+Returns:
+
+- `str` – [CODE] message; without a message, a default one; without a code, no [] prefix.
+
+##### protocols
+
+```python
+protocols() -> set[str]
+```
+
+Name the SDK utility protocols (`stream.*`, `healthcheck_*`), which never reach a model.
+
+Returns:
+
+- `set[str]` – The protocol value of every utility input and output.
+
+##### to_struct
+
+```python
+to_struct() -> Struct
+```
+
+Wire Struct `{"root": {...}}` of a gateway-built sentinel, without `created_at`.
+
+Returns:
+
+- `Struct` – The sentinel as a StreamRequest/StreamResponse data Struct.
+
+#### StreamFrame
+
+Single parser of gateway stream frames: `stream.*` sentinel, module failure or domain frame.
+
+Methods:
+
+- **`classify`** – Parse one frame; only sentinels and failures are converted, domain frames come back as given.
+
+##### classify
+
+```python
+classify(
+    frame: dict[str, Any] | Struct,
+) -> UtilityProtocol | ModuleCodeModel | dict[str, Any] | Struct
+```
+
+Parse one frame; only sentinels and failures are converted, domain frames come back as given.
+
+A sentinel or failure that does not validate (a code from a newer peer) is logged and built unvalidated (a missing required field set to `""`), so it is never mistaken for a domain frame. A null `root` reads as no `root` in both encodings. A Struct holding Infinity or NaN, which `MessageToDict` refuses, is read from the model's own fields.
+
+Parameters:
+
+- ###### **`frame`**
+
+  (`dict[str, Any] | Struct`) – A frame as a MessageToDict dict or as the wire Struct.
+
+Returns:
+
+- `UtilityProtocol | ModuleCodeModel | dict[str, Any] | Struct` – The sentinel model, the ModuleCodeModel of a failure frame, or frame unchanged.
 
 #### ToolCache
 
@@ -18764,7 +27278,7 @@ mission_view(dynamic: dict[str, ToolModuleInfo] | None = None) -> ToolCache
 
 Build a per-mission view that shares this cache's `declared` entries.
 
-The mapping is shallow-copied so a mission can never mutate the shared declared layer, while the `ToolModuleInfo` values are reused as-is (they are treated as immutable, and re-validating them per turn is not free).
+Both mappings are shallow-copied so a mission can never mutate the shared declared layer nor the caller's seed, while the `ToolModuleInfo` values are reused as-is (they are treated as immutable, and re-validating them per turn is not free).
 
 Parameters:
 
@@ -18794,6 +27308,7 @@ Attributes:
 - **`name`** (`str`) – Tool name (from protocol const or trigger class name).
 - **`description`** (`str`) – Tool description (from trigger docstring).
 - **`parameters_schema`** (`dict[str, Any]`) – JSON Schema object describing the tool's parameters.
+- **`display_name`** (`str | None`) – Human label of the function (trigger display_name), if declared.
 
 ##### parameter_count
 
@@ -18830,6 +27345,7 @@ Module info for tool modules.
 
 Methods:
 
+- **`extract_tools_from_schema`** – Extract tool definitions from a discriminated union input schema.
 - **`from_module_info`** – Convert ModuleInfo to ToolModuleInfo by fetching schemas via gRPC.
 
 Attributes:
@@ -18843,6 +27359,26 @@ slug: str
 ```
 
 Slugified tool name for cache keys and function naming.
+
+##### extract_tools_from_schema
+
+```python
+extract_tools_from_schema(schema: dict[str, Any]) -> list[ToolDefinition]
+```
+
+Extract tool definitions from a discriminated union input schema.
+
+SDK utility protocols (`healthcheck_*`, `stream.*`) are skipped by protocol value, whatever their `$defs` key.
+
+Parameters:
+
+- ###### **`schema`**
+
+  (`dict[str, Any]`) – JSON schema with $defs containing protocol-based types.
+
+Returns:
+
+- `list[ToolDefinition]` – List of ToolDefinition with parameters_schema per trigger.
 
 ##### from_module_info
 
@@ -18948,6 +27484,50 @@ Returns:
 
 Single tool selection with trigger filtering.
 
+Methods:
+
+- **`enabled`** – Name the triggers of the module this selection turns on.
+- **`predates`** – Tell whether the selection was saved before the module renamed or added triggers.
+
+##### enabled
+
+```python
+enabled(available: Collection[str]) -> set[str]
+```
+
+Name the triggers of the module this selection turns on.
+
+A selection recording no trigger (`{}`: the front saves it for a tool offering no trigger choice, and when it rewrites a selection stored as a bare setup id) turns them all on. A trigger set to true is on. A trigger absent from the selection is on too when the selection names a trigger the module no longer exposes (SDK utility protocols aside) next to one it still does: it was saved before the module renamed or added triggers, which are on by default. Otherwise an absent trigger stays off, so a selection limited on purpose keeps its scope (all false: nothing on), and a selection sharing no name with the module (a module answering with the wrong surface) stays closed.
+
+Parameters:
+
+- ###### **`available`**
+
+  (`Collection[str]`) – The triggers the module exposes.
+
+Returns:
+
+- `set[str]` – The available triggers that are on.
+
+##### predates
+
+```python
+predates(available: Collection[str]) -> bool
+```
+
+Tell whether the selection was saved before the module renamed or added triggers.
+
+Parameters:
+
+- ###### **`available`**
+
+  (`Collection[str]`) – The triggers the module exposes.
+
+Returns:
+
+- `bool` – True when the selection names a trigger the module no longer exposes (SDK utility
+- `bool` – protocols aside) next to one it still does.
+
 #### UtilityProtocol
 
 ```
@@ -18970,6 +27550,60 @@ All SDK utility protocols inherit from this class to enable:
 - Easy identification of SDK vs user-defined protocols
 - Auto-injection capability
 - Consistent behavior across the SDK
+
+Methods:
+
+- **`__get_pydantic_json_schema__`** – Add display_name to the trigger's own schema when declared.
+- **`protocols`** – Name the SDK utility protocols (stream.\*, healthcheck\_\*), which never reach a model.
+- **`to_struct`** – Wire Struct {"root": {...}} of a gateway-built sentinel, without created_at.
+
+##### __get_pydantic_json_schema__
+
+```python
+__get_pydantic_json_schema__(
+    core_schema: CoreSchema, handler: GetJsonSchemaHandler
+) -> JsonSchemaValue
+```
+
+Add `display_name` to the trigger's own schema when declared.
+
+Parameters:
+
+- ###### **`core_schema`**
+
+  (`CoreSchema`) – Pydantic core schema of the trigger.
+
+- ###### **`handler`**
+
+  (`GetJsonSchemaHandler`) – Pydantic JSON schema handler.
+
+Returns:
+
+- `JsonSchemaValue` – The trigger JSON schema.
+
+##### protocols
+
+```python
+protocols() -> set[str]
+```
+
+Name the SDK utility protocols (`stream.*`, `healthcheck_*`), which never reach a model.
+
+Returns:
+
+- `set[str]` – The protocol value of every utility input and output.
+
+##### to_struct
+
+```python
+to_struct() -> Struct
+```
+
+Wire Struct `{"root": {...}}` of a gateway-built sentinel, without `created_at`.
+
+Returns:
+
+- `Struct` – The sentinel as a StreamRequest/StreamResponse data Struct.
 
 #### UtilityRegistry
 
@@ -19110,11 +27744,6 @@ Classes:
 - **`AgUiTextMessageContentOutput`** – AG-UI TextMessageContent event - carries a text delta chunk.
 - **`AgUiTextMessageEndOutput`** – AG-UI TextMessageEnd event - signals end of a text message.
 - **`AgUiTextMessageStartOutput`** – AG-UI TextMessageStart event - signals start of a text message.
-- **`AgUiThinkingEndOutput`** – AG-UI ThinkingEnd event - signals end of a high-level thinking step.
-- **`AgUiThinkingStartOutput`** – AG-UI ThinkingStart event - signals start of a high-level thinking step.
-- **`AgUiThinkingTextMessageContentOutput`** – AG-UI ThinkingTextMessageContent event - carries a thinking text delta chunk.
-- **`AgUiThinkingTextMessageEndOutput`** – AG-UI ThinkingTextMessageEnd event - signals end of internal thinking.
-- **`AgUiThinkingTextMessageStartOutput`** – AG-UI ThinkingTextMessageStart event - signals start of internal thinking.
 - **`AgUiToolCallArgsOutput`** – AG-UI ToolCallArgs event - carries streamed tool call arguments delta.
 - **`AgUiToolCallChunkOutput`** – AG-UI ToolCallChunk event - aggregated tool call chunk.
 - **`AgUiToolCallEndOutput`** – AG-UI ToolCallEnd event - signals end of tool call argument streaming.
@@ -19142,6 +27771,34 @@ Classes:
 
 AG-UI ActivityDelta event - JSON Patch delta for an activity message.
 
+Methods:
+
+- **`__get_pydantic_json_schema__`** – Add display_name to the trigger's own schema when declared.
+
+###### __get_pydantic_json_schema__
+
+```python
+__get_pydantic_json_schema__(
+    core_schema: CoreSchema, handler: GetJsonSchemaHandler
+) -> JsonSchemaValue
+```
+
+Add `display_name` to the trigger's own schema when declared.
+
+Parameters:
+
+- ###### **`core_schema`**
+
+  (`CoreSchema`) – Pydantic core schema of the trigger.
+
+- ###### **`handler`**
+
+  (`GetJsonSchemaHandler`) – Pydantic JSON schema handler.
+
+Returns:
+
+- `JsonSchemaValue` – The trigger JSON schema.
+
 ##### AgUiActivitySnapshotOutput
 
 ```
@@ -19162,6 +27819,34 @@ AG-UI ActivityDelta event - JSON Patch delta for an activity message.
 ```
 
 AG-UI ActivitySnapshot event - full activity message snapshot.
+
+Methods:
+
+- **`__get_pydantic_json_schema__`** – Add display_name to the trigger's own schema when declared.
+
+###### __get_pydantic_json_schema__
+
+```python
+__get_pydantic_json_schema__(
+    core_schema: CoreSchema, handler: GetJsonSchemaHandler
+) -> JsonSchemaValue
+```
+
+Add `display_name` to the trigger's own schema when declared.
+
+Parameters:
+
+- ###### **`core_schema`**
+
+  (`CoreSchema`) – Pydantic core schema of the trigger.
+
+- ###### **`handler`**
+
+  (`GetJsonSchemaHandler`) – Pydantic JSON schema handler.
+
+Returns:
+
+- `JsonSchemaValue` – The trigger JSON schema.
 
 ##### AgUiCustomEventOutput
 
@@ -19184,6 +27869,34 @@ AG-UI ActivitySnapshot event - full activity message snapshot.
 
 AG-UI CustomEvent event - carries an application-defined custom event.
 
+Methods:
+
+- **`__get_pydantic_json_schema__`** – Add display_name to the trigger's own schema when declared.
+
+###### __get_pydantic_json_schema__
+
+```python
+__get_pydantic_json_schema__(
+    core_schema: CoreSchema, handler: GetJsonSchemaHandler
+) -> JsonSchemaValue
+```
+
+Add `display_name` to the trigger's own schema when declared.
+
+Parameters:
+
+- ###### **`core_schema`**
+
+  (`CoreSchema`) – Pydantic core schema of the trigger.
+
+- ###### **`handler`**
+
+  (`GetJsonSchemaHandler`) – Pydantic JSON schema handler.
+
+Returns:
+
+- `JsonSchemaValue` – The trigger JSON schema.
+
 ##### AgUiDataTrigger
 
 ```
@@ -19202,6 +27915,34 @@ AG-UI CustomEvent event - carries an application-defined custom event.
 DataTrigger subclass that serializes wrapper fields as camelCase.
 
 AG-UI events must be serialized with camelCase field names. Since the SDK calls `model_dump(mode="json")` without `by_alias=True`, we define camelCase aliases here and activate them via `TemplateOutput.model_dump`.
+
+Methods:
+
+- **`__get_pydantic_json_schema__`** – Add display_name to the trigger's own schema when declared.
+
+###### __get_pydantic_json_schema__
+
+```python
+__get_pydantic_json_schema__(
+    core_schema: CoreSchema, handler: GetJsonSchemaHandler
+) -> JsonSchemaValue
+```
+
+Add `display_name` to the trigger's own schema when declared.
+
+Parameters:
+
+- ###### **`core_schema`**
+
+  (`CoreSchema`) – Pydantic core schema of the trigger.
+
+- ###### **`handler`**
+
+  (`GetJsonSchemaHandler`) – Pydantic JSON schema handler.
+
+Returns:
+
+- `JsonSchemaValue` – The trigger JSON schema.
 
 ##### AgUiMessagesSnapshotOutput
 
@@ -19224,6 +27965,34 @@ AG-UI events must be serialized with camelCase field names. Since the SDK calls 
 
 AG-UI MessagesSnapshot event - full conversation messages snapshot.
 
+Methods:
+
+- **`__get_pydantic_json_schema__`** – Add display_name to the trigger's own schema when declared.
+
+###### __get_pydantic_json_schema__
+
+```python
+__get_pydantic_json_schema__(
+    core_schema: CoreSchema, handler: GetJsonSchemaHandler
+) -> JsonSchemaValue
+```
+
+Add `display_name` to the trigger's own schema when declared.
+
+Parameters:
+
+- ###### **`core_schema`**
+
+  (`CoreSchema`) – Pydantic core schema of the trigger.
+
+- ###### **`handler`**
+
+  (`GetJsonSchemaHandler`) – Pydantic JSON schema handler.
+
+Returns:
+
+- `JsonSchemaValue` – The trigger JSON schema.
+
 ##### AgUiOutput
 
 ```
@@ -19243,7 +28012,7 @@ Output model for the Template module with discriminated union.
 
 Methods:
 
-- **`model_dump`** – Serialize with camelCase aliases and exclude None fields by default.
+- **`model_dump`** – Serialize with camelCase aliases.
 
 ###### model_dump
 
@@ -19251,11 +28020,13 @@ Methods:
 model_dump(**kwargs: object) -> dict[str, object]
 ```
 
-Serialize with camelCase aliases and exclude None fields by default.
+Serialize with camelCase aliases.
+
+No `exclude_none`: the AG-UI 1.0 models omit an optional field that has no value themselves and keep the nulls that carry meaning (`CUSTOM.value`, a JSON Patch `value`, data inside state or activity content), which `exclude_none` would strip.
 
 Returns:
 
-- `dict[str, object]` – Serialized model dictionary with camelCase keys and no null values.
+- `dict[str, object]` – Serialized model dictionary with camelCase keys.
 
 ##### AgUiRawEventOutput
 
@@ -19278,6 +28049,34 @@ Returns:
 
 AG-UI RawEvent event - passes through a raw/untyped event payload.
 
+Methods:
+
+- **`__get_pydantic_json_schema__`** – Add display_name to the trigger's own schema when declared.
+
+###### __get_pydantic_json_schema__
+
+```python
+__get_pydantic_json_schema__(
+    core_schema: CoreSchema, handler: GetJsonSchemaHandler
+) -> JsonSchemaValue
+```
+
+Add `display_name` to the trigger's own schema when declared.
+
+Parameters:
+
+- ###### **`core_schema`**
+
+  (`CoreSchema`) – Pydantic core schema of the trigger.
+
+- ###### **`handler`**
+
+  (`GetJsonSchemaHandler`) – Pydantic JSON schema handler.
+
+Returns:
+
+- `JsonSchemaValue` – The trigger JSON schema.
+
 ##### AgUiReasoningEncryptedValueOutput
 
 ```
@@ -19298,6 +28097,34 @@ AG-UI RawEvent event - passes through a raw/untyped event payload.
 ```
 
 AG-UI ReasoningEncryptedValue event - carries an encrypted reasoning value.
+
+Methods:
+
+- **`__get_pydantic_json_schema__`** – Add display_name to the trigger's own schema when declared.
+
+###### __get_pydantic_json_schema__
+
+```python
+__get_pydantic_json_schema__(
+    core_schema: CoreSchema, handler: GetJsonSchemaHandler
+) -> JsonSchemaValue
+```
+
+Add `display_name` to the trigger's own schema when declared.
+
+Parameters:
+
+- ###### **`core_schema`**
+
+  (`CoreSchema`) – Pydantic core schema of the trigger.
+
+- ###### **`handler`**
+
+  (`GetJsonSchemaHandler`) – Pydantic JSON schema handler.
+
+Returns:
+
+- `JsonSchemaValue` – The trigger JSON schema.
 
 ##### AgUiReasoningEndOutput
 
@@ -19320,6 +28147,34 @@ AG-UI ReasoningEncryptedValue event - carries an encrypted reasoning value.
 
 AG-UI ReasoningEnd event - signals end of a reasoning phase.
 
+Methods:
+
+- **`__get_pydantic_json_schema__`** – Add display_name to the trigger's own schema when declared.
+
+###### __get_pydantic_json_schema__
+
+```python
+__get_pydantic_json_schema__(
+    core_schema: CoreSchema, handler: GetJsonSchemaHandler
+) -> JsonSchemaValue
+```
+
+Add `display_name` to the trigger's own schema when declared.
+
+Parameters:
+
+- ###### **`core_schema`**
+
+  (`CoreSchema`) – Pydantic core schema of the trigger.
+
+- ###### **`handler`**
+
+  (`GetJsonSchemaHandler`) – Pydantic JSON schema handler.
+
+Returns:
+
+- `JsonSchemaValue` – The trigger JSON schema.
+
 ##### AgUiReasoningMessageChunkOutput
 
 ```
@@ -19340,6 +28195,34 @@ AG-UI ReasoningEnd event - signals end of a reasoning phase.
 ```
 
 AG-UI ReasoningMessageChunk event - aggregated reasoning message chunk.
+
+Methods:
+
+- **`__get_pydantic_json_schema__`** – Add display_name to the trigger's own schema when declared.
+
+###### __get_pydantic_json_schema__
+
+```python
+__get_pydantic_json_schema__(
+    core_schema: CoreSchema, handler: GetJsonSchemaHandler
+) -> JsonSchemaValue
+```
+
+Add `display_name` to the trigger's own schema when declared.
+
+Parameters:
+
+- ###### **`core_schema`**
+
+  (`CoreSchema`) – Pydantic core schema of the trigger.
+
+- ###### **`handler`**
+
+  (`GetJsonSchemaHandler`) – Pydantic JSON schema handler.
+
+Returns:
+
+- `JsonSchemaValue` – The trigger JSON schema.
 
 ##### AgUiReasoningMessageContentOutput
 
@@ -19362,6 +28245,34 @@ AG-UI ReasoningMessageChunk event - aggregated reasoning message chunk.
 
 AG-UI ReasoningMessageContent event - carries a reasoning content delta.
 
+Methods:
+
+- **`__get_pydantic_json_schema__`** – Add display_name to the trigger's own schema when declared.
+
+###### __get_pydantic_json_schema__
+
+```python
+__get_pydantic_json_schema__(
+    core_schema: CoreSchema, handler: GetJsonSchemaHandler
+) -> JsonSchemaValue
+```
+
+Add `display_name` to the trigger's own schema when declared.
+
+Parameters:
+
+- ###### **`core_schema`**
+
+  (`CoreSchema`) – Pydantic core schema of the trigger.
+
+- ###### **`handler`**
+
+  (`GetJsonSchemaHandler`) – Pydantic JSON schema handler.
+
+Returns:
+
+- `JsonSchemaValue` – The trigger JSON schema.
+
 ##### AgUiReasoningMessageEndOutput
 
 ```
@@ -19382,6 +28293,34 @@ AG-UI ReasoningMessageContent event - carries a reasoning content delta.
 ```
 
 AG-UI ReasoningMessageEnd event - signals end of a reasoning message.
+
+Methods:
+
+- **`__get_pydantic_json_schema__`** – Add display_name to the trigger's own schema when declared.
+
+###### __get_pydantic_json_schema__
+
+```python
+__get_pydantic_json_schema__(
+    core_schema: CoreSchema, handler: GetJsonSchemaHandler
+) -> JsonSchemaValue
+```
+
+Add `display_name` to the trigger's own schema when declared.
+
+Parameters:
+
+- ###### **`core_schema`**
+
+  (`CoreSchema`) – Pydantic core schema of the trigger.
+
+- ###### **`handler`**
+
+  (`GetJsonSchemaHandler`) – Pydantic JSON schema handler.
+
+Returns:
+
+- `JsonSchemaValue` – The trigger JSON schema.
 
 ##### AgUiReasoningMessageStartOutput
 
@@ -19404,6 +28343,34 @@ AG-UI ReasoningMessageEnd event - signals end of a reasoning message.
 
 AG-UI ReasoningMessageStart event - signals start of a reasoning message.
 
+Methods:
+
+- **`__get_pydantic_json_schema__`** – Add display_name to the trigger's own schema when declared.
+
+###### __get_pydantic_json_schema__
+
+```python
+__get_pydantic_json_schema__(
+    core_schema: CoreSchema, handler: GetJsonSchemaHandler
+) -> JsonSchemaValue
+```
+
+Add `display_name` to the trigger's own schema when declared.
+
+Parameters:
+
+- ###### **`core_schema`**
+
+  (`CoreSchema`) – Pydantic core schema of the trigger.
+
+- ###### **`handler`**
+
+  (`GetJsonSchemaHandler`) – Pydantic JSON schema handler.
+
+Returns:
+
+- `JsonSchemaValue` – The trigger JSON schema.
+
 ##### AgUiReasoningStartOutput
 
 ```
@@ -19424,6 +28391,34 @@ AG-UI ReasoningMessageStart event - signals start of a reasoning message.
 ```
 
 AG-UI ReasoningStart event - signals start of a reasoning phase.
+
+Methods:
+
+- **`__get_pydantic_json_schema__`** – Add display_name to the trigger's own schema when declared.
+
+###### __get_pydantic_json_schema__
+
+```python
+__get_pydantic_json_schema__(
+    core_schema: CoreSchema, handler: GetJsonSchemaHandler
+) -> JsonSchemaValue
+```
+
+Add `display_name` to the trigger's own schema when declared.
+
+Parameters:
+
+- ###### **`core_schema`**
+
+  (`CoreSchema`) – Pydantic core schema of the trigger.
+
+- ###### **`handler`**
+
+  (`GetJsonSchemaHandler`) – Pydantic JSON schema handler.
+
+Returns:
+
+- `JsonSchemaValue` – The trigger JSON schema.
 
 ##### AgUiRunErrorOutput
 
@@ -19446,6 +28441,34 @@ AG-UI ReasoningStart event - signals start of a reasoning phase.
 
 AG-UI RunError event - signals that a run encountered an error.
 
+Methods:
+
+- **`__get_pydantic_json_schema__`** – Add display_name to the trigger's own schema when declared.
+
+###### __get_pydantic_json_schema__
+
+```python
+__get_pydantic_json_schema__(
+    core_schema: CoreSchema, handler: GetJsonSchemaHandler
+) -> JsonSchemaValue
+```
+
+Add `display_name` to the trigger's own schema when declared.
+
+Parameters:
+
+- ###### **`core_schema`**
+
+  (`CoreSchema`) – Pydantic core schema of the trigger.
+
+- ###### **`handler`**
+
+  (`GetJsonSchemaHandler`) – Pydantic JSON schema handler.
+
+Returns:
+
+- `JsonSchemaValue` – The trigger JSON schema.
+
 ##### AgUiRunFinishedOutput
 
 ```
@@ -19466,6 +28489,34 @@ AG-UI RunError event - signals that a run encountered an error.
 ```
 
 AG-UI RunFinished event - signals that an agent run has completed.
+
+Methods:
+
+- **`__get_pydantic_json_schema__`** – Add display_name to the trigger's own schema when declared.
+
+###### __get_pydantic_json_schema__
+
+```python
+__get_pydantic_json_schema__(
+    core_schema: CoreSchema, handler: GetJsonSchemaHandler
+) -> JsonSchemaValue
+```
+
+Add `display_name` to the trigger's own schema when declared.
+
+Parameters:
+
+- ###### **`core_schema`**
+
+  (`CoreSchema`) – Pydantic core schema of the trigger.
+
+- ###### **`handler`**
+
+  (`GetJsonSchemaHandler`) – Pydantic JSON schema handler.
+
+Returns:
+
+- `JsonSchemaValue` – The trigger JSON schema.
 
 ##### AgUiRunStartedOutput
 
@@ -19488,6 +28539,34 @@ AG-UI RunFinished event - signals that an agent run has completed.
 
 AG-UI RunStarted event - signals that an agent run has begun.
 
+Methods:
+
+- **`__get_pydantic_json_schema__`** – Add display_name to the trigger's own schema when declared.
+
+###### __get_pydantic_json_schema__
+
+```python
+__get_pydantic_json_schema__(
+    core_schema: CoreSchema, handler: GetJsonSchemaHandler
+) -> JsonSchemaValue
+```
+
+Add `display_name` to the trigger's own schema when declared.
+
+Parameters:
+
+- ###### **`core_schema`**
+
+  (`CoreSchema`) – Pydantic core schema of the trigger.
+
+- ###### **`handler`**
+
+  (`GetJsonSchemaHandler`) – Pydantic JSON schema handler.
+
+Returns:
+
+- `JsonSchemaValue` – The trigger JSON schema.
+
 ##### AgUiStateDeltaOutput
 
 ```
@@ -19508,6 +28587,34 @@ AG-UI RunStarted event - signals that an agent run has begun.
 ```
 
 AG-UI StateDelta event - JSON Patch (RFC 6902) operations on agent state.
+
+Methods:
+
+- **`__get_pydantic_json_schema__`** – Add display_name to the trigger's own schema when declared.
+
+###### __get_pydantic_json_schema__
+
+```python
+__get_pydantic_json_schema__(
+    core_schema: CoreSchema, handler: GetJsonSchemaHandler
+) -> JsonSchemaValue
+```
+
+Add `display_name` to the trigger's own schema when declared.
+
+Parameters:
+
+- ###### **`core_schema`**
+
+  (`CoreSchema`) – Pydantic core schema of the trigger.
+
+- ###### **`handler`**
+
+  (`GetJsonSchemaHandler`) – Pydantic JSON schema handler.
+
+Returns:
+
+- `JsonSchemaValue` – The trigger JSON schema.
 
 ##### AgUiStateSnapshotOutput
 
@@ -19530,6 +28637,34 @@ AG-UI StateDelta event - JSON Patch (RFC 6902) operations on agent state.
 
 AG-UI StateSnapshot event - full agent state snapshot.
 
+Methods:
+
+- **`__get_pydantic_json_schema__`** – Add display_name to the trigger's own schema when declared.
+
+###### __get_pydantic_json_schema__
+
+```python
+__get_pydantic_json_schema__(
+    core_schema: CoreSchema, handler: GetJsonSchemaHandler
+) -> JsonSchemaValue
+```
+
+Add `display_name` to the trigger's own schema when declared.
+
+Parameters:
+
+- ###### **`core_schema`**
+
+  (`CoreSchema`) – Pydantic core schema of the trigger.
+
+- ###### **`handler`**
+
+  (`GetJsonSchemaHandler`) – Pydantic JSON schema handler.
+
+Returns:
+
+- `JsonSchemaValue` – The trigger JSON schema.
+
 ##### AgUiSubagentErrorOutput
 
 ```
@@ -19550,6 +28685,34 @@ AG-UI StateSnapshot event - full agent state snapshot.
 ```
 
 AG-UI SubagentError event - signals a delegated run failed, without ending the run.
+
+Methods:
+
+- **`__get_pydantic_json_schema__`** – Add display_name to the trigger's own schema when declared.
+
+###### __get_pydantic_json_schema__
+
+```python
+__get_pydantic_json_schema__(
+    core_schema: CoreSchema, handler: GetJsonSchemaHandler
+) -> JsonSchemaValue
+```
+
+Add `display_name` to the trigger's own schema when declared.
+
+Parameters:
+
+- ###### **`core_schema`**
+
+  (`CoreSchema`) – Pydantic core schema of the trigger.
+
+- ###### **`handler`**
+
+  (`GetJsonSchemaHandler`) – Pydantic JSON schema handler.
+
+Returns:
+
+- `JsonSchemaValue` – The trigger JSON schema.
 
 ##### AgUiSubagentFinishedOutput
 
@@ -19572,6 +28735,34 @@ AG-UI SubagentError event - signals a delegated run failed, without ending the r
 
 AG-UI SubagentFinished event - signals a delegated run completed.
 
+Methods:
+
+- **`__get_pydantic_json_schema__`** – Add display_name to the trigger's own schema when declared.
+
+###### __get_pydantic_json_schema__
+
+```python
+__get_pydantic_json_schema__(
+    core_schema: CoreSchema, handler: GetJsonSchemaHandler
+) -> JsonSchemaValue
+```
+
+Add `display_name` to the trigger's own schema when declared.
+
+Parameters:
+
+- ###### **`core_schema`**
+
+  (`CoreSchema`) – Pydantic core schema of the trigger.
+
+- ###### **`handler`**
+
+  (`GetJsonSchemaHandler`) – Pydantic JSON schema handler.
+
+Returns:
+
+- `JsonSchemaValue` – The trigger JSON schema.
+
 ##### AgUiSubagentStartedOutput
 
 ```
@@ -19592,6 +28783,34 @@ AG-UI SubagentFinished event - signals a delegated run completed.
 ```
 
 AG-UI SubagentStarted event - signals the agent delegated to a child agent.
+
+Methods:
+
+- **`__get_pydantic_json_schema__`** – Add display_name to the trigger's own schema when declared.
+
+###### __get_pydantic_json_schema__
+
+```python
+__get_pydantic_json_schema__(
+    core_schema: CoreSchema, handler: GetJsonSchemaHandler
+) -> JsonSchemaValue
+```
+
+Add `display_name` to the trigger's own schema when declared.
+
+Parameters:
+
+- ###### **`core_schema`**
+
+  (`CoreSchema`) – Pydantic core schema of the trigger.
+
+- ###### **`handler`**
+
+  (`GetJsonSchemaHandler`) – Pydantic JSON schema handler.
+
+Returns:
+
+- `JsonSchemaValue` – The trigger JSON schema.
 
 ##### AgUiTextMessageChunkOutput
 
@@ -19614,6 +28833,34 @@ AG-UI SubagentStarted event - signals the agent delegated to a child agent.
 
 AG-UI TextMessageChunk event - aggregated text message chunk.
 
+Methods:
+
+- **`__get_pydantic_json_schema__`** – Add display_name to the trigger's own schema when declared.
+
+###### __get_pydantic_json_schema__
+
+```python
+__get_pydantic_json_schema__(
+    core_schema: CoreSchema, handler: GetJsonSchemaHandler
+) -> JsonSchemaValue
+```
+
+Add `display_name` to the trigger's own schema when declared.
+
+Parameters:
+
+- ###### **`core_schema`**
+
+  (`CoreSchema`) – Pydantic core schema of the trigger.
+
+- ###### **`handler`**
+
+  (`GetJsonSchemaHandler`) – Pydantic JSON schema handler.
+
+Returns:
+
+- `JsonSchemaValue` – The trigger JSON schema.
+
 ##### AgUiTextMessageContentOutput
 
 ```
@@ -19634,6 +28881,34 @@ AG-UI TextMessageChunk event - aggregated text message chunk.
 ```
 
 AG-UI TextMessageContent event - carries a text delta chunk.
+
+Methods:
+
+- **`__get_pydantic_json_schema__`** – Add display_name to the trigger's own schema when declared.
+
+###### __get_pydantic_json_schema__
+
+```python
+__get_pydantic_json_schema__(
+    core_schema: CoreSchema, handler: GetJsonSchemaHandler
+) -> JsonSchemaValue
+```
+
+Add `display_name` to the trigger's own schema when declared.
+
+Parameters:
+
+- ###### **`core_schema`**
+
+  (`CoreSchema`) – Pydantic core schema of the trigger.
+
+- ###### **`handler`**
+
+  (`GetJsonSchemaHandler`) – Pydantic JSON schema handler.
+
+Returns:
+
+- `JsonSchemaValue` – The trigger JSON schema.
 
 ##### AgUiTextMessageEndOutput
 
@@ -19656,6 +28931,34 @@ AG-UI TextMessageContent event - carries a text delta chunk.
 
 AG-UI TextMessageEnd event - signals end of a text message.
 
+Methods:
+
+- **`__get_pydantic_json_schema__`** – Add display_name to the trigger's own schema when declared.
+
+###### __get_pydantic_json_schema__
+
+```python
+__get_pydantic_json_schema__(
+    core_schema: CoreSchema, handler: GetJsonSchemaHandler
+) -> JsonSchemaValue
+```
+
+Add `display_name` to the trigger's own schema when declared.
+
+Parameters:
+
+- ###### **`core_schema`**
+
+  (`CoreSchema`) – Pydantic core schema of the trigger.
+
+- ###### **`handler`**
+
+  (`GetJsonSchemaHandler`) – Pydantic JSON schema handler.
+
+Returns:
+
+- `JsonSchemaValue` – The trigger JSON schema.
+
 ##### AgUiTextMessageStartOutput
 
 ```
@@ -19677,110 +28980,33 @@ AG-UI TextMessageEnd event - signals end of a text message.
 
 AG-UI TextMessageStart event - signals start of a text message.
 
-##### AgUiThinkingEndOutput
+Methods:
 
-```
-              flowchart TD
-              digitalkin.models.module.ag_ui.AgUiThinkingEndOutput[AgUiThinkingEndOutput]
-              digitalkin.models.module.ag_ui.AgUiDataTrigger[AgUiDataTrigger]
-              digitalkin.models.module.base_types.DataTrigger[DataTrigger]
+- **`__get_pydantic_json_schema__`** – Add display_name to the trigger's own schema when declared.
 
-                              digitalkin.models.module.ag_ui.AgUiDataTrigger --> digitalkin.models.module.ag_ui.AgUiThinkingEndOutput
-                                digitalkin.models.module.base_types.DataTrigger --> digitalkin.models.module.ag_ui.AgUiDataTrigger
-                
+###### __get_pydantic_json_schema__
 
-
-
-              click digitalkin.models.module.ag_ui.AgUiThinkingEndOutput href "" "digitalkin.models.module.ag_ui.AgUiThinkingEndOutput"
-              click digitalkin.models.module.ag_ui.AgUiDataTrigger href "" "digitalkin.models.module.ag_ui.AgUiDataTrigger"
-              click digitalkin.models.module.base_types.DataTrigger href "" "digitalkin.models.module.base_types.DataTrigger"
+```python
+__get_pydantic_json_schema__(
+    core_schema: CoreSchema, handler: GetJsonSchemaHandler
+) -> JsonSchemaValue
 ```
 
-AG-UI ThinkingEnd event - signals end of a high-level thinking step.
+Add `display_name` to the trigger's own schema when declared.
 
-##### AgUiThinkingStartOutput
+Parameters:
 
-```
-              flowchart TD
-              digitalkin.models.module.ag_ui.AgUiThinkingStartOutput[AgUiThinkingStartOutput]
-              digitalkin.models.module.ag_ui.AgUiDataTrigger[AgUiDataTrigger]
-              digitalkin.models.module.base_types.DataTrigger[DataTrigger]
+- ###### **`core_schema`**
 
-                              digitalkin.models.module.ag_ui.AgUiDataTrigger --> digitalkin.models.module.ag_ui.AgUiThinkingStartOutput
-                                digitalkin.models.module.base_types.DataTrigger --> digitalkin.models.module.ag_ui.AgUiDataTrigger
-                
+  (`CoreSchema`) – Pydantic core schema of the trigger.
 
+- ###### **`handler`**
 
+  (`GetJsonSchemaHandler`) – Pydantic JSON schema handler.
 
-              click digitalkin.models.module.ag_ui.AgUiThinkingStartOutput href "" "digitalkin.models.module.ag_ui.AgUiThinkingStartOutput"
-              click digitalkin.models.module.ag_ui.AgUiDataTrigger href "" "digitalkin.models.module.ag_ui.AgUiDataTrigger"
-              click digitalkin.models.module.base_types.DataTrigger href "" "digitalkin.models.module.base_types.DataTrigger"
-```
+Returns:
 
-AG-UI ThinkingStart event - signals start of a high-level thinking step.
-
-##### AgUiThinkingTextMessageContentOutput
-
-```
-              flowchart TD
-              digitalkin.models.module.ag_ui.AgUiThinkingTextMessageContentOutput[AgUiThinkingTextMessageContentOutput]
-              digitalkin.models.module.ag_ui.AgUiDataTrigger[AgUiDataTrigger]
-              digitalkin.models.module.base_types.DataTrigger[DataTrigger]
-
-                              digitalkin.models.module.ag_ui.AgUiDataTrigger --> digitalkin.models.module.ag_ui.AgUiThinkingTextMessageContentOutput
-                                digitalkin.models.module.base_types.DataTrigger --> digitalkin.models.module.ag_ui.AgUiDataTrigger
-                
-
-
-
-              click digitalkin.models.module.ag_ui.AgUiThinkingTextMessageContentOutput href "" "digitalkin.models.module.ag_ui.AgUiThinkingTextMessageContentOutput"
-              click digitalkin.models.module.ag_ui.AgUiDataTrigger href "" "digitalkin.models.module.ag_ui.AgUiDataTrigger"
-              click digitalkin.models.module.base_types.DataTrigger href "" "digitalkin.models.module.base_types.DataTrigger"
-```
-
-AG-UI ThinkingTextMessageContent event - carries a thinking text delta chunk.
-
-##### AgUiThinkingTextMessageEndOutput
-
-```
-              flowchart TD
-              digitalkin.models.module.ag_ui.AgUiThinkingTextMessageEndOutput[AgUiThinkingTextMessageEndOutput]
-              digitalkin.models.module.ag_ui.AgUiDataTrigger[AgUiDataTrigger]
-              digitalkin.models.module.base_types.DataTrigger[DataTrigger]
-
-                              digitalkin.models.module.ag_ui.AgUiDataTrigger --> digitalkin.models.module.ag_ui.AgUiThinkingTextMessageEndOutput
-                                digitalkin.models.module.base_types.DataTrigger --> digitalkin.models.module.ag_ui.AgUiDataTrigger
-                
-
-
-
-              click digitalkin.models.module.ag_ui.AgUiThinkingTextMessageEndOutput href "" "digitalkin.models.module.ag_ui.AgUiThinkingTextMessageEndOutput"
-              click digitalkin.models.module.ag_ui.AgUiDataTrigger href "" "digitalkin.models.module.ag_ui.AgUiDataTrigger"
-              click digitalkin.models.module.base_types.DataTrigger href "" "digitalkin.models.module.base_types.DataTrigger"
-```
-
-AG-UI ThinkingTextMessageEnd event - signals end of internal thinking.
-
-##### AgUiThinkingTextMessageStartOutput
-
-```
-              flowchart TD
-              digitalkin.models.module.ag_ui.AgUiThinkingTextMessageStartOutput[AgUiThinkingTextMessageStartOutput]
-              digitalkin.models.module.ag_ui.AgUiDataTrigger[AgUiDataTrigger]
-              digitalkin.models.module.base_types.DataTrigger[DataTrigger]
-
-                              digitalkin.models.module.ag_ui.AgUiDataTrigger --> digitalkin.models.module.ag_ui.AgUiThinkingTextMessageStartOutput
-                                digitalkin.models.module.base_types.DataTrigger --> digitalkin.models.module.ag_ui.AgUiDataTrigger
-                
-
-
-
-              click digitalkin.models.module.ag_ui.AgUiThinkingTextMessageStartOutput href "" "digitalkin.models.module.ag_ui.AgUiThinkingTextMessageStartOutput"
-              click digitalkin.models.module.ag_ui.AgUiDataTrigger href "" "digitalkin.models.module.ag_ui.AgUiDataTrigger"
-              click digitalkin.models.module.base_types.DataTrigger href "" "digitalkin.models.module.base_types.DataTrigger"
-```
-
-AG-UI ThinkingTextMessageStart event - signals start of internal thinking.
+- `JsonSchemaValue` – The trigger JSON schema.
 
 ##### AgUiToolCallArgsOutput
 
@@ -19803,6 +29029,34 @@ AG-UI ThinkingTextMessageStart event - signals start of internal thinking.
 
 AG-UI ToolCallArgs event - carries streamed tool call arguments delta.
 
+Methods:
+
+- **`__get_pydantic_json_schema__`** – Add display_name to the trigger's own schema when declared.
+
+###### __get_pydantic_json_schema__
+
+```python
+__get_pydantic_json_schema__(
+    core_schema: CoreSchema, handler: GetJsonSchemaHandler
+) -> JsonSchemaValue
+```
+
+Add `display_name` to the trigger's own schema when declared.
+
+Parameters:
+
+- ###### **`core_schema`**
+
+  (`CoreSchema`) – Pydantic core schema of the trigger.
+
+- ###### **`handler`**
+
+  (`GetJsonSchemaHandler`) – Pydantic JSON schema handler.
+
+Returns:
+
+- `JsonSchemaValue` – The trigger JSON schema.
+
 ##### AgUiToolCallChunkOutput
 
 ```
@@ -19823,6 +29077,34 @@ AG-UI ToolCallArgs event - carries streamed tool call arguments delta.
 ```
 
 AG-UI ToolCallChunk event - aggregated tool call chunk.
+
+Methods:
+
+- **`__get_pydantic_json_schema__`** – Add display_name to the trigger's own schema when declared.
+
+###### __get_pydantic_json_schema__
+
+```python
+__get_pydantic_json_schema__(
+    core_schema: CoreSchema, handler: GetJsonSchemaHandler
+) -> JsonSchemaValue
+```
+
+Add `display_name` to the trigger's own schema when declared.
+
+Parameters:
+
+- ###### **`core_schema`**
+
+  (`CoreSchema`) – Pydantic core schema of the trigger.
+
+- ###### **`handler`**
+
+  (`GetJsonSchemaHandler`) – Pydantic JSON schema handler.
+
+Returns:
+
+- `JsonSchemaValue` – The trigger JSON schema.
 
 ##### AgUiToolCallEndOutput
 
@@ -19845,6 +29127,34 @@ AG-UI ToolCallChunk event - aggregated tool call chunk.
 
 AG-UI ToolCallEnd event - signals end of tool call argument streaming.
 
+Methods:
+
+- **`__get_pydantic_json_schema__`** – Add display_name to the trigger's own schema when declared.
+
+###### __get_pydantic_json_schema__
+
+```python
+__get_pydantic_json_schema__(
+    core_schema: CoreSchema, handler: GetJsonSchemaHandler
+) -> JsonSchemaValue
+```
+
+Add `display_name` to the trigger's own schema when declared.
+
+Parameters:
+
+- ###### **`core_schema`**
+
+  (`CoreSchema`) – Pydantic core schema of the trigger.
+
+- ###### **`handler`**
+
+  (`GetJsonSchemaHandler`) – Pydantic JSON schema handler.
+
+Returns:
+
+- `JsonSchemaValue` – The trigger JSON schema.
+
 ##### AgUiToolCallResultOutput
 
 ```
@@ -19866,6 +29176,34 @@ AG-UI ToolCallEnd event - signals end of tool call argument streaming.
 
 AG-UI ToolCallResult event - carries the result of a completed tool call.
 
+Methods:
+
+- **`__get_pydantic_json_schema__`** – Add display_name to the trigger's own schema when declared.
+
+###### __get_pydantic_json_schema__
+
+```python
+__get_pydantic_json_schema__(
+    core_schema: CoreSchema, handler: GetJsonSchemaHandler
+) -> JsonSchemaValue
+```
+
+Add `display_name` to the trigger's own schema when declared.
+
+Parameters:
+
+- ###### **`core_schema`**
+
+  (`CoreSchema`) – Pydantic core schema of the trigger.
+
+- ###### **`handler`**
+
+  (`GetJsonSchemaHandler`) – Pydantic JSON schema handler.
+
+Returns:
+
+- `JsonSchemaValue` – The trigger JSON schema.
+
 ##### AgUiToolCallStartOutput
 
 ```
@@ -19886,6 +29224,34 @@ AG-UI ToolCallResult event - carries the result of a completed tool call.
 ```
 
 AG-UI ToolCallStart event - signals start of a tool invocation.
+
+Methods:
+
+- **`__get_pydantic_json_schema__`** – Add display_name to the trigger's own schema when declared.
+
+###### __get_pydantic_json_schema__
+
+```python
+__get_pydantic_json_schema__(
+    core_schema: CoreSchema, handler: GetJsonSchemaHandler
+) -> JsonSchemaValue
+```
+
+Add `display_name` to the trigger's own schema when declared.
+
+Parameters:
+
+- ###### **`core_schema`**
+
+  (`CoreSchema`) – Pydantic core schema of the trigger.
+
+- ###### **`handler`**
+
+  (`GetJsonSchemaHandler`) – Pydantic JSON schema handler.
+
+Returns:
+
+- `JsonSchemaValue` – The trigger JSON schema.
 
 #### base_types
 
@@ -19938,6 +29304,36 @@ class MyInput(DataModel): root: DataTrigger user_define_data: Any
 
 my_input = MyInput(root=DataTrigger(protocol="message")) print(my_input.root.protocol) # Output: message
 
+A trigger shown to users sets `display_name = "Search documents"`; the label is published on the trigger's schema definition, outside `properties`, so it never reaches the LLM parameters.
+
+Methods:
+
+- **`__get_pydantic_json_schema__`** – Add display_name to the trigger's own schema when declared.
+
+###### __get_pydantic_json_schema__
+
+```python
+__get_pydantic_json_schema__(
+    core_schema: CoreSchema, handler: GetJsonSchemaHandler
+) -> JsonSchemaValue
+```
+
+Add `display_name` to the trigger's own schema when declared.
+
+Parameters:
+
+- ###### **`core_schema`**
+
+  (`CoreSchema`) – Pydantic core schema of the trigger.
+
+- ###### **`handler`**
+
+  (`GetJsonSchemaHandler`) – Pydantic JSON schema handler.
+
+Returns:
+
+- `JsonSchemaValue` – The trigger JSON schema.
+
 #### knowledge_files
 
 Setup field for files a module ingests at config-setup time.
@@ -19968,10 +29364,14 @@ Functions:
 ```
               flowchart TD
               digitalkin.models.module.knowledge_files.KnowledgeFileFormatError[KnowledgeFileFormatError]
+              digitalkin.exceptions.DigitalKinError[DigitalKinError]
 
-              
+                              digitalkin.exceptions.DigitalKinError --> digitalkin.models.module.knowledge_files.KnowledgeFileFormatError
+                
+
 
               click digitalkin.models.module.knowledge_files.KnowledgeFileFormatError href "" "digitalkin.models.module.knowledge_files.KnowledgeFileFormatError"
+              click digitalkin.exceptions.DigitalKinError href "" "digitalkin.exceptions.DigitalKinError"
 ```
 
 A submitted file is not in a format the module accepts.
@@ -20102,6 +29502,8 @@ list_setup_ids() -> list[str]
 
 List the tool setup ids loaded so far in this mission.
 
+Pages are read until `list_page` reports no next page: a page of records this client cannot read comes back short, or empty, and still has a next one.
+
 Returns:
 
 - `list[str]` – The persisted setup ids, or an empty list if none exist or the
@@ -20161,6 +29563,22 @@ Module model.
 ```
 
 typed error/code model.
+
+Methods:
+
+- **`failure_text`** – Agent-facing text of a module failure frame read from a stream.
+
+###### failure_text
+
+```python
+failure_text() -> str
+```
+
+Agent-facing text of a module failure frame read from a stream.
+
+Returns:
+
+- `str` – [CODE] message with the retry hint.
 
 ##### ModuleStatus
 
@@ -20257,7 +29675,7 @@ Parameters:
 
 - ###### **`metadata`**
 
-  (`dict[str, Any] | None`, default: `None` ) – dict defining differents Module metadata.
+  (`dict[str, Any] | None`, default: `None` ) – Static facts about the module; BaseModule sets name (the module's name).
 
 - ###### **`helpers`**
 
@@ -20306,7 +29724,7 @@ cleanup() -> None
 
 Close owned service strategies and release their resources.
 
-Borrowed strategies (shared singletons) are skipped — they are closed at server shutdown, not per-request.
+Borrowed strategies (shared singletons) are skipped — they are closed at server shutdown, not per-request. An AG-UI run left open stops counting usage.
 
 ###### create_openai_style_tools
 
@@ -20564,6 +29982,36 @@ class MyInput(DataModel): root: DataTrigger user_define_data: Any
 
 my_input = MyInput(root=DataTrigger(protocol="message")) print(my_input.root.protocol) # Output: message
 
+A trigger shown to users sets `display_name = "Search documents"`; the label is published on the trigger's schema definition, outside `properties`, so it never reaches the LLM parameters.
+
+Methods:
+
+- **`__get_pydantic_json_schema__`** – Add display_name to the trigger's own schema when declared.
+
+###### __get_pydantic_json_schema__
+
+```python
+__get_pydantic_json_schema__(
+    core_schema: CoreSchema, handler: GetJsonSchemaHandler
+) -> JsonSchemaValue
+```
+
+Add `display_name` to the trigger's own schema when declared.
+
+Parameters:
+
+- ###### **`core_schema`**
+
+  (`CoreSchema`) – Pydantic core schema of the trigger.
+
+- ###### **`handler`**
+
+  (`GetJsonSchemaHandler`) – Pydantic JSON schema handler.
+
+Returns:
+
+- `JsonSchemaValue` – The trigger JSON schema.
+
 ##### SetupModel
 
 ```
@@ -20644,7 +30092,7 @@ Parameters:
 
 Returns:
 
-- `type[SetupModelT]` – New BaseModel subclass with filtered fields.
+- `type[SetupModelT]` – Subclass of the setup class without the filtered fields.
 
 #### request_metadata
 
@@ -20953,7 +30401,7 @@ Parameters:
 
 Returns:
 
-- `type[SetupModelT]` – New BaseModel subclass with filtered fields.
+- `type[SetupModelT]` – Subclass of the setup class without the filtered fields.
 
 #### tool_cache
 
@@ -21099,7 +30547,7 @@ mission_view(dynamic: dict[str, ToolModuleInfo] | None = None) -> ToolCache
 
 Build a per-mission view that shares this cache's `declared` entries.
 
-The mapping is shallow-copied so a mission can never mutate the shared declared layer, while the `ToolModuleInfo` values are reused as-is (they are treated as immutable, and re-validating them per turn is not free).
+Both mappings are shallow-copied so a mission can never mutate the shared declared layer nor the caller's seed, while the `ToolModuleInfo` values are reused as-is (they are treated as immutable, and re-validating them per turn is not free).
 
 Parameters:
 
@@ -21129,6 +30577,7 @@ Attributes:
 - **`name`** (`str`) – Tool name (from protocol const or trigger class name).
 - **`description`** (`str`) – Tool description (from trigger docstring).
 - **`parameters_schema`** (`dict[str, Any]`) – JSON Schema object describing the tool's parameters.
+- **`display_name`** (`str | None`) – Human label of the function (trigger display_name), if declared.
 
 ###### parameter_count
 
@@ -21165,6 +30614,7 @@ Module info for tool modules.
 
 Methods:
 
+- **`extract_tools_from_schema`** – Extract tool definitions from a discriminated union input schema.
 - **`from_module_info`** – Convert ModuleInfo to ToolModuleInfo by fetching schemas via gRPC.
 
 Attributes:
@@ -21178,6 +30628,26 @@ slug: str
 ```
 
 Slugified tool name for cache keys and function naming.
+
+###### extract_tools_from_schema
+
+```python
+extract_tools_from_schema(schema: dict[str, Any]) -> list[ToolDefinition]
+```
+
+Extract tool definitions from a discriminated union input schema.
+
+SDK utility protocols (`healthcheck_*`, `stream.*`) are skipped by protocol value, whatever their `$defs` key.
+
+Parameters:
+
+- ###### **`schema`**
+
+  (`dict[str, Any]`) – JSON schema with $defs containing protocol-based types.
+
+Returns:
+
+- `list[ToolDefinition]` – List of ToolDefinition with parameters_schema per trigger.
 
 ###### from_module_info
 
@@ -21296,6 +30766,50 @@ Returns:
 
 Single tool selection with trigger filtering.
 
+Methods:
+
+- **`enabled`** – Name the triggers of the module this selection turns on.
+- **`predates`** – Tell whether the selection was saved before the module renamed or added triggers.
+
+###### enabled
+
+```python
+enabled(available: Collection[str]) -> set[str]
+```
+
+Name the triggers of the module this selection turns on.
+
+A selection recording no trigger (`{}`: the front saves it for a tool offering no trigger choice, and when it rewrites a selection stored as a bare setup id) turns them all on. A trigger set to true is on. A trigger absent from the selection is on too when the selection names a trigger the module no longer exposes (SDK utility protocols aside) next to one it still does: it was saved before the module renamed or added triggers, which are on by default. Otherwise an absent trigger stays off, so a selection limited on purpose keeps its scope (all false: nothing on), and a selection sharing no name with the module (a module answering with the wrong surface) stays closed.
+
+Parameters:
+
+- ###### **`available`**
+
+  (`Collection[str]`) – The triggers the module exposes.
+
+Returns:
+
+- `set[str]` – The available triggers that are on.
+
+###### predates
+
+```python
+predates(available: Collection[str]) -> bool
+```
+
+Tell whether the selection was saved before the module renamed or added triggers.
+
+Parameters:
+
+- ###### **`available`**
+
+  (`Collection[str]`) – The triggers the module exposes.
+
+Returns:
+
+- `bool` – True when the selection names a trigger the module no longer exposes (SDK utility
+- `bool` – protocols aside) next to one it still does.
+
 ##### tool_reference_input
 
 ```python
@@ -21357,6 +30871,13 @@ Classes:
 - **`HealthcheckStatusInput`** – Input for healthcheck status request.
 - **`HealthcheckStatusOutput`** – Output for healthcheck status response.
 - **`ServiceHealthStatus`** – Health status of a single service.
+- **`StreamCancelledOutput`** – Signal that the task was cancelled; always followed by stream.end.
+- **`StreamErrorOutput`** – Failure event; fatal is always followed by stream.end.
+- **`StreamFrame`** – Single parser of gateway stream frames: stream.\* sentinel, module failure or domain frame.
+- **`StreamHeartbeatOutput`** – Liveness beat from a module that is running but silent; consumers ignore it.
+- **`StreamInitHandshake`** – First dial-back StreamRequest: the consumer answers with its query.
+- **`StreamResumeHandshake`** – First re-dial StreamRequest: the consumer answers with its cursor in seq.
+- **`StreamStartOutput`** – First entry of every stream, seeded by the gateway at StartStream.
 - **`UtilityProtocol`** – Base class for SDK-provided utility protocols.
 - **`UtilityRegistry`** – Registry for SDK-provided built-in triggers.
 
@@ -21381,6 +30902,60 @@ Classes:
 
 Signal that the stream has ended.
 
+Methods:
+
+- **`__get_pydantic_json_schema__`** – Add display_name to the trigger's own schema when declared.
+- **`protocols`** – Name the SDK utility protocols (stream.\*, healthcheck\_\*), which never reach a model.
+- **`to_struct`** – Wire Struct {"root": {...}} of a gateway-built sentinel, without created_at.
+
+###### __get_pydantic_json_schema__
+
+```python
+__get_pydantic_json_schema__(
+    core_schema: CoreSchema, handler: GetJsonSchemaHandler
+) -> JsonSchemaValue
+```
+
+Add `display_name` to the trigger's own schema when declared.
+
+Parameters:
+
+- ###### **`core_schema`**
+
+  (`CoreSchema`) – Pydantic core schema of the trigger.
+
+- ###### **`handler`**
+
+  (`GetJsonSchemaHandler`) – Pydantic JSON schema handler.
+
+Returns:
+
+- `JsonSchemaValue` – The trigger JSON schema.
+
+###### protocols
+
+```python
+protocols() -> set[str]
+```
+
+Name the SDK utility protocols (`stream.*`, `healthcheck_*`), which never reach a model.
+
+Returns:
+
+- `set[str]` – The protocol value of every utility input and output.
+
+###### to_struct
+
+```python
+to_struct() -> Struct
+```
+
+Wire Struct `{"root": {...}}` of a gateway-built sentinel, without `created_at`.
+
+Returns:
+
+- `Struct` – The sentinel as a StreamRequest/StreamResponse data Struct.
+
 ##### HealthcheckPingInput
 
 ```
@@ -21401,6 +30976,60 @@ Signal that the stream has ended.
 ```
 
 Input for healthcheck ping request.
+
+Methods:
+
+- **`__get_pydantic_json_schema__`** – Add display_name to the trigger's own schema when declared.
+- **`protocols`** – Name the SDK utility protocols (stream.\*, healthcheck\_\*), which never reach a model.
+- **`to_struct`** – Wire Struct {"root": {...}} of a gateway-built sentinel, without created_at.
+
+###### __get_pydantic_json_schema__
+
+```python
+__get_pydantic_json_schema__(
+    core_schema: CoreSchema, handler: GetJsonSchemaHandler
+) -> JsonSchemaValue
+```
+
+Add `display_name` to the trigger's own schema when declared.
+
+Parameters:
+
+- ###### **`core_schema`**
+
+  (`CoreSchema`) – Pydantic core schema of the trigger.
+
+- ###### **`handler`**
+
+  (`GetJsonSchemaHandler`) – Pydantic JSON schema handler.
+
+Returns:
+
+- `JsonSchemaValue` – The trigger JSON schema.
+
+###### protocols
+
+```python
+protocols() -> set[str]
+```
+
+Name the SDK utility protocols (`stream.*`, `healthcheck_*`), which never reach a model.
+
+Returns:
+
+- `set[str]` – The protocol value of every utility input and output.
+
+###### to_struct
+
+```python
+to_struct() -> Struct
+```
+
+Wire Struct `{"root": {...}}` of a gateway-built sentinel, without `created_at`.
+
+Returns:
+
+- `Struct` – The sentinel as a StreamRequest/StreamResponse data Struct.
 
 ##### HealthcheckPingOutput
 
@@ -21425,6 +31054,60 @@ Output for healthcheck ping response.
 
 Simple alive check that returns "pong" status.
 
+Methods:
+
+- **`__get_pydantic_json_schema__`** – Add display_name to the trigger's own schema when declared.
+- **`protocols`** – Name the SDK utility protocols (stream.\*, healthcheck\_\*), which never reach a model.
+- **`to_struct`** – Wire Struct {"root": {...}} of a gateway-built sentinel, without created_at.
+
+###### __get_pydantic_json_schema__
+
+```python
+__get_pydantic_json_schema__(
+    core_schema: CoreSchema, handler: GetJsonSchemaHandler
+) -> JsonSchemaValue
+```
+
+Add `display_name` to the trigger's own schema when declared.
+
+Parameters:
+
+- ###### **`core_schema`**
+
+  (`CoreSchema`) – Pydantic core schema of the trigger.
+
+- ###### **`handler`**
+
+  (`GetJsonSchemaHandler`) – Pydantic JSON schema handler.
+
+Returns:
+
+- `JsonSchemaValue` – The trigger JSON schema.
+
+###### protocols
+
+```python
+protocols() -> set[str]
+```
+
+Name the SDK utility protocols (`stream.*`, `healthcheck_*`), which never reach a model.
+
+Returns:
+
+- `set[str]` – The protocol value of every utility input and output.
+
+###### to_struct
+
+```python
+to_struct() -> Struct
+```
+
+Wire Struct `{"root": {...}}` of a gateway-built sentinel, without `created_at`.
+
+Returns:
+
+- `Struct` – The sentinel as a StreamRequest/StreamResponse data Struct.
+
 ##### HealthcheckServicesInput
 
 ```
@@ -21445,6 +31128,60 @@ Simple alive check that returns "pong" status.
 ```
 
 Input for healthcheck services request.
+
+Methods:
+
+- **`__get_pydantic_json_schema__`** – Add display_name to the trigger's own schema when declared.
+- **`protocols`** – Name the SDK utility protocols (stream.\*, healthcheck\_\*), which never reach a model.
+- **`to_struct`** – Wire Struct {"root": {...}} of a gateway-built sentinel, without created_at.
+
+###### __get_pydantic_json_schema__
+
+```python
+__get_pydantic_json_schema__(
+    core_schema: CoreSchema, handler: GetJsonSchemaHandler
+) -> JsonSchemaValue
+```
+
+Add `display_name` to the trigger's own schema when declared.
+
+Parameters:
+
+- ###### **`core_schema`**
+
+  (`CoreSchema`) – Pydantic core schema of the trigger.
+
+- ###### **`handler`**
+
+  (`GetJsonSchemaHandler`) – Pydantic JSON schema handler.
+
+Returns:
+
+- `JsonSchemaValue` – The trigger JSON schema.
+
+###### protocols
+
+```python
+protocols() -> set[str]
+```
+
+Name the SDK utility protocols (`stream.*`, `healthcheck_*`), which never reach a model.
+
+Returns:
+
+- `set[str]` – The protocol value of every utility input and output.
+
+###### to_struct
+
+```python
+to_struct() -> Struct
+```
+
+Wire Struct `{"root": {...}}` of a gateway-built sentinel, without `created_at`.
+
+Returns:
+
+- `Struct` – The sentinel as a StreamRequest/StreamResponse data Struct.
 
 ##### HealthcheckServicesOutput
 
@@ -21469,6 +31206,60 @@ Output for healthcheck services response.
 
 Reports the health status of all configured services.
 
+Methods:
+
+- **`__get_pydantic_json_schema__`** – Add display_name to the trigger's own schema when declared.
+- **`protocols`** – Name the SDK utility protocols (stream.\*, healthcheck\_\*), which never reach a model.
+- **`to_struct`** – Wire Struct {"root": {...}} of a gateway-built sentinel, without created_at.
+
+###### __get_pydantic_json_schema__
+
+```python
+__get_pydantic_json_schema__(
+    core_schema: CoreSchema, handler: GetJsonSchemaHandler
+) -> JsonSchemaValue
+```
+
+Add `display_name` to the trigger's own schema when declared.
+
+Parameters:
+
+- ###### **`core_schema`**
+
+  (`CoreSchema`) – Pydantic core schema of the trigger.
+
+- ###### **`handler`**
+
+  (`GetJsonSchemaHandler`) – Pydantic JSON schema handler.
+
+Returns:
+
+- `JsonSchemaValue` – The trigger JSON schema.
+
+###### protocols
+
+```python
+protocols() -> set[str]
+```
+
+Name the SDK utility protocols (`stream.*`, `healthcheck_*`), which never reach a model.
+
+Returns:
+
+- `set[str]` – The protocol value of every utility input and output.
+
+###### to_struct
+
+```python
+to_struct() -> Struct
+```
+
+Wire Struct `{"root": {...}}` of a gateway-built sentinel, without `created_at`.
+
+Returns:
+
+- `Struct` – The sentinel as a StreamRequest/StreamResponse data Struct.
+
 ##### HealthcheckStatusInput
 
 ```
@@ -21489,6 +31280,60 @@ Reports the health status of all configured services.
 ```
 
 Input for healthcheck status request.
+
+Methods:
+
+- **`__get_pydantic_json_schema__`** – Add display_name to the trigger's own schema when declared.
+- **`protocols`** – Name the SDK utility protocols (stream.\*, healthcheck\_\*), which never reach a model.
+- **`to_struct`** – Wire Struct {"root": {...}} of a gateway-built sentinel, without created_at.
+
+###### __get_pydantic_json_schema__
+
+```python
+__get_pydantic_json_schema__(
+    core_schema: CoreSchema, handler: GetJsonSchemaHandler
+) -> JsonSchemaValue
+```
+
+Add `display_name` to the trigger's own schema when declared.
+
+Parameters:
+
+- ###### **`core_schema`**
+
+  (`CoreSchema`) – Pydantic core schema of the trigger.
+
+- ###### **`handler`**
+
+  (`GetJsonSchemaHandler`) – Pydantic JSON schema handler.
+
+Returns:
+
+- `JsonSchemaValue` – The trigger JSON schema.
+
+###### protocols
+
+```python
+protocols() -> set[str]
+```
+
+Name the SDK utility protocols (`stream.*`, `healthcheck_*`), which never reach a model.
+
+Returns:
+
+- `set[str]` – The protocol value of every utility input and output.
+
+###### to_struct
+
+```python
+to_struct() -> Struct
+```
+
+Wire Struct `{"root": {...}}` of a gateway-built sentinel, without `created_at`.
+
+Returns:
+
+- `Struct` – The sentinel as a StreamRequest/StreamResponse data Struct.
 
 ##### HealthcheckStatusOutput
 
@@ -21513,6 +31358,60 @@ Output for healthcheck status response.
 
 Comprehensive module status including uptime, active jobs, and metadata.
 
+Methods:
+
+- **`__get_pydantic_json_schema__`** – Add display_name to the trigger's own schema when declared.
+- **`protocols`** – Name the SDK utility protocols (stream.\*, healthcheck\_\*), which never reach a model.
+- **`to_struct`** – Wire Struct {"root": {...}} of a gateway-built sentinel, without created_at.
+
+###### __get_pydantic_json_schema__
+
+```python
+__get_pydantic_json_schema__(
+    core_schema: CoreSchema, handler: GetJsonSchemaHandler
+) -> JsonSchemaValue
+```
+
+Add `display_name` to the trigger's own schema when declared.
+
+Parameters:
+
+- ###### **`core_schema`**
+
+  (`CoreSchema`) – Pydantic core schema of the trigger.
+
+- ###### **`handler`**
+
+  (`GetJsonSchemaHandler`) – Pydantic JSON schema handler.
+
+Returns:
+
+- `JsonSchemaValue` – The trigger JSON schema.
+
+###### protocols
+
+```python
+protocols() -> set[str]
+```
+
+Name the SDK utility protocols (`stream.*`, `healthcheck_*`), which never reach a model.
+
+Returns:
+
+- `set[str]` – The protocol value of every utility input and output.
+
+###### to_struct
+
+```python
+to_struct() -> Struct
+```
+
+Wire Struct `{"root": {...}}` of a gateway-built sentinel, without `created_at`.
+
+Returns:
+
+- `Struct` – The sentinel as a StreamRequest/StreamResponse data Struct.
+
 ##### ServiceHealthStatus
 
 ```
@@ -21525,6 +31424,514 @@ Comprehensive module status including uptime, active jobs, and metadata.
 ```
 
 Health status of a single service.
+
+##### StreamCancelledOutput
+
+```
+              flowchart TD
+              digitalkin.models.module.utility.StreamCancelledOutput[StreamCancelledOutput]
+              digitalkin.models.module.utility.UtilityProtocol[UtilityProtocol]
+              digitalkin.models.module.base_types.DataTrigger[DataTrigger]
+
+                              digitalkin.models.module.utility.UtilityProtocol --> digitalkin.models.module.utility.StreamCancelledOutput
+                                digitalkin.models.module.base_types.DataTrigger --> digitalkin.models.module.utility.UtilityProtocol
+                
+
+
+
+              click digitalkin.models.module.utility.StreamCancelledOutput href "" "digitalkin.models.module.utility.StreamCancelledOutput"
+              click digitalkin.models.module.utility.UtilityProtocol href "" "digitalkin.models.module.utility.UtilityProtocol"
+              click digitalkin.models.module.base_types.DataTrigger href "" "digitalkin.models.module.base_types.DataTrigger"
+```
+
+Signal that the task was cancelled; always followed by `stream.end`.
+
+Methods:
+
+- **`__get_pydantic_json_schema__`** – Add display_name to the trigger's own schema when declared.
+- **`failure_text`** – Agent-facing text of the cancellation.
+- **`protocols`** – Name the SDK utility protocols (stream.\*, healthcheck\_\*), which never reach a model.
+- **`to_struct`** – Wire Struct {"root": {...}} of a gateway-built sentinel, without created_at.
+
+###### __get_pydantic_json_schema__
+
+```python
+__get_pydantic_json_schema__(
+    core_schema: CoreSchema, handler: GetJsonSchemaHandler
+) -> JsonSchemaValue
+```
+
+Add `display_name` to the trigger's own schema when declared.
+
+Parameters:
+
+- ###### **`core_schema`**
+
+  (`CoreSchema`) – Pydantic core schema of the trigger.
+
+- ###### **`handler`**
+
+  (`GetJsonSchemaHandler`) – Pydantic JSON schema handler.
+
+Returns:
+
+- `JsonSchemaValue` – The trigger JSON schema.
+
+###### failure_text
+
+```python
+failure_text() -> str
+```
+
+Agent-facing text of the cancellation.
+
+Returns:
+
+- `str` – [CANCELLED] reason.
+
+###### protocols
+
+```python
+protocols() -> set[str]
+```
+
+Name the SDK utility protocols (`stream.*`, `healthcheck_*`), which never reach a model.
+
+Returns:
+
+- `set[str]` – The protocol value of every utility input and output.
+
+###### to_struct
+
+```python
+to_struct() -> Struct
+```
+
+Wire Struct `{"root": {...}}` of a gateway-built sentinel, without `created_at`.
+
+Returns:
+
+- `Struct` – The sentinel as a StreamRequest/StreamResponse data Struct.
+
+##### StreamErrorOutput
+
+```
+              flowchart TD
+              digitalkin.models.module.utility.StreamErrorOutput[StreamErrorOutput]
+              digitalkin.models.module.utility.UtilityProtocol[UtilityProtocol]
+              digitalkin.models.module.base_types.DataTrigger[DataTrigger]
+
+                              digitalkin.models.module.utility.UtilityProtocol --> digitalkin.models.module.utility.StreamErrorOutput
+                                digitalkin.models.module.base_types.DataTrigger --> digitalkin.models.module.utility.UtilityProtocol
+                
+
+
+
+              click digitalkin.models.module.utility.StreamErrorOutput href "" "digitalkin.models.module.utility.StreamErrorOutput"
+              click digitalkin.models.module.utility.UtilityProtocol href "" "digitalkin.models.module.utility.UtilityProtocol"
+              click digitalkin.models.module.base_types.DataTrigger href "" "digitalkin.models.module.base_types.DataTrigger"
+```
+
+Failure event; `fatal` is always followed by `stream.end`.
+
+A frame without `fatal` is a diagnostic, as older peers send it: only `fatal=true` ends the stream, so every emitter sets it.
+
+Methods:
+
+- **`__get_pydantic_json_schema__`** – Add display_name to the trigger's own schema when declared.
+- **`failure_text`** – Agent-facing text of the error.
+- **`protocols`** – Name the SDK utility protocols (stream.\*, healthcheck\_\*), which never reach a model.
+- **`to_struct`** – Wire Struct {"root": {...}} of a gateway-built sentinel, without created_at.
+
+###### __get_pydantic_json_schema__
+
+```python
+__get_pydantic_json_schema__(
+    core_schema: CoreSchema, handler: GetJsonSchemaHandler
+) -> JsonSchemaValue
+```
+
+Add `display_name` to the trigger's own schema when declared.
+
+Parameters:
+
+- ###### **`core_schema`**
+
+  (`CoreSchema`) – Pydantic core schema of the trigger.
+
+- ###### **`handler`**
+
+  (`GetJsonSchemaHandler`) – Pydantic JSON schema handler.
+
+Returns:
+
+- `JsonSchemaValue` – The trigger JSON schema.
+
+###### failure_text
+
+```python
+failure_text() -> str
+```
+
+Agent-facing text of the error.
+
+Returns:
+
+- `str` – [CODE] message; without a message, a default one; without a code, no [] prefix.
+
+###### protocols
+
+```python
+protocols() -> set[str]
+```
+
+Name the SDK utility protocols (`stream.*`, `healthcheck_*`), which never reach a model.
+
+Returns:
+
+- `set[str]` – The protocol value of every utility input and output.
+
+###### to_struct
+
+```python
+to_struct() -> Struct
+```
+
+Wire Struct `{"root": {...}}` of a gateway-built sentinel, without `created_at`.
+
+Returns:
+
+- `Struct` – The sentinel as a StreamRequest/StreamResponse data Struct.
+
+##### StreamFrame
+
+Single parser of gateway stream frames: `stream.*` sentinel, module failure or domain frame.
+
+Methods:
+
+- **`classify`** – Parse one frame; only sentinels and failures are converted, domain frames come back as given.
+
+###### classify
+
+```python
+classify(
+    frame: dict[str, Any] | Struct,
+) -> UtilityProtocol | ModuleCodeModel | dict[str, Any] | Struct
+```
+
+Parse one frame; only sentinels and failures are converted, domain frames come back as given.
+
+A sentinel or failure that does not validate (a code from a newer peer) is logged and built unvalidated (a missing required field set to `""`), so it is never mistaken for a domain frame. A null `root` reads as no `root` in both encodings. A Struct holding Infinity or NaN, which `MessageToDict` refuses, is read from the model's own fields.
+
+Parameters:
+
+- ###### **`frame`**
+
+  (`dict[str, Any] | Struct`) – A frame as a MessageToDict dict or as the wire Struct.
+
+Returns:
+
+- `UtilityProtocol | ModuleCodeModel | dict[str, Any] | Struct` – The sentinel model, the ModuleCodeModel of a failure frame, or frame unchanged.
+
+##### StreamHeartbeatOutput
+
+```
+              flowchart TD
+              digitalkin.models.module.utility.StreamHeartbeatOutput[StreamHeartbeatOutput]
+              digitalkin.models.module.utility.UtilityProtocol[UtilityProtocol]
+              digitalkin.models.module.base_types.DataTrigger[DataTrigger]
+
+                              digitalkin.models.module.utility.UtilityProtocol --> digitalkin.models.module.utility.StreamHeartbeatOutput
+                                digitalkin.models.module.base_types.DataTrigger --> digitalkin.models.module.utility.UtilityProtocol
+                
+
+
+
+              click digitalkin.models.module.utility.StreamHeartbeatOutput href "" "digitalkin.models.module.utility.StreamHeartbeatOutput"
+              click digitalkin.models.module.utility.UtilityProtocol href "" "digitalkin.models.module.utility.UtilityProtocol"
+              click digitalkin.models.module.base_types.DataTrigger href "" "digitalkin.models.module.base_types.DataTrigger"
+```
+
+Liveness beat from a module that is running but silent; consumers ignore it.
+
+Methods:
+
+- **`__get_pydantic_json_schema__`** – Add display_name to the trigger's own schema when declared.
+- **`protocols`** – Name the SDK utility protocols (stream.\*, healthcheck\_\*), which never reach a model.
+- **`to_struct`** – Wire Struct {"root": {...}} of a gateway-built sentinel, without created_at.
+
+###### __get_pydantic_json_schema__
+
+```python
+__get_pydantic_json_schema__(
+    core_schema: CoreSchema, handler: GetJsonSchemaHandler
+) -> JsonSchemaValue
+```
+
+Add `display_name` to the trigger's own schema when declared.
+
+Parameters:
+
+- ###### **`core_schema`**
+
+  (`CoreSchema`) – Pydantic core schema of the trigger.
+
+- ###### **`handler`**
+
+  (`GetJsonSchemaHandler`) – Pydantic JSON schema handler.
+
+Returns:
+
+- `JsonSchemaValue` – The trigger JSON schema.
+
+###### protocols
+
+```python
+protocols() -> set[str]
+```
+
+Name the SDK utility protocols (`stream.*`, `healthcheck_*`), which never reach a model.
+
+Returns:
+
+- `set[str]` – The protocol value of every utility input and output.
+
+###### to_struct
+
+```python
+to_struct() -> Struct
+```
+
+Wire Struct `{"root": {...}}` of a gateway-built sentinel, without `created_at`.
+
+Returns:
+
+- `Struct` – The sentinel as a StreamRequest/StreamResponse data Struct.
+
+##### StreamInitHandshake
+
+```
+              flowchart TD
+              digitalkin.models.module.utility.StreamInitHandshake[StreamInitHandshake]
+              digitalkin.models.module.utility.UtilityProtocol[UtilityProtocol]
+              digitalkin.models.module.base_types.DataTrigger[DataTrigger]
+
+                              digitalkin.models.module.utility.UtilityProtocol --> digitalkin.models.module.utility.StreamInitHandshake
+                                digitalkin.models.module.base_types.DataTrigger --> digitalkin.models.module.utility.UtilityProtocol
+                
+
+
+
+              click digitalkin.models.module.utility.StreamInitHandshake href "" "digitalkin.models.module.utility.StreamInitHandshake"
+              click digitalkin.models.module.utility.UtilityProtocol href "" "digitalkin.models.module.utility.UtilityProtocol"
+              click digitalkin.models.module.base_types.DataTrigger href "" "digitalkin.models.module.base_types.DataTrigger"
+```
+
+First dial-back `StreamRequest`: the consumer answers with its query.
+
+Methods:
+
+- **`__get_pydantic_json_schema__`** – Add display_name to the trigger's own schema when declared.
+- **`protocols`** – Name the SDK utility protocols (stream.\*, healthcheck\_\*), which never reach a model.
+- **`to_struct`** – Wire Struct {"root": {...}} of a gateway-built sentinel, without created_at.
+
+###### __get_pydantic_json_schema__
+
+```python
+__get_pydantic_json_schema__(
+    core_schema: CoreSchema, handler: GetJsonSchemaHandler
+) -> JsonSchemaValue
+```
+
+Add `display_name` to the trigger's own schema when declared.
+
+Parameters:
+
+- ###### **`core_schema`**
+
+  (`CoreSchema`) – Pydantic core schema of the trigger.
+
+- ###### **`handler`**
+
+  (`GetJsonSchemaHandler`) – Pydantic JSON schema handler.
+
+Returns:
+
+- `JsonSchemaValue` – The trigger JSON schema.
+
+###### protocols
+
+```python
+protocols() -> set[str]
+```
+
+Name the SDK utility protocols (`stream.*`, `healthcheck_*`), which never reach a model.
+
+Returns:
+
+- `set[str]` – The protocol value of every utility input and output.
+
+###### to_struct
+
+```python
+to_struct() -> Struct
+```
+
+Wire Struct `{"root": {...}}` of a gateway-built sentinel, without `created_at`.
+
+Returns:
+
+- `Struct` – The sentinel as a StreamRequest/StreamResponse data Struct.
+
+##### StreamResumeHandshake
+
+```
+              flowchart TD
+              digitalkin.models.module.utility.StreamResumeHandshake[StreamResumeHandshake]
+              digitalkin.models.module.utility.UtilityProtocol[UtilityProtocol]
+              digitalkin.models.module.base_types.DataTrigger[DataTrigger]
+
+                              digitalkin.models.module.utility.UtilityProtocol --> digitalkin.models.module.utility.StreamResumeHandshake
+                                digitalkin.models.module.base_types.DataTrigger --> digitalkin.models.module.utility.UtilityProtocol
+                
+
+
+
+              click digitalkin.models.module.utility.StreamResumeHandshake href "" "digitalkin.models.module.utility.StreamResumeHandshake"
+              click digitalkin.models.module.utility.UtilityProtocol href "" "digitalkin.models.module.utility.UtilityProtocol"
+              click digitalkin.models.module.base_types.DataTrigger href "" "digitalkin.models.module.base_types.DataTrigger"
+```
+
+First re-dial `StreamRequest`: the consumer answers with its cursor in `seq`.
+
+Methods:
+
+- **`__get_pydantic_json_schema__`** – Add display_name to the trigger's own schema when declared.
+- **`protocols`** – Name the SDK utility protocols (stream.\*, healthcheck\_\*), which never reach a model.
+- **`to_struct`** – Wire Struct {"root": {...}} of a gateway-built sentinel, without created_at.
+
+###### __get_pydantic_json_schema__
+
+```python
+__get_pydantic_json_schema__(
+    core_schema: CoreSchema, handler: GetJsonSchemaHandler
+) -> JsonSchemaValue
+```
+
+Add `display_name` to the trigger's own schema when declared.
+
+Parameters:
+
+- ###### **`core_schema`**
+
+  (`CoreSchema`) – Pydantic core schema of the trigger.
+
+- ###### **`handler`**
+
+  (`GetJsonSchemaHandler`) – Pydantic JSON schema handler.
+
+Returns:
+
+- `JsonSchemaValue` – The trigger JSON schema.
+
+###### protocols
+
+```python
+protocols() -> set[str]
+```
+
+Name the SDK utility protocols (`stream.*`, `healthcheck_*`), which never reach a model.
+
+Returns:
+
+- `set[str]` – The protocol value of every utility input and output.
+
+###### to_struct
+
+```python
+to_struct() -> Struct
+```
+
+Wire Struct `{"root": {...}}` of a gateway-built sentinel, without `created_at`.
+
+Returns:
+
+- `Struct` – The sentinel as a StreamRequest/StreamResponse data Struct.
+
+##### StreamStartOutput
+
+```
+              flowchart TD
+              digitalkin.models.module.utility.StreamStartOutput[StreamStartOutput]
+              digitalkin.models.module.utility.UtilityProtocol[UtilityProtocol]
+              digitalkin.models.module.base_types.DataTrigger[DataTrigger]
+
+                              digitalkin.models.module.utility.UtilityProtocol --> digitalkin.models.module.utility.StreamStartOutput
+                                digitalkin.models.module.base_types.DataTrigger --> digitalkin.models.module.utility.UtilityProtocol
+                
+
+
+
+              click digitalkin.models.module.utility.StreamStartOutput href "" "digitalkin.models.module.utility.StreamStartOutput"
+              click digitalkin.models.module.utility.UtilityProtocol href "" "digitalkin.models.module.utility.UtilityProtocol"
+              click digitalkin.models.module.base_types.DataTrigger href "" "digitalkin.models.module.base_types.DataTrigger"
+```
+
+First entry of every stream, seeded by the gateway at `StartStream`.
+
+Methods:
+
+- **`__get_pydantic_json_schema__`** – Add display_name to the trigger's own schema when declared.
+- **`protocols`** – Name the SDK utility protocols (stream.\*, healthcheck\_\*), which never reach a model.
+- **`to_struct`** – Wire Struct {"root": {...}} of a gateway-built sentinel, without created_at.
+
+###### __get_pydantic_json_schema__
+
+```python
+__get_pydantic_json_schema__(
+    core_schema: CoreSchema, handler: GetJsonSchemaHandler
+) -> JsonSchemaValue
+```
+
+Add `display_name` to the trigger's own schema when declared.
+
+Parameters:
+
+- ###### **`core_schema`**
+
+  (`CoreSchema`) – Pydantic core schema of the trigger.
+
+- ###### **`handler`**
+
+  (`GetJsonSchemaHandler`) – Pydantic JSON schema handler.
+
+Returns:
+
+- `JsonSchemaValue` – The trigger JSON schema.
+
+###### protocols
+
+```python
+protocols() -> set[str]
+```
+
+Name the SDK utility protocols (`stream.*`, `healthcheck_*`), which never reach a model.
+
+Returns:
+
+- `set[str]` – The protocol value of every utility input and output.
+
+###### to_struct
+
+```python
+to_struct() -> Struct
+```
+
+Wire Struct `{"root": {...}}` of a gateway-built sentinel, without `created_at`.
+
+Returns:
+
+- `Struct` – The sentinel as a StreamRequest/StreamResponse data Struct.
 
 ##### UtilityProtocol
 
@@ -21548,6 +31955,60 @@ All SDK utility protocols inherit from this class to enable:
 - Easy identification of SDK vs user-defined protocols
 - Auto-injection capability
 - Consistent behavior across the SDK
+
+Methods:
+
+- **`__get_pydantic_json_schema__`** – Add display_name to the trigger's own schema when declared.
+- **`protocols`** – Name the SDK utility protocols (stream.\*, healthcheck\_\*), which never reach a model.
+- **`to_struct`** – Wire Struct {"root": {...}} of a gateway-built sentinel, without created_at.
+
+###### __get_pydantic_json_schema__
+
+```python
+__get_pydantic_json_schema__(
+    core_schema: CoreSchema, handler: GetJsonSchemaHandler
+) -> JsonSchemaValue
+```
+
+Add `display_name` to the trigger's own schema when declared.
+
+Parameters:
+
+- ###### **`core_schema`**
+
+  (`CoreSchema`) – Pydantic core schema of the trigger.
+
+- ###### **`handler`**
+
+  (`GetJsonSchemaHandler`) – Pydantic JSON schema handler.
+
+Returns:
+
+- `JsonSchemaValue` – The trigger JSON schema.
+
+###### protocols
+
+```python
+protocols() -> set[str]
+```
+
+Name the SDK utility protocols (`stream.*`, `healthcheck_*`), which never reach a model.
+
+Returns:
+
+- `set[str]` – The protocol value of every utility input and output.
+
+###### to_struct
+
+```python
+to_struct() -> Struct
+```
+
+Wire Struct `{"root": {...}}` of a gateway-built sentinel, without `created_at`.
+
+Returns:
+
+- `Struct` – The sentinel as a StreamRequest/StreamResponse data Struct.
 
 ##### UtilityRegistry
 
@@ -21926,7 +32387,7 @@ Module status in the registry.
 
 Module type in the registry.
 
-Member names mirror the proto `ModuleType` enum (minus the `MODULE_TYPE_` prefix): they are looked up by name from the wire value, so they must match.
+Member names mirror the proto `module.v1.ModuleType` enum: they are looked up by name from the wire value, so they must match.
 
 ##### RegistrySetupStatus
 
@@ -21941,6 +32402,8 @@ Member names mirror the proto `ModuleType` enum (minus the `MODULE_TYPE_` prefix
 
 Setup status in the registry.
 
+Member names mirror the proto `setup.v1.SetupStatus` enum: they are looked up by name from the wire value, so they must match.
+
 ##### RegistrySortBy
 
 ```
@@ -21954,7 +32417,7 @@ Setup status in the registry.
 
 Sort key for registry searches.
 
-Member names mirror the proto `SortBy` enum (minus the `SORT_BY_` prefix): they are encoded by name onto the wire, so they must match. UNSPECIFIED lets the registry apply its own default — relevance when a query is set, updated_at otherwise.
+Member values are the `PaginationRequest.order` keys the registry accepts. UNSPECIFIED sends an empty order, letting the registry apply its own default — relevance when a query is set, updated_at otherwise.
 
 ##### RegistryVisibility
 
@@ -22003,7 +32466,7 @@ Service-strategy execution-mode model.
 
 Classes:
 
-- **`Context`** – Owner/scope of a file in the filesystem service.
+- **`Context`** – Owner/scope of a record or a file in the storage and filesystem services.
 - **`ServicesMode`** – Mode for strategy execution.
 
 ##### Context
@@ -22017,9 +32480,9 @@ Classes:
               click digitalkin.models.services.services.Context href "" "digitalkin.models.services.services.Context"
 ```
 
-Owner/scope of a file in the filesystem service.
+Owner/scope of a record or a file in the storage and filesystem services.
 
-Mirrors the filesystem proto context kinds. MISSIONS/SETUP are the read/write owner contexts this strategy operates on; USERS/ORGANIZATIONS are read-only cross-owner scopes whose concrete id is resolved server-side from the request metadata (the client sends only the kind).
+Mirrors the proto context kinds. MISSIONS/SETUP are the read/write owner contexts. USERS is a cross-owner listing scope whose concrete id is resolved server-side from the request metadata (the client sends only the kind). ORGANIZATIONS has no backend yet: both strategies refuse it before any call.
 
 ##### ServicesMode
 
@@ -22045,6 +32508,7 @@ Classes:
 - **`ChatHistory`** – Storage chat history model for the OpenAI Archetype module.
 - **`DataType`** – Enum defining the types of data that can be stored.
 - **`FileHistory`** – File history model.
+- **`MissionRecord`** – SDK-owned state of one mission, stored in the mission collection.
 - **`Visibility`** – Read-access scope of a record, mirroring the storage proto kinds by name.
 
 ##### BaseMessage
@@ -22112,6 +32576,21 @@ Enum defining the types of data that can be stored.
 
 File history model.
 
+##### MissionRecord
+
+```
+              flowchart TD
+              digitalkin.models.services.storage.MissionRecord[MissionRecord]
+
+              
+
+              click digitalkin.models.services.storage.MissionRecord href "" "digitalkin.models.services.storage.MissionRecord"
+```
+
+SDK-owned state of one mission, stored in the `mission` collection.
+
+Registered on every module's storage by `ServicesConfig`.
+
 ##### Visibility
 
 ```
@@ -22133,6 +32612,7 @@ This package contain settings of sdk.
 
 Modules:
 
+- **`agui`** – AG-UI producer limits.
 - **`certificate`** – TLS/mTLS certificate volume settings.
 - **`client`** – Package for client settings.
 - **`gateway`** – Gateway settings — stream management, backpressure, queues, reaper.
@@ -22144,8 +32624,46 @@ Modules:
 - **`registry`** – Registry-scope runtime settings.
 - **`resilience`** – Resilience subsystem settings — bulkhead.
 - **`server`** – Package for server settings.
+- **`services_manager`** – services_manager toolkit limits.
 - **`task_manager`** – Task and job manager settings.
 - **`utils`** – This package contain channel base.
+
+#### agui
+
+AG-UI producer limits.
+
+Classes:
+
+- **`AgUiSettings`** – Bounds on what the SDK puts on, or accepts from, an AG-UI stream.
+
+Functions:
+
+- **`get_agui_settings`** – Process-wide AgUiSettings singleton.
+
+##### AgUiSettings
+
+```
+              flowchart TD
+              digitalkin.models.settings.agui.AgUiSettings[AgUiSettings]
+
+              
+
+              click digitalkin.models.settings.agui.AgUiSettings href "" "digitalkin.models.settings.agui.AgUiSettings"
+```
+
+Bounds on what the SDK puts on, or accepts from, an AG-UI stream.
+
+##### get_agui_settings
+
+```python
+get_agui_settings() -> AgUiSettings
+```
+
+Process-wide `AgUiSettings` singleton.
+
+Returns:
+
+- `AgUiSettings` – The shared AgUiSettings instance.
 
 #### certificate
 
@@ -22182,6 +32700,7 @@ Attributes:
 Methods:
 
 - **`get_client_certificate_paths`** – Resolve the client key, certificate and root CA used to dial the services provider.
+- **`get_server_ca_path`** – Resolve the root CA the module server authenticates its clients against.
 - **`get_server_certificate_paths`** – Resolve the module server's key, certificate and root CA.
 
 ###### get_client_certificate_paths
@@ -22208,6 +32727,22 @@ Raises:
 
 - `SecurityError` – If a required file is missing.
 
+###### get_server_ca_path
+
+```python
+get_server_ca_path() -> Path
+```
+
+Resolve the root CA the module server authenticates its clients against.
+
+Returns:
+
+- `Path` – The ca.crt of the server certificate volume.
+
+Raises:
+
+- `SecurityError` – If ca.crt is missing, so mutual TLS never starts without client authentication.
+
 ###### get_server_certificate_paths
 
 ```python
@@ -22228,7 +32763,7 @@ Returns:
 
 Raises:
 
-- `SecurityError` – If the server key or certificate is missing.
+- `SecurityError` – If the server key or certificate is missing, or ca.crt under mtls.
 
 ##### get_certificate_settings
 
@@ -22422,6 +32957,8 @@ Attributes:
 - **`max_retries`** (`NonNegativeInt`) – Retry attempts for a failed unary query.
 - **`backoff_base_ms`** (`NonNegativeFloat`) – Base backoff in milliseconds for query retries.
 - **`timeout`** (`NonNegativeFloat`) – Default per-query deadline in seconds.
+- **`upload_timeout`** (`PositiveFloat`) – Deadline in seconds of one UploadFiles call, which is never resent.
+- **`cost_flush_timeout`** (`NonNegativeFloat`) – Seconds a run's stop() and close() spend resending parked costs.
 
 ###### get_client_settings
 
@@ -22548,7 +33085,7 @@ Server-side dial-back auto-reconnect window and backoff.
 
 Resilience settings for in-module M2M outbound calls.
 
-Wraps every `GrpcCommunication.call_module` invocation with a TTL'd registry entry, a per-target circuit breaker, a process-wide concurrency cap, and per-call deadlines. All fields are env-overridable under the `DIGITALKIN_M2M_` prefix.
+Wraps every `GrpcCommunication.call_module` invocation with a TTL'd registry entry, a per-target circuit breaker, a process-wide concurrency cap, per-call deadlines and a resume window for a cut dial-back. All fields are env-overridable under the `DIGITALKIN_M2M_` prefix.
 
 ##### GatewayQueueSettings
 
@@ -22588,18 +33125,6 @@ Top-level gateway configuration.
 ```
 
 Redis Stream configuration for gateway data flow.
-
-Attributes:
-
-- **`from_seq_limit`** (`int`) – Hard ceiling on a client-supplied resume cursor.
-
-###### from_seq_limit
-
-```python
-from_seq_limit: int
-```
-
-Hard ceiling on a client-supplied resume cursor.
 
 ##### get_gateway_settings
 
@@ -23044,6 +33569,7 @@ Settings for a server channel.
 Attributes:
 
 - **`advertise_host`** (`str | None`) – Public hostname/IP sent to registry for discovery. Falls back to host if not set.
+- **`advertise_port`** (`int | None`) – Public port sent to registry for discovery. Falls back to port if not set.
 - **`database_url`** (`str | None`) – Database URL for registry data storage
 
 Methods:
@@ -23062,6 +33588,18 @@ The server address.
 Returns:
 
 - `str` – The formatted address string
+
+###### advertise_address
+
+```python
+advertise_address: tuple[str, int]
+```
+
+`(host, port)` the module announces: the advertised values, else the listening ones.
+
+Returns:
+
+- `tuple[str, int]` – The public host and port the registry and dial-back callers should reach.
 
 ###### validate_credentials
 
@@ -23148,6 +33686,7 @@ Attributes:
 - **`max_send_message_length`** (`NonNegativeInt`) – Maximum message size the server can send, in bytes.
 - **`max_pings_without_data`** (`NonNegativeInt`) – Maximum number of pings the server allows without receiving any data.
 - **`keepalive_permit_without_calls`** (`bool`) – Allow clients to send keepalive pings even when there are no active RPCs.
+- **`validation_offload_bytes`** (`NonNegativeInt`) – Request size above which buf.validate runs in a worker thread.
 
 ###### options
 
@@ -23195,7 +33734,6 @@ Attributes:
 - **`channel`** (`ServerChannelSettings`) – Settings for the server channel.
 - **`grpc`** (`GrpcServerSettings`) – Settings for the gRPC server.
 - **`profiling`** (`ProfilingSettings`) – Profiling and debugging configuration.
-- **`health_check`** (`bool`) – Whether to enable the health check service.
 - **`reflection`** (`bool`) – Whether to enable reflection for the server.
 - **`max_concurrent_rpcs`** (`NonNegativeInt`) – Maximum number of RPCs handled in parallel by the server.
 - **`max_workers`** (`NonNegativeInt`) – Maximum number of workers for sync mode.
@@ -23221,7 +33759,7 @@ Module servicer settings.
 
 Classes:
 
-- **`ModuleServicerSettings`** – Caching and timeout settings for ModuleServicer.
+- **`ModuleServicerSettings`** – Caching settings for ModuleServicer.
 
 Functions:
 
@@ -23238,7 +33776,7 @@ Functions:
               click digitalkin.models.settings.server.servicer.ModuleServicerSettings href "" "digitalkin.models.settings.server.servicer.ModuleServicerSettings"
 ```
 
-Caching and timeout settings for ModuleServicer.
+Caching settings for ModuleServicer.
 
 ###### get_module_servicer_settings
 
@@ -23253,6 +33791,43 @@ Tests must call `get_module_servicer_settings.cache_clear()` after mutating env.
 Returns:
 
 - `ModuleServicerSettings` – The shared ModuleServicerSettings instance.
+
+#### services_manager
+
+`services_manager` toolkit limits.
+
+Classes:
+
+- **`ServicesManagerSettings`** – How much of a service the services_manager toolkit hands the model at once.
+
+Functions:
+
+- **`get_services_manager_settings`** – Process-wide ServicesManagerSettings singleton.
+
+##### ServicesManagerSettings
+
+```
+              flowchart TD
+              digitalkin.models.settings.services_manager.ServicesManagerSettings[ServicesManagerSettings]
+
+              
+
+              click digitalkin.models.settings.services_manager.ServicesManagerSettings href "" "digitalkin.models.settings.services_manager.ServicesManagerSettings"
+```
+
+How much of a service the `services_manager` toolkit hands the model at once.
+
+##### get_services_manager_settings
+
+```python
+get_services_manager_settings() -> ServicesManagerSettings
+```
+
+Process-wide `ServicesManagerSettings` singleton.
+
+Returns:
+
+- `ServicesManagerSettings` – The shared ServicesManagerSettings instance.
 
 #### task_manager
 
@@ -23623,6 +34198,8 @@ Module package for DigitalKin.
 Modules:
 
 - **`archetype_module`** – ArchetypeModule extends BaseModule to implement specific module types.
+- **`tool_error`** – Failure a trigger raises with a message the calling agent can act on.
+- **`tool_http`** – HTTP client for tool modules: every failure becomes a ToolError the calling agent can act on.
 - **`tool_module`** – ToolModule extends BaseModule to implement specific module types.
 - **`trigger_handler`** – Definition of the Trigger type.
 - **`triggers`** – Built-in SDK triggers.
@@ -23630,6 +34207,8 @@ Modules:
 Classes:
 
 - **`ArchetypeModule`** – ArchetypeModule extends BaseModule to implement specific module types.
+- **`ToolError`** – A trigger failure whose message is written for the calling agent.
+- **`ToolHttpClient`** – Pooled httpx.AsyncClient with retries, a streamed size cap, an optional SSRF guard and typed failures.
 - **`ToolModule`** – ToolModule extends BaseModule to implement specific module types.
 - **`TriggerHandler`** – Base class for all input-trigger handlers.
 
@@ -23691,6 +34270,7 @@ Methods:
 
 - **`__init_subclass__`** – Ensure each subclass has its own copy of mutable class variables.
 - **`build_registry_documentation`** – Assemble the registry documentation: author description + LLM-readable trigger table.
+- **`build_registry_schemas`** – Collect the schemas sent at registration, keyed by RegisterModuleRequest field.
 - **`cleanup`** – Run the module.
 - **`clear_shared`** – Swap shared cache with a fresh dict.
 - **`create_config_setup_model`** – Create the setup model from the setup data.
@@ -23757,6 +34337,20 @@ Returns:
 Raises:
 
 - `ValueError` – If the module declares no description.
+
+#### build_registry_schemas
+
+```python
+build_registry_schemas() -> dict[str, dict[str, Any]]
+```
+
+Collect the schemas sent at registration, keyed by `RegisterModuleRequest` field.
+
+Each is the `llm_format=True` form: `{"json_schema": ...}`, plus `"ui_schema"` for the secret and config-setup forms. Covers every schema served by `ModuleService` except the user-info one. The registry requires each of them: a schema the module does not declare, or fails to build, is sent as an empty object so registration still goes through.
+
+Returns:
+
+- `dict[str, dict[str, Any]]` – Parsed schema per request field name.
 
 #### cleanup
 
@@ -24185,10 +34779,352 @@ Parameters:
 #### stop
 
 ```python
-stop() -> None
+stop(cancel_reason: str | None = None) -> None
 ```
 
 Stop the module. Idempotent — second call is a no-op.
+
+A cancelled module (status `CANCELLED` or a `cancel_reason` given) closes its AG-UI run, then emits `stream.cancelled` right before `stream.end`. A user's cancel or stop signal ends the run as `RUN_FINISHED` cancelled; any other cause (shutdown, timeout, unknown) as a retryable `RUN_ERROR` `RUN_INTERRUPTED`.
+
+A `cleanup()` that raises, or a cancel landing in it, still ends the stream; the cancel ends it as cancelled.
+
+Parameters:
+
+- ##### **`cancel_reason`**
+
+  (`str | None`, default: `None` ) – Cancellation reason carried by stream.cancelled; read from the task session when the module was cancelled without one.
+
+Raises:
+
+- `CancelledError` – A cancel that landed in cleanup(), raised again once the stream ended.
+
+### ToolError
+
+```python
+ToolError(message: str, *, retryable: bool | None = None)
+```
+
+```
+              flowchart TD
+              digitalkin.modules.ToolError[ToolError]
+              digitalkin.exceptions.DigitalKinError[DigitalKinError]
+
+                              digitalkin.exceptions.DigitalKinError --> digitalkin.modules.ToolError
+                
+
+
+              click digitalkin.modules.ToolError href "" "digitalkin.modules.ToolError"
+              click digitalkin.exceptions.DigitalKinError href "" "digitalkin.exceptions.DigitalKinError"
+```
+
+A trigger failure whose message is written for the calling agent.
+
+The SDK answers it as `MODULE_FAILED` with this message (redacted) and the retry hint, and logs it without a traceback. Any other exception is answered the same way with `<Type>: <text>`.
+
+Parameters:
+
+- #### **`message`**
+
+  (`str`) – What failed and what the agent can do about it.
+
+- #### **`retryable`**
+
+  (`bool | None`, default: `None` ) – True when a later call can succeed, False when the same call fails again, None when unknown.
+
+Methods:
+
+- **`redact`** – Mask URL query strings, URL credentials and credential values in a failure text.
+- **`redact_exception`** – Copy an exception and its cause chain for a log: each link keeps its frames, with a redacted text.
+
+#### redact
+
+```python
+redact(text: str) -> str
+```
+
+Mask URL query strings, URL credentials and credential values in a failure text.
+
+Credential keys match as the suffix of snake, kebab or camel keys (`refresh_token`, `x-api-key`, `aws_secret_access_key`, `Ocp-Apim-Subscription-Key`, `X-Auth`, `API key`...) in `key=value`, `key: value`, JSON and form encodings, a `('key', 'value')` pair, bytes included (gRPC metadata, httpx header items and `Headers.raw`) and `key='key' value='value'`. Pydantic's `input_value` is masked whatever the field. A quoted value is masked across line breaks, a list or object value whole (past one nested level, up to the end of the text), an unquoted PEM block through its `-----END …-----` line (or to the end). Any other unquoted value is masked up to the next space, so the word after `credentials:`, `API key:` or `passphrase:` is masked even in prose. After a bare `auth` key (`auth`, `X-Auth`, `OAuth`) it is masked only when it looks like a token (a digit or a symbol, an upper-case letter past the first, or 16 characters or more), so `auth: timeout after 30 s` and `auth: Bearer realm` stay; an `Authorization` value is masked whatever it holds. A bare bearer token is masked in any case when it holds a digit or a symbol, or 16 characters or more: a short word after `Bearer` is prose (`Bearer token`, `Bearer realm`).
+
+Parameters:
+
+- ##### **`text`**
+
+  (`str`) – The failure text.
+
+Returns:
+
+- `str` – The text with every URL query string, URL userinfo, bearer token and credential value masked.
+
+#### redact_exception
+
+```python
+redact_exception(error: BaseException) -> Exception
+```
+
+Copy an exception and its cause chain for a log: each link keeps its frames, with a redacted text.
+
+Each copy reads `<Type>: <text>` redacted (`<Type>` alone for an empty text) and links to the copies of its `__cause__` and `__context__` as the original does, so a logged traceback shows the whole chain and no credential. The copies hold the original frames: a caller that binds the result to a local drops it after the log call, or its own frame stays alive in a cycle until the next collection.
+
+Parameters:
+
+- ##### **`error`**
+
+  (`BaseException`) – The exception raised.
+
+Returns:
+
+- `Exception` – The redacted copy of error, to pass as exc_info.
+
+### ToolHttpClient
+
+```python
+ToolHttpClient(
+    name: str,
+    *,
+    base_url: str = "",
+    headers: dict[str, str] | None = None,
+    timeout_s: float = 30.0,
+    max_bytes: int = 10000000,
+    retries: int = 2,
+    max_retry_wait_s: float = 30.0,
+    ssrf_guard: bool = False,
+    max_redirects: int = 5,
+    http2: bool = True,
+    transport: AsyncBaseTransport | None = None,
+)
+```
+
+Pooled `httpx.AsyncClient` with retries, a streamed size cap, an optional SSRF guard and typed failures.
+
+A 429, a 502/503/504 and a transport error or timeout are resent with backoff (`Retry-After` first); 5xx and transport errors only for idempotent methods. A body over `max_bytes` stops the download. Every failure is a `ToolError` naming the method and path, never the query string nor a token-like run of a path. Create one per module and `aclose` it in `cleanup`.
+
+Parameters:
+
+- #### **`name`**
+
+  (`str`) – The service named in messages and logs ("PubMed").
+
+- #### **`base_url`**
+
+  (`str`, default: `''` ) – Prefix of relative request URLs.
+
+- #### **`headers`**
+
+  (`dict[str, str] | None`, default: `None` ) – Headers sent on every request to the base_url origin, or without a base_url host to the origin of the URL called (credentials belong here, not in the query string); a hop to another origin carries only the neutral ones and its own.
+
+- #### **`timeout_s`**
+
+  (`float`, default: `30.0` ) – Default timeout of one attempt.
+
+- #### **`max_bytes`**
+
+  (`int`, default: `10000000` ) – Largest response body read, counted on the wire (Accept-Encoding: identity is asked).
+
+- #### **`retries`**
+
+  (`int`, default: `2` ) – Resends after the first attempt.
+
+- #### **`max_retry_wait_s`**
+
+  (`float`, default: `30.0` ) – Longest wait before a resend; a longer Retry-After is not waited for.
+
+- #### **`ssrf_guard`**
+
+  (`bool`, default: `False` ) – Refuse hosts that resolve to private, loopback, link-local or reserved addresses, on every redirect hop, and connect to the vetted address. Set it when the URL comes from the user or the model.
+
+- #### **`max_redirects`**
+
+  (`int`, default: `5` ) – Redirects followed before the request fails. Every hop is checked against the home origin for headers; a request's own headers keep only the neutral ones from its first change of origin. A 307/308 hop resends the body, as HTTP requires; a hop switched to GET drops the body and every Content-\* header.
+
+- #### **`http2`**
+
+  (`bool`, default: `True` ) – Negotiate HTTP/2 with servers that offer it.
+
+- #### **`transport`**
+
+  (`AsyncBaseTransport | None`, default: `None` ) – Transport override, for tests.
+
+Methods:
+
+- **`aclose`** – Close the connection pool.
+- **`get_json`** – GET url and decode its JSON body.
+- **`json_of`** – Decode a response body as JSON.
+- **`post_json`** – POST to url and decode its JSON body.
+- **`request`** – Send a request with retries and return the successful response, body read.
+- **`retry_after`** – Seconds the server asks to wait: Retry-After, else RateLimit-Reset or X-RateLimit-Reset-In.
+- **`status_failure`** – Turn a non-2xx answer into a ToolError; override it to add service-specific guidance.
+
+#### aclose
+
+```python
+aclose() -> None
+```
+
+Close the connection pool.
+
+#### get_json
+
+```python
+get_json(url: str, **kwargs: Any) -> Any
+```
+
+GET `url` and decode its JSON body.
+
+Parameters:
+
+- ##### **`url`**
+
+  (`str`) – Absolute URL, or a path under base_url.
+
+- ##### **`**kwargs`**
+
+  (`Any`, default: `{}` ) – Passed to :meth:request.
+
+Returns:
+
+- `Any` – The decoded JSON.
+
+#### json_of
+
+```python
+json_of(response: Response) -> Any
+```
+
+Decode a response body as JSON.
+
+Parameters:
+
+- ##### **`response`**
+
+  (`Response`) – A response returned by :meth:request.
+
+Returns:
+
+- `Any` – The decoded JSON.
+
+Raises:
+
+- `ToolError` – The body is not JSON (retryable: a proxy or an outage page answered).
+
+#### post_json
+
+```python
+post_json(url: str, **kwargs: Any) -> Any
+```
+
+POST to `url` and decode its JSON body.
+
+Parameters:
+
+- ##### **`url`**
+
+  (`str`) – Absolute URL, or a path under base_url.
+
+- ##### **`**kwargs`**
+
+  (`Any`, default: `{}` ) – Passed to :meth:request.
+
+Returns:
+
+- `Any` – The decoded JSON.
+
+#### request
+
+```python
+request(
+    method: str,
+    url: str,
+    *,
+    params: dict[str, Any] | None = None,
+    json: Any = None,
+    data: Any = None,
+    files: Any = None,
+    headers: dict[str, str] | None = None,
+    timeout_s: float | None = None,
+) -> Response
+```
+
+Send a request with retries and return the successful response, body read.
+
+Parameters:
+
+- ##### **`method`**
+
+  (`str`) – HTTP method.
+
+- ##### **`url`**
+
+  (`str`) – Absolute URL, or a path under base_url.
+
+- ##### **`params`**
+
+  (`dict[str, Any] | None`, default: `None` ) – Query parameters.
+
+- ##### **`json`**
+
+  (`Any`, default: `None` ) – JSON body.
+
+- ##### **`data`**
+
+  (`Any`, default: `None` ) – Form body.
+
+- ##### **`files`**
+
+  (`Any`, default: `None` ) – Multipart files.
+
+- ##### **`headers`**
+
+  (`dict[str, str] | None`, default: `None` ) – Extra headers for this request.
+
+- ##### **`timeout_s`**
+
+  (`float | None`, default: `None` ) – Timeout of each attempt, instead of the client's.
+
+Returns:
+
+- `Response` – The 2xx response, its body read (at most max_bytes).
+
+Raises:
+
+- `ToolError` – On a non-2xx answer, a timeout, a transport error, a body over max_bytes or a refused host.
+
+#### retry_after
+
+```python
+retry_after(response: Response) -> float | None
+```
+
+Seconds the server asks to wait: `Retry-After`, else `RateLimit-Reset` or `X-RateLimit-Reset-In`.
+
+Parameters:
+
+- ##### **`response`**
+
+  (`Response`) – The failed response.
+
+Returns:
+
+- `float | None` – The delay in seconds (an HTTP-date is counted from now), at most a day, or None when no header carries a
+- `float | None` – number or a date.
+
+#### status_failure
+
+```python
+status_failure(response: Response) -> ToolError
+```
+
+Turn a non-2xx answer into a ToolError; override it to add service-specific guidance.
+
+Parameters:
+
+- ##### **`response`**
+
+  (`Response`) – The final non-2xx response, body read.
+
+Returns:
+
+- `ToolError` – The error: 408, 425, 429 and 5xx are retryable, every other status is not.
 
 ### ToolModule
 
@@ -24246,8 +35182,9 @@ Parameters:
 
 Methods:
 
-- **`__init_subclass__`** – Ensure each subclass has its own copy of mutable class variables.
+- **`__init_subclass__`** – Require a display_name on every tool trigger of the subclass's own input_format.
 - **`build_registry_documentation`** – Assemble the registry documentation: author description + LLM-readable trigger table.
+- **`build_registry_schemas`** – Collect the schemas sent at registration, keyed by RegisterModuleRequest field.
 - **`cleanup`** – Run the module.
 - **`clear_shared`** – Swap shared cache with a fresh dict.
 - **`create_config_setup_model`** – Create the setup model from the setup data.
@@ -24295,7 +35232,11 @@ Returns:
 __init_subclass__(**kwargs: Any) -> None
 ```
 
-Ensure each subclass has its own copy of mutable class variables.
+Require a `display_name` on every tool trigger of the subclass's own `input_format`.
+
+Raises:
+
+- `TypeError` – When a tool trigger declares no display_name.
 
 #### build_registry_documentation
 
@@ -24314,6 +35255,20 @@ Returns:
 Raises:
 
 - `ValueError` – If the module declares no description.
+
+#### build_registry_schemas
+
+```python
+build_registry_schemas() -> dict[str, dict[str, Any]]
+```
+
+Collect the schemas sent at registration, keyed by `RegisterModuleRequest` field.
+
+Each is the `llm_format=True` form: `{"json_schema": ...}`, plus `"ui_schema"` for the secret and config-setup forms. Covers every schema served by `ModuleService` except the user-info one. The registry requires each of them: a schema the module does not declare, or fails to build, is sent as an empty object so registration still goes through.
+
+Returns:
+
+- `dict[str, dict[str, Any]]` – Parsed schema per request field name.
 
 #### cleanup
 
@@ -24742,10 +35697,24 @@ Parameters:
 #### stop
 
 ```python
-stop() -> None
+stop(cancel_reason: str | None = None) -> None
 ```
 
 Stop the module. Idempotent — second call is a no-op.
+
+A cancelled module (status `CANCELLED` or a `cancel_reason` given) closes its AG-UI run, then emits `stream.cancelled` right before `stream.end`. A user's cancel or stop signal ends the run as `RUN_FINISHED` cancelled; any other cause (shutdown, timeout, unknown) as a retryable `RUN_ERROR` `RUN_INTERRUPTED`.
+
+A `cleanup()` that raises, or a cancel landing in it, still ends the stream; the cancel ends it as cancelled.
+
+Parameters:
+
+- ##### **`cancel_reason`**
+
+  (`str | None`, default: `None` ) – Cancellation reason carried by stream.cancelled; read from the task session when the module was cancelled without one.
+
+Raises:
+
+- `CancelledError` – A cancel that landed in cleanup(), raised again once the stream ended.
 
 ### TriggerHandler
 
@@ -24800,8 +35769,8 @@ Methods:
 - **`__init_subclass__`** – Build dispatch table from unbound method references.
 - **`add_cost`** – Add a cost entry using the cost strategy.
 - **`append_files_history`** – Append files to file history.
-- **`clear_fh_mission_cache`** – Remove a mission's entries from in-memory caches after flush.
-- **`flush_file_history`** – Flush the current mission's dirty file history to storage.
+- **`clear_fh_mission_cache`** – Remove a mission's view and this handler's pending state from in-memory caches after flush.
+- **`flush_file_history`** – Flush this handler's pending files of context's mission to storage.
 - **`get_cost`** – Get cost entries for a specific name.
 - **`get_costs`** – Get filtered cost entries.
 - **`handle`** – Asynchronously processes the input data specific to Handler and streams results via the provided callback.
@@ -24810,6 +35779,7 @@ Methods:
 - **`log_error`** – Log error message using the callbacks strategy.
 - **`log_info`** – Log info message using the callbacks strategy.
 - **`log_warning`** – Log warning message using the callbacks strategy.
+- **`mission_title`** – Title to propose for the mission, emitted once as a mission_title custom event.
 - **`read_storage`** – Read data from storage.
 - **`send_message`** – Convert agent event to AG-UI protocol and send via context callbacks.
 - **`store_storage`** – Store data using the storage strategy.
@@ -24860,7 +35830,7 @@ append_files_history(context: ModuleContext, files: list[FileMetadata]) -> None
 
 Append files to file history.
 
-Files are added to the in-memory cache immediately. A storage write is deferred until the batch threshold is reached (default 10, env: DIGITALKIN_MODULE_FILE_HISTORY_FLUSH_THRESHOLD) or flush_file_history().
+Files are added to the in-memory cache immediately. A storage write is deferred until the pending files reach the batch threshold (default 10, env: DIGITALKIN_MODULE_FILE_HISTORY_FLUSH_THRESHOLD) or flush_file_history().
 
 Parameters:
 
@@ -24872,13 +35842,17 @@ Parameters:
 
   (`list[FileMetadata]`) – Files to append.
 
+Raises:
+
+- `StorageServiceError` – When the history cannot be read from storage; the files are not recorded.
+
 #### clear_fh_mission_cache
 
 ```python
 clear_fh_mission_cache(context: ModuleContext) -> None
 ```
 
-Remove a mission's entries from in-memory caches after flush.
+Remove a mission's view and this handler's pending state from in-memory caches after flush.
 
 Parameters:
 
@@ -24892,9 +35866,9 @@ Parameters:
 flush_file_history(context: ModuleContext) -> None
 ```
 
-Flush the current mission's dirty file history to storage.
+Flush this handler's pending files of context's mission to storage.
 
-Only flushes the key belonging to context's mission_id, preventing cross-mission contamination when handlers are shared.
+Only flushes the record of context's mission, preventing cross-mission contamination when handlers are shared.
 
 Parameters:
 
@@ -24999,7 +35973,7 @@ load_file_history(context: ModuleContext) -> FileHistory
 
 Load file history for the current session.
 
-Returns cached history on subsequent calls to avoid gRPC reads.
+Returns cached history on subsequent calls to avoid gRPC reads. A failed load is not cached: the next call reads again.
 
 Parameters:
 
@@ -25098,6 +36072,27 @@ Parameters:
 - ##### **`*args`**
 
   (`Any`, default: `()` ) – Format arguments for lazy string interpolation
+
+#### mission_title
+
+```python
+mission_title(context: ModuleContext) -> str | None
+```
+
+Title to propose for the mission, emitted once as a `mission_title` custom event.
+
+Override it in the trigger to name the mission; without an override no title task runs. Called as a background task on each `RUN_STARTED` until the mission has a title, so it runs alongside the agent; `RUN_FINISHED` waits for it and `RUN_ERROR` cancels it. Return None while the conversation does not say enough: after `mission_title_attempts` such runs the SDK emits a null title and stops asking.
+
+Parameters:
+
+- ##### **`context`**
+
+  (`ModuleContext`) – Module context of the run being started.
+
+Returns:
+
+- `str | None` – The title to emit, already cleaned, or None (or an empty string) when there is not
+- `str | None` – enough context yet.
 
 #### read_storage
 
@@ -25339,6 +36334,7 @@ Methods:
 
 - **`__init_subclass__`** – Ensure each subclass has its own copy of mutable class variables.
 - **`build_registry_documentation`** – Assemble the registry documentation: author description + LLM-readable trigger table.
+- **`build_registry_schemas`** – Collect the schemas sent at registration, keyed by RegisterModuleRequest field.
 - **`cleanup`** – Run the module.
 - **`clear_shared`** – Swap shared cache with a fresh dict.
 - **`create_config_setup_model`** – Create the setup model from the setup data.
@@ -25405,6 +36401,20 @@ Returns:
 Raises:
 
 - `ValueError` – If the module declares no description.
+
+##### build_registry_schemas
+
+```python
+build_registry_schemas() -> dict[str, dict[str, Any]]
+```
+
+Collect the schemas sent at registration, keyed by `RegisterModuleRequest` field.
+
+Each is the `llm_format=True` form: `{"json_schema": ...}`, plus `"ui_schema"` for the secret and config-setup forms. Covers every schema served by `ModuleService` except the user-info one. The registry requires each of them: a schema the module does not declare, or fails to build, is sent as an empty object so registration still goes through.
+
+Returns:
+
+- `dict[str, dict[str, Any]]` – Parsed schema per request field name.
 
 ##### cleanup
 
@@ -25833,10 +36843,442 @@ Parameters:
 ##### stop
 
 ```python
-stop() -> None
+stop(cancel_reason: str | None = None) -> None
 ```
 
 Stop the module. Idempotent — second call is a no-op.
+
+A cancelled module (status `CANCELLED` or a `cancel_reason` given) closes its AG-UI run, then emits `stream.cancelled` right before `stream.end`. A user's cancel or stop signal ends the run as `RUN_FINISHED` cancelled; any other cause (shutdown, timeout, unknown) as a retryable `RUN_ERROR` `RUN_INTERRUPTED`.
+
+A `cleanup()` that raises, or a cancel landing in it, still ends the stream; the cancel ends it as cancelled.
+
+Parameters:
+
+- ###### **`cancel_reason`**
+
+  (`str | None`, default: `None` ) – Cancellation reason carried by stream.cancelled; read from the task session when the module was cancelled without one.
+
+Raises:
+
+- `CancelledError` – A cancel that landed in cleanup(), raised again once the stream ended.
+
+### tool_error
+
+Failure a trigger raises with a message the calling agent can act on.
+
+Classes:
+
+- **`ToolError`** – A trigger failure whose message is written for the calling agent.
+
+#### ToolError
+
+```python
+ToolError(message: str, *, retryable: bool | None = None)
+```
+
+```
+              flowchart TD
+              digitalkin.modules.tool_error.ToolError[ToolError]
+              digitalkin.exceptions.DigitalKinError[DigitalKinError]
+
+                              digitalkin.exceptions.DigitalKinError --> digitalkin.modules.tool_error.ToolError
+                
+
+
+              click digitalkin.modules.tool_error.ToolError href "" "digitalkin.modules.tool_error.ToolError"
+              click digitalkin.exceptions.DigitalKinError href "" "digitalkin.exceptions.DigitalKinError"
+```
+
+A trigger failure whose message is written for the calling agent.
+
+The SDK answers it as `MODULE_FAILED` with this message (redacted) and the retry hint, and logs it without a traceback. Any other exception is answered the same way with `<Type>: <text>`.
+
+Parameters:
+
+- ##### **`message`**
+
+  (`str`) – What failed and what the agent can do about it.
+
+- ##### **`retryable`**
+
+  (`bool | None`, default: `None` ) – True when a later call can succeed, False when the same call fails again, None when unknown.
+
+Methods:
+
+- **`redact`** – Mask URL query strings, URL credentials and credential values in a failure text.
+- **`redact_exception`** – Copy an exception and its cause chain for a log: each link keeps its frames, with a redacted text.
+
+##### redact
+
+```python
+redact(text: str) -> str
+```
+
+Mask URL query strings, URL credentials and credential values in a failure text.
+
+Credential keys match as the suffix of snake, kebab or camel keys (`refresh_token`, `x-api-key`, `aws_secret_access_key`, `Ocp-Apim-Subscription-Key`, `X-Auth`, `API key`...) in `key=value`, `key: value`, JSON and form encodings, a `('key', 'value')` pair, bytes included (gRPC metadata, httpx header items and `Headers.raw`) and `key='key' value='value'`. Pydantic's `input_value` is masked whatever the field. A quoted value is masked across line breaks, a list or object value whole (past one nested level, up to the end of the text), an unquoted PEM block through its `-----END …-----` line (or to the end). Any other unquoted value is masked up to the next space, so the word after `credentials:`, `API key:` or `passphrase:` is masked even in prose. After a bare `auth` key (`auth`, `X-Auth`, `OAuth`) it is masked only when it looks like a token (a digit or a symbol, an upper-case letter past the first, or 16 characters or more), so `auth: timeout after 30 s` and `auth: Bearer realm` stay; an `Authorization` value is masked whatever it holds. A bare bearer token is masked in any case when it holds a digit or a symbol, or 16 characters or more: a short word after `Bearer` is prose (`Bearer token`, `Bearer realm`).
+
+Parameters:
+
+- ###### **`text`**
+
+  (`str`) – The failure text.
+
+Returns:
+
+- `str` – The text with every URL query string, URL userinfo, bearer token and credential value masked.
+
+##### redact_exception
+
+```python
+redact_exception(error: BaseException) -> Exception
+```
+
+Copy an exception and its cause chain for a log: each link keeps its frames, with a redacted text.
+
+Each copy reads `<Type>: <text>` redacted (`<Type>` alone for an empty text) and links to the copies of its `__cause__` and `__context__` as the original does, so a logged traceback shows the whole chain and no credential. The copies hold the original frames: a caller that binds the result to a local drops it after the log call, or its own frame stays alive in a cycle until the next collection.
+
+Parameters:
+
+- ###### **`error`**
+
+  (`BaseException`) – The exception raised.
+
+Returns:
+
+- `Exception` – The redacted copy of error, to pass as exc_info.
+
+### tool_http
+
+HTTP client for tool modules: every failure becomes a ToolError the calling agent can act on.
+
+Classes:
+
+- **`PinnedTransport`** – Transport whose connections go to the address the SSRF guard vetted, keeping the hostname for Host and SNI.
+- **`ToolHttpClient`** – Pooled httpx.AsyncClient with retries, a streamed size cap, an optional SSRF guard and typed failures.
+
+#### PinnedTransport
+
+```python
+PinnedTransport(*, http2: bool)
+```
+
+```
+              flowchart TD
+              digitalkin.modules.tool_http.PinnedTransport[PinnedTransport]
+
+              
+
+              click digitalkin.modules.tool_http.PinnedTransport href "" "digitalkin.modules.tool_http.PinnedTransport"
+```
+
+Transport whose connections go to the address the SSRF guard vetted, keeping the hostname for Host and SNI.
+
+A DNS answer that changes between the check and the connection (rebinding) is never used: the connection opens to the pinned address, and a host with no pin is refused.
+
+Parameters:
+
+- ##### **`http2`**
+
+  (`bool`) – Negotiate HTTP/2 with servers that offer it.
+
+Methods:
+
+- **`connect_tcp`** – Open a TCP connection to the address vetted for host.
+
+##### connect_tcp
+
+```python
+connect_tcp(
+    host: str,
+    port: int,
+    timeout: float | None = None,
+    local_address: str | None = None,
+    socket_options: Iterable[Any] | None = None,
+) -> AsyncNetworkStream
+```
+
+Open a TCP connection to the address vetted for `host`.
+
+Parameters:
+
+- ###### **`host`**
+
+  (`str`) – The hostname httpcore connects for.
+
+- ###### **`port`**
+
+  (`int`) – The port.
+
+- ###### **`timeout`**
+
+  (`float | None`, default: `None` ) – Connect timeout.
+
+- ###### **`local_address`**
+
+  (`str | None`, default: `None` ) – Local address to bind.
+
+- ###### **`socket_options`**
+
+  (`Iterable[Any] | None`, default: `None` ) – Socket options.
+
+Returns:
+
+- `AsyncNetworkStream` – The connected stream.
+
+Raises:
+
+- `ConnectError` – host was not vetted by the SSRF guard.
+
+#### ToolHttpClient
+
+```python
+ToolHttpClient(
+    name: str,
+    *,
+    base_url: str = "",
+    headers: dict[str, str] | None = None,
+    timeout_s: float = 30.0,
+    max_bytes: int = 10000000,
+    retries: int = 2,
+    max_retry_wait_s: float = 30.0,
+    ssrf_guard: bool = False,
+    max_redirects: int = 5,
+    http2: bool = True,
+    transport: AsyncBaseTransport | None = None,
+)
+```
+
+Pooled `httpx.AsyncClient` with retries, a streamed size cap, an optional SSRF guard and typed failures.
+
+A 429, a 502/503/504 and a transport error or timeout are resent with backoff (`Retry-After` first); 5xx and transport errors only for idempotent methods. A body over `max_bytes` stops the download. Every failure is a `ToolError` naming the method and path, never the query string nor a token-like run of a path. Create one per module and `aclose` it in `cleanup`.
+
+Parameters:
+
+- ##### **`name`**
+
+  (`str`) – The service named in messages and logs ("PubMed").
+
+- ##### **`base_url`**
+
+  (`str`, default: `''` ) – Prefix of relative request URLs.
+
+- ##### **`headers`**
+
+  (`dict[str, str] | None`, default: `None` ) – Headers sent on every request to the base_url origin, or without a base_url host to the origin of the URL called (credentials belong here, not in the query string); a hop to another origin carries only the neutral ones and its own.
+
+- ##### **`timeout_s`**
+
+  (`float`, default: `30.0` ) – Default timeout of one attempt.
+
+- ##### **`max_bytes`**
+
+  (`int`, default: `10000000` ) – Largest response body read, counted on the wire (Accept-Encoding: identity is asked).
+
+- ##### **`retries`**
+
+  (`int`, default: `2` ) – Resends after the first attempt.
+
+- ##### **`max_retry_wait_s`**
+
+  (`float`, default: `30.0` ) – Longest wait before a resend; a longer Retry-After is not waited for.
+
+- ##### **`ssrf_guard`**
+
+  (`bool`, default: `False` ) – Refuse hosts that resolve to private, loopback, link-local or reserved addresses, on every redirect hop, and connect to the vetted address. Set it when the URL comes from the user or the model.
+
+- ##### **`max_redirects`**
+
+  (`int`, default: `5` ) – Redirects followed before the request fails. Every hop is checked against the home origin for headers; a request's own headers keep only the neutral ones from its first change of origin. A 307/308 hop resends the body, as HTTP requires; a hop switched to GET drops the body and every Content-\* header.
+
+- ##### **`http2`**
+
+  (`bool`, default: `True` ) – Negotiate HTTP/2 with servers that offer it.
+
+- ##### **`transport`**
+
+  (`AsyncBaseTransport | None`, default: `None` ) – Transport override, for tests.
+
+Methods:
+
+- **`aclose`** – Close the connection pool.
+- **`get_json`** – GET url and decode its JSON body.
+- **`json_of`** – Decode a response body as JSON.
+- **`post_json`** – POST to url and decode its JSON body.
+- **`request`** – Send a request with retries and return the successful response, body read.
+- **`retry_after`** – Seconds the server asks to wait: Retry-After, else RateLimit-Reset or X-RateLimit-Reset-In.
+- **`status_failure`** – Turn a non-2xx answer into a ToolError; override it to add service-specific guidance.
+
+##### aclose
+
+```python
+aclose() -> None
+```
+
+Close the connection pool.
+
+##### get_json
+
+```python
+get_json(url: str, **kwargs: Any) -> Any
+```
+
+GET `url` and decode its JSON body.
+
+Parameters:
+
+- ###### **`url`**
+
+  (`str`) – Absolute URL, or a path under base_url.
+
+- ###### **`**kwargs`**
+
+  (`Any`, default: `{}` ) – Passed to :meth:request.
+
+Returns:
+
+- `Any` – The decoded JSON.
+
+##### json_of
+
+```python
+json_of(response: Response) -> Any
+```
+
+Decode a response body as JSON.
+
+Parameters:
+
+- ###### **`response`**
+
+  (`Response`) – A response returned by :meth:request.
+
+Returns:
+
+- `Any` – The decoded JSON.
+
+Raises:
+
+- `ToolError` – The body is not JSON (retryable: a proxy or an outage page answered).
+
+##### post_json
+
+```python
+post_json(url: str, **kwargs: Any) -> Any
+```
+
+POST to `url` and decode its JSON body.
+
+Parameters:
+
+- ###### **`url`**
+
+  (`str`) – Absolute URL, or a path under base_url.
+
+- ###### **`**kwargs`**
+
+  (`Any`, default: `{}` ) – Passed to :meth:request.
+
+Returns:
+
+- `Any` – The decoded JSON.
+
+##### request
+
+```python
+request(
+    method: str,
+    url: str,
+    *,
+    params: dict[str, Any] | None = None,
+    json: Any = None,
+    data: Any = None,
+    files: Any = None,
+    headers: dict[str, str] | None = None,
+    timeout_s: float | None = None,
+) -> Response
+```
+
+Send a request with retries and return the successful response, body read.
+
+Parameters:
+
+- ###### **`method`**
+
+  (`str`) – HTTP method.
+
+- ###### **`url`**
+
+  (`str`) – Absolute URL, or a path under base_url.
+
+- ###### **`params`**
+
+  (`dict[str, Any] | None`, default: `None` ) – Query parameters.
+
+- ###### **`json`**
+
+  (`Any`, default: `None` ) – JSON body.
+
+- ###### **`data`**
+
+  (`Any`, default: `None` ) – Form body.
+
+- ###### **`files`**
+
+  (`Any`, default: `None` ) – Multipart files.
+
+- ###### **`headers`**
+
+  (`dict[str, str] | None`, default: `None` ) – Extra headers for this request.
+
+- ###### **`timeout_s`**
+
+  (`float | None`, default: `None` ) – Timeout of each attempt, instead of the client's.
+
+Returns:
+
+- `Response` – The 2xx response, its body read (at most max_bytes).
+
+Raises:
+
+- `ToolError` – On a non-2xx answer, a timeout, a transport error, a body over max_bytes or a refused host.
+
+##### retry_after
+
+```python
+retry_after(response: Response) -> float | None
+```
+
+Seconds the server asks to wait: `Retry-After`, else `RateLimit-Reset` or `X-RateLimit-Reset-In`.
+
+Parameters:
+
+- ###### **`response`**
+
+  (`Response`) – The failed response.
+
+Returns:
+
+- `float | None` – The delay in seconds (an HTTP-date is counted from now), at most a day, or None when no header carries a
+- `float | None` – number or a date.
+
+##### status_failure
+
+```python
+status_failure(response: Response) -> ToolError
+```
+
+Turn a non-2xx answer into a ToolError; override it to add service-specific guidance.
+
+Parameters:
+
+- ###### **`response`**
+
+  (`Response`) – The final non-2xx response, body read.
+
+Returns:
+
+- `ToolError` – The error: 408, 425, 429 and 5xx are retryable, every other status is not.
 
 ### tool_module
 
@@ -25902,8 +37344,9 @@ Parameters:
 
 Methods:
 
-- **`__init_subclass__`** – Ensure each subclass has its own copy of mutable class variables.
+- **`__init_subclass__`** – Require a display_name on every tool trigger of the subclass's own input_format.
 - **`build_registry_documentation`** – Assemble the registry documentation: author description + LLM-readable trigger table.
+- **`build_registry_schemas`** – Collect the schemas sent at registration, keyed by RegisterModuleRequest field.
 - **`cleanup`** – Run the module.
 - **`clear_shared`** – Swap shared cache with a fresh dict.
 - **`create_config_setup_model`** – Create the setup model from the setup data.
@@ -25951,7 +37394,11 @@ Returns:
 __init_subclass__(**kwargs: Any) -> None
 ```
 
-Ensure each subclass has its own copy of mutable class variables.
+Require a `display_name` on every tool trigger of the subclass's own `input_format`.
+
+Raises:
+
+- `TypeError` – When a tool trigger declares no display_name.
 
 ##### build_registry_documentation
 
@@ -25970,6 +37417,20 @@ Returns:
 Raises:
 
 - `ValueError` – If the module declares no description.
+
+##### build_registry_schemas
+
+```python
+build_registry_schemas() -> dict[str, dict[str, Any]]
+```
+
+Collect the schemas sent at registration, keyed by `RegisterModuleRequest` field.
+
+Each is the `llm_format=True` form: `{"json_schema": ...}`, plus `"ui_schema"` for the secret and config-setup forms. Covers every schema served by `ModuleService` except the user-info one. The registry requires each of them: a schema the module does not declare, or fails to build, is sent as an empty object so registration still goes through.
+
+Returns:
+
+- `dict[str, dict[str, Any]]` – Parsed schema per request field name.
 
 ##### cleanup
 
@@ -26398,10 +37859,24 @@ Parameters:
 ##### stop
 
 ```python
-stop() -> None
+stop(cancel_reason: str | None = None) -> None
 ```
 
 Stop the module. Idempotent — second call is a no-op.
+
+A cancelled module (status `CANCELLED` or a `cancel_reason` given) closes its AG-UI run, then emits `stream.cancelled` right before `stream.end`. A user's cancel or stop signal ends the run as `RUN_FINISHED` cancelled; any other cause (shutdown, timeout, unknown) as a retryable `RUN_ERROR` `RUN_INTERRUPTED`.
+
+A `cleanup()` that raises, or a cancel landing in it, still ends the stream; the cancel ends it as cancelled.
+
+Parameters:
+
+- ###### **`cancel_reason`**
+
+  (`str | None`, default: `None` ) – Cancellation reason carried by stream.cancelled; read from the task session when the module was cancelled without one.
+
+Raises:
+
+- `CancelledError` – A cancel that landed in cleanup(), raised again once the stream ended.
 
 ### trigger_handler
 
@@ -26464,8 +37939,8 @@ Methods:
 - **`__init_subclass__`** – Build dispatch table from unbound method references.
 - **`add_cost`** – Add a cost entry using the cost strategy.
 - **`append_files_history`** – Append files to file history.
-- **`clear_fh_mission_cache`** – Remove a mission's entries from in-memory caches after flush.
-- **`flush_file_history`** – Flush the current mission's dirty file history to storage.
+- **`clear_fh_mission_cache`** – Remove a mission's view and this handler's pending state from in-memory caches after flush.
+- **`flush_file_history`** – Flush this handler's pending files of context's mission to storage.
 - **`get_cost`** – Get cost entries for a specific name.
 - **`get_costs`** – Get filtered cost entries.
 - **`handle`** – Asynchronously processes the input data specific to Handler and streams results via the provided callback.
@@ -26474,6 +37949,7 @@ Methods:
 - **`log_error`** – Log error message using the callbacks strategy.
 - **`log_info`** – Log info message using the callbacks strategy.
 - **`log_warning`** – Log warning message using the callbacks strategy.
+- **`mission_title`** – Title to propose for the mission, emitted once as a mission_title custom event.
 - **`read_storage`** – Read data from storage.
 - **`send_message`** – Convert agent event to AG-UI protocol and send via context callbacks.
 - **`store_storage`** – Store data using the storage strategy.
@@ -26524,7 +38000,7 @@ append_files_history(context: ModuleContext, files: list[FileMetadata]) -> None
 
 Append files to file history.
 
-Files are added to the in-memory cache immediately. A storage write is deferred until the batch threshold is reached (default 10, env: DIGITALKIN_MODULE_FILE_HISTORY_FLUSH_THRESHOLD) or flush_file_history().
+Files are added to the in-memory cache immediately. A storage write is deferred until the pending files reach the batch threshold (default 10, env: DIGITALKIN_MODULE_FILE_HISTORY_FLUSH_THRESHOLD) or flush_file_history().
 
 Parameters:
 
@@ -26536,13 +38012,17 @@ Parameters:
 
   (`list[FileMetadata]`) – Files to append.
 
+Raises:
+
+- `StorageServiceError` – When the history cannot be read from storage; the files are not recorded.
+
 ##### clear_fh_mission_cache
 
 ```python
 clear_fh_mission_cache(context: ModuleContext) -> None
 ```
 
-Remove a mission's entries from in-memory caches after flush.
+Remove a mission's view and this handler's pending state from in-memory caches after flush.
 
 Parameters:
 
@@ -26556,9 +38036,9 @@ Parameters:
 flush_file_history(context: ModuleContext) -> None
 ```
 
-Flush the current mission's dirty file history to storage.
+Flush this handler's pending files of context's mission to storage.
 
-Only flushes the key belonging to context's mission_id, preventing cross-mission contamination when handlers are shared.
+Only flushes the record of context's mission, preventing cross-mission contamination when handlers are shared.
 
 Parameters:
 
@@ -26663,7 +38143,7 @@ load_file_history(context: ModuleContext) -> FileHistory
 
 Load file history for the current session.
 
-Returns cached history on subsequent calls to avoid gRPC reads.
+Returns cached history on subsequent calls to avoid gRPC reads. A failed load is not cached: the next call reads again.
 
 Parameters:
 
@@ -26762,6 +38242,27 @@ Parameters:
 - ###### **`*args`**
 
   (`Any`, default: `()` ) – Format arguments for lazy string interpolation
+
+##### mission_title
+
+```python
+mission_title(context: ModuleContext) -> str | None
+```
+
+Title to propose for the mission, emitted once as a `mission_title` custom event.
+
+Override it in the trigger to name the mission; without an override no title task runs. Called as a background task on each `RUN_STARTED` until the mission has a title, so it runs alongside the agent; `RUN_FINISHED` waits for it and `RUN_ERROR` cancels it. Return None while the conversation does not say enough: after `mission_title_attempts` such runs the SDK emits a null title and stops asking.
+
+Parameters:
+
+- ###### **`context`**
+
+  (`ModuleContext`) – Module context of the run being started.
+
+Returns:
+
+- `str | None` – The title to emit, already cleaned, or None (or an empty string) when there is not
+- `str | None` – enough context yet.
 
 ##### read_storage
 
@@ -27027,8 +38528,8 @@ Methods:
 - **`__init_subclass__`** – Build dispatch table from unbound method references.
 - **`add_cost`** – Add a cost entry using the cost strategy.
 - **`append_files_history`** – Append files to file history.
-- **`clear_fh_mission_cache`** – Remove a mission's entries from in-memory caches after flush.
-- **`flush_file_history`** – Flush the current mission's dirty file history to storage.
+- **`clear_fh_mission_cache`** – Remove a mission's view and this handler's pending state from in-memory caches after flush.
+- **`flush_file_history`** – Flush this handler's pending files of context's mission to storage.
 - **`get_cost`** – Get cost entries for a specific name.
 - **`get_costs`** – Get filtered cost entries.
 - **`handle`** – Handle ping healthcheck request.
@@ -27037,6 +38538,7 @@ Methods:
 - **`log_error`** – Log error message using the callbacks strategy.
 - **`log_info`** – Log info message using the callbacks strategy.
 - **`log_warning`** – Log warning message using the callbacks strategy.
+- **`mission_title`** – Title to propose for the mission, emitted once as a mission_title custom event.
 - **`read_storage`** – Read data from storage.
 - **`send_message`** – Convert agent event to AG-UI protocol and send via context callbacks.
 - **`store_storage`** – Store data using the storage strategy.
@@ -27087,7 +38589,7 @@ append_files_history(context: ModuleContext, files: list[FileMetadata]) -> None
 
 Append files to file history.
 
-Files are added to the in-memory cache immediately. A storage write is deferred until the batch threshold is reached (default 10, env: DIGITALKIN_MODULE_FILE_HISTORY_FLUSH_THRESHOLD) or flush_file_history().
+Files are added to the in-memory cache immediately. A storage write is deferred until the pending files reach the batch threshold (default 10, env: DIGITALKIN_MODULE_FILE_HISTORY_FLUSH_THRESHOLD) or flush_file_history().
 
 Parameters:
 
@@ -27099,13 +38601,17 @@ Parameters:
 
   (`list[FileMetadata]`) – Files to append.
 
+Raises:
+
+- `StorageServiceError` – When the history cannot be read from storage; the files are not recorded.
+
 ###### clear_fh_mission_cache
 
 ```python
 clear_fh_mission_cache(context: ModuleContext) -> None
 ```
 
-Remove a mission's entries from in-memory caches after flush.
+Remove a mission's view and this handler's pending state from in-memory caches after flush.
 
 Parameters:
 
@@ -27119,9 +38625,9 @@ Parameters:
 flush_file_history(context: ModuleContext) -> None
 ```
 
-Flush the current mission's dirty file history to storage.
+Flush this handler's pending files of context's mission to storage.
 
-Only flushes the key belonging to context's mission_id, preventing cross-mission contamination when handlers are shared.
+Only flushes the record of context's mission, preventing cross-mission contamination when handlers are shared.
 
 Parameters:
 
@@ -27216,7 +38722,7 @@ load_file_history(context: ModuleContext) -> FileHistory
 
 Load file history for the current session.
 
-Returns cached history on subsequent calls to avoid gRPC reads.
+Returns cached history on subsequent calls to avoid gRPC reads. A failed load is not cached: the next call reads again.
 
 Parameters:
 
@@ -27315,6 +38821,27 @@ Parameters:
 - ###### **`*args`**
 
   (`Any`, default: `()` ) – Format arguments for lazy string interpolation
+
+###### mission_title
+
+```python
+mission_title(context: ModuleContext) -> str | None
+```
+
+Title to propose for the mission, emitted once as a `mission_title` custom event.
+
+Override it in the trigger to name the mission; without an override no title task runs. Called as a background task on each `RUN_STARTED` until the mission has a title, so it runs alongside the agent; `RUN_FINISHED` waits for it and `RUN_ERROR` cancels it. Return None while the conversation does not say enough: after `mission_title_attempts` such runs the SDK emits a null title and stops asking.
+
+Parameters:
+
+- ###### **`context`**
+
+  (`ModuleContext`) – Module context of the run being started.
+
+Returns:
+
+- `str | None` – The title to emit, already cleaned, or None (or an empty string) when there is not
+- `str | None` – enough context yet.
 
 ###### read_storage
 
@@ -27566,8 +39093,8 @@ Methods:
 - **`__init_subclass__`** – Build dispatch table from unbound method references.
 - **`add_cost`** – Add a cost entry using the cost strategy.
 - **`append_files_history`** – Append files to file history.
-- **`clear_fh_mission_cache`** – Remove a mission's entries from in-memory caches after flush.
-- **`flush_file_history`** – Flush the current mission's dirty file history to storage.
+- **`clear_fh_mission_cache`** – Remove a mission's view and this handler's pending state from in-memory caches after flush.
+- **`flush_file_history`** – Flush this handler's pending files of context's mission to storage.
 - **`get_cost`** – Get cost entries for a specific name.
 - **`get_costs`** – Get filtered cost entries.
 - **`handle`** – Handle services healthcheck request.
@@ -27576,6 +39103,7 @@ Methods:
 - **`log_error`** – Log error message using the callbacks strategy.
 - **`log_info`** – Log info message using the callbacks strategy.
 - **`log_warning`** – Log warning message using the callbacks strategy.
+- **`mission_title`** – Title to propose for the mission, emitted once as a mission_title custom event.
 - **`read_storage`** – Read data from storage.
 - **`send_message`** – Convert agent event to AG-UI protocol and send via context callbacks.
 - **`store_storage`** – Store data using the storage strategy.
@@ -27626,7 +39154,7 @@ append_files_history(context: ModuleContext, files: list[FileMetadata]) -> None
 
 Append files to file history.
 
-Files are added to the in-memory cache immediately. A storage write is deferred until the batch threshold is reached (default 10, env: DIGITALKIN_MODULE_FILE_HISTORY_FLUSH_THRESHOLD) or flush_file_history().
+Files are added to the in-memory cache immediately. A storage write is deferred until the pending files reach the batch threshold (default 10, env: DIGITALKIN_MODULE_FILE_HISTORY_FLUSH_THRESHOLD) or flush_file_history().
 
 Parameters:
 
@@ -27638,13 +39166,17 @@ Parameters:
 
   (`list[FileMetadata]`) – Files to append.
 
+Raises:
+
+- `StorageServiceError` – When the history cannot be read from storage; the files are not recorded.
+
 ###### clear_fh_mission_cache
 
 ```python
 clear_fh_mission_cache(context: ModuleContext) -> None
 ```
 
-Remove a mission's entries from in-memory caches after flush.
+Remove a mission's view and this handler's pending state from in-memory caches after flush.
 
 Parameters:
 
@@ -27658,9 +39190,9 @@ Parameters:
 flush_file_history(context: ModuleContext) -> None
 ```
 
-Flush the current mission's dirty file history to storage.
+Flush this handler's pending files of context's mission to storage.
 
-Only flushes the key belonging to context's mission_id, preventing cross-mission contamination when handlers are shared.
+Only flushes the record of context's mission, preventing cross-mission contamination when handlers are shared.
 
 Parameters:
 
@@ -27755,7 +39287,7 @@ load_file_history(context: ModuleContext) -> FileHistory
 
 Load file history for the current session.
 
-Returns cached history on subsequent calls to avoid gRPC reads.
+Returns cached history on subsequent calls to avoid gRPC reads. A failed load is not cached: the next call reads again.
 
 Parameters:
 
@@ -27854,6 +39386,27 @@ Parameters:
 - ###### **`*args`**
 
   (`Any`, default: `()` ) – Format arguments for lazy string interpolation
+
+###### mission_title
+
+```python
+mission_title(context: ModuleContext) -> str | None
+```
+
+Title to propose for the mission, emitted once as a `mission_title` custom event.
+
+Override it in the trigger to name the mission; without an override no title task runs. Called as a background task on each `RUN_STARTED` until the mission has a title, so it runs alongside the agent; `RUN_FINISHED` waits for it and `RUN_ERROR` cancels it. Return None while the conversation does not say enough: after `mission_title_attempts` such runs the SDK emits a null title and stops asking.
+
+Parameters:
+
+- ###### **`context`**
+
+  (`ModuleContext`) – Module context of the run being started.
+
+Returns:
+
+- `str | None` – The title to emit, already cleaned, or None (or an empty string) when there is not
+- `str | None` – enough context yet.
 
 ###### read_storage
 
@@ -28105,8 +39658,8 @@ Methods:
 - **`__init_subclass__`** – Build dispatch table from unbound method references.
 - **`add_cost`** – Add a cost entry using the cost strategy.
 - **`append_files_history`** – Append files to file history.
-- **`clear_fh_mission_cache`** – Remove a mission's entries from in-memory caches after flush.
-- **`flush_file_history`** – Flush the current mission's dirty file history to storage.
+- **`clear_fh_mission_cache`** – Remove a mission's view and this handler's pending state from in-memory caches after flush.
+- **`flush_file_history`** – Flush this handler's pending files of context's mission to storage.
 - **`get_cost`** – Get cost entries for a specific name.
 - **`get_costs`** – Get filtered cost entries.
 - **`handle`** – Handle status healthcheck request.
@@ -28115,6 +39668,7 @@ Methods:
 - **`log_error`** – Log error message using the callbacks strategy.
 - **`log_info`** – Log info message using the callbacks strategy.
 - **`log_warning`** – Log warning message using the callbacks strategy.
+- **`mission_title`** – Title to propose for the mission, emitted once as a mission_title custom event.
 - **`read_storage`** – Read data from storage.
 - **`send_message`** – Convert agent event to AG-UI protocol and send via context callbacks.
 - **`store_storage`** – Store data using the storage strategy.
@@ -28165,7 +39719,7 @@ append_files_history(context: ModuleContext, files: list[FileMetadata]) -> None
 
 Append files to file history.
 
-Files are added to the in-memory cache immediately. A storage write is deferred until the batch threshold is reached (default 10, env: DIGITALKIN_MODULE_FILE_HISTORY_FLUSH_THRESHOLD) or flush_file_history().
+Files are added to the in-memory cache immediately. A storage write is deferred until the pending files reach the batch threshold (default 10, env: DIGITALKIN_MODULE_FILE_HISTORY_FLUSH_THRESHOLD) or flush_file_history().
 
 Parameters:
 
@@ -28177,13 +39731,17 @@ Parameters:
 
   (`list[FileMetadata]`) – Files to append.
 
+Raises:
+
+- `StorageServiceError` – When the history cannot be read from storage; the files are not recorded.
+
 ###### clear_fh_mission_cache
 
 ```python
 clear_fh_mission_cache(context: ModuleContext) -> None
 ```
 
-Remove a mission's entries from in-memory caches after flush.
+Remove a mission's view and this handler's pending state from in-memory caches after flush.
 
 Parameters:
 
@@ -28197,9 +39755,9 @@ Parameters:
 flush_file_history(context: ModuleContext) -> None
 ```
 
-Flush the current mission's dirty file history to storage.
+Flush this handler's pending files of context's mission to storage.
 
-Only flushes the key belonging to context's mission_id, preventing cross-mission contamination when handlers are shared.
+Only flushes the record of context's mission, preventing cross-mission contamination when handlers are shared.
 
 Parameters:
 
@@ -28294,7 +39852,7 @@ load_file_history(context: ModuleContext) -> FileHistory
 
 Load file history for the current session.
 
-Returns cached history on subsequent calls to avoid gRPC reads.
+Returns cached history on subsequent calls to avoid gRPC reads. A failed load is not cached: the next call reads again.
 
 Parameters:
 
@@ -28393,6 +39951,27 @@ Parameters:
 - ###### **`*args`**
 
   (`Any`, default: `()` ) – Format arguments for lazy string interpolation
+
+###### mission_title
+
+```python
+mission_title(context: ModuleContext) -> str | None
+```
+
+Title to propose for the mission, emitted once as a `mission_title` custom event.
+
+Override it in the trigger to name the mission; without an override no title task runs. Called as a background task on each `RUN_STARTED` until the mission has a title, so it runs alongside the agent; `RUN_FINISHED` waits for it and `RUN_ERROR` cancels it. Return None while the conversation does not say enough: after `mission_title_attempts` such runs the SDK emits a null title and stops asking.
+
+Parameters:
+
+- ###### **`context`**
+
+  (`ModuleContext`) – Module context of the run being started.
+
+Returns:
+
+- `str | None` – The title to emit, already cleaned, or None (or an empty string) when there is not
+- `str | None` – enough context yet.
 
 ###### read_storage
 
@@ -28597,7 +40176,7 @@ Classes:
 - **`DefaultFilesystem`** – Default filesystem implementation.
 - **`DefaultIdentity`** – DefaultIdentity is the default identity strategy.
 - **`DefaultRegistry`** – Default registry strategy using in-memory storage.
-- **`DefaultStorage`** – Persist records in a local JSON file for quick local development.
+- **`DefaultStorage`** – Persist records in local JSON files for quick local development.
 - **`FilesystemStrategy`** – Abstract base class for filesystem strategies.
 - **`GrpcCommunication`** – gRPC client for module-to-module communication.
 - **`IdentityStrategy`** – IdentityStrategy is the abstract base class for all identity strategies.
@@ -28719,7 +40298,7 @@ Release communication resources (channels, connection pools).
 
 ```python
 get_module_config_schema(
-    module_address: str, module_port: int, *, llm_format: bool = False
+    module_address: str, module_port: int, *, module_id: str, llm_format: bool = False
 ) -> dict[str, Any]
 ```
 
@@ -28737,6 +40316,10 @@ Parameters:
 
   (`int`) – Target module port.
 
+- ##### **`module_id`**
+
+  (`str`) – Target module ID (modules:...).
+
 - ##### **`llm_format`**
 
   (`bool`, default: `False` ) – Return the LLM-friendly schema format.
@@ -28749,7 +40332,7 @@ Returns:
 
 ```python
 get_module_schemas(
-    module_address: str, module_port: int, *, llm_format: bool = False
+    module_address: str, module_port: int, *, module_id: str, llm_format: bool = False
 ) -> dict[str, dict]
 ```
 
@@ -28764,6 +40347,10 @@ Parameters:
 - ##### **`module_port`**
 
   (`int`) – Target module port
+
+- ##### **`module_id`**
+
+  (`str`) – Target module ID (modules:...).
 
 - ##### **`llm_format`**
 
@@ -28796,6 +40383,10 @@ CostStrategy(mission_id: str, setup_id: str, setup_version_id: str)
 
 Abstract base class for cost strategies.
 
+Attributes:
+
+- **`outbox`** (`RedisOutbox | None`) – Durable copy of the costs a strategy parks, set by the job manager when Redis is available.
+
 Parameters:
 
 - #### **`mission_id`**
@@ -28812,14 +40403,16 @@ Parameters:
 
 Methods:
 
-- **`add`** – Register a new cost.
+- **`add`** – Register a new cost, once: a strategy backed by a service may park a cost no answer confirmed.
 - **`check_limit`** – Check if adding this cost would exceed any limits.
 - **`close`** – Release resources held by this strategy. No-op by default.
+- **`flush`** – Send the costs parked for a later resend; called before the run's stream.end.
 - **`get`** – Get a cost.
 - **`get_cost_config`** – Get cost configuration for the current setup version.
-- **`get_filtered`** – Get filtered costs.
+- **`get_filtered`** – Get the costs of the mission matching every given filter; an absent or empty filter does not constrain.
+- **`recover`** – Resend the costs a stopped process left in the outbox; called once at server start.
 - **`set_cost_config`** – Store cost configuration for the current setup version.
-- **`set_limits`** – Set cost limits for this session.
+- **`set_limits`** – Set the limits check_limit reads for this session.
 
 #### add
 
@@ -28827,7 +40420,7 @@ Methods:
 add(name: str, cost_config_name: str, quantity: float) -> None
 ```
 
-Register a new cost.
+Register a new cost, once: a strategy backed by a service may park a cost no answer confirmed.
 
 #### check_limit
 
@@ -28859,6 +40452,16 @@ close() -> None
 
 Release resources held by this strategy. No-op by default.
 
+#### flush
+
+```python
+flush() -> None
+```
+
+Send the costs parked for a later resend; called before the run's `stream.end`.
+
+A strategy that parks nothing has nothing to send.
+
 #### get
 
 ```python
@@ -28874,6 +40477,8 @@ get_cost_config() -> list[CostConfig]
 ```
 
 Get cost configuration for the current setup version.
+
+Horizon does not implement it (`UNIMPLEMENTED`).
 
 Returns:
 
@@ -28891,7 +40496,17 @@ get_filtered(
 ) -> list[CostData]
 ```
 
-Get filtered costs.
+Get the costs of the mission matching every given filter; an absent or empty filter does not constrain.
+
+#### recover
+
+```python
+recover() -> None
+```
+
+Resend the costs a stopped process left in the outbox; called once at server start.
+
+Only the costs of a task still live can be billed: a backend that authenticates the task refuses the others, which are kept for manual billing. A strategy that parks nothing has nothing to recover.
 
 #### set_cost_config
 
@@ -28900,6 +40515,8 @@ set_cost_config(configs: list[CostConfig]) -> bool
 ```
 
 Store cost configuration for the current setup version.
+
+Horizon does not implement it (`UNIMPLEMENTED`).
 
 Parameters:
 
@@ -28917,13 +40534,15 @@ Returns:
 set_limits(limits: list[QuantityLimit | AmountLimit]) -> None
 ```
 
-Set cost limits for this session.
+Set the limits `check_limit` reads for this session.
+
+Nothing in the SDK calls `check_limit`: no admission refuses work past a limit. A module that wants a limit enforced calls it before spending. `add` records every cost, one past its limit too: the spend already happened, dropping it would under-bill.
 
 Parameters:
 
 - ##### **`limits`**
 
-  (`list[QuantityLimit | AmountLimit]`) – List of CostLimit objects to enforce.
+  (`list[QuantityLimit | AmountLimit]`) – The limits, one per cost config name.
 
 ### DefaultCommunication
 
@@ -29037,7 +40656,7 @@ No-op for local communication.
 
 ```python
 get_module_config_schema(
-    module_address: str, module_port: int, *, llm_format: bool = False
+    module_address: str, module_port: int, *, module_id: str, llm_format: bool = False
 ) -> dict[str, Any]
 ```
 
@@ -29055,6 +40674,10 @@ Parameters:
 
   (`int`) – Target module port.
 
+- ##### **`module_id`**
+
+  (`str`) – Target module ID (modules:...).
+
 - ##### **`llm_format`**
 
   (`bool`, default: `False` ) – Return the LLM-friendly schema format.
@@ -29067,7 +40690,7 @@ Returns:
 
 ```python
 get_module_schemas(
-    module_address: str, module_port: int, *, llm_format: bool = False
+    module_address: str, module_port: int, *, module_id: str, llm_format: bool = False
 ) -> dict[str, dict]
 ```
 
@@ -29083,13 +40706,17 @@ Parameters:
 
   (`int`) – Target module port
 
+- ##### **`module_id`**
+
+  (`str`) – Target module ID
+
 - ##### **`llm_format`**
 
   (`bool`, default: `False` ) – Return LLM-friendly format
 
 Returns:
 
-- `dict[str, dict]` – Empty schemas dictionary
+- `dict[str, dict]` – Empty input, output, setup, secret and cost schemas, the keys GrpcCommunication answers.
 
 ### DefaultCost
 
@@ -29141,11 +40768,13 @@ Methods:
 - **`add`** – Create a new record in the cost database.
 - **`check_limit`** – Check if adding this cost would exceed any limits.
 - **`close`** – Release resources held by this strategy. No-op by default.
-- **`get`** – Get a record from the database.
+- **`flush`** – Send the costs parked for a later resend; called before the run's stream.end.
+- **`get`** – Get the costs of the mission with this name.
 - **`get_cost_config`** – Get cost configuration from in-memory config.
-- **`get_filtered`** – Get records from the database.
+- **`get_filtered`** – Get the costs of the mission matching every given filter, like ListCosts.
+- **`recover`** – Resend the costs a stopped process left in the outbox; called once at server start.
 - **`set_cost_config`** – Store cost configuration in memory.
-- **`set_limits`** – Set cost limits for this session.
+- **`set_limits`** – Set the limits check_limit reads for this session.
 
 #### add
 
@@ -29203,13 +40832,23 @@ close() -> None
 
 Release resources held by this strategy. No-op by default.
 
+#### flush
+
+```python
+flush() -> None
+```
+
+Send the costs parked for a later resend; called before the run's `stream.end`.
+
+A strategy that parks nothing has nothing to send.
+
 #### get
 
 ```python
 get(name: str) -> list[CostData]
 ```
 
-Get a record from the database.
+Get the costs of the mission with this name.
 
 Parameters:
 
@@ -29219,11 +40858,7 @@ Parameters:
 
 Returns:
 
-- `list[CostData]` – list\[CostData\]: The cost data
-
-Raises:
-
-- `CostServiceError` – If the cost data is invalid or if the cost does not exist
+- `list[CostData]` – list\[CostData\]: The matching costs, empty when the mission has none.
 
 #### get_cost_config
 
@@ -29249,7 +40884,9 @@ get_filtered(
 ) -> list[CostData]
 ```
 
-Get records from the database.
+Get the costs of the mission matching every given filter, like `ListCosts`.
+
+An absent or empty filter does not constrain.
 
 Parameters:
 
@@ -29263,11 +40900,17 @@ Parameters:
 
 Returns:
 
-- `list[CostData]` – list\[CostData\]: The list of records
+- `list[CostData]` – list\[CostData\]: The matching costs, empty when the mission has none.
 
-Raises:
+#### recover
 
-- `CostServiceError` – If the cost data is invalid or if the cost does not exist
+```python
+recover() -> None
+```
+
+Resend the costs a stopped process left in the outbox; called once at server start.
+
+Only the costs of a task still live can be billed: a backend that authenticates the task refuses the others, which are kept for manual billing. A strategy that parks nothing has nothing to recover.
 
 #### set_cost_config
 
@@ -29287,19 +40930,25 @@ Returns:
 
 - `bool` – True if successfully stored.
 
+Raises:
+
+- `CostServiceError` – The configuration breaks a CostService rule (duplicated name, rate not finite > 0).
+
 #### set_limits
 
 ```python
 set_limits(limits: list[QuantityLimit | AmountLimit]) -> None
 ```
 
-Set cost limits for this session.
+Set the limits `check_limit` reads for this session.
+
+Nothing in the SDK calls `check_limit`: no admission refuses work past a limit. A module that wants a limit enforced calls it before spending.
 
 Parameters:
 
 - ##### **`limits`**
 
-  (`list[QuantityLimit | AmountLimit]`) – List of CostLimit objects to enforce.
+  (`list[QuantityLimit | AmountLimit]`) – The limits, one per cost config name; add never drops a cost past one.
 
 ### DefaultFilesystem
 
@@ -29326,7 +40975,7 @@ DefaultFilesystem(mission_id: str, setup_id: str, setup_version_id: str)
 
 Default filesystem implementation.
 
-This implementation provides a local filesystem-based storage solution with support for all filesystem operations defined in the strategy. Files are stored in a temporary directory with proper metadata tracking.
+This implementation provides a local filesystem-based storage solution with support for all filesystem operations defined in the strategy. Files are stored in a temporary directory with proper metadata tracking. A stored record is never changed in place: an update stores a new one, so a record already handed out keeps what it said, as with the service. As on the wire, an empty file is refused and a status reads `FILE_STATUS_<NAME>`.
 
 Parameters:
 
@@ -29346,8 +40995,9 @@ Methods:
 
 - **`close`** – Release resources held by this strategy. No-op by default.
 - **`delete_files`** – Delete multiple files.
-- **`get_file`** – Get a specific file by ID or name.
+- **`get_file`** – Get a specific file by its id; a name is not looked up (get_files filters by name).
 - **`get_files`** – List files with filtering, sorting, and pagination.
+- **`iter_files`** – Yield every file matching the filters, holding one page in memory at a time.
 - **`update_file`** – Update file metadata, content, or both.
 - **`upload_files`** – Upload multiple files to the system.
 
@@ -29376,6 +41026,8 @@ This method supports batch deletion of files with options for:
 - Force deletion of files in use
 - Individual error reporting per file
 
+As the service, it only accepts a filter naming the files by ids, names or prefix, in a mission or setup context, and leaves a soft-deleted file alone unless the filter asks for the DELETED status.
+
 Parameters:
 
 - ##### **`filters`**
@@ -29396,7 +41048,7 @@ Returns:
 
 Raises:
 
-- `FilesystemServiceError` – If there is an error deleting the files
+- `FilesystemServiceError` – If the filter names no file or a refused context, or there is an error deleting the files
 
 #### get_file
 
@@ -29406,9 +41058,7 @@ get_file(
 ) -> FilesystemRecord
 ```
 
-Get a specific file by ID or name.
-
-This method fetches detailed information about a single file, with optional content inclusion. Supports lookup by either unique ID or name within a context.
+Get a specific file by its id; a name is not looked up (`get_files` filters by name).
 
 Parameters:
 
@@ -29418,7 +41068,7 @@ Parameters:
 
 - ##### **`context`**
 
-  (`Context`, default: `MISSIONS` ) – The context of the files (mission or setup)
+  (`Context`, default: `MISSIONS` ) – The context of the files (mission or setup); a PUBLIC file is read under any context
 
 - ##### **`include_content`**
 
@@ -29430,7 +41080,7 @@ Returns:
 
 Raises:
 
-- `FilesystemServiceError` – If there is an error retrieving the file
+- `FilesystemServiceError` – If there is an error retrieving the file, or the context is refused
 
 #### get_files
 
@@ -29462,15 +41112,15 @@ Parameters:
 
 - ##### **`list_size`**
 
-  (`int`, default: `100` ) – Number of files to return per page
+  (`int`, default: `100` ) – Number of files to return per page (1 to 100)
 
 - ##### **`offset`**
 
-  (`int`, default: `0` ) – Offset to start listing files from
+  (`int`, default: `0` ) – Offset to start listing files from (0 or more)
 
 - ##### **`order`**
 
-  (`str | None`, default: `None` ) – Fields to order results by (example: "created_at:asc,name:desc")
+  (`str | None`, default: `None` ) – Field to order results by (name, size_bytes, created_at or updated_at), optionally suffixed :desc; as on the wire, keys after the first are dropped
 
 - ##### **`include_content`**
 
@@ -29482,7 +41132,45 @@ Returns:
 
 Raises:
 
-- `FilesystemServiceError` – If there is an error listing the files
+- `FilesystemServiceError` – If the page, the order or the context is invalid, or there is an error listing the files
+
+#### iter_files
+
+```python
+iter_files(
+    filters: FileFilter,
+    *,
+    page_size: int = 100,
+    order: str = "created_at",
+    include_content: bool = False,
+) -> AsyncIterator[FilesystemRecord]
+```
+
+Yield every file matching the filters, holding one page in memory at a time.
+
+Pages are read in a stable `order` (oldest first by default) until one comes back empty or the offset reaches the total the service reports; a backend that reports no total is read until a short page, and one that repeats a page (ignoring the offset) is read once. A file added during the walk sorts after the files already read and is yielded; a file removed during it shifts the later pages, so one file may be skipped.
+
+Parameters:
+
+- ##### **`filters`**
+
+  (`FileFilter`) – Filter criteria for the files
+
+- ##### **`page_size`**
+
+  (`int`, default: `100` ) – Files read per call (1 to 100)
+
+- ##### **`order`**
+
+  (`str`, default: `'created_at'` ) – Field to order the pages by, optionally suffixed :desc; must keep its order across calls
+
+- ##### **`include_content`**
+
+  (`bool`, default: `False` ) – Whether to include file content in each record
+
+Yields:
+
+- `AsyncIterator[FilesystemRecord]` – Each matching file record, page after page.
 
 #### update_file
 
@@ -29517,7 +41205,7 @@ Parameters:
 
 - ##### **`content`**
 
-  (`bytes | None`, default: `None` ) – Optional new content of the file
+  (`bytes | None`, default: `None` ) – Optional new content of the file; empty is refused, as on the wire
 
 - ##### **`type`**
 
@@ -29529,15 +41217,15 @@ Parameters:
 
 - ##### **`metadata`**
 
-  (`dict[str, Any] | None`, default: `None` ) – Optional new metadata (will merge with existing)
+  (`dict[str, Any] | None`, default: `None` ) – Optional new metadata, replacing the existing metadata (not merged)
 
 - ##### **`new_name`**
 
-  (`str | None`, default: `None` ) – Optional new name for the file
+  (`str | None`, default: `None` ) – Optional new name for the file; a name another file holds is refused
 
 - ##### **`status`**
 
-  (`str | None`, default: `None` ) – Optional new status for the file
+  (`str | None`, default: `None` ) – Optional new status for the file, stored as FILE_STATUS\_<NAME>; an unknown or UNSPECIFIED status is no change
 
 - ##### **`visibility`**
 
@@ -29553,7 +41241,7 @@ Returns:
 
 Raises:
 
-- `FilesystemServiceError` – If there is an error during update
+- `FilesystemServiceError` – If there is an error during update, or no change is requested
 
 #### upload_files
 
@@ -29563,7 +41251,7 @@ upload_files(files: list[UploadFileData]) -> tuple[list[FilesystemRecord], int, 
 
 Upload multiple files to the system.
 
-This method allows batch uploading of files with validation and error handling for each individual file. Files are processed atomically - if one fails, others may still succeed.
+This method allows batch uploading of files with validation and error handling for each individual file. Files are processed atomically - if one fails, others may still succeed. A replaced file keeps its record. An empty file fails, as the protocol refuses it.
 
 Parameters:
 
@@ -29668,23 +41356,43 @@ DefaultRegistry(*args: Any, **kwargs: Any)
 
 Default registry strategy using in-memory storage.
 
+The catalog is provisioned before any module registers, as the registry's is: rows are placed with `add_module` and `add_setup`; `register` only updates a row the catalog holds.
+
 Methods:
 
+- **`add_module`** – Provision a module row in the in-memory catalog, as the registry holds it before any registration.
 - **`add_setup`** – Add a setup to the in-memory store (helper for testing).
 - **`close`** – Release resources held by this strategy. No-op by default.
 - **`deregister`** – Deregister a module from the registry.
 - **`discover_by_id`** – Get module info by ID.
 - **`get_service_setup`** – Fetch a service setup's setup_version content JSON.
 - **`get_setup`** – Get setup info from the in-memory store.
-- **`get_status`** – Get module status.
-- **`heartbeat`** – Send heartbeat to keep module active.
-- **`register`** – Register a module with the registry.
+- **`heartbeat`** – Answer a heartbeat with the module's status; the registry writes only its heartbeat time.
+- **`register`** – Register a module the catalog already holds.
 - **`search`** – Search the module catalog (module blueprints; needs a setup to be invocable).
 - **`search_kins`** – Kin registry view: modules of type ARCHETYPE.
 - **`search_services`** – Service registry view: modules of type SERVICE.
 - **`search_setups`** – Search the setup catalog (configured, invocable module instances).
 - **`search_tools`** – Tool registry view: modules of type TOOL_MODULE.
 - **`wait_for_ready`** – Local registry is always ready (in-memory store).
+
+#### add_module
+
+```python
+add_module(module: ModuleInfo, visibility: RegistryVisibility = PUBLIC) -> None
+```
+
+Provision a module row in the in-memory catalog, as the registry holds it before any registration.
+
+Parameters:
+
+- ##### **`module`**
+
+  (`ModuleInfo`) – The row to store, keyed by its module_id; a row of the same id is replaced.
+
+- ##### **`visibility`**
+
+  (`RegistryVisibility`, default: `PUBLIC` ) – The row's visibility; only a PUBLIC module is listed by search.
 
 #### add_setup
 
@@ -29784,29 +41492,7 @@ Parameters:
 
 Returns:
 
-- `SetupInfo | None` – SetupInfo if present, None otherwise.
-
-#### get_status
-
-```python
-get_status(module_id: str) -> ModuleStatusInfo
-```
-
-Get module status.
-
-Parameters:
-
-- ##### **`module_id`**
-
-  (`str`) – The module identifier.
-
-Returns:
-
-- `ModuleStatusInfo` – ModuleStatusInfo with current status.
-
-Raises:
-
-- `RegistryModuleNotFoundError` – If module not found.
+- `SetupInfo | None` – SetupInfo if present, None otherwise: an ARCHIVED (deleted) setup has left the catalog.
 
 #### heartbeat
 
@@ -29814,7 +41500,7 @@ Raises:
 heartbeat(module_id: str) -> RegistryModuleStatus
 ```
 
-Send heartbeat to keep module active.
+Answer a heartbeat with the module's status; the registry writes only its heartbeat time.
 
 Parameters:
 
@@ -29824,7 +41510,7 @@ Parameters:
 
 Returns:
 
-- `RegistryModuleStatus` – Current module status after heartbeat.
+- `RegistryModuleStatus` – The status the row holds, unchanged; UNSPECIFIED when the row holds none.
 
 Raises:
 
@@ -29840,12 +41526,13 @@ register(
     version: str,
     module_type: RegistryModuleType = UNSPECIFIED,
     documentation: str = "",
+    schemas: dict[str, dict[str, Any]] | None = None,
 ) -> ModuleInfo | None
 ```
 
-Register a module with the registry.
+Register a module the catalog already holds.
 
-Note: Updates existing module or creates new one in local storage.
+Registration updates the row's address, port, version and, when given, documentation. The row keeps its name, tags, type and status, as the registry's update does.
 
 Parameters:
 
@@ -29867,15 +41554,23 @@ Parameters:
 
 - ##### **`module_type`**
 
-  (`RegistryModuleType`, default: `UNSPECIFIED` ) – Declared module type; UNSPECIFIED preserves the existing record's type.
+  (`RegistryModuleType`, default: `UNSPECIFIED` ) – Declared module type; the registry refuses UNSPECIFIED.
 
 - ##### **`documentation`**
 
-  (`str`, default: `''` ) – Internal documentation for registry index search.
+  (`str`, default: `''` ) – Internal documentation for registry index search; empty keeps the row's.
+
+- ##### **`schemas`**
+
+  (`dict[str, dict[str, Any]] | None`, default: `None` ) – JSON schemas keyed by RegisterModuleRequest field; the seven are required and checked, not stored: ModuleInfo holds no schemas.
 
 Returns:
 
-- `ModuleInfo | None` – ModuleInfo if successful, None otherwise.
+- `ModuleInfo | None` – The updated row, or None when the catalog holds no module_id, as the registry answers.
+
+Raises:
+
+- `RegistryServiceError` – If address or version is empty, port is outside 1-65535, module_type is UNSPECIFIED or a schema is missing, as GrpcRegistry raises on INVALID_ARGUMENT; the row is left unchanged.
 
 #### search
 
@@ -29926,7 +41621,15 @@ Parameters:
 
 Returns:
 
-- `list[ModuleInfo]` – List of matching modules.
+- `list[ModuleInfo]` – List of matching PUBLIC modules, the only ones the registry's catalog lists, as trimmed
+- `list[ModuleInfo]` – ModuleInfo (address/port are never populated by search — resolve via discover_by_id
+- `list[ModuleInfo]` – when wiring communication).
+
+Raises:
+
+- `KeyError` – If module_type names no RegistryModuleType member.
+- `ValueError` – If module_type is UNSPECIFIED, which the registry refuses.
+- `RegistryServiceError` – If limit is outside 1-100 or offset is negative.
 
 #### search_kins
 
@@ -30061,7 +41764,7 @@ Parameters:
 
 - ##### **`statuses`**
 
-  (`list[RegistrySetupStatus] | None`, default: `None` ) – Filter by setup status. None = no filter.
+  (`list[RegistrySetupStatus] | None`, default: `None` ) – Filter by setup status. None = every status but ARCHIVED, as the registry.
 
 - ##### **`visibilities`**
 
@@ -30090,6 +41793,11 @@ Parameters:
 Returns:
 
 - `list[SetupSummary]` – Matching setups as SetupSummary (no config field by construction).
+
+Raises:
+
+- `ValueError` – If a type, status or visibility filter holds UNSPECIFIED, which the registry refuses.
+- `RegistryServiceError` – If limit is outside 1-100 or offset is negative.
 
 #### search_tools
 
@@ -30184,20 +41892,21 @@ DefaultStorage(
               click digitalkin.services.base_strategy.BaseStrategy href "" "digitalkin.services.base_strategy.BaseStrategy"
 ```
 
-Persist records in a local JSON file for quick local development.
+Persist records in local JSON files for quick local development.
 
-a JSON object of
+Mission records live in `<mission_id>_<name>.json`, setup-version records in `<setup_version_id>_<name>.json`, read by every mission of that setup version. A file is a JSON list of StorageRecord fields (an older file: an object of them). A payload goes through JSON as through the service: dumped by alias, every number read back as a `Struct` double. The service's database layer also rewrites a payload, which is not imitated here: it drops null fields and null list items, strips control characters from strings, and turns a list held in a list held in a list into an object keyed by index.
 
-{ ":": { ... StorageRecord fields ... },
+Each save rewrites a file whole from this instance's memory. The setup-version file, written by every mission of the setup version, is read again before each read and write of that scope, so a write keeps the records other missions stored. The mission file has a single writer: two instances writing it (two modules of a mission run from the same directory) keep only the last writer's view. An entry this instance cannot load (another module's collection, a payload its schema now refuses) is written back as it was read. A file that holds no list of records is moved aside to `<file>.<UTC time>.bak`, never overwritten.
 
 Methods:
 
 - **`close`** – Release resources held by this strategy. No-op by default.
-- **`list`** – Get all records in a collection under the given scope.
+- **`list`** – Get one page of a collection under the given scope.
+- **`list_page`** – Get one page of a collection under the given scope, and where the next page starts.
 - **`read`** – Get a record by key under the given scope.
 - **`remove`** – Delete a record from the storage under the given scope.
 - **`remove_collection`** – Wipe a collection clean under the given scope.
-- **`store`** – Store a new record in the storage.
+- **`store`** – Create a record, or replace the one stored under the same key.
 - **`update`** – Validate & overwrite an existing record under the given scope.
 - **`upsert`** – Insert or update a record atomically under the given scope.
 
@@ -30222,7 +41931,9 @@ list(
 ) -> list[StorageRecord]
 ```
 
-Get all records in a collection under the given scope.
+Get one page of a collection under the given scope.
+
+Use `list_page` to read a whole collection: the count of records a page returns says nothing about the end of the listing.
 
 Parameters:
 
@@ -30232,11 +41943,11 @@ Parameters:
 
 - ##### **`context`**
 
-  (`Context`, default: `MISSIONS` ) – Which context to list (default: "mission"). "user"/"organization" list across an owner and require owner_id.
+  (`Context`, default: `MISSIONS` ) – Which context to list (default: MISSIONS). USERS lists, across owners, the records the caller may read; UNSPECIFIED and ORGANIZATIONS raise ValueError.
 
 - ##### **`visibilities`**
 
-  (`list[Visibility] | None`, default: `None` ) – Optional read-access scopes to filter by (None = no filter).
+  (`list[Visibility] | None`, default: `None` ) – Optional read-access scopes to filter by (None = no filter). UNSPECIFIED constrains nothing — every stored record carries a concrete scope — so it is dropped.
 
 - ##### **`record_id`**
 
@@ -30244,7 +41955,7 @@ Parameters:
 
 - ##### **`limit`**
 
-  (`int`, default: `0` ) – Max records to return; 0 means the service default (20, capped at 100).
+  (`int`, default: `0` ) – Max records to return, capped at 100 with a warning; 0 means the service default of 20.
 
 - ##### **`offset`**
 
@@ -30253,6 +41964,59 @@ Parameters:
 Returns:
 
 - `list[StorageRecord]` – A list of storage records under the resolved context.
+
+#### list_page
+
+```python
+list_page(
+    collection: str,
+    context: Context = MISSIONS,
+    visibilities: list[Visibility] | None = None,
+    record_id: str = "",
+    limit: int = 0,
+    offset: int = 0,
+) -> tuple[list[StorageRecord], int | None]
+```
+
+Get one page of a collection under the given scope, and where the next page starts.
+
+The end of a listing is decided from the page the service cut, never from the records read: a record this client cannot read (another module's payload, an unknown enum) is left out of its page, so a short or even empty page may have a next one. Read until the next offset is None::
+
+```text
+offset = 0
+while offset is not None:
+    records, offset = await storage.list_page("notes", limit=100, offset=offset)
+```
+
+Parameters:
+
+- ##### **`collection`**
+
+  (`str`) – The unique name for the record type
+
+- ##### **`context`**
+
+  (`Context`, default: `MISSIONS` ) – Which context to list (default: MISSIONS). USERS lists, across owners, the records the caller may read; UNSPECIFIED and ORGANIZATIONS raise ValueError.
+
+- ##### **`visibilities`**
+
+  (`list[Visibility] | None`, default: `None` ) – Optional read-access scopes to filter by (None = no filter). UNSPECIFIED constrains nothing — every stored record carries a concrete scope — so it is dropped.
+
+- ##### **`record_id`**
+
+  (`str`, default: `''` ) – Restrict to this record id; empty means no filter.
+
+- ##### **`limit`**
+
+  (`int`, default: `0` ) – Max records to return, capped at 100 with a warning; 0 means the service default of 20.
+
+- ##### **`offset`**
+
+  (`int`, default: `0` ) – Records to skip before returning results.
+
+Returns:
+
+- `tuple[list[StorageRecord], int | None]` – The records read from the page, and the offset of the next page (None when this page is the last).
 
 #### read
 
@@ -30315,12 +42079,12 @@ Returns:
 #### remove_collection
 
 ```python
-remove_collection(
-    collection: str, context: Context = MISSIONS, record_id: str = ""
-) -> bool
+remove_collection(collection: str, context: Context = MISSIONS) -> bool
 ```
 
 Wipe a collection clean under the given scope.
+
+Use `remove` to delete a single record.
 
 Parameters:
 
@@ -30331,10 +42095,6 @@ Parameters:
 - ##### **`context`**
 
   (`Context`, default: `MISSIONS` ) – Which context the records live under (default: "mission").
-
-- ##### **`record_id`**
-
-  (`str`, default: `''` ) – Restrict removal to this record id; empty wipes the whole collection.
 
 Returns:
 
@@ -30353,7 +42113,9 @@ store(
 ) -> StorageRecord
 ```
 
-Store a new record in the storage.
+Create a record, or replace the one stored under the same key.
+
+The storage service's CreateRecord is an upsert. A replaced record keeps its `storage_id` and creation date, and takes the new payload, data type and scope: UNSPECIFIED stores PRIVATE, even over a PUBLIC record. On the service the owner's quota is counted before the write, a replace included, so rewrite an existing record with `update` or `upsert`.
 
 Parameters:
 
@@ -30383,11 +42145,12 @@ Parameters:
 
 Returns:
 
-- `StorageRecord` – The ID of the created record
+- `StorageRecord` – The stored record.
 
 Raises:
 
 - `ValueError` – If the data type is invalid or if validation fails
+- `StorageServiceError` – If the payload is empty, the quota is full (gRPC RESOURCE_EXHAUSTED) or the call fails.
 
 #### update
 
@@ -30429,6 +42192,10 @@ Returns:
 
 - **`StorageRecord`** ( `StorageRecord | None` ) – The modified record
 
+Raises:
+
+- `StorageServiceError` – If the payload is empty or the call fails.
+
 #### upsert
 
 ```python
@@ -30444,7 +42211,7 @@ upsert(
 
 Insert or update a record atomically under the given scope.
 
-If a record with the given collection/record_id exists under that context it is updated; otherwise a new record is created. The operation is protected by a per-record lock to prevent races.
+The update is tried first; when it finds no record, a new one is created. The operation is protected by a per-record lock to prevent races.
 
 Parameters:
 
@@ -30479,7 +42246,7 @@ Returns:
 Raises:
 
 - `ValueError` – If the data type is invalid or if validation fails
-- `StorageServiceError` – If update of an existing record fails unexpectedly
+- `StorageServiceError` – If the payload is empty, or the write fails (on the service, the create after a missed update counts against the quota).
 
 ### FilesystemStrategy
 
@@ -30531,8 +42298,9 @@ Methods:
 
 - **`close`** – Release resources held by this strategy. No-op by default.
 - **`delete_files`** – Delete multiple files.
-- **`get_file`** – Get a specific file by ID or name.
+- **`get_file`** – Get a specific file by its id.
 - **`get_files`** – Get multiple files by various criteria.
+- **`iter_files`** – Yield every file matching the filters, holding one page in memory at a time.
 - **`update_file`** – Update file metadata, content, or both.
 - **`upload_files`** – Upload multiple files to the system.
 
@@ -30561,6 +42329,8 @@ This method supports batch deletion of files with options for:
 - Force deletion of files in use
 - Individual error reporting per file
 
+Every matching file is deleted, however many match. The filter must name the files by ids, names or prefix, in a mission or setup context; USERS and ORGANIZATIONS are refused.
+
 Parameters:
 
 - ##### **`filters`**
@@ -30587,9 +42357,11 @@ get_file(
 ) -> FilesystemRecord
 ```
 
-Get a specific file by ID or name.
+Get a specific file by its id.
 
-This method fetches detailed information about a single file, with optional content inclusion. Supports lookup by either unique ID or name within a context.
+A name is not an id: names are not unique, so finding a file by name is a `get_files` call with `FileFilter(names=[...])`.
+
+A soft-deleted file is not found.
 
 Parameters:
 
@@ -30599,7 +42371,7 @@ Parameters:
 
 - ##### **`context`**
 
-  (`Context`, default: `MISSIONS` ) – The context of the file (mission/setup, or user/organization for cross-owner reads)
+  (`Context`, default: `MISSIONS` ) – The context of the file: mission or setup; a PUBLIC file is read under any context
 
 - ##### **`include_content`**
 
@@ -30607,7 +42379,11 @@ Parameters:
 
 Returns:
 
-- `FilesystemRecord` – tuple\[FilesystemRecord, bytes | None\]: Metadata about the retrieved file and optional content
+- **`FilesystemRecord`** ( `FilesystemRecord` ) – The file, with its content when include_content is set.
+
+Raises:
+
+- `FilesystemServiceError` – No file of that id in the context, or a refused context.
 
 #### get_files
 
@@ -30633,6 +42409,8 @@ This method provides efficient retrieval of multiple files using:
 - Optional content inclusion
 - Total count of matching files
 
+Soft-deleted files are left out unless the filter asks for the DELETED status. The filter context is mission, setup, or USERS (the caller's files across owners); ORGANIZATIONS is refused.
+
 Parameters:
 
 - ##### **`filters`**
@@ -30641,7 +42419,7 @@ Parameters:
 
 - ##### **`list_size`**
 
-  (`int`, default: `100` ) – Number of files to return per page
+  (`int`, default: `100` ) – Number of files to return per page (1 to 100)
 
 - ##### **`offset`**
 
@@ -30649,7 +42427,7 @@ Parameters:
 
 - ##### **`order`**
 
-  (`str | None`, default: `None` ) – Field to order results by
+  (`str | None`, default: `None` ) – Field to order results by, optionally suffixed :desc (e.g. created_at:desc)
 
 - ##### **`include_content`**
 
@@ -30658,6 +42436,48 @@ Parameters:
 Returns:
 
 - `tuple[list[FilesystemRecord], int]` – tuple\[list[FilesystemRecord], int\]: List of files and total count
+
+Raises:
+
+- `FilesystemServiceError` – If the filter context is refused.
+
+#### iter_files
+
+```python
+iter_files(
+    filters: FileFilter,
+    *,
+    page_size: int = 100,
+    order: str = "created_at",
+    include_content: bool = False,
+) -> AsyncIterator[FilesystemRecord]
+```
+
+Yield every file matching the filters, holding one page in memory at a time.
+
+Pages are read in a stable `order` (oldest first by default) until one comes back empty or the offset reaches the total the service reports; a backend that reports no total is read until a short page, and one that repeats a page (ignoring the offset) is read once. A file added during the walk sorts after the files already read and is yielded; a file removed during it shifts the later pages, so one file may be skipped.
+
+Parameters:
+
+- ##### **`filters`**
+
+  (`FileFilter`) – Filter criteria for the files
+
+- ##### **`page_size`**
+
+  (`int`, default: `100` ) – Files read per call (1 to 100)
+
+- ##### **`order`**
+
+  (`str`, default: `'created_at'` ) – Field to order the pages by, optionally suffixed :desc; must keep its order across calls
+
+- ##### **`include_content`**
+
+  (`bool`, default: `False` ) – Whether to include file content in each record
+
+Yields:
+
+- `AsyncIterator[FilesystemRecord]` – Each matching file record, page after page.
 
 #### update_file
 
@@ -30704,7 +42524,7 @@ Parameters:
 
 - ##### **`metadata`**
 
-  (`dict[str, Any] | None`, default: `None` ) – Optional new metadata (will merge with existing)
+  (`dict[str, Any] | None`, default: `None` ) – Optional new metadata, replacing the existing metadata (not merged)
 
 - ##### **`new_name`**
 
@@ -30734,7 +42554,7 @@ upload_files(files: list[UploadFileData]) -> tuple[list[FilesystemRecord], int, 
 
 Upload multiple files to the system.
 
-This method allows batch uploading of files with validation and error handling for each individual file. Files are processed atomically - if one fails, others may still succeed.
+This method allows batch uploading of files with validation and error handling for each individual file. Files are processed atomically - if one fails, others may still succeed. A batch naming one file twice is refused whole, as the service refuses it.
 
 Parameters:
 
@@ -30745,6 +42565,10 @@ Parameters:
 Returns:
 
 - `tuple[list[FilesystemRecord], int, int]` – tuple\[list[FilesystemRecord], int, int\]: List of uploaded files, total uploaded count, total failed count
+
+Raises:
+
+- `FilesystemServiceError` – If two files of the batch share a name.
 
 ### GrpcCommunication
 
@@ -30765,6 +42589,7 @@ GrpcCommunication(
               digitalkin.services.communication.communication_strategy.CommunicationStrategy[CommunicationStrategy]
               digitalkin.services.base_strategy.BaseStrategy[BaseStrategy]
               digitalkin.grpc_servers.utils.grpc_client_wrapper.GrpcClientWrapper[GrpcClientWrapper]
+              digitalkin.grpc_servers.utils.grpc_error_handler.GrpcErrorHandlerMixin[GrpcErrorHandlerMixin]
 
                               digitalkin.services.communication.communication_strategy.CommunicationStrategy --> digitalkin.services.GrpcCommunication
                                 digitalkin.services.base_strategy.BaseStrategy --> digitalkin.services.communication.communication_strategy.CommunicationStrategy
@@ -30772,12 +42597,15 @@ GrpcCommunication(
 
                 digitalkin.grpc_servers.utils.grpc_client_wrapper.GrpcClientWrapper --> digitalkin.services.GrpcCommunication
                 
+                digitalkin.grpc_servers.utils.grpc_error_handler.GrpcErrorHandlerMixin --> digitalkin.services.GrpcCommunication
+                
 
 
               click digitalkin.services.GrpcCommunication href "" "digitalkin.services.GrpcCommunication"
               click digitalkin.services.communication.communication_strategy.CommunicationStrategy href "" "digitalkin.services.communication.communication_strategy.CommunicationStrategy"
               click digitalkin.services.base_strategy.BaseStrategy href "" "digitalkin.services.base_strategy.BaseStrategy"
               click digitalkin.grpc_servers.utils.grpc_client_wrapper.GrpcClientWrapper href "" "digitalkin.grpc_servers.utils.grpc_client_wrapper.GrpcClientWrapper"
+              click digitalkin.grpc_servers.utils.grpc_error_handler.GrpcErrorHandlerMixin href "" "digitalkin.grpc_servers.utils.grpc_error_handler.GrpcErrorHandlerMixin"
 ```
 
 gRPC client for module-to-module communication.
@@ -30811,19 +42639,22 @@ Parameters:
 Methods:
 
 - **`call_module`** – Invoke a remote module through its GatewayService and stream output.
+- **`channel_cache_key`** – Return the channel cache key for a config.
 - **`close`** – Release all pooled gRPC channels.
 - **`close_all_cached_channels`** – Close all cached channels, reset cache, and clear circuit breakers.
 - **`close_all_channels`** – Release refs on all pooled gRPC channels.
 - **`close_channel`** – Release this instance's ref on the cached channel.
-- **`dial_consumer_stream`** – Open (or reuse) a pooled channel to a consumer's GatewayService.
-- **`evict_cached_channel`** – Force-close and remove a cached channel regardless of refcount.
+- **`dial_consumer_stream`** – Open (or reuse) a shared channel to a consumer's GatewayService.
+- **`evict_cached_channel`** – Drop a cached channel so the next dial to key opens a fresh connection.
 - **`evict_consumer_channel`** – Force a fresh channel on the next dial to address.
 - **`exec_grpc_query`** – Execute a gRPC query with circuit breaker protection and retry.
 - **`get_module_config_schema`** – Get the module's config-setup JSON schema via gRPC (GetConfigSetupModule).
 - **`get_module_schemas`** – Get module schemas via gRPC.
-- **`release_cached_channel`** – Decrement refcount for a cache key and close channel when last ref is released.
+- **`handle_grpc_errors`** – Handle gRPC errors for the given operation.
+- **`raise_on_error`** – Raise when a <Domain>Result outcome holds an OperationError.
+- **`release_cached_channel`** – Release one ref on channel and close it when the last ref is released.
 - **`set_m2m_call_registry`** – Register the process-singleton M2MCallRegistry for call_module.
-- **`stream_error`** – Decode a stream.error Struct from :meth:call_module.
+- **`successful_results`** – Keep the <Domain>Result items of a bulk response that hold an item.
 
 #### call_module
 
@@ -30841,7 +42672,7 @@ call_module(
 
 Invoke a remote module through its GatewayService and stream output.
 
-Resilience belts (concurrency cap, per-target breaker, deadline, TTL, CANCEL propagation) come from :class:`GatewayM2MSettings`.
+Resilience belts (concurrency cap, per-target breaker, deadline, lease of `call_ttl_s` renewed by every output read, resume window, CANCEL propagation) come from :class:`GatewayM2MSettings`. A dial-back cut before `stream.end` is resumed by the target's re-dial within `call_resume_grace_s`; a call that ends cut, reaped or silent past `call_timeout_s` cancels its target task.
 
 Parameters:
 
@@ -30871,7 +42702,7 @@ Parameters:
 
 - ##### **`metadata`**
 
-  (`dict[str, str] | None`, default: `None` ) – Optional gRPC metadata for StartStream.
+  (`dict[str, str] | None`, default: `None` ) – Optional gRPC metadata for StartStream. Keys are lower-cased; a header gRPC cannot carry (illegal key or value characters) is dropped and logged.
 
 Yields:
 
@@ -30884,7 +42715,28 @@ Raises:
 - `RuntimeError` – No GatewayServicer wired.
 - `M2MAtCapacityError` – Concurrency semaphore timed out.
 - `M2MTargetUnavailable` – Target's breaker is open.
-- `M2MCallTimeout` – Output queue stalled past call_timeout_s.
+- `TransientServerError` – No answer confirmed AssociateTask; no call was started.
+- `M2MCallTimeout` – Output queue stalled past call_timeout_s; the target task is cancelled.
+- `RuntimeError` – The dial-back ended before stream.end (cut and not resumed within call_resume_grace_s, or reaped after call_ttl_s with no reader).
+- `GeneratorExit` – The caller closed the stream; a cancelled caller's close cancels the child task.
+
+#### channel_cache_key
+
+```python
+channel_cache_key(config: ClientConfig) -> str
+```
+
+Return the channel cache key for a config.
+
+Parameters:
+
+- ##### **`config`**
+
+  (`ClientConfig`) – Client configuration for the channel.
+
+Returns:
+
+- `str` – address:security:compression.
 
 #### close
 
@@ -30920,7 +42772,7 @@ close_channel() -> None
 
 Release this instance's ref on the cached channel.
 
-The underlying channel is only closed when the last ref is released. When the last ref is released, the corresponding circuit breaker singleton is also removed to prevent unbounded accumulation.
+The underlying channel is only closed when the last ref is released. The service's circuit breaker and bulkhead are removed with it, unless another holder of the same `service_name` (on another channel) still serves the service.
 
 #### dial_consumer_stream
 
@@ -30930,7 +42782,9 @@ dial_consumer_stream(
 ) -> tuple[GatewayServiceStub, Callable[[], Awaitable[None]]]
 ```
 
-Open (or reuse) a pooled channel to a consumer's GatewayService.
+Open (or reuse) a shared channel to a consumer's GatewayService.
+
+Every dial takes its own channel ref, released by the returned callable.
 
 Parameters:
 
@@ -30952,9 +42806,9 @@ Raises:
 evict_cached_channel(key: str) -> None
 ```
 
-Force-close and remove a cached channel regardless of refcount.
+Drop a cached channel so the next dial to `key` opens a fresh connection.
 
-Guarantees a fresh connection on re-dial: a channel left cached after a peer died can be wedged mid-reconnect, so a resume must not reuse it. A missing key is a no-op.
+A channel left cached after a peer died can be wedged mid-reconnect, so a resume must not reuse it. Current holders keep the evicted channel until they release it; it is closed on their last release. A missing key is a no-op.
 
 Parameters:
 
@@ -30970,7 +42824,7 @@ evict_consumer_channel(address: str) -> None
 
 Force a fresh channel on the next dial to `address`.
 
-Removes any cached (possibly wedged) channel so a resume re-dial does not reuse a connection left broken by a peer that died. No-op if the address is malformed or no channel is cached.
+Drops any cached (possibly wedged) channel so a resume re-dial does not reuse a connection left broken by a peer that died; current holders keep it until they release. No-op if the address is malformed or nothing is cached.
 
 Parameters:
 
@@ -30986,6 +42840,8 @@ exec_grpc_query(
     request: Any,
     timeout: float | None = None,
     metadata: tuple[tuple[str, str], ...] | None = None,
+    *,
+    retry: bool = True,
 ) -> Any
 ```
 
@@ -31011,7 +42867,11 @@ Parameters:
 
 - ##### **`metadata`**
 
-  (`tuple[tuple[str, str], ...] | None`, default: `None` ) – Optional gRPC metadata pairs (e.g. an idempotency key); the same metadata is sent on every retry attempt.
+  (`tuple[tuple[str, str], ...] | None`, default: `None` ) – Optional gRPC metadata pairs; the same metadata is sent on every retry attempt. Without an x-idempotency-key among them, one is minted for this call: a resend the server already applied is recognised by a backend that reads it. A caller that sends the same write again later (a parked cost) passes its own.
+
+- ##### **`retry`**
+
+  (`bool`, default: `True` ) – Resend on a transient status. False sends the call once: for a write the backend cannot recognise as a resend.
 
 Returns:
 
@@ -31019,13 +42879,15 @@ Returns:
 
 Raises:
 
-- `ServerError` – gRPC error with status code and details for caller to handle.
+- `PermissionDeniedError` – The peer answered PERMISSION_DENIED (counted as an answer by the breaker).
+- `TransientServerError` – The circuit is open, or every attempt ended on a retryable status.
+- `ServerError` – The peer answered any other status, final for this request.
 
 #### get_module_config_schema
 
 ```python
 get_module_config_schema(
-    module_address: str, module_port: int, *, llm_format: bool = False
+    module_address: str, module_port: int, *, module_id: str, llm_format: bool = False
 ) -> dict[str, Any]
 ```
 
@@ -31041,6 +42903,10 @@ Parameters:
 
   (`int`) – Target module port.
 
+- ##### **`module_id`**
+
+  (`str`) – Target module ID (modules:...).
+
 - ##### **`llm_format`**
 
   (`bool`, default: `False` ) – Return the LLM-friendly schema format.
@@ -31049,11 +42915,15 @@ Returns:
 
 - `dict[str, Any]` – The config-setup JSON schema (the fields a caller fills at setup/update).
 
+Raises:
+
+- `CommunicationServiceError` – The result holds an OperationError.
+
 #### get_module_schemas
 
 ```python
 get_module_schemas(
-    module_address: str, module_port: int, *, llm_format: bool = False
+    module_address: str, module_port: int, *, module_id: str, llm_format: bool = False
 ) -> dict[str, dict]
 ```
 
@@ -31069,6 +42939,10 @@ Parameters:
 
   (`int`) – Target module port
 
+- ##### **`module_id`**
+
+  (`str`) – Target module ID (modules:...).
+
 - ##### **`llm_format`**
 
   (`bool`, default: `False` ) – Return LLM-friendly format
@@ -31077,19 +42951,86 @@ Returns:
 
 - `dict[str, dict]` – Dictionary containing schemas: input, output, setup, secret, cost
 
+Raises:
+
+- `CommunicationServiceError` – A schema result holds an OperationError.
+
+#### handle_grpc_errors
+
+```python
+handle_grpc_errors(
+    operation: str, service_error_class: type[Exception] | None = None
+) -> AsyncGenerator[Any, Any]
+```
+
+Handle gRPC errors for the given operation.
+
+Parameters:
+
+- ##### **`operation`**
+
+  (`str`) – Name of the operation being performed.
+
+- ##### **`service_error_class`**
+
+  (`type[Exception] | None`, default: `None` ) – Optional specific service exception class to raise. If not provided, uses the generic ServerError.
+
+Yields:
+
+- `AsyncGenerator[Any, Any]` – Context for the operation.
+
+Raises:
+
+- `PermissionDeniedError` – Re-raised as-is so the authz status is never masked.
+- `TransientServerError` – No answer confirmed the call, unless failed_call_as_service_error is set.
+- `ServerError` – For gRPC-related errors, unless failed_call_as_service_error is set.
+- `service_error_class` – For service-specific errors if provided.
+
+#### raise_on_error
+
+```python
+raise_on_error(result: Any, service_error_class: type[Exception]) -> None
+```
+
+Raise when a `<Domain>Result` outcome holds an `OperationError`.
+
+Parameters:
+
+- ##### **`result`**
+
+  (`Any`) – A <Domain>Result message (oneof outcome with an error branch).
+
+- ##### **`service_error_class`**
+
+  (`type[Exception]`) – Exception raised with the error code and message.
+
+Raises:
+
+- `service_error_class` – When the outcome is an OperationError.
+
 #### release_cached_channel
 
 ```python
-release_cached_channel(key: str) -> None
+release_cached_channel(key: str, channel: Channel) -> bool
 ```
 
-Decrement refcount for a cache key and close channel when last ref is released.
+Release one ref on `channel` and close it when the last ref is released.
+
+The ref is matched by channel identity: a holder of a channel that was evicted (and replaced under the same key) never decrements the replacement's refcount.
 
 Parameters:
 
 - ##### **`key`**
 
-  (`str`) – Channel cache key to release.
+  (`str`) – Channel cache key the channel was acquired under.
+
+- ##### **`channel`**
+
+  (`Channel`) – The channel the caller holds.
+
+Returns:
+
+- `bool` – True when this released the last ref and the channel was closed.
 
 #### set_m2m_call_registry
 
@@ -31099,23 +43040,29 @@ set_m2m_call_registry(registry: M2MCallRegistry | None) -> None
 
 Register the process-singleton `M2MCallRegistry` for `call_module`.
 
-#### stream_error
+#### successful_results
 
 ```python
-stream_error(data: Struct) -> tuple[str, str] | None
+successful_results(operation: str, results: Iterable[Any]) -> list[Any]
 ```
 
-Decode a `stream.error` Struct from :meth:`call_module`.
+Keep the `<Domain>Result` items of a bulk response that hold an item.
+
+Every item holding an `OperationError` is dropped and logged with its content.
 
 Parameters:
 
-- ##### **`data`**
+- ##### **`operation`**
 
-  (`Struct`) – A Struct yielded by call_module.
+  (`str`) – RPC name, for the log line.
+
+- ##### **`results`**
+
+  (`Iterable[Any]`) – The results of a list or batch response.
 
 Returns:
 
-- `tuple[str, str] | None` – (code, message) if data is a stream.error, else None.
+- `list[Any]` – The results whose outcome is not an OperationError, in order.
 
 ### IdentityStrategy
 
@@ -31208,7 +43155,6 @@ Methods:
 - **`discover_by_id`** – Get module info by ID.
 - **`get_service_setup`** – Fetch a service setup's setup_version content JSON.
 - **`get_setup`** – Get setup info.
-- **`get_status`** – Get module status.
 - **`heartbeat`** – Send heartbeat to keep module active.
 - **`register`** – Register a module with the registry.
 - **`search`** – Search the module catalog (module blueprints; needs a setup to be invocable).
@@ -31280,14 +43226,6 @@ get_setup(setup_id: str) -> SetupInfo | None
 
 Get setup info.
 
-#### get_status
-
-```python
-get_status(module_id: str) -> ModuleStatusInfo
-```
-
-Get module status.
-
 #### heartbeat
 
 ```python
@@ -31320,6 +43258,7 @@ register(
     version: str,
     module_type: RegistryModuleType = UNSPECIFIED,
     documentation: str = "",
+    schemas: dict[str, dict[str, Any]] | None = None,
 ) -> ModuleInfo | None
 ```
 
@@ -31352,6 +43291,10 @@ Parameters:
 - ##### **`documentation`**
 
   (`str`, default: `''` ) – Internal documentation for registry index search.
+
+- ##### **`schemas`**
+
+  (`dict[str, dict[str, Any]] | None`, default: `None` ) – JSON schemas keyed by RegisterModuleRequest field (input_schema, ...).
 
 Returns:
 
@@ -31664,7 +43607,18 @@ Define CRUD + list/remove-collection against a collection/record store.
 
 Records are scoped by a `context` string (the proto field), which is either `self.mission_id` (mission scope, the default) or `self.setup_version_id` (setup-version scope). Both attributes are expected to already contain the full prefix (`missions:<id>` / `setup_versions:<id>`).
 
-Public methods accept a `context: Context` kind (default `Context.MISSIONS`); internally we resolve it to the matching context string and pass that to the abstract `_store/_read/_update/_remove/_list/_remove_collection`. `Context.USERS`/`Context.ORGANIZATIONS` are read-only cross-owner scopes usable only for listing.
+Public methods accept a `context: Context` kind (default `Context.MISSIONS`); internally we resolve it to the matching context string and pass that to the abstract `_store/_read/_update/_remove/_list/_remove_collection`. `Context.USERS` is a read-only cross-owner scope, usable only for listing. `Context.UNSPECIFIED` and `Context.ORGANIZATIONS` name no storage scope (the storage service refuses both), so they raise `ValueError` before any call.
+
+The storage service keeps at most 10 records per collection and 50 per mission for each owner, and a payload of at most 4 MiB of JSON by default; it refuses an empty payload.
+
+`Context.SETUP` on the storage service:
+
+- A write goes to the current version of the setup the task's mission runs, whichever module writes; a read goes to the current version of the setup named in `x-setup-id`, which the SDK stamps with the calling module's own setup. A tool module run inside an archetype's mission therefore writes under the archetype's setup and reads under its own: it does not read back its own SETUP writes.
+- A chat mission cannot create a SETUP record (`store`, or `upsert` of an absent key) nor remove a SETUP collection: both raise `PermissionDeniedError`. Its `update` and `remove` of an existing SETUP record are not refused by that rule; the record owner's access applies.
+- Every SETUP record is stored PUBLIC, whatever scope is asked.
+- Each user writing a key holds a record of their own under it. `read` returns one of them, picked in no set order, and `update` or `upsert` of a record another user owns is refused with `PermissionDeniedError`. A module used by several users should not share a SETUP key.
+
+`DefaultStorage` keys SETUP records by this strategy's `setup_version_id`, one record per key.
 
 Parameters:
 
@@ -31687,11 +43641,12 @@ Parameters:
 Methods:
 
 - **`close`** – Release resources held by this strategy. No-op by default.
-- **`list`** – Get all records in a collection under the given scope.
+- **`list`** – Get one page of a collection under the given scope.
+- **`list_page`** – Get one page of a collection under the given scope, and where the next page starts.
 - **`read`** – Get a record by key under the given scope.
 - **`remove`** – Delete a record from the storage under the given scope.
 - **`remove_collection`** – Wipe a collection clean under the given scope.
-- **`store`** – Store a new record in the storage.
+- **`store`** – Create a record, or replace the one stored under the same key.
 - **`update`** – Validate & overwrite an existing record under the given scope.
 - **`upsert`** – Insert or update a record atomically under the given scope.
 
@@ -31716,7 +43671,9 @@ list(
 ) -> list[StorageRecord]
 ```
 
-Get all records in a collection under the given scope.
+Get one page of a collection under the given scope.
+
+Use `list_page` to read a whole collection: the count of records a page returns says nothing about the end of the listing.
 
 Parameters:
 
@@ -31726,11 +43683,11 @@ Parameters:
 
 - ##### **`context`**
 
-  (`Context`, default: `MISSIONS` ) – Which context to list (default: "mission"). "user"/"organization" list across an owner and require owner_id.
+  (`Context`, default: `MISSIONS` ) – Which context to list (default: MISSIONS). USERS lists, across owners, the records the caller may read; UNSPECIFIED and ORGANIZATIONS raise ValueError.
 
 - ##### **`visibilities`**
 
-  (`list[Visibility] | None`, default: `None` ) – Optional read-access scopes to filter by (None = no filter).
+  (`list[Visibility] | None`, default: `None` ) – Optional read-access scopes to filter by (None = no filter). UNSPECIFIED constrains nothing — every stored record carries a concrete scope — so it is dropped.
 
 - ##### **`record_id`**
 
@@ -31738,7 +43695,7 @@ Parameters:
 
 - ##### **`limit`**
 
-  (`int`, default: `0` ) – Max records to return; 0 means the service default (20, capped at 100).
+  (`int`, default: `0` ) – Max records to return, capped at 100 with a warning; 0 means the service default of 20.
 
 - ##### **`offset`**
 
@@ -31747,6 +43704,59 @@ Parameters:
 Returns:
 
 - `list[StorageRecord]` – A list of storage records under the resolved context.
+
+#### list_page
+
+```python
+list_page(
+    collection: str,
+    context: Context = MISSIONS,
+    visibilities: list[Visibility] | None = None,
+    record_id: str = "",
+    limit: int = 0,
+    offset: int = 0,
+) -> tuple[list[StorageRecord], int | None]
+```
+
+Get one page of a collection under the given scope, and where the next page starts.
+
+The end of a listing is decided from the page the service cut, never from the records read: a record this client cannot read (another module's payload, an unknown enum) is left out of its page, so a short or even empty page may have a next one. Read until the next offset is None::
+
+```text
+offset = 0
+while offset is not None:
+    records, offset = await storage.list_page("notes", limit=100, offset=offset)
+```
+
+Parameters:
+
+- ##### **`collection`**
+
+  (`str`) – The unique name for the record type
+
+- ##### **`context`**
+
+  (`Context`, default: `MISSIONS` ) – Which context to list (default: MISSIONS). USERS lists, across owners, the records the caller may read; UNSPECIFIED and ORGANIZATIONS raise ValueError.
+
+- ##### **`visibilities`**
+
+  (`list[Visibility] | None`, default: `None` ) – Optional read-access scopes to filter by (None = no filter). UNSPECIFIED constrains nothing — every stored record carries a concrete scope — so it is dropped.
+
+- ##### **`record_id`**
+
+  (`str`, default: `''` ) – Restrict to this record id; empty means no filter.
+
+- ##### **`limit`**
+
+  (`int`, default: `0` ) – Max records to return, capped at 100 with a warning; 0 means the service default of 20.
+
+- ##### **`offset`**
+
+  (`int`, default: `0` ) – Records to skip before returning results.
+
+Returns:
+
+- `tuple[list[StorageRecord], int | None]` – The records read from the page, and the offset of the next page (None when this page is the last).
 
 #### read
 
@@ -31809,12 +43819,12 @@ Returns:
 #### remove_collection
 
 ```python
-remove_collection(
-    collection: str, context: Context = MISSIONS, record_id: str = ""
-) -> bool
+remove_collection(collection: str, context: Context = MISSIONS) -> bool
 ```
 
 Wipe a collection clean under the given scope.
+
+Use `remove` to delete a single record.
 
 Parameters:
 
@@ -31825,10 +43835,6 @@ Parameters:
 - ##### **`context`**
 
   (`Context`, default: `MISSIONS` ) – Which context the records live under (default: "mission").
-
-- ##### **`record_id`**
-
-  (`str`, default: `''` ) – Restrict removal to this record id; empty wipes the whole collection.
 
 Returns:
 
@@ -31847,7 +43853,9 @@ store(
 ) -> StorageRecord
 ```
 
-Store a new record in the storage.
+Create a record, or replace the one stored under the same key.
+
+The storage service's CreateRecord is an upsert. A replaced record keeps its `storage_id` and creation date, and takes the new payload, data type and scope: UNSPECIFIED stores PRIVATE, even over a PUBLIC record. On the service the owner's quota is counted before the write, a replace included, so rewrite an existing record with `update` or `upsert`.
 
 Parameters:
 
@@ -31877,11 +43885,12 @@ Parameters:
 
 Returns:
 
-- `StorageRecord` – The ID of the created record
+- `StorageRecord` – The stored record.
 
 Raises:
 
 - `ValueError` – If the data type is invalid or if validation fails
+- `StorageServiceError` – If the payload is empty, the quota is full (gRPC RESOURCE_EXHAUSTED) or the call fails.
 
 #### update
 
@@ -31923,6 +43932,10 @@ Returns:
 
 - **`StorageRecord`** ( `StorageRecord | None` ) – The modified record
 
+Raises:
+
+- `StorageServiceError` – If the payload is empty or the call fails.
+
 #### upsert
 
 ```python
@@ -31938,7 +43951,7 @@ upsert(
 
 Insert or update a record atomically under the given scope.
 
-If a record with the given collection/record_id exists under that context it is updated; otherwise a new record is created. The operation is protected by a per-record lock to prevent races.
+The update is tried first; when it finds no record, a new one is created. The operation is protected by a per-record lock to prevent races.
 
 Parameters:
 
@@ -31973,7 +43986,7 @@ Returns:
 Raises:
 
 - `ValueError` – If the data type is invalid or if validation fails
-- `StorageServiceError` – If update of an existing record fails unexpectedly
+- `StorageServiceError` – If the payload is empty, or the write fails (on the service, the create after a missed update counts against the quota).
 
 ### base_strategy
 
@@ -32155,7 +44168,7 @@ Release communication resources (channels, connection pools).
 
 ```python
 get_module_config_schema(
-    module_address: str, module_port: int, *, llm_format: bool = False
+    module_address: str, module_port: int, *, module_id: str, llm_format: bool = False
 ) -> dict[str, Any]
 ```
 
@@ -32173,6 +44186,10 @@ Parameters:
 
   (`int`) – Target module port.
 
+- ###### **`module_id`**
+
+  (`str`) – Target module ID (modules:...).
+
 - ###### **`llm_format`**
 
   (`bool`, default: `False` ) – Return the LLM-friendly schema format.
@@ -32185,7 +44202,7 @@ Returns:
 
 ```python
 get_module_schemas(
-    module_address: str, module_port: int, *, llm_format: bool = False
+    module_address: str, module_port: int, *, module_id: str, llm_format: bool = False
 ) -> dict[str, dict]
 ```
 
@@ -32200,6 +44217,10 @@ Parameters:
 - ###### **`module_port`**
 
   (`int`) – Target module port
+
+- ###### **`module_id`**
+
+  (`str`) – Target module ID (modules:...).
 
 - ###### **`llm_format`**
 
@@ -32323,7 +44344,7 @@ No-op for local communication.
 
 ```python
 get_module_config_schema(
-    module_address: str, module_port: int, *, llm_format: bool = False
+    module_address: str, module_port: int, *, module_id: str, llm_format: bool = False
 ) -> dict[str, Any]
 ```
 
@@ -32341,6 +44362,10 @@ Parameters:
 
   (`int`) – Target module port.
 
+- ###### **`module_id`**
+
+  (`str`) – Target module ID (modules:...).
+
 - ###### **`llm_format`**
 
   (`bool`, default: `False` ) – Return the LLM-friendly schema format.
@@ -32353,7 +44378,7 @@ Returns:
 
 ```python
 get_module_schemas(
-    module_address: str, module_port: int, *, llm_format: bool = False
+    module_address: str, module_port: int, *, module_id: str, llm_format: bool = False
 ) -> dict[str, dict]
 ```
 
@@ -32369,13 +44394,17 @@ Parameters:
 
   (`int`) – Target module port
 
+- ###### **`module_id`**
+
+  (`str`) – Target module ID
+
 - ###### **`llm_format`**
 
   (`bool`, default: `False` ) – Return LLM-friendly format
 
 Returns:
 
-- `dict[str, dict]` – Empty schemas dictionary
+- `dict[str, dict]` – Empty input, output, setup, secret and cost schemas, the keys GrpcCommunication answers.
 
 #### GrpcCommunication
 
@@ -32396,6 +44425,7 @@ GrpcCommunication(
               digitalkin.services.communication.communication_strategy.CommunicationStrategy[CommunicationStrategy]
               digitalkin.services.base_strategy.BaseStrategy[BaseStrategy]
               digitalkin.grpc_servers.utils.grpc_client_wrapper.GrpcClientWrapper[GrpcClientWrapper]
+              digitalkin.grpc_servers.utils.grpc_error_handler.GrpcErrorHandlerMixin[GrpcErrorHandlerMixin]
 
                               digitalkin.services.communication.communication_strategy.CommunicationStrategy --> digitalkin.services.communication.GrpcCommunication
                                 digitalkin.services.base_strategy.BaseStrategy --> digitalkin.services.communication.communication_strategy.CommunicationStrategy
@@ -32403,12 +44433,15 @@ GrpcCommunication(
 
                 digitalkin.grpc_servers.utils.grpc_client_wrapper.GrpcClientWrapper --> digitalkin.services.communication.GrpcCommunication
                 
+                digitalkin.grpc_servers.utils.grpc_error_handler.GrpcErrorHandlerMixin --> digitalkin.services.communication.GrpcCommunication
+                
 
 
               click digitalkin.services.communication.GrpcCommunication href "" "digitalkin.services.communication.GrpcCommunication"
               click digitalkin.services.communication.communication_strategy.CommunicationStrategy href "" "digitalkin.services.communication.communication_strategy.CommunicationStrategy"
               click digitalkin.services.base_strategy.BaseStrategy href "" "digitalkin.services.base_strategy.BaseStrategy"
               click digitalkin.grpc_servers.utils.grpc_client_wrapper.GrpcClientWrapper href "" "digitalkin.grpc_servers.utils.grpc_client_wrapper.GrpcClientWrapper"
+              click digitalkin.grpc_servers.utils.grpc_error_handler.GrpcErrorHandlerMixin href "" "digitalkin.grpc_servers.utils.grpc_error_handler.GrpcErrorHandlerMixin"
 ```
 
 gRPC client for module-to-module communication.
@@ -32442,19 +44475,22 @@ Parameters:
 Methods:
 
 - **`call_module`** – Invoke a remote module through its GatewayService and stream output.
+- **`channel_cache_key`** – Return the channel cache key for a config.
 - **`close`** – Release all pooled gRPC channels.
 - **`close_all_cached_channels`** – Close all cached channels, reset cache, and clear circuit breakers.
 - **`close_all_channels`** – Release refs on all pooled gRPC channels.
 - **`close_channel`** – Release this instance's ref on the cached channel.
-- **`dial_consumer_stream`** – Open (or reuse) a pooled channel to a consumer's GatewayService.
-- **`evict_cached_channel`** – Force-close and remove a cached channel regardless of refcount.
+- **`dial_consumer_stream`** – Open (or reuse) a shared channel to a consumer's GatewayService.
+- **`evict_cached_channel`** – Drop a cached channel so the next dial to key opens a fresh connection.
 - **`evict_consumer_channel`** – Force a fresh channel on the next dial to address.
 - **`exec_grpc_query`** – Execute a gRPC query with circuit breaker protection and retry.
 - **`get_module_config_schema`** – Get the module's config-setup JSON schema via gRPC (GetConfigSetupModule).
 - **`get_module_schemas`** – Get module schemas via gRPC.
-- **`release_cached_channel`** – Decrement refcount for a cache key and close channel when last ref is released.
+- **`handle_grpc_errors`** – Handle gRPC errors for the given operation.
+- **`raise_on_error`** – Raise when a <Domain>Result outcome holds an OperationError.
+- **`release_cached_channel`** – Release one ref on channel and close it when the last ref is released.
 - **`set_m2m_call_registry`** – Register the process-singleton M2MCallRegistry for call_module.
-- **`stream_error`** – Decode a stream.error Struct from :meth:call_module.
+- **`successful_results`** – Keep the <Domain>Result items of a bulk response that hold an item.
 
 ##### call_module
 
@@ -32472,7 +44508,7 @@ call_module(
 
 Invoke a remote module through its GatewayService and stream output.
 
-Resilience belts (concurrency cap, per-target breaker, deadline, TTL, CANCEL propagation) come from :class:`GatewayM2MSettings`.
+Resilience belts (concurrency cap, per-target breaker, deadline, lease of `call_ttl_s` renewed by every output read, resume window, CANCEL propagation) come from :class:`GatewayM2MSettings`. A dial-back cut before `stream.end` is resumed by the target's re-dial within `call_resume_grace_s`; a call that ends cut, reaped or silent past `call_timeout_s` cancels its target task.
 
 Parameters:
 
@@ -32502,7 +44538,7 @@ Parameters:
 
 - ###### **`metadata`**
 
-  (`dict[str, str] | None`, default: `None` ) – Optional gRPC metadata for StartStream.
+  (`dict[str, str] | None`, default: `None` ) – Optional gRPC metadata for StartStream. Keys are lower-cased; a header gRPC cannot carry (illegal key or value characters) is dropped and logged.
 
 Yields:
 
@@ -32515,7 +44551,28 @@ Raises:
 - `RuntimeError` – No GatewayServicer wired.
 - `M2MAtCapacityError` – Concurrency semaphore timed out.
 - `M2MTargetUnavailable` – Target's breaker is open.
-- `M2MCallTimeout` – Output queue stalled past call_timeout_s.
+- `TransientServerError` – No answer confirmed AssociateTask; no call was started.
+- `M2MCallTimeout` – Output queue stalled past call_timeout_s; the target task is cancelled.
+- `RuntimeError` – The dial-back ended before stream.end (cut and not resumed within call_resume_grace_s, or reaped after call_ttl_s with no reader).
+- `GeneratorExit` – The caller closed the stream; a cancelled caller's close cancels the child task.
+
+##### channel_cache_key
+
+```python
+channel_cache_key(config: ClientConfig) -> str
+```
+
+Return the channel cache key for a config.
+
+Parameters:
+
+- ###### **`config`**
+
+  (`ClientConfig`) – Client configuration for the channel.
+
+Returns:
+
+- `str` – address:security:compression.
 
 ##### close
 
@@ -32551,7 +44608,7 @@ close_channel() -> None
 
 Release this instance's ref on the cached channel.
 
-The underlying channel is only closed when the last ref is released. When the last ref is released, the corresponding circuit breaker singleton is also removed to prevent unbounded accumulation.
+The underlying channel is only closed when the last ref is released. The service's circuit breaker and bulkhead are removed with it, unless another holder of the same `service_name` (on another channel) still serves the service.
 
 ##### dial_consumer_stream
 
@@ -32561,7 +44618,9 @@ dial_consumer_stream(
 ) -> tuple[GatewayServiceStub, Callable[[], Awaitable[None]]]
 ```
 
-Open (or reuse) a pooled channel to a consumer's GatewayService.
+Open (or reuse) a shared channel to a consumer's GatewayService.
+
+Every dial takes its own channel ref, released by the returned callable.
 
 Parameters:
 
@@ -32583,9 +44642,9 @@ Raises:
 evict_cached_channel(key: str) -> None
 ```
 
-Force-close and remove a cached channel regardless of refcount.
+Drop a cached channel so the next dial to `key` opens a fresh connection.
 
-Guarantees a fresh connection on re-dial: a channel left cached after a peer died can be wedged mid-reconnect, so a resume must not reuse it. A missing key is a no-op.
+A channel left cached after a peer died can be wedged mid-reconnect, so a resume must not reuse it. Current holders keep the evicted channel until they release it; it is closed on their last release. A missing key is a no-op.
 
 Parameters:
 
@@ -32601,7 +44660,7 @@ evict_consumer_channel(address: str) -> None
 
 Force a fresh channel on the next dial to `address`.
 
-Removes any cached (possibly wedged) channel so a resume re-dial does not reuse a connection left broken by a peer that died. No-op if the address is malformed or no channel is cached.
+Drops any cached (possibly wedged) channel so a resume re-dial does not reuse a connection left broken by a peer that died; current holders keep it until they release. No-op if the address is malformed or nothing is cached.
 
 Parameters:
 
@@ -32617,6 +44676,8 @@ exec_grpc_query(
     request: Any,
     timeout: float | None = None,
     metadata: tuple[tuple[str, str], ...] | None = None,
+    *,
+    retry: bool = True,
 ) -> Any
 ```
 
@@ -32642,7 +44703,11 @@ Parameters:
 
 - ###### **`metadata`**
 
-  (`tuple[tuple[str, str], ...] | None`, default: `None` ) – Optional gRPC metadata pairs (e.g. an idempotency key); the same metadata is sent on every retry attempt.
+  (`tuple[tuple[str, str], ...] | None`, default: `None` ) – Optional gRPC metadata pairs; the same metadata is sent on every retry attempt. Without an x-idempotency-key among them, one is minted for this call: a resend the server already applied is recognised by a backend that reads it. A caller that sends the same write again later (a parked cost) passes its own.
+
+- ###### **`retry`**
+
+  (`bool`, default: `True` ) – Resend on a transient status. False sends the call once: for a write the backend cannot recognise as a resend.
 
 Returns:
 
@@ -32650,13 +44715,15 @@ Returns:
 
 Raises:
 
-- `ServerError` – gRPC error with status code and details for caller to handle.
+- `PermissionDeniedError` – The peer answered PERMISSION_DENIED (counted as an answer by the breaker).
+- `TransientServerError` – The circuit is open, or every attempt ended on a retryable status.
+- `ServerError` – The peer answered any other status, final for this request.
 
 ##### get_module_config_schema
 
 ```python
 get_module_config_schema(
-    module_address: str, module_port: int, *, llm_format: bool = False
+    module_address: str, module_port: int, *, module_id: str, llm_format: bool = False
 ) -> dict[str, Any]
 ```
 
@@ -32672,6 +44739,10 @@ Parameters:
 
   (`int`) – Target module port.
 
+- ###### **`module_id`**
+
+  (`str`) – Target module ID (modules:...).
+
 - ###### **`llm_format`**
 
   (`bool`, default: `False` ) – Return the LLM-friendly schema format.
@@ -32680,11 +44751,15 @@ Returns:
 
 - `dict[str, Any]` – The config-setup JSON schema (the fields a caller fills at setup/update).
 
+Raises:
+
+- `CommunicationServiceError` – The result holds an OperationError.
+
 ##### get_module_schemas
 
 ```python
 get_module_schemas(
-    module_address: str, module_port: int, *, llm_format: bool = False
+    module_address: str, module_port: int, *, module_id: str, llm_format: bool = False
 ) -> dict[str, dict]
 ```
 
@@ -32700,6 +44775,10 @@ Parameters:
 
   (`int`) – Target module port
 
+- ###### **`module_id`**
+
+  (`str`) – Target module ID (modules:...).
+
 - ###### **`llm_format`**
 
   (`bool`, default: `False` ) – Return LLM-friendly format
@@ -32708,19 +44787,86 @@ Returns:
 
 - `dict[str, dict]` – Dictionary containing schemas: input, output, setup, secret, cost
 
+Raises:
+
+- `CommunicationServiceError` – A schema result holds an OperationError.
+
+##### handle_grpc_errors
+
+```python
+handle_grpc_errors(
+    operation: str, service_error_class: type[Exception] | None = None
+) -> AsyncGenerator[Any, Any]
+```
+
+Handle gRPC errors for the given operation.
+
+Parameters:
+
+- ###### **`operation`**
+
+  (`str`) – Name of the operation being performed.
+
+- ###### **`service_error_class`**
+
+  (`type[Exception] | None`, default: `None` ) – Optional specific service exception class to raise. If not provided, uses the generic ServerError.
+
+Yields:
+
+- `AsyncGenerator[Any, Any]` – Context for the operation.
+
+Raises:
+
+- `PermissionDeniedError` – Re-raised as-is so the authz status is never masked.
+- `TransientServerError` – No answer confirmed the call, unless failed_call_as_service_error is set.
+- `ServerError` – For gRPC-related errors, unless failed_call_as_service_error is set.
+- `service_error_class` – For service-specific errors if provided.
+
+##### raise_on_error
+
+```python
+raise_on_error(result: Any, service_error_class: type[Exception]) -> None
+```
+
+Raise when a `<Domain>Result` outcome holds an `OperationError`.
+
+Parameters:
+
+- ###### **`result`**
+
+  (`Any`) – A <Domain>Result message (oneof outcome with an error branch).
+
+- ###### **`service_error_class`**
+
+  (`type[Exception]`) – Exception raised with the error code and message.
+
+Raises:
+
+- `service_error_class` – When the outcome is an OperationError.
+
 ##### release_cached_channel
 
 ```python
-release_cached_channel(key: str) -> None
+release_cached_channel(key: str, channel: Channel) -> bool
 ```
 
-Decrement refcount for a cache key and close channel when last ref is released.
+Release one ref on `channel` and close it when the last ref is released.
+
+The ref is matched by channel identity: a holder of a channel that was evicted (and replaced under the same key) never decrements the replacement's refcount.
 
 Parameters:
 
 - ###### **`key`**
 
-  (`str`) – Channel cache key to release.
+  (`str`) – Channel cache key the channel was acquired under.
+
+- ###### **`channel`**
+
+  (`Channel`) – The channel the caller holds.
+
+Returns:
+
+- `bool` – True when this released the last ref and the channel was closed.
 
 ##### set_m2m_call_registry
 
@@ -32730,33 +44876,43 @@ set_m2m_call_registry(registry: M2MCallRegistry | None) -> None
 
 Register the process-singleton `M2MCallRegistry` for `call_module`.
 
-##### stream_error
+##### successful_results
 
 ```python
-stream_error(data: Struct) -> tuple[str, str] | None
+successful_results(operation: str, results: Iterable[Any]) -> list[Any]
 ```
 
-Decode a `stream.error` Struct from :meth:`call_module`.
+Keep the `<Domain>Result` items of a bulk response that hold an item.
+
+Every item holding an `OperationError` is dropped and logged with its content.
 
 Parameters:
 
-- ###### **`data`**
+- ###### **`operation`**
 
-  (`Struct`) – A Struct yielded by call_module.
+  (`str`) – RPC name, for the log line.
+
+- ###### **`results`**
+
+  (`Iterable[Any]`) – The results of a list or batch response.
 
 Returns:
 
-- `tuple[str, str] | None` – (code, message) if data is a stream.error, else None.
+- `list[Any]` – The results whose outcome is not an OperationError, in order.
 
 #### InvalidConsumerAddressError
 
 ```
               flowchart TD
               digitalkin.services.communication.InvalidConsumerAddressError[InvalidConsumerAddressError]
+              digitalkin.exceptions.DigitalKinError[DigitalKinError]
 
-              
+                              digitalkin.exceptions.DigitalKinError --> digitalkin.services.communication.InvalidConsumerAddressError
+                
+
 
               click digitalkin.services.communication.InvalidConsumerAddressError href "" "digitalkin.services.communication.InvalidConsumerAddressError"
+              click digitalkin.exceptions.DigitalKinError href "" "digitalkin.exceptions.DigitalKinError"
 ```
 
 `address` is not a valid `host:port` for dial-back.
@@ -32766,10 +44922,14 @@ Returns:
 ```
               flowchart TD
               digitalkin.services.communication.M2MAtCapacityError[M2MAtCapacityError]
+              digitalkin.exceptions.DigitalKinError[DigitalKinError]
 
-              
+                              digitalkin.exceptions.DigitalKinError --> digitalkin.services.communication.M2MAtCapacityError
+                
+
 
               click digitalkin.services.communication.M2MAtCapacityError href "" "digitalkin.services.communication.M2MAtCapacityError"
+              click digitalkin.exceptions.DigitalKinError href "" "digitalkin.exceptions.DigitalKinError"
 ```
 
 Concurrency slot couldn't be acquired before timeout.
@@ -32779,10 +44939,14 @@ Concurrency slot couldn't be acquired before timeout.
 ```
               flowchart TD
               digitalkin.services.communication.M2MCallTimeout[M2MCallTimeout]
+              digitalkin.exceptions.DigitalKinError[DigitalKinError]
 
-              
+                              digitalkin.exceptions.DigitalKinError --> digitalkin.services.communication.M2MCallTimeout
+                
+
 
               click digitalkin.services.communication.M2MCallTimeout href "" "digitalkin.services.communication.M2MCallTimeout"
+              click digitalkin.exceptions.DigitalKinError href "" "digitalkin.exceptions.DigitalKinError"
 ```
 
 `output_queue.get()` exceeded `call_timeout_s` waiting for a target output.
@@ -32792,10 +44956,14 @@ Concurrency slot couldn't be acquired before timeout.
 ```
               flowchart TD
               digitalkin.services.communication.M2MTargetUnavailable[M2MTargetUnavailable]
+              digitalkin.exceptions.DigitalKinError[DigitalKinError]
 
-              
+                              digitalkin.exceptions.DigitalKinError --> digitalkin.services.communication.M2MTargetUnavailable
+                
+
 
               click digitalkin.services.communication.M2MTargetUnavailable href "" "digitalkin.services.communication.M2MTargetUnavailable"
+              click digitalkin.exceptions.DigitalKinError href "" "digitalkin.exceptions.DigitalKinError"
 ```
 
 The per-target circuit breaker is open; fast-fail without hitting the wire.
@@ -32923,7 +45091,7 @@ Release communication resources (channels, connection pools).
 
 ```python
 get_module_config_schema(
-    module_address: str, module_port: int, *, llm_format: bool = False
+    module_address: str, module_port: int, *, module_id: str, llm_format: bool = False
 ) -> dict[str, Any]
 ```
 
@@ -32941,6 +45109,10 @@ Parameters:
 
   (`int`) – Target module port.
 
+- ###### **`module_id`**
+
+  (`str`) – Target module ID (modules:...).
+
 - ###### **`llm_format`**
 
   (`bool`, default: `False` ) – Return the LLM-friendly schema format.
@@ -32953,7 +45125,7 @@ Returns:
 
 ```python
 get_module_schemas(
-    module_address: str, module_port: int, *, llm_format: bool = False
+    module_address: str, module_port: int, *, module_id: str, llm_format: bool = False
 ) -> dict[str, dict]
 ```
 
@@ -32968,6 +45140,10 @@ Parameters:
 - ###### **`module_port`**
 
   (`int`) – Target module port
+
+- ###### **`module_id`**
+
+  (`str`) – Target module ID (modules:...).
 
 - ###### **`llm_format`**
 
@@ -33099,7 +45275,7 @@ No-op for local communication.
 
 ```python
 get_module_config_schema(
-    module_address: str, module_port: int, *, llm_format: bool = False
+    module_address: str, module_port: int, *, module_id: str, llm_format: bool = False
 ) -> dict[str, Any]
 ```
 
@@ -33117,6 +45293,10 @@ Parameters:
 
   (`int`) – Target module port.
 
+- ###### **`module_id`**
+
+  (`str`) – Target module ID (modules:...).
+
 - ###### **`llm_format`**
 
   (`bool`, default: `False` ) – Return the LLM-friendly schema format.
@@ -33129,7 +45309,7 @@ Returns:
 
 ```python
 get_module_schemas(
-    module_address: str, module_port: int, *, llm_format: bool = False
+    module_address: str, module_port: int, *, module_id: str, llm_format: bool = False
 ) -> dict[str, dict]
 ```
 
@@ -33145,13 +45325,17 @@ Parameters:
 
   (`int`) – Target module port
 
+- ###### **`module_id`**
+
+  (`str`) – Target module ID
+
 - ###### **`llm_format`**
 
   (`bool`, default: `False` ) – Return LLM-friendly format
 
 Returns:
 
-- `dict[str, dict]` – Empty schemas dictionary
+- `dict[str, dict]` – Empty input, output, setup, secret and cost schemas, the keys GrpcCommunication answers.
 
 #### exceptions
 
@@ -33159,20 +45343,42 @@ Exceptions for the communication service.
 
 Classes:
 
+- **`CommunicationServiceError`** – A remote module answered a ModuleService call with an OperationError.
 - **`InvalidConsumerAddressError`** – address is not a valid host:port for dial-back.
 - **`M2MCallTimeout`** – output_queue.get() exceeded call_timeout_s waiting for a target output.
 - **`M2MTargetUnavailable`** – The per-target circuit breaker is open; fast-fail without hitting the wire.
-- **`ToolCallError`** – A called tool module returned a fatal stream.error; message carries [CODE] message.
+- **`ToolCallError`** – A called tool failed: fatal stream.error/stream.cancelled or a ModuleToolkit failure.
+
+##### CommunicationServiceError
+
+```
+              flowchart TD
+              digitalkin.services.communication.exceptions.CommunicationServiceError[CommunicationServiceError]
+              digitalkin.exceptions.DigitalKinError[DigitalKinError]
+
+                              digitalkin.exceptions.DigitalKinError --> digitalkin.services.communication.exceptions.CommunicationServiceError
+                
+
+
+              click digitalkin.services.communication.exceptions.CommunicationServiceError href "" "digitalkin.services.communication.exceptions.CommunicationServiceError"
+              click digitalkin.exceptions.DigitalKinError href "" "digitalkin.exceptions.DigitalKinError"
+```
+
+A remote module answered a ModuleService call with an `OperationError`.
 
 ##### InvalidConsumerAddressError
 
 ```
               flowchart TD
               digitalkin.services.communication.exceptions.InvalidConsumerAddressError[InvalidConsumerAddressError]
+              digitalkin.exceptions.DigitalKinError[DigitalKinError]
 
-              
+                              digitalkin.exceptions.DigitalKinError --> digitalkin.services.communication.exceptions.InvalidConsumerAddressError
+                
+
 
               click digitalkin.services.communication.exceptions.InvalidConsumerAddressError href "" "digitalkin.services.communication.exceptions.InvalidConsumerAddressError"
+              click digitalkin.exceptions.DigitalKinError href "" "digitalkin.exceptions.DigitalKinError"
 ```
 
 `address` is not a valid `host:port` for dial-back.
@@ -33182,10 +45388,14 @@ Classes:
 ```
               flowchart TD
               digitalkin.services.communication.exceptions.M2MCallTimeout[M2MCallTimeout]
+              digitalkin.exceptions.DigitalKinError[DigitalKinError]
 
-              
+                              digitalkin.exceptions.DigitalKinError --> digitalkin.services.communication.exceptions.M2MCallTimeout
+                
+
 
               click digitalkin.services.communication.exceptions.M2MCallTimeout href "" "digitalkin.services.communication.exceptions.M2MCallTimeout"
+              click digitalkin.exceptions.DigitalKinError href "" "digitalkin.exceptions.DigitalKinError"
 ```
 
 `output_queue.get()` exceeded `call_timeout_s` waiting for a target output.
@@ -33195,10 +45405,14 @@ Classes:
 ```
               flowchart TD
               digitalkin.services.communication.exceptions.M2MTargetUnavailable[M2MTargetUnavailable]
+              digitalkin.exceptions.DigitalKinError[DigitalKinError]
 
-              
+                              digitalkin.exceptions.DigitalKinError --> digitalkin.services.communication.exceptions.M2MTargetUnavailable
+                
+
 
               click digitalkin.services.communication.exceptions.M2MTargetUnavailable href "" "digitalkin.services.communication.exceptions.M2MTargetUnavailable"
+              click digitalkin.exceptions.DigitalKinError href "" "digitalkin.exceptions.DigitalKinError"
 ```
 
 The per-target circuit breaker is open; fast-fail without hitting the wire.
@@ -33208,13 +45422,19 @@ The per-target circuit breaker is open; fast-fail without hitting the wire.
 ```
               flowchart TD
               digitalkin.services.communication.exceptions.ToolCallError[ToolCallError]
+              digitalkin.exceptions.DigitalKinError[DigitalKinError]
 
-              
+                              digitalkin.exceptions.DigitalKinError --> digitalkin.services.communication.exceptions.ToolCallError
+                
+
 
               click digitalkin.services.communication.exceptions.ToolCallError href "" "digitalkin.services.communication.exceptions.ToolCallError"
+              click digitalkin.exceptions.DigitalKinError href "" "digitalkin.exceptions.DigitalKinError"
 ```
 
-A called tool module returned a fatal `stream.error`; message carries `[CODE] message`.
+A called tool failed: fatal `stream.error`/`stream.cancelled` or a `ModuleToolkit` failure.
+
+Sentinel failures carry `[CODE] message`; a `ModuleToolkit` failure carries the error JSON the model reads.
 
 #### grpc_communication
 
@@ -33243,6 +45463,7 @@ GrpcCommunication(
               digitalkin.services.communication.communication_strategy.CommunicationStrategy[CommunicationStrategy]
               digitalkin.services.base_strategy.BaseStrategy[BaseStrategy]
               digitalkin.grpc_servers.utils.grpc_client_wrapper.GrpcClientWrapper[GrpcClientWrapper]
+              digitalkin.grpc_servers.utils.grpc_error_handler.GrpcErrorHandlerMixin[GrpcErrorHandlerMixin]
 
                               digitalkin.services.communication.communication_strategy.CommunicationStrategy --> digitalkin.services.communication.grpc_communication.GrpcCommunication
                                 digitalkin.services.base_strategy.BaseStrategy --> digitalkin.services.communication.communication_strategy.CommunicationStrategy
@@ -33250,12 +45471,15 @@ GrpcCommunication(
 
                 digitalkin.grpc_servers.utils.grpc_client_wrapper.GrpcClientWrapper --> digitalkin.services.communication.grpc_communication.GrpcCommunication
                 
+                digitalkin.grpc_servers.utils.grpc_error_handler.GrpcErrorHandlerMixin --> digitalkin.services.communication.grpc_communication.GrpcCommunication
+                
 
 
               click digitalkin.services.communication.grpc_communication.GrpcCommunication href "" "digitalkin.services.communication.grpc_communication.GrpcCommunication"
               click digitalkin.services.communication.communication_strategy.CommunicationStrategy href "" "digitalkin.services.communication.communication_strategy.CommunicationStrategy"
               click digitalkin.services.base_strategy.BaseStrategy href "" "digitalkin.services.base_strategy.BaseStrategy"
               click digitalkin.grpc_servers.utils.grpc_client_wrapper.GrpcClientWrapper href "" "digitalkin.grpc_servers.utils.grpc_client_wrapper.GrpcClientWrapper"
+              click digitalkin.grpc_servers.utils.grpc_error_handler.GrpcErrorHandlerMixin href "" "digitalkin.grpc_servers.utils.grpc_error_handler.GrpcErrorHandlerMixin"
 ```
 
 gRPC client for module-to-module communication.
@@ -33289,19 +45513,22 @@ Parameters:
 Methods:
 
 - **`call_module`** – Invoke a remote module through its GatewayService and stream output.
+- **`channel_cache_key`** – Return the channel cache key for a config.
 - **`close`** – Release all pooled gRPC channels.
 - **`close_all_cached_channels`** – Close all cached channels, reset cache, and clear circuit breakers.
 - **`close_all_channels`** – Release refs on all pooled gRPC channels.
 - **`close_channel`** – Release this instance's ref on the cached channel.
-- **`dial_consumer_stream`** – Open (or reuse) a pooled channel to a consumer's GatewayService.
-- **`evict_cached_channel`** – Force-close and remove a cached channel regardless of refcount.
+- **`dial_consumer_stream`** – Open (or reuse) a shared channel to a consumer's GatewayService.
+- **`evict_cached_channel`** – Drop a cached channel so the next dial to key opens a fresh connection.
 - **`evict_consumer_channel`** – Force a fresh channel on the next dial to address.
 - **`exec_grpc_query`** – Execute a gRPC query with circuit breaker protection and retry.
 - **`get_module_config_schema`** – Get the module's config-setup JSON schema via gRPC (GetConfigSetupModule).
 - **`get_module_schemas`** – Get module schemas via gRPC.
-- **`release_cached_channel`** – Decrement refcount for a cache key and close channel when last ref is released.
+- **`handle_grpc_errors`** – Handle gRPC errors for the given operation.
+- **`raise_on_error`** – Raise when a <Domain>Result outcome holds an OperationError.
+- **`release_cached_channel`** – Release one ref on channel and close it when the last ref is released.
 - **`set_m2m_call_registry`** – Register the process-singleton M2MCallRegistry for call_module.
-- **`stream_error`** – Decode a stream.error Struct from :meth:call_module.
+- **`successful_results`** – Keep the <Domain>Result items of a bulk response that hold an item.
 
 ###### call_module
 
@@ -33319,7 +45546,7 @@ call_module(
 
 Invoke a remote module through its GatewayService and stream output.
 
-Resilience belts (concurrency cap, per-target breaker, deadline, TTL, CANCEL propagation) come from :class:`GatewayM2MSettings`.
+Resilience belts (concurrency cap, per-target breaker, deadline, lease of `call_ttl_s` renewed by every output read, resume window, CANCEL propagation) come from :class:`GatewayM2MSettings`. A dial-back cut before `stream.end` is resumed by the target's re-dial within `call_resume_grace_s`; a call that ends cut, reaped or silent past `call_timeout_s` cancels its target task.
 
 Parameters:
 
@@ -33349,7 +45576,7 @@ Parameters:
 
 - ###### **`metadata`**
 
-  (`dict[str, str] | None`, default: `None` ) – Optional gRPC metadata for StartStream.
+  (`dict[str, str] | None`, default: `None` ) – Optional gRPC metadata for StartStream. Keys are lower-cased; a header gRPC cannot carry (illegal key or value characters) is dropped and logged.
 
 Yields:
 
@@ -33362,7 +45589,28 @@ Raises:
 - `RuntimeError` – No GatewayServicer wired.
 - `M2MAtCapacityError` – Concurrency semaphore timed out.
 - `M2MTargetUnavailable` – Target's breaker is open.
-- `M2MCallTimeout` – Output queue stalled past call_timeout_s.
+- `TransientServerError` – No answer confirmed AssociateTask; no call was started.
+- `M2MCallTimeout` – Output queue stalled past call_timeout_s; the target task is cancelled.
+- `RuntimeError` – The dial-back ended before stream.end (cut and not resumed within call_resume_grace_s, or reaped after call_ttl_s with no reader).
+- `GeneratorExit` – The caller closed the stream; a cancelled caller's close cancels the child task.
+
+###### channel_cache_key
+
+```python
+channel_cache_key(config: ClientConfig) -> str
+```
+
+Return the channel cache key for a config.
+
+Parameters:
+
+- ###### **`config`**
+
+  (`ClientConfig`) – Client configuration for the channel.
+
+Returns:
+
+- `str` – address:security:compression.
 
 ###### close
 
@@ -33398,7 +45646,7 @@ close_channel() -> None
 
 Release this instance's ref on the cached channel.
 
-The underlying channel is only closed when the last ref is released. When the last ref is released, the corresponding circuit breaker singleton is also removed to prevent unbounded accumulation.
+The underlying channel is only closed when the last ref is released. The service's circuit breaker and bulkhead are removed with it, unless another holder of the same `service_name` (on another channel) still serves the service.
 
 ###### dial_consumer_stream
 
@@ -33408,7 +45656,9 @@ dial_consumer_stream(
 ) -> tuple[GatewayServiceStub, Callable[[], Awaitable[None]]]
 ```
 
-Open (or reuse) a pooled channel to a consumer's GatewayService.
+Open (or reuse) a shared channel to a consumer's GatewayService.
+
+Every dial takes its own channel ref, released by the returned callable.
 
 Parameters:
 
@@ -33430,9 +45680,9 @@ Raises:
 evict_cached_channel(key: str) -> None
 ```
 
-Force-close and remove a cached channel regardless of refcount.
+Drop a cached channel so the next dial to `key` opens a fresh connection.
 
-Guarantees a fresh connection on re-dial: a channel left cached after a peer died can be wedged mid-reconnect, so a resume must not reuse it. A missing key is a no-op.
+A channel left cached after a peer died can be wedged mid-reconnect, so a resume must not reuse it. Current holders keep the evicted channel until they release it; it is closed on their last release. A missing key is a no-op.
 
 Parameters:
 
@@ -33448,7 +45698,7 @@ evict_consumer_channel(address: str) -> None
 
 Force a fresh channel on the next dial to `address`.
 
-Removes any cached (possibly wedged) channel so a resume re-dial does not reuse a connection left broken by a peer that died. No-op if the address is malformed or no channel is cached.
+Drops any cached (possibly wedged) channel so a resume re-dial does not reuse a connection left broken by a peer that died; current holders keep it until they release. No-op if the address is malformed or nothing is cached.
 
 Parameters:
 
@@ -33464,6 +45714,8 @@ exec_grpc_query(
     request: Any,
     timeout: float | None = None,
     metadata: tuple[tuple[str, str], ...] | None = None,
+    *,
+    retry: bool = True,
 ) -> Any
 ```
 
@@ -33489,7 +45741,11 @@ Parameters:
 
 - ###### **`metadata`**
 
-  (`tuple[tuple[str, str], ...] | None`, default: `None` ) – Optional gRPC metadata pairs (e.g. an idempotency key); the same metadata is sent on every retry attempt.
+  (`tuple[tuple[str, str], ...] | None`, default: `None` ) – Optional gRPC metadata pairs; the same metadata is sent on every retry attempt. Without an x-idempotency-key among them, one is minted for this call: a resend the server already applied is recognised by a backend that reads it. A caller that sends the same write again later (a parked cost) passes its own.
+
+- ###### **`retry`**
+
+  (`bool`, default: `True` ) – Resend on a transient status. False sends the call once: for a write the backend cannot recognise as a resend.
 
 Returns:
 
@@ -33497,13 +45753,15 @@ Returns:
 
 Raises:
 
-- `ServerError` – gRPC error with status code and details for caller to handle.
+- `PermissionDeniedError` – The peer answered PERMISSION_DENIED (counted as an answer by the breaker).
+- `TransientServerError` – The circuit is open, or every attempt ended on a retryable status.
+- `ServerError` – The peer answered any other status, final for this request.
 
 ###### get_module_config_schema
 
 ```python
 get_module_config_schema(
-    module_address: str, module_port: int, *, llm_format: bool = False
+    module_address: str, module_port: int, *, module_id: str, llm_format: bool = False
 ) -> dict[str, Any]
 ```
 
@@ -33519,6 +45777,10 @@ Parameters:
 
   (`int`) – Target module port.
 
+- ###### **`module_id`**
+
+  (`str`) – Target module ID (modules:...).
+
 - ###### **`llm_format`**
 
   (`bool`, default: `False` ) – Return the LLM-friendly schema format.
@@ -33527,11 +45789,15 @@ Returns:
 
 - `dict[str, Any]` – The config-setup JSON schema (the fields a caller fills at setup/update).
 
+Raises:
+
+- `CommunicationServiceError` – The result holds an OperationError.
+
 ###### get_module_schemas
 
 ```python
 get_module_schemas(
-    module_address: str, module_port: int, *, llm_format: bool = False
+    module_address: str, module_port: int, *, module_id: str, llm_format: bool = False
 ) -> dict[str, dict]
 ```
 
@@ -33547,6 +45813,10 @@ Parameters:
 
   (`int`) – Target module port
 
+- ###### **`module_id`**
+
+  (`str`) – Target module ID (modules:...).
+
 - ###### **`llm_format`**
 
   (`bool`, default: `False` ) – Return LLM-friendly format
@@ -33555,19 +45825,86 @@ Returns:
 
 - `dict[str, dict]` – Dictionary containing schemas: input, output, setup, secret, cost
 
+Raises:
+
+- `CommunicationServiceError` – A schema result holds an OperationError.
+
+###### handle_grpc_errors
+
+```python
+handle_grpc_errors(
+    operation: str, service_error_class: type[Exception] | None = None
+) -> AsyncGenerator[Any, Any]
+```
+
+Handle gRPC errors for the given operation.
+
+Parameters:
+
+- ###### **`operation`**
+
+  (`str`) – Name of the operation being performed.
+
+- ###### **`service_error_class`**
+
+  (`type[Exception] | None`, default: `None` ) – Optional specific service exception class to raise. If not provided, uses the generic ServerError.
+
+Yields:
+
+- `AsyncGenerator[Any, Any]` – Context for the operation.
+
+Raises:
+
+- `PermissionDeniedError` – Re-raised as-is so the authz status is never masked.
+- `TransientServerError` – No answer confirmed the call, unless failed_call_as_service_error is set.
+- `ServerError` – For gRPC-related errors, unless failed_call_as_service_error is set.
+- `service_error_class` – For service-specific errors if provided.
+
+###### raise_on_error
+
+```python
+raise_on_error(result: Any, service_error_class: type[Exception]) -> None
+```
+
+Raise when a `<Domain>Result` outcome holds an `OperationError`.
+
+Parameters:
+
+- ###### **`result`**
+
+  (`Any`) – A <Domain>Result message (oneof outcome with an error branch).
+
+- ###### **`service_error_class`**
+
+  (`type[Exception]`) – Exception raised with the error code and message.
+
+Raises:
+
+- `service_error_class` – When the outcome is an OperationError.
+
 ###### release_cached_channel
 
 ```python
-release_cached_channel(key: str) -> None
+release_cached_channel(key: str, channel: Channel) -> bool
 ```
 
-Decrement refcount for a cache key and close channel when last ref is released.
+Release one ref on `channel` and close it when the last ref is released.
+
+The ref is matched by channel identity: a holder of a channel that was evicted (and replaced under the same key) never decrements the replacement's refcount.
 
 Parameters:
 
 - ###### **`key`**
 
-  (`str`) – Channel cache key to release.
+  (`str`) – Channel cache key the channel was acquired under.
+
+- ###### **`channel`**
+
+  (`Channel`) – The channel the caller holds.
+
+Returns:
+
+- `bool` – True when this released the last ref and the channel was closed.
 
 ###### set_m2m_call_registry
 
@@ -33577,23 +45914,29 @@ set_m2m_call_registry(registry: M2MCallRegistry | None) -> None
 
 Register the process-singleton `M2MCallRegistry` for `call_module`.
 
-###### stream_error
+###### successful_results
 
 ```python
-stream_error(data: Struct) -> tuple[str, str] | None
+successful_results(operation: str, results: Iterable[Any]) -> list[Any]
 ```
 
-Decode a `stream.error` Struct from :meth:`call_module`.
+Keep the `<Domain>Result` items of a bulk response that hold an item.
+
+Every item holding an `OperationError` is dropped and logged with its content.
 
 Parameters:
 
-- ###### **`data`**
+- ###### **`operation`**
 
-  (`Struct`) – A Struct yielded by call_module.
+  (`str`) – RPC name, for the log line.
+
+- ###### **`results`**
+
+  (`Iterable[Any]`) – The results of a list or batch response.
 
 Returns:
 
-- `tuple[str, str] | None` – (code, message) if data is a stream.error, else None.
+- `list[Any]` – The results whose outcome is not an OperationError, in order.
 
 ### cost
 
@@ -33664,6 +46007,10 @@ CostStrategy(mission_id: str, setup_id: str, setup_version_id: str)
 
 Abstract base class for cost strategies.
 
+Attributes:
+
+- **`outbox`** (`RedisOutbox | None`) – Durable copy of the costs a strategy parks, set by the job manager when Redis is available.
+
 Parameters:
 
 - ##### **`mission_id`**
@@ -33680,14 +46027,16 @@ Parameters:
 
 Methods:
 
-- **`add`** – Register a new cost.
+- **`add`** – Register a new cost, once: a strategy backed by a service may park a cost no answer confirmed.
 - **`check_limit`** – Check if adding this cost would exceed any limits.
 - **`close`** – Release resources held by this strategy. No-op by default.
+- **`flush`** – Send the costs parked for a later resend; called before the run's stream.end.
 - **`get`** – Get a cost.
 - **`get_cost_config`** – Get cost configuration for the current setup version.
-- **`get_filtered`** – Get filtered costs.
+- **`get_filtered`** – Get the costs of the mission matching every given filter; an absent or empty filter does not constrain.
+- **`recover`** – Resend the costs a stopped process left in the outbox; called once at server start.
 - **`set_cost_config`** – Store cost configuration for the current setup version.
-- **`set_limits`** – Set cost limits for this session.
+- **`set_limits`** – Set the limits check_limit reads for this session.
 
 ##### add
 
@@ -33695,7 +46044,7 @@ Methods:
 add(name: str, cost_config_name: str, quantity: float) -> None
 ```
 
-Register a new cost.
+Register a new cost, once: a strategy backed by a service may park a cost no answer confirmed.
 
 ##### check_limit
 
@@ -33727,6 +46076,16 @@ close() -> None
 
 Release resources held by this strategy. No-op by default.
 
+##### flush
+
+```python
+flush() -> None
+```
+
+Send the costs parked for a later resend; called before the run's `stream.end`.
+
+A strategy that parks nothing has nothing to send.
+
 ##### get
 
 ```python
@@ -33742,6 +46101,8 @@ get_cost_config() -> list[CostConfig]
 ```
 
 Get cost configuration for the current setup version.
+
+Horizon does not implement it (`UNIMPLEMENTED`).
 
 Returns:
 
@@ -33759,7 +46120,17 @@ get_filtered(
 ) -> list[CostData]
 ```
 
-Get filtered costs.
+Get the costs of the mission matching every given filter; an absent or empty filter does not constrain.
+
+##### recover
+
+```python
+recover() -> None
+```
+
+Resend the costs a stopped process left in the outbox; called once at server start.
+
+Only the costs of a task still live can be billed: a backend that authenticates the task refuses the others, which are kept for manual billing. A strategy that parks nothing has nothing to recover.
 
 ##### set_cost_config
 
@@ -33768,6 +46139,8 @@ set_cost_config(configs: list[CostConfig]) -> bool
 ```
 
 Store cost configuration for the current setup version.
+
+Horizon does not implement it (`UNIMPLEMENTED`).
 
 Parameters:
 
@@ -33785,13 +46158,15 @@ Returns:
 set_limits(limits: list[QuantityLimit | AmountLimit]) -> None
 ```
 
-Set cost limits for this session.
+Set the limits `check_limit` reads for this session.
+
+Nothing in the SDK calls `check_limit`: no admission refuses work past a limit. A module that wants a limit enforced calls it before spending. `add` records every cost, one past its limit too: the spend already happened, dropping it would under-bill.
 
 Parameters:
 
 - ###### **`limits`**
 
-  (`list[QuantityLimit | AmountLimit]`) – List of CostLimit objects to enforce.
+  (`list[QuantityLimit | AmountLimit]`) – The limits, one per cost config name.
 
 #### CostType
 
@@ -33856,11 +46231,13 @@ Methods:
 - **`add`** – Create a new record in the cost database.
 - **`check_limit`** – Check if adding this cost would exceed any limits.
 - **`close`** – Release resources held by this strategy. No-op by default.
-- **`get`** – Get a record from the database.
+- **`flush`** – Send the costs parked for a later resend; called before the run's stream.end.
+- **`get`** – Get the costs of the mission with this name.
 - **`get_cost_config`** – Get cost configuration from in-memory config.
-- **`get_filtered`** – Get records from the database.
+- **`get_filtered`** – Get the costs of the mission matching every given filter, like ListCosts.
+- **`recover`** – Resend the costs a stopped process left in the outbox; called once at server start.
 - **`set_cost_config`** – Store cost configuration in memory.
-- **`set_limits`** – Set cost limits for this session.
+- **`set_limits`** – Set the limits check_limit reads for this session.
 
 ##### add
 
@@ -33918,13 +46295,23 @@ close() -> None
 
 Release resources held by this strategy. No-op by default.
 
+##### flush
+
+```python
+flush() -> None
+```
+
+Send the costs parked for a later resend; called before the run's `stream.end`.
+
+A strategy that parks nothing has nothing to send.
+
 ##### get
 
 ```python
 get(name: str) -> list[CostData]
 ```
 
-Get a record from the database.
+Get the costs of the mission with this name.
 
 Parameters:
 
@@ -33934,11 +46321,7 @@ Parameters:
 
 Returns:
 
-- `list[CostData]` – list\[CostData\]: The cost data
-
-Raises:
-
-- `CostServiceError` – If the cost data is invalid or if the cost does not exist
+- `list[CostData]` – list\[CostData\]: The matching costs, empty when the mission has none.
 
 ##### get_cost_config
 
@@ -33964,7 +46347,9 @@ get_filtered(
 ) -> list[CostData]
 ```
 
-Get records from the database.
+Get the costs of the mission matching every given filter, like `ListCosts`.
+
+An absent or empty filter does not constrain.
 
 Parameters:
 
@@ -33978,11 +46363,17 @@ Parameters:
 
 Returns:
 
-- `list[CostData]` – list\[CostData\]: The list of records
+- `list[CostData]` – list\[CostData\]: The matching costs, empty when the mission has none.
 
-Raises:
+##### recover
 
-- `CostServiceError` – If the cost data is invalid or if the cost does not exist
+```python
+recover() -> None
+```
+
+Resend the costs a stopped process left in the outbox; called once at server start.
+
+Only the costs of a task still live can be billed: a backend that authenticates the task refuses the others, which are kept for manual billing. A strategy that parks nothing has nothing to recover.
 
 ##### set_cost_config
 
@@ -34002,19 +46393,25 @@ Returns:
 
 - `bool` – True if successfully stored.
 
+Raises:
+
+- `CostServiceError` – The configuration breaks a CostService rule (duplicated name, rate not finite > 0).
+
 ##### set_limits
 
 ```python
 set_limits(limits: list[QuantityLimit | AmountLimit]) -> None
 ```
 
-Set cost limits for this session.
+Set the limits `check_limit` reads for this session.
+
+Nothing in the SDK calls `check_limit`: no admission refuses work past a limit. A module that wants a limit enforced calls it before spending.
 
 Parameters:
 
 - ###### **`limits`**
 
-  (`list[QuantityLimit | AmountLimit]`) – List of CostLimit objects to enforce.
+  (`list[QuantityLimit | AmountLimit]`) – The limits, one per cost config name; add never drops a cost past one.
 
 #### GrpcCost
 
@@ -34057,20 +46454,25 @@ gRPC client implementation for the Cost service.
 
 Methods:
 
-- **`add`** – Create a new record in the cost database.
+- **`add`** – Record one cost exactly once, or park it to resend under the same key.
+- **`channel_cache_key`** – Return the channel cache key for a config.
 - **`check_limit`** – Check if adding this cost would exceed any limits.
-- **`close`** – Release this instance's pooled gRPC channel ref.
+- **`close`** – Resend the parked costs, log each one still unconfirmed with its request, release the channel ref.
 - **`close_all_cached_channels`** – Close all cached channels, reset cache, and clear circuit breakers.
 - **`close_channel`** – Release this instance's ref on the cached channel.
-- **`evict_cached_channel`** – Force-close and remove a cached channel regardless of refcount.
+- **`evict_cached_channel`** – Drop a cached channel so the next dial to key opens a fresh connection.
 - **`exec_grpc_query`** – Execute a gRPC query with circuit breaker protection and retry.
-- **`get`** – Get a record from the database.
-- **`get_cost_config`** – Get cost configuration from the database.
-- **`get_filtered`** – Get a list of records from the database.
+- **`flush`** – Resend the parked costs while the run is live: once it ends, the backend refuses its task.
+- **`get`** – Get the costs of the mission carrying a name.
+- **`get_cost_config`** – Get the cost configuration of the setup version, across all pages.
+- **`get_filtered`** – Get the costs of the mission matching every given filter, across all pages.
 - **`handle_grpc_errors`** – Handle gRPC errors for the given operation.
-- **`release_cached_channel`** – Decrement refcount for a cache key and close channel when last ref is released.
-- **`set_cost_config`** – Store cost configuration in the database.
-- **`set_limits`** – Set cost limits for this session.
+- **`raise_on_error`** – Raise when a <Domain>Result outcome holds an OperationError.
+- **`recover`** – Resend the costs a stopped process left in the outbox, under their own keys and task ids.
+- **`release_cached_channel`** – Release one ref on channel and close it when the last ref is released.
+- **`set_cost_config`** – Replace the cost configuration of the setup version.
+- **`set_limits`** – Set the limits check_limit reads for this session.
+- **`successful_results`** – Keep the <Domain>Result items of a bulk response that hold an item.
 
 ##### add
 
@@ -34078,7 +46480,9 @@ Methods:
 add(name: str, cost_config_name: str, quantity: float) -> None
 ```
 
-Create a new record in the cost database.
+Record one cost exactly once, or park it to resend under the same key.
+
+Steps: check the cost locally, mint one idempotency key for it, send that key on every attempt, check the answer is this cost. When no answer confirms it (outage, open circuit), the cost is parked instead of raised: it is resent under its key after the next confirmed cost and at `close`, and one still unconfirmed at `close` is logged with its content.
 
 Parameters:
 
@@ -34096,7 +46500,26 @@ Parameters:
 
 Raises:
 
-- `CostServiceError` – If the cost config is invalid
+- `CostServiceError` – The config is unknown, or the backend refused the cost or answered another one.
+- `ServerError` – The backend answered a final error status.
+
+##### channel_cache_key
+
+```python
+channel_cache_key(config: ClientConfig) -> str
+```
+
+Return the channel cache key for a config.
+
+Parameters:
+
+- ###### **`config`**
+
+  (`ClientConfig`) – Client configuration for the channel.
+
+Returns:
+
+- `str` – address:security:compression.
 
 ##### check_limit
 
@@ -34126,7 +46549,9 @@ Returns:
 close() -> None
 ```
 
-Release this instance's pooled gRPC channel ref.
+Resend the parked costs, log each one still unconfirmed with its request, release the channel ref.
+
+The resend has the budget of `flush`: a hanging cost service cannot hold the task's cleanup. `close` runs after `stream.end`, once Horizon closed the run: a resend lands only while Horizon still holds the task's authentication in its cache (2 minutes); a refused one is logged as unbillable.
 
 ##### close_all_cached_channels
 
@@ -34146,7 +46571,7 @@ close_channel() -> None
 
 Release this instance's ref on the cached channel.
 
-The underlying channel is only closed when the last ref is released. When the last ref is released, the corresponding circuit breaker singleton is also removed to prevent unbounded accumulation.
+The underlying channel is only closed when the last ref is released. The service's circuit breaker and bulkhead are removed with it, unless another holder of the same `service_name` (on another channel) still serves the service.
 
 ##### evict_cached_channel
 
@@ -34154,9 +46579,9 @@ The underlying channel is only closed when the last ref is released. When the la
 evict_cached_channel(key: str) -> None
 ```
 
-Force-close and remove a cached channel regardless of refcount.
+Drop a cached channel so the next dial to `key` opens a fresh connection.
 
-Guarantees a fresh connection on re-dial: a channel left cached after a peer died can be wedged mid-reconnect, so a resume must not reuse it. A missing key is a no-op.
+A channel left cached after a peer died can be wedged mid-reconnect, so a resume must not reuse it. Current holders keep the evicted channel until they release it; it is closed on their last release. A missing key is a no-op.
 
 Parameters:
 
@@ -34172,6 +46597,8 @@ exec_grpc_query(
     request: Any,
     timeout: float | None = None,
     metadata: tuple[tuple[str, str], ...] | None = None,
+    *,
+    retry: bool = True,
 ) -> Any
 ```
 
@@ -34197,7 +46624,11 @@ Parameters:
 
 - ###### **`metadata`**
 
-  (`tuple[tuple[str, str], ...] | None`, default: `None` ) – Optional gRPC metadata pairs (e.g. an idempotency key); the same metadata is sent on every retry attempt.
+  (`tuple[tuple[str, str], ...] | None`, default: `None` ) – Optional gRPC metadata pairs; the same metadata is sent on every retry attempt. Without an x-idempotency-key among them, one is minted for this call: a resend the server already applied is recognised by a backend that reads it. A caller that sends the same write again later (a parked cost) passes its own.
+
+- ###### **`retry`**
+
+  (`bool`, default: `True` ) – Resend on a transient status. False sends the call once: for a write the backend cannot recognise as a resend.
 
 Returns:
 
@@ -34205,7 +46636,19 @@ Returns:
 
 Raises:
 
-- `ServerError` – gRPC error with status code and details for caller to handle.
+- `PermissionDeniedError` – The peer answered PERMISSION_DENIED (counted as an answer by the breaker).
+- `TransientServerError` – The circuit is open, or every attempt ended on a retryable status.
+- `ServerError` – The peer answered any other status, final for this request.
+
+##### flush
+
+```python
+flush() -> None
+```
+
+Resend the parked costs while the run is live: once it ends, the backend refuses its task.
+
+Bounded by `CLIENT_COST_FLUSH_TIMEOUT` (10 s) so an unresponsive cost service cannot hold back the run's `stream.end`; a cost still parked is tried once more at `close`.
 
 ##### get
 
@@ -34213,7 +46656,7 @@ Raises:
 get(name: str) -> list[CostData]
 ```
 
-Get a record from the database.
+Get the costs of the mission carrying a name.
 
 Parameters:
 
@@ -34223,7 +46666,7 @@ Parameters:
 
 Returns:
 
-- **`CostData`** ( `list[CostData]` ) – The cost data
+- `list[CostData]` – list\[CostData\]: The cost data
 
 ##### get_cost_config
 
@@ -34231,7 +46674,9 @@ Returns:
 get_cost_config() -> list[CostConfig]
 ```
 
-Get cost configuration from the database.
+Get the cost configuration of the setup version, across all pages.
+
+Horizon answers `ListCostConfigs` with `UNIMPLEMENTED`: there the call raises `ServerError`. Costs are priced from the configuration the module declares (`services_config_params`).
 
 Returns:
 
@@ -34249,7 +46694,7 @@ get_filtered(
 ) -> list[CostData]
 ```
 
-Get a list of records from the database.
+Get the costs of the mission matching every given filter, across all pages.
 
 Parameters:
 
@@ -34292,22 +46737,65 @@ Yields:
 Raises:
 
 - `PermissionDeniedError` – Re-raised as-is so the authz status is never masked.
-- `ServerError` – For gRPC-related errors.
+- `TransientServerError` – No answer confirmed the call, unless failed_call_as_service_error is set.
+- `ServerError` – For gRPC-related errors, unless failed_call_as_service_error is set.
 - `service_error_class` – For service-specific errors if provided.
+
+##### raise_on_error
+
+```python
+raise_on_error(result: Any, service_error_class: type[Exception]) -> None
+```
+
+Raise when a `<Domain>Result` outcome holds an `OperationError`.
+
+Parameters:
+
+- ###### **`result`**
+
+  (`Any`) – A <Domain>Result message (oneof outcome with an error branch).
+
+- ###### **`service_error_class`**
+
+  (`type[Exception]`) – Exception raised with the error code and message.
+
+Raises:
+
+- `service_error_class` – When the outcome is an OperationError.
+
+##### recover
+
+```python
+recover() -> None
+```
+
+Resend the costs a stopped process left in the outbox, under their own keys and task ids.
+
+Only the costs of a task still live are recovered: Horizon's `CreateCost` authenticates the task, and refuses it (`UNAUTHENTICATED`) once its run is no longer `streaming`, after a 2-minute cache. A process that crashed leaves its run `streaming` until Horizon fails it after 10 minutes without output, so a restart within that window bills its costs. A cost refused because its task ended is logged as unbillable and kept in the dead letters for manual billing. A cost still unconfirmed stays in the outbox for the next start. A cost the backend refuses otherwise, or an entry that cannot be read, moves to the dead letters.
 
 ##### release_cached_channel
 
 ```python
-release_cached_channel(key: str) -> None
+release_cached_channel(key: str, channel: Channel) -> bool
 ```
 
-Decrement refcount for a cache key and close channel when last ref is released.
+Release one ref on `channel` and close it when the last ref is released.
+
+The ref is matched by channel identity: a holder of a channel that was evicted (and replaced under the same key) never decrements the replacement's refcount.
 
 Parameters:
 
 - ###### **`key`**
 
-  (`str`) – Channel cache key to release.
+  (`str`) – Channel cache key the channel was acquired under.
+
+- ###### **`channel`**
+
+  (`Channel`) – The channel the caller holds.
+
+Returns:
+
+- `bool` – True when this released the last ref and the channel was closed.
 
 ##### set_cost_config
 
@@ -34315,7 +46803,9 @@ Parameters:
 set_cost_config(configs: list[CostConfig]) -> bool
 ```
 
-Store cost configuration in the database.
+Replace the cost configuration of the setup version.
+
+Horizon answers `SetCostConfig` with `UNIMPLEMENTED`: there the call raises `ServerError` and the configuration pricing `add` stays the one the module declares.
 
 Parameters:
 
@@ -34325,7 +46815,7 @@ Parameters:
 
 Returns:
 
-- `bool` – True if successfully stored.
+- `bool` – True when no configuration failed to store; the stored configuration then prices later costs.
 
 ##### set_limits
 
@@ -34333,13 +46823,39 @@ Returns:
 set_limits(limits: list[QuantityLimit | AmountLimit]) -> None
 ```
 
-Set cost limits for this session.
+Set the limits `check_limit` reads for this session.
+
+Nothing in the SDK calls `check_limit`: no admission refuses work past a limit. A module that wants a limit enforced calls it before spending.
 
 Parameters:
 
 - ###### **`limits`**
 
-  (`list[QuantityLimit | AmountLimit]`) – List of CostLimit objects to enforce.
+  (`list[QuantityLimit | AmountLimit]`) – The limits, one per cost config name; add never drops a cost past one.
+
+##### successful_results
+
+```python
+successful_results(operation: str, results: Iterable[Any]) -> list[Any]
+```
+
+Keep the `<Domain>Result` items of a bulk response that hold an item.
+
+Every item holding an `OperationError` is dropped and logged with its content.
+
+Parameters:
+
+- ###### **`operation`**
+
+  (`str`) – RPC name, for the log line.
+
+- ###### **`results`**
+
+  (`Iterable[Any]`) – The results of a list or batch response.
+
+Returns:
+
+- `list[Any]` – The results whose outcome is not an OperationError, in order.
 
 #### cost_strategy
 
@@ -34400,6 +46916,10 @@ CostStrategy(mission_id: str, setup_id: str, setup_version_id: str)
 
 Abstract base class for cost strategies.
 
+Attributes:
+
+- **`outbox`** (`RedisOutbox | None`) – Durable copy of the costs a strategy parks, set by the job manager when Redis is available.
+
 Parameters:
 
 - ###### **`mission_id`**
@@ -34416,14 +46936,16 @@ Parameters:
 
 Methods:
 
-- **`add`** – Register a new cost.
+- **`add`** – Register a new cost, once: a strategy backed by a service may park a cost no answer confirmed.
 - **`check_limit`** – Check if adding this cost would exceed any limits.
 - **`close`** – Release resources held by this strategy. No-op by default.
+- **`flush`** – Send the costs parked for a later resend; called before the run's stream.end.
 - **`get`** – Get a cost.
 - **`get_cost_config`** – Get cost configuration for the current setup version.
-- **`get_filtered`** – Get filtered costs.
+- **`get_filtered`** – Get the costs of the mission matching every given filter; an absent or empty filter does not constrain.
+- **`recover`** – Resend the costs a stopped process left in the outbox; called once at server start.
 - **`set_cost_config`** – Store cost configuration for the current setup version.
-- **`set_limits`** – Set cost limits for this session.
+- **`set_limits`** – Set the limits check_limit reads for this session.
 
 ###### add
 
@@ -34431,7 +46953,7 @@ Methods:
 add(name: str, cost_config_name: str, quantity: float) -> None
 ```
 
-Register a new cost.
+Register a new cost, once: a strategy backed by a service may park a cost no answer confirmed.
 
 ###### check_limit
 
@@ -34463,6 +46985,16 @@ close() -> None
 
 Release resources held by this strategy. No-op by default.
 
+###### flush
+
+```python
+flush() -> None
+```
+
+Send the costs parked for a later resend; called before the run's `stream.end`.
+
+A strategy that parks nothing has nothing to send.
+
 ###### get
 
 ```python
@@ -34478,6 +47010,8 @@ get_cost_config() -> list[CostConfig]
 ```
 
 Get cost configuration for the current setup version.
+
+Horizon does not implement it (`UNIMPLEMENTED`).
 
 Returns:
 
@@ -34495,7 +47029,17 @@ get_filtered(
 ) -> list[CostData]
 ```
 
-Get filtered costs.
+Get the costs of the mission matching every given filter; an absent or empty filter does not constrain.
+
+###### recover
+
+```python
+recover() -> None
+```
+
+Resend the costs a stopped process left in the outbox; called once at server start.
+
+Only the costs of a task still live can be billed: a backend that authenticates the task refuses the others, which are kept for manual billing. A strategy that parks nothing has nothing to recover.
 
 ###### set_cost_config
 
@@ -34504,6 +47048,8 @@ set_cost_config(configs: list[CostConfig]) -> bool
 ```
 
 Store cost configuration for the current setup version.
+
+Horizon does not implement it (`UNIMPLEMENTED`).
 
 Parameters:
 
@@ -34521,13 +47067,15 @@ Returns:
 set_limits(limits: list[QuantityLimit | AmountLimit]) -> None
 ```
 
-Set cost limits for this session.
+Set the limits `check_limit` reads for this session.
+
+Nothing in the SDK calls `check_limit`: no admission refuses work past a limit. A module that wants a limit enforced calls it before spending. `add` records every cost, one past its limit too: the spend already happened, dropping it would under-bill.
 
 Parameters:
 
 - ###### **`limits`**
 
-  (`list[QuantityLimit | AmountLimit]`) – List of CostLimit objects to enforce.
+  (`list[QuantityLimit | AmountLimit]`) – The limits, one per cost config name.
 
 #### default_cost
 
@@ -34587,11 +47135,13 @@ Methods:
 - **`add`** – Create a new record in the cost database.
 - **`check_limit`** – Check if adding this cost would exceed any limits.
 - **`close`** – Release resources held by this strategy. No-op by default.
-- **`get`** – Get a record from the database.
+- **`flush`** – Send the costs parked for a later resend; called before the run's stream.end.
+- **`get`** – Get the costs of the mission with this name.
 - **`get_cost_config`** – Get cost configuration from in-memory config.
-- **`get_filtered`** – Get records from the database.
+- **`get_filtered`** – Get the costs of the mission matching every given filter, like ListCosts.
+- **`recover`** – Resend the costs a stopped process left in the outbox; called once at server start.
 - **`set_cost_config`** – Store cost configuration in memory.
-- **`set_limits`** – Set cost limits for this session.
+- **`set_limits`** – Set the limits check_limit reads for this session.
 
 ###### add
 
@@ -34649,13 +47199,23 @@ close() -> None
 
 Release resources held by this strategy. No-op by default.
 
+###### flush
+
+```python
+flush() -> None
+```
+
+Send the costs parked for a later resend; called before the run's `stream.end`.
+
+A strategy that parks nothing has nothing to send.
+
 ###### get
 
 ```python
 get(name: str) -> list[CostData]
 ```
 
-Get a record from the database.
+Get the costs of the mission with this name.
 
 Parameters:
 
@@ -34665,11 +47225,7 @@ Parameters:
 
 Returns:
 
-- `list[CostData]` – list\[CostData\]: The cost data
-
-Raises:
-
-- `CostServiceError` – If the cost data is invalid or if the cost does not exist
+- `list[CostData]` – list\[CostData\]: The matching costs, empty when the mission has none.
 
 ###### get_cost_config
 
@@ -34695,7 +47251,9 @@ get_filtered(
 ) -> list[CostData]
 ```
 
-Get records from the database.
+Get the costs of the mission matching every given filter, like `ListCosts`.
+
+An absent or empty filter does not constrain.
 
 Parameters:
 
@@ -34709,11 +47267,17 @@ Parameters:
 
 Returns:
 
-- `list[CostData]` – list\[CostData\]: The list of records
+- `list[CostData]` – list\[CostData\]: The matching costs, empty when the mission has none.
 
-Raises:
+###### recover
 
-- `CostServiceError` – If the cost data is invalid or if the cost does not exist
+```python
+recover() -> None
+```
+
+Resend the costs a stopped process left in the outbox; called once at server start.
+
+Only the costs of a task still live can be billed: a backend that authenticates the task refuses the others, which are kept for manual billing. A strategy that parks nothing has nothing to recover.
 
 ###### set_cost_config
 
@@ -34733,19 +47297,25 @@ Returns:
 
 - `bool` – True if successfully stored.
 
+Raises:
+
+- `CostServiceError` – The configuration breaks a CostService rule (duplicated name, rate not finite > 0).
+
 ###### set_limits
 
 ```python
 set_limits(limits: list[QuantityLimit | AmountLimit]) -> None
 ```
 
-Set cost limits for this session.
+Set the limits `check_limit` reads for this session.
+
+Nothing in the SDK calls `check_limit`: no admission refuses work past a limit. A module that wants a limit enforced calls it before spending.
 
 Parameters:
 
 - ###### **`limits`**
 
-  (`list[QuantityLimit | AmountLimit]`) – List of CostLimit objects to enforce.
+  (`list[QuantityLimit | AmountLimit]`) – The limits, one per cost config name; add never drops a cost past one.
 
 #### exceptions
 
@@ -34760,10 +47330,14 @@ Classes:
 ```
               flowchart TD
               digitalkin.services.cost.exceptions.CostServiceError[CostServiceError]
+              digitalkin.exceptions.DigitalKinError[DigitalKinError]
 
-              
+                              digitalkin.exceptions.DigitalKinError --> digitalkin.services.cost.exceptions.CostServiceError
+                
+
 
               click digitalkin.services.cost.exceptions.CostServiceError href "" "digitalkin.services.cost.exceptions.CostServiceError"
+              click digitalkin.exceptions.DigitalKinError href "" "digitalkin.exceptions.DigitalKinError"
 ```
 
 Custom exception for CostService errors.
@@ -34817,20 +47391,25 @@ gRPC client implementation for the Cost service.
 
 Methods:
 
-- **`add`** – Create a new record in the cost database.
+- **`add`** – Record one cost exactly once, or park it to resend under the same key.
+- **`channel_cache_key`** – Return the channel cache key for a config.
 - **`check_limit`** – Check if adding this cost would exceed any limits.
-- **`close`** – Release this instance's pooled gRPC channel ref.
+- **`close`** – Resend the parked costs, log each one still unconfirmed with its request, release the channel ref.
 - **`close_all_cached_channels`** – Close all cached channels, reset cache, and clear circuit breakers.
 - **`close_channel`** – Release this instance's ref on the cached channel.
-- **`evict_cached_channel`** – Force-close and remove a cached channel regardless of refcount.
+- **`evict_cached_channel`** – Drop a cached channel so the next dial to key opens a fresh connection.
 - **`exec_grpc_query`** – Execute a gRPC query with circuit breaker protection and retry.
-- **`get`** – Get a record from the database.
-- **`get_cost_config`** – Get cost configuration from the database.
-- **`get_filtered`** – Get a list of records from the database.
+- **`flush`** – Resend the parked costs while the run is live: once it ends, the backend refuses its task.
+- **`get`** – Get the costs of the mission carrying a name.
+- **`get_cost_config`** – Get the cost configuration of the setup version, across all pages.
+- **`get_filtered`** – Get the costs of the mission matching every given filter, across all pages.
 - **`handle_grpc_errors`** – Handle gRPC errors for the given operation.
-- **`release_cached_channel`** – Decrement refcount for a cache key and close channel when last ref is released.
-- **`set_cost_config`** – Store cost configuration in the database.
-- **`set_limits`** – Set cost limits for this session.
+- **`raise_on_error`** – Raise when a <Domain>Result outcome holds an OperationError.
+- **`recover`** – Resend the costs a stopped process left in the outbox, under their own keys and task ids.
+- **`release_cached_channel`** – Release one ref on channel and close it when the last ref is released.
+- **`set_cost_config`** – Replace the cost configuration of the setup version.
+- **`set_limits`** – Set the limits check_limit reads for this session.
+- **`successful_results`** – Keep the <Domain>Result items of a bulk response that hold an item.
 
 ###### add
 
@@ -34838,7 +47417,9 @@ Methods:
 add(name: str, cost_config_name: str, quantity: float) -> None
 ```
 
-Create a new record in the cost database.
+Record one cost exactly once, or park it to resend under the same key.
+
+Steps: check the cost locally, mint one idempotency key for it, send that key on every attempt, check the answer is this cost. When no answer confirms it (outage, open circuit), the cost is parked instead of raised: it is resent under its key after the next confirmed cost and at `close`, and one still unconfirmed at `close` is logged with its content.
 
 Parameters:
 
@@ -34856,7 +47437,26 @@ Parameters:
 
 Raises:
 
-- `CostServiceError` – If the cost config is invalid
+- `CostServiceError` – The config is unknown, or the backend refused the cost or answered another one.
+- `ServerError` – The backend answered a final error status.
+
+###### channel_cache_key
+
+```python
+channel_cache_key(config: ClientConfig) -> str
+```
+
+Return the channel cache key for a config.
+
+Parameters:
+
+- ###### **`config`**
+
+  (`ClientConfig`) – Client configuration for the channel.
+
+Returns:
+
+- `str` – address:security:compression.
 
 ###### check_limit
 
@@ -34886,7 +47486,9 @@ Returns:
 close() -> None
 ```
 
-Release this instance's pooled gRPC channel ref.
+Resend the parked costs, log each one still unconfirmed with its request, release the channel ref.
+
+The resend has the budget of `flush`: a hanging cost service cannot hold the task's cleanup. `close` runs after `stream.end`, once Horizon closed the run: a resend lands only while Horizon still holds the task's authentication in its cache (2 minutes); a refused one is logged as unbillable.
 
 ###### close_all_cached_channels
 
@@ -34906,7 +47508,7 @@ close_channel() -> None
 
 Release this instance's ref on the cached channel.
 
-The underlying channel is only closed when the last ref is released. When the last ref is released, the corresponding circuit breaker singleton is also removed to prevent unbounded accumulation.
+The underlying channel is only closed when the last ref is released. The service's circuit breaker and bulkhead are removed with it, unless another holder of the same `service_name` (on another channel) still serves the service.
 
 ###### evict_cached_channel
 
@@ -34914,9 +47516,9 @@ The underlying channel is only closed when the last ref is released. When the la
 evict_cached_channel(key: str) -> None
 ```
 
-Force-close and remove a cached channel regardless of refcount.
+Drop a cached channel so the next dial to `key` opens a fresh connection.
 
-Guarantees a fresh connection on re-dial: a channel left cached after a peer died can be wedged mid-reconnect, so a resume must not reuse it. A missing key is a no-op.
+A channel left cached after a peer died can be wedged mid-reconnect, so a resume must not reuse it. Current holders keep the evicted channel until they release it; it is closed on their last release. A missing key is a no-op.
 
 Parameters:
 
@@ -34932,6 +47534,8 @@ exec_grpc_query(
     request: Any,
     timeout: float | None = None,
     metadata: tuple[tuple[str, str], ...] | None = None,
+    *,
+    retry: bool = True,
 ) -> Any
 ```
 
@@ -34957,7 +47561,11 @@ Parameters:
 
 - ###### **`metadata`**
 
-  (`tuple[tuple[str, str], ...] | None`, default: `None` ) – Optional gRPC metadata pairs (e.g. an idempotency key); the same metadata is sent on every retry attempt.
+  (`tuple[tuple[str, str], ...] | None`, default: `None` ) – Optional gRPC metadata pairs; the same metadata is sent on every retry attempt. Without an x-idempotency-key among them, one is minted for this call: a resend the server already applied is recognised by a backend that reads it. A caller that sends the same write again later (a parked cost) passes its own.
+
+- ###### **`retry`**
+
+  (`bool`, default: `True` ) – Resend on a transient status. False sends the call once: for a write the backend cannot recognise as a resend.
 
 Returns:
 
@@ -34965,7 +47573,19 @@ Returns:
 
 Raises:
 
-- `ServerError` – gRPC error with status code and details for caller to handle.
+- `PermissionDeniedError` – The peer answered PERMISSION_DENIED (counted as an answer by the breaker).
+- `TransientServerError` – The circuit is open, or every attempt ended on a retryable status.
+- `ServerError` – The peer answered any other status, final for this request.
+
+###### flush
+
+```python
+flush() -> None
+```
+
+Resend the parked costs while the run is live: once it ends, the backend refuses its task.
+
+Bounded by `CLIENT_COST_FLUSH_TIMEOUT` (10 s) so an unresponsive cost service cannot hold back the run's `stream.end`; a cost still parked is tried once more at `close`.
 
 ###### get
 
@@ -34973,7 +47593,7 @@ Raises:
 get(name: str) -> list[CostData]
 ```
 
-Get a record from the database.
+Get the costs of the mission carrying a name.
 
 Parameters:
 
@@ -34983,7 +47603,7 @@ Parameters:
 
 Returns:
 
-- **`CostData`** ( `list[CostData]` ) – The cost data
+- `list[CostData]` – list\[CostData\]: The cost data
 
 ###### get_cost_config
 
@@ -34991,7 +47611,9 @@ Returns:
 get_cost_config() -> list[CostConfig]
 ```
 
-Get cost configuration from the database.
+Get the cost configuration of the setup version, across all pages.
+
+Horizon answers `ListCostConfigs` with `UNIMPLEMENTED`: there the call raises `ServerError`. Costs are priced from the configuration the module declares (`services_config_params`).
 
 Returns:
 
@@ -35009,7 +47631,7 @@ get_filtered(
 ) -> list[CostData]
 ```
 
-Get a list of records from the database.
+Get the costs of the mission matching every given filter, across all pages.
 
 Parameters:
 
@@ -35052,22 +47674,65 @@ Yields:
 Raises:
 
 - `PermissionDeniedError` – Re-raised as-is so the authz status is never masked.
-- `ServerError` – For gRPC-related errors.
+- `TransientServerError` – No answer confirmed the call, unless failed_call_as_service_error is set.
+- `ServerError` – For gRPC-related errors, unless failed_call_as_service_error is set.
 - `service_error_class` – For service-specific errors if provided.
+
+###### raise_on_error
+
+```python
+raise_on_error(result: Any, service_error_class: type[Exception]) -> None
+```
+
+Raise when a `<Domain>Result` outcome holds an `OperationError`.
+
+Parameters:
+
+- ###### **`result`**
+
+  (`Any`) – A <Domain>Result message (oneof outcome with an error branch).
+
+- ###### **`service_error_class`**
+
+  (`type[Exception]`) – Exception raised with the error code and message.
+
+Raises:
+
+- `service_error_class` – When the outcome is an OperationError.
+
+###### recover
+
+```python
+recover() -> None
+```
+
+Resend the costs a stopped process left in the outbox, under their own keys and task ids.
+
+Only the costs of a task still live are recovered: Horizon's `CreateCost` authenticates the task, and refuses it (`UNAUTHENTICATED`) once its run is no longer `streaming`, after a 2-minute cache. A process that crashed leaves its run `streaming` until Horizon fails it after 10 minutes without output, so a restart within that window bills its costs. A cost refused because its task ended is logged as unbillable and kept in the dead letters for manual billing. A cost still unconfirmed stays in the outbox for the next start. A cost the backend refuses otherwise, or an entry that cannot be read, moves to the dead letters.
 
 ###### release_cached_channel
 
 ```python
-release_cached_channel(key: str) -> None
+release_cached_channel(key: str, channel: Channel) -> bool
 ```
 
-Decrement refcount for a cache key and close channel when last ref is released.
+Release one ref on `channel` and close it when the last ref is released.
+
+The ref is matched by channel identity: a holder of a channel that was evicted (and replaced under the same key) never decrements the replacement's refcount.
 
 Parameters:
 
 - ###### **`key`**
 
-  (`str`) – Channel cache key to release.
+  (`str`) – Channel cache key the channel was acquired under.
+
+- ###### **`channel`**
+
+  (`Channel`) – The channel the caller holds.
+
+Returns:
+
+- `bool` – True when this released the last ref and the channel was closed.
 
 ###### set_cost_config
 
@@ -35075,7 +47740,9 @@ Parameters:
 set_cost_config(configs: list[CostConfig]) -> bool
 ```
 
-Store cost configuration in the database.
+Replace the cost configuration of the setup version.
+
+Horizon answers `SetCostConfig` with `UNIMPLEMENTED`: there the call raises `ServerError` and the configuration pricing `add` stays the one the module declares.
 
 Parameters:
 
@@ -35085,7 +47752,7 @@ Parameters:
 
 Returns:
 
-- `bool` – True if successfully stored.
+- `bool` – True when no configuration failed to store; the stored configuration then prices later costs.
 
 ###### set_limits
 
@@ -35093,13 +47760,39 @@ Returns:
 set_limits(limits: list[QuantityLimit | AmountLimit]) -> None
 ```
 
-Set cost limits for this session.
+Set the limits `check_limit` reads for this session.
+
+Nothing in the SDK calls `check_limit`: no admission refuses work past a limit. A module that wants a limit enforced calls it before spending.
 
 Parameters:
 
 - ###### **`limits`**
 
-  (`list[QuantityLimit | AmountLimit]`) – List of CostLimit objects to enforce.
+  (`list[QuantityLimit | AmountLimit]`) – The limits, one per cost config name; add never drops a cost past one.
+
+###### successful_results
+
+```python
+successful_results(operation: str, results: Iterable[Any]) -> list[Any]
+```
+
+Keep the `<Domain>Result` items of a bulk response that hold an item.
+
+Every item holding an `OperationError` is dropped and logged with its content.
+
+Parameters:
+
+- ###### **`operation`**
+
+  (`str`) – RPC name, for the log line.
+
+- ###### **`results`**
+
+  (`Iterable[Any]`) – The results of a list or batch response.
+
+Returns:
+
+- `list[Any]` – The results whose outcome is not an OperationError, in order.
 
 ### filesystem
 
@@ -35146,7 +47839,7 @@ DefaultFilesystem(mission_id: str, setup_id: str, setup_version_id: str)
 
 Default filesystem implementation.
 
-This implementation provides a local filesystem-based storage solution with support for all filesystem operations defined in the strategy. Files are stored in a temporary directory with proper metadata tracking.
+This implementation provides a local filesystem-based storage solution with support for all filesystem operations defined in the strategy. Files are stored in a temporary directory with proper metadata tracking. A stored record is never changed in place: an update stores a new one, so a record already handed out keeps what it said, as with the service. As on the wire, an empty file is refused and a status reads `FILE_STATUS_<NAME>`.
 
 Parameters:
 
@@ -35166,8 +47859,9 @@ Methods:
 
 - **`close`** – Release resources held by this strategy. No-op by default.
 - **`delete_files`** – Delete multiple files.
-- **`get_file`** – Get a specific file by ID or name.
+- **`get_file`** – Get a specific file by its id; a name is not looked up (get_files filters by name).
 - **`get_files`** – List files with filtering, sorting, and pagination.
+- **`iter_files`** – Yield every file matching the filters, holding one page in memory at a time.
 - **`update_file`** – Update file metadata, content, or both.
 - **`upload_files`** – Upload multiple files to the system.
 
@@ -35196,6 +47890,8 @@ This method supports batch deletion of files with options for:
 - Force deletion of files in use
 - Individual error reporting per file
 
+As the service, it only accepts a filter naming the files by ids, names or prefix, in a mission or setup context, and leaves a soft-deleted file alone unless the filter asks for the DELETED status.
+
 Parameters:
 
 - ###### **`filters`**
@@ -35216,7 +47912,7 @@ Returns:
 
 Raises:
 
-- `FilesystemServiceError` – If there is an error deleting the files
+- `FilesystemServiceError` – If the filter names no file or a refused context, or there is an error deleting the files
 
 ##### get_file
 
@@ -35226,9 +47922,7 @@ get_file(
 ) -> FilesystemRecord
 ```
 
-Get a specific file by ID or name.
-
-This method fetches detailed information about a single file, with optional content inclusion. Supports lookup by either unique ID or name within a context.
+Get a specific file by its id; a name is not looked up (`get_files` filters by name).
 
 Parameters:
 
@@ -35238,7 +47932,7 @@ Parameters:
 
 - ###### **`context`**
 
-  (`Context`, default: `MISSIONS` ) – The context of the files (mission or setup)
+  (`Context`, default: `MISSIONS` ) – The context of the files (mission or setup); a PUBLIC file is read under any context
 
 - ###### **`include_content`**
 
@@ -35250,7 +47944,7 @@ Returns:
 
 Raises:
 
-- `FilesystemServiceError` – If there is an error retrieving the file
+- `FilesystemServiceError` – If there is an error retrieving the file, or the context is refused
 
 ##### get_files
 
@@ -35282,15 +47976,15 @@ Parameters:
 
 - ###### **`list_size`**
 
-  (`int`, default: `100` ) – Number of files to return per page
+  (`int`, default: `100` ) – Number of files to return per page (1 to 100)
 
 - ###### **`offset`**
 
-  (`int`, default: `0` ) – Offset to start listing files from
+  (`int`, default: `0` ) – Offset to start listing files from (0 or more)
 
 - ###### **`order`**
 
-  (`str | None`, default: `None` ) – Fields to order results by (example: "created_at:asc,name:desc")
+  (`str | None`, default: `None` ) – Field to order results by (name, size_bytes, created_at or updated_at), optionally suffixed :desc; as on the wire, keys after the first are dropped
 
 - ###### **`include_content`**
 
@@ -35302,7 +47996,45 @@ Returns:
 
 Raises:
 
-- `FilesystemServiceError` – If there is an error listing the files
+- `FilesystemServiceError` – If the page, the order or the context is invalid, or there is an error listing the files
+
+##### iter_files
+
+```python
+iter_files(
+    filters: FileFilter,
+    *,
+    page_size: int = 100,
+    order: str = "created_at",
+    include_content: bool = False,
+) -> AsyncIterator[FilesystemRecord]
+```
+
+Yield every file matching the filters, holding one page in memory at a time.
+
+Pages are read in a stable `order` (oldest first by default) until one comes back empty or the offset reaches the total the service reports; a backend that reports no total is read until a short page, and one that repeats a page (ignoring the offset) is read once. A file added during the walk sorts after the files already read and is yielded; a file removed during it shifts the later pages, so one file may be skipped.
+
+Parameters:
+
+- ###### **`filters`**
+
+  (`FileFilter`) – Filter criteria for the files
+
+- ###### **`page_size`**
+
+  (`int`, default: `100` ) – Files read per call (1 to 100)
+
+- ###### **`order`**
+
+  (`str`, default: `'created_at'` ) – Field to order the pages by, optionally suffixed :desc; must keep its order across calls
+
+- ###### **`include_content`**
+
+  (`bool`, default: `False` ) – Whether to include file content in each record
+
+Yields:
+
+- `AsyncIterator[FilesystemRecord]` – Each matching file record, page after page.
 
 ##### update_file
 
@@ -35337,7 +48069,7 @@ Parameters:
 
 - ###### **`content`**
 
-  (`bytes | None`, default: `None` ) – Optional new content of the file
+  (`bytes | None`, default: `None` ) – Optional new content of the file; empty is refused, as on the wire
 
 - ###### **`type`**
 
@@ -35349,15 +48081,15 @@ Parameters:
 
 - ###### **`metadata`**
 
-  (`dict[str, Any] | None`, default: `None` ) – Optional new metadata (will merge with existing)
+  (`dict[str, Any] | None`, default: `None` ) – Optional new metadata, replacing the existing metadata (not merged)
 
 - ###### **`new_name`**
 
-  (`str | None`, default: `None` ) – Optional new name for the file
+  (`str | None`, default: `None` ) – Optional new name for the file; a name another file holds is refused
 
 - ###### **`status`**
 
-  (`str | None`, default: `None` ) – Optional new status for the file
+  (`str | None`, default: `None` ) – Optional new status for the file, stored as FILE_STATUS\_<NAME>; an unknown or UNSPECIFIED status is no change
 
 - ###### **`visibility`**
 
@@ -35373,7 +48105,7 @@ Returns:
 
 Raises:
 
-- `FilesystemServiceError` – If there is an error during update
+- `FilesystemServiceError` – If there is an error during update, or no change is requested
 
 ##### upload_files
 
@@ -35383,7 +48115,7 @@ upload_files(files: list[UploadFileData]) -> tuple[list[FilesystemRecord], int, 
 
 Upload multiple files to the system.
 
-This method allows batch uploading of files with validation and error handling for each individual file. Files are processed atomically - if one fails, others may still succeed.
+This method allows batch uploading of files with validation and error handling for each individual file. Files are processed atomically - if one fails, others may still succeed. A replaced file keeps its record. An empty file fails, as the protocol refuses it.
 
 Parameters:
 
@@ -35479,8 +48211,9 @@ Methods:
 
 - **`close`** – Release resources held by this strategy. No-op by default.
 - **`delete_files`** – Delete multiple files.
-- **`get_file`** – Get a specific file by ID or name.
+- **`get_file`** – Get a specific file by its id.
 - **`get_files`** – Get multiple files by various criteria.
+- **`iter_files`** – Yield every file matching the filters, holding one page in memory at a time.
 - **`update_file`** – Update file metadata, content, or both.
 - **`upload_files`** – Upload multiple files to the system.
 
@@ -35509,6 +48242,8 @@ This method supports batch deletion of files with options for:
 - Force deletion of files in use
 - Individual error reporting per file
 
+Every matching file is deleted, however many match. The filter must name the files by ids, names or prefix, in a mission or setup context; USERS and ORGANIZATIONS are refused.
+
 Parameters:
 
 - ###### **`filters`**
@@ -35535,9 +48270,11 @@ get_file(
 ) -> FilesystemRecord
 ```
 
-Get a specific file by ID or name.
+Get a specific file by its id.
 
-This method fetches detailed information about a single file, with optional content inclusion. Supports lookup by either unique ID or name within a context.
+A name is not an id: names are not unique, so finding a file by name is a `get_files` call with `FileFilter(names=[...])`.
+
+A soft-deleted file is not found.
 
 Parameters:
 
@@ -35547,7 +48284,7 @@ Parameters:
 
 - ###### **`context`**
 
-  (`Context`, default: `MISSIONS` ) – The context of the file (mission/setup, or user/organization for cross-owner reads)
+  (`Context`, default: `MISSIONS` ) – The context of the file: mission or setup; a PUBLIC file is read under any context
 
 - ###### **`include_content`**
 
@@ -35555,7 +48292,11 @@ Parameters:
 
 Returns:
 
-- `FilesystemRecord` – tuple\[FilesystemRecord, bytes | None\]: Metadata about the retrieved file and optional content
+- **`FilesystemRecord`** ( `FilesystemRecord` ) – The file, with its content when include_content is set.
+
+Raises:
+
+- `FilesystemServiceError` – No file of that id in the context, or a refused context.
 
 ##### get_files
 
@@ -35581,6 +48322,8 @@ This method provides efficient retrieval of multiple files using:
 - Optional content inclusion
 - Total count of matching files
 
+Soft-deleted files are left out unless the filter asks for the DELETED status. The filter context is mission, setup, or USERS (the caller's files across owners); ORGANIZATIONS is refused.
+
 Parameters:
 
 - ###### **`filters`**
@@ -35589,7 +48332,7 @@ Parameters:
 
 - ###### **`list_size`**
 
-  (`int`, default: `100` ) – Number of files to return per page
+  (`int`, default: `100` ) – Number of files to return per page (1 to 100)
 
 - ###### **`offset`**
 
@@ -35597,7 +48340,7 @@ Parameters:
 
 - ###### **`order`**
 
-  (`str | None`, default: `None` ) – Field to order results by
+  (`str | None`, default: `None` ) – Field to order results by, optionally suffixed :desc (e.g. created_at:desc)
 
 - ###### **`include_content`**
 
@@ -35606,6 +48349,48 @@ Parameters:
 Returns:
 
 - `tuple[list[FilesystemRecord], int]` – tuple\[list[FilesystemRecord], int\]: List of files and total count
+
+Raises:
+
+- `FilesystemServiceError` – If the filter context is refused.
+
+##### iter_files
+
+```python
+iter_files(
+    filters: FileFilter,
+    *,
+    page_size: int = 100,
+    order: str = "created_at",
+    include_content: bool = False,
+) -> AsyncIterator[FilesystemRecord]
+```
+
+Yield every file matching the filters, holding one page in memory at a time.
+
+Pages are read in a stable `order` (oldest first by default) until one comes back empty or the offset reaches the total the service reports; a backend that reports no total is read until a short page, and one that repeats a page (ignoring the offset) is read once. A file added during the walk sorts after the files already read and is yielded; a file removed during it shifts the later pages, so one file may be skipped.
+
+Parameters:
+
+- ###### **`filters`**
+
+  (`FileFilter`) – Filter criteria for the files
+
+- ###### **`page_size`**
+
+  (`int`, default: `100` ) – Files read per call (1 to 100)
+
+- ###### **`order`**
+
+  (`str`, default: `'created_at'` ) – Field to order the pages by, optionally suffixed :desc; must keep its order across calls
+
+- ###### **`include_content`**
+
+  (`bool`, default: `False` ) – Whether to include file content in each record
+
+Yields:
+
+- `AsyncIterator[FilesystemRecord]` – Each matching file record, page after page.
 
 ##### update_file
 
@@ -35652,7 +48437,7 @@ Parameters:
 
 - ###### **`metadata`**
 
-  (`dict[str, Any] | None`, default: `None` ) – Optional new metadata (will merge with existing)
+  (`dict[str, Any] | None`, default: `None` ) – Optional new metadata, replacing the existing metadata (not merged)
 
 - ###### **`new_name`**
 
@@ -35682,7 +48467,7 @@ upload_files(files: list[UploadFileData]) -> tuple[list[FilesystemRecord], int, 
 
 Upload multiple files to the system.
 
-This method allows batch uploading of files with validation and error handling for each individual file. Files are processed atomically - if one fails, others may still succeed.
+This method allows batch uploading of files with validation and error handling for each individual file. Files are processed atomically - if one fails, others may still succeed. A batch naming one file twice is refused whole, as the service refuses it.
 
 Parameters:
 
@@ -35693,6 +48478,10 @@ Parameters:
 Returns:
 
 - `tuple[list[FilesystemRecord], int, int]` – tuple\[list[FilesystemRecord], int, int\]: List of uploaded files, total uploaded count, total failed count
+
+Raises:
+
+- `FilesystemServiceError` – If two files of the batch share a name.
 
 #### GrpcFilesystem
 
@@ -35757,18 +48546,40 @@ Parameters:
 
 Methods:
 
+- **`channel_cache_key`** – Return the channel cache key for a config.
 - **`close`** – Release this instance's pooled gRPC channel ref.
 - **`close_all_cached_channels`** – Close all cached channels, reset cache, and clear circuit breakers.
 - **`close_channel`** – Release this instance's ref on the cached channel.
 - **`delete_files`** – Delete multiple files from the filesystem.
-- **`evict_cached_channel`** – Force-close and remove a cached channel regardless of refcount.
+- **`evict_cached_channel`** – Drop a cached channel so the next dial to key opens a fresh connection.
 - **`exec_grpc_query`** – Execute a gRPC query with circuit breaker protection and retry.
-- **`get_file`** – Get a file from the filesystem.
+- **`get_file`** – Get a file from the filesystem by its id; a name is not looked up (get_files filters by name).
 - **`get_files`** – Get multiple files from the filesystem.
 - **`handle_grpc_errors`** – Handle gRPC errors for the given operation.
-- **`release_cached_channel`** – Decrement refcount for a cache key and close channel when last ref is released.
+- **`iter_files`** – Yield every file matching the filters, holding one page in memory at a time.
+- **`raise_on_error`** – Raise when a <Domain>Result outcome holds an OperationError.
+- **`release_cached_channel`** – Release one ref on channel and close it when the last ref is released.
+- **`successful_results`** – Keep the <Domain>Result items of a bulk response that hold an item.
 - **`update_file`** – Update a file in the filesystem.
 - **`upload_files`** – Upload multiple files to the filesystem.
+
+##### channel_cache_key
+
+```python
+channel_cache_key(config: ClientConfig) -> str
+```
+
+Return the channel cache key for a config.
+
+Parameters:
+
+- ###### **`config`**
+
+  (`ClientConfig`) – Client configuration for the channel.
+
+Returns:
+
+- `str` – address:security:compression.
 
 ##### close
 
@@ -35796,7 +48607,7 @@ close_channel() -> None
 
 Release this instance's ref on the cached channel.
 
-The underlying channel is only closed when the last ref is released. When the last ref is released, the corresponding circuit breaker singleton is also removed to prevent unbounded accumulation.
+The underlying channel is only closed when the last ref is released. The service's circuit breaker and bulkhead are removed with it, unless another holder of the same `service_name` (on another channel) still serves the service.
 
 ##### delete_files
 
@@ -35807,6 +48618,8 @@ delete_files(
 ```
 
 Delete multiple files from the filesystem.
+
+The service only accepts a filter naming the files by ids, names or prefix, and deletes at most 100 files per call: ids are sent 100 per call, and a name or prefix deletion is sent again until a call deletes no file it had not deleted yet.
 
 Parameters:
 
@@ -35826,15 +48639,19 @@ Returns:
 
 - `tuple[dict[str, bool], int, int]` – tuple\[dict[str, bool], int, int\]: Results per file, total deleted count, total failed count
 
+Raises:
+
+- `FilesystemServiceError` – If the first call fails, or the context is refused; a later call's failure counts its ids as failed.
+
 ##### evict_cached_channel
 
 ```python
 evict_cached_channel(key: str) -> None
 ```
 
-Force-close and remove a cached channel regardless of refcount.
+Drop a cached channel so the next dial to `key` opens a fresh connection.
 
-Guarantees a fresh connection on re-dial: a channel left cached after a peer died can be wedged mid-reconnect, so a resume must not reuse it. A missing key is a no-op.
+A channel left cached after a peer died can be wedged mid-reconnect, so a resume must not reuse it. Current holders keep the evicted channel until they release it; it is closed on their last release. A missing key is a no-op.
 
 Parameters:
 
@@ -35850,6 +48667,8 @@ exec_grpc_query(
     request: Any,
     timeout: float | None = None,
     metadata: tuple[tuple[str, str], ...] | None = None,
+    *,
+    retry: bool = True,
 ) -> Any
 ```
 
@@ -35875,7 +48694,11 @@ Parameters:
 
 - ###### **`metadata`**
 
-  (`tuple[tuple[str, str], ...] | None`, default: `None` ) – Optional gRPC metadata pairs (e.g. an idempotency key); the same metadata is sent on every retry attempt.
+  (`tuple[tuple[str, str], ...] | None`, default: `None` ) – Optional gRPC metadata pairs; the same metadata is sent on every retry attempt. Without an x-idempotency-key among them, one is minted for this call: a resend the server already applied is recognised by a backend that reads it. A caller that sends the same write again later (a parked cost) passes its own.
+
+- ###### **`retry`**
+
+  (`bool`, default: `True` ) – Resend on a transient status. False sends the call once: for a write the backend cannot recognise as a resend.
 
 Returns:
 
@@ -35883,7 +48706,9 @@ Returns:
 
 Raises:
 
-- `ServerError` – gRPC error with status code and details for caller to handle.
+- `PermissionDeniedError` – The peer answered PERMISSION_DENIED (counted as an answer by the breaker).
+- `TransientServerError` – The circuit is open, or every attempt ended on a retryable status.
+- `ServerError` – The peer answered any other status, final for this request.
 
 ##### get_file
 
@@ -35893,7 +48718,7 @@ get_file(
 ) -> FilesystemRecord
 ```
 
-Get a file from the filesystem.
+Get a file from the filesystem by its id; a name is not looked up (`get_files` filters by name).
 
 Parameters:
 
@@ -35903,7 +48728,7 @@ Parameters:
 
 - ###### **`context`**
 
-  (`Context`, default: `MISSIONS` ) – The context of the file (mission/setup, or user/organization for cross-owner reads)
+  (`Context`, default: `MISSIONS` ) – The context of the file: mission or setup; a PUBLIC file is read under any context
 
 - ###### **`include_content`**
 
@@ -35915,7 +48740,7 @@ Returns:
 
 Raises:
 
-- `FilesystemServiceError` – If there is an error retrieving the file
+- `FilesystemServiceError` – If there is an error retrieving the file, or the backend refuses the context
 
 ##### get_files
 
@@ -35940,7 +48765,7 @@ Parameters:
 
 - ###### **`list_size`**
 
-  (`int`, default: `100` ) – Number of files to return per page
+  (`int`, default: `100` ) – Number of files to return per page (1 to 100)
 
 - ###### **`offset`**
 
@@ -35948,7 +48773,7 @@ Parameters:
 
 - ###### **`order`**
 
-  (`str | None`, default: `None` ) – Field to order results by
+  (`str | None`, default: `None` ) – Field to order results by, optionally suffixed :desc (e.g. created_at:desc)
 
 - ###### **`include_content`**
 
@@ -35957,6 +48782,10 @@ Parameters:
 Returns:
 
 - `tuple[list[FilesystemRecord], int]` – tuple\[list[FilesystemRecord], int\]: List of files and total count
+
+Raises:
+
+- `FilesystemServiceError` – If the call fails, or the filter context is refused.
 
 ##### handle_grpc_errors
 
@@ -35985,22 +48814,117 @@ Yields:
 Raises:
 
 - `PermissionDeniedError` – Re-raised as-is so the authz status is never masked.
-- `ServerError` – For gRPC-related errors.
+- `TransientServerError` – No answer confirmed the call, unless failed_call_as_service_error is set.
+- `ServerError` – For gRPC-related errors, unless failed_call_as_service_error is set.
 - `service_error_class` – For service-specific errors if provided.
+
+##### iter_files
+
+```python
+iter_files(
+    filters: FileFilter,
+    *,
+    page_size: int = 100,
+    order: str = "created_at",
+    include_content: bool = False,
+) -> AsyncIterator[FilesystemRecord]
+```
+
+Yield every file matching the filters, holding one page in memory at a time.
+
+Pages are read in a stable `order` (oldest first by default) until one comes back empty or the offset reaches the total the service reports; a backend that reports no total is read until a short page, and one that repeats a page (ignoring the offset) is read once. A file added during the walk sorts after the files already read and is yielded; a file removed during it shifts the later pages, so one file may be skipped.
+
+Parameters:
+
+- ###### **`filters`**
+
+  (`FileFilter`) – Filter criteria for the files
+
+- ###### **`page_size`**
+
+  (`int`, default: `100` ) – Files read per call (1 to 100)
+
+- ###### **`order`**
+
+  (`str`, default: `'created_at'` ) – Field to order the pages by, optionally suffixed :desc; must keep its order across calls
+
+- ###### **`include_content`**
+
+  (`bool`, default: `False` ) – Whether to include file content in each record
+
+Yields:
+
+- `AsyncIterator[FilesystemRecord]` – Each matching file record, page after page.
+
+##### raise_on_error
+
+```python
+raise_on_error(result: Any, service_error_class: type[Exception]) -> None
+```
+
+Raise when a `<Domain>Result` outcome holds an `OperationError`.
+
+Parameters:
+
+- ###### **`result`**
+
+  (`Any`) – A <Domain>Result message (oneof outcome with an error branch).
+
+- ###### **`service_error_class`**
+
+  (`type[Exception]`) – Exception raised with the error code and message.
+
+Raises:
+
+- `service_error_class` – When the outcome is an OperationError.
 
 ##### release_cached_channel
 
 ```python
-release_cached_channel(key: str) -> None
+release_cached_channel(key: str, channel: Channel) -> bool
 ```
 
-Decrement refcount for a cache key and close channel when last ref is released.
+Release one ref on `channel` and close it when the last ref is released.
+
+The ref is matched by channel identity: a holder of a channel that was evicted (and replaced under the same key) never decrements the replacement's refcount.
 
 Parameters:
 
 - ###### **`key`**
 
-  (`str`) – Channel cache key to release.
+  (`str`) – Channel cache key the channel was acquired under.
+
+- ###### **`channel`**
+
+  (`Channel`) – The channel the caller holds.
+
+Returns:
+
+- `bool` – True when this released the last ref and the channel was closed.
+
+##### successful_results
+
+```python
+successful_results(operation: str, results: Iterable[Any]) -> list[Any]
+```
+
+Keep the `<Domain>Result` items of a bulk response that hold an item.
+
+Every item holding an `OperationError` is dropped and logged with its content.
+
+Parameters:
+
+- ###### **`operation`**
+
+  (`str`) – RPC name, for the log line.
+
+- ###### **`results`**
+
+  (`Iterable[Any]`) – The results of a list or batch response.
+
+Returns:
+
+- `list[Any]` – The results whose outcome is not an OperationError, in order.
 
 ##### update_file
 
@@ -36020,6 +48944,8 @@ update_file(
 
 Update a file in the filesystem.
 
+Only the given fields are sent; every other field is left unchanged by the service.
+
 Parameters:
 
 - ###### **`file_id`**
@@ -36032,7 +48958,7 @@ Parameters:
 
 - ###### **`type`**
 
-  (`FileType | None`, default: `None` ) – Optional new type of data
+  (`FileType | None`, default: `None` ) – Optional new type of data; UNSPECIFIED leaves it unchanged
 
 - ###### **`content_type`**
 
@@ -36040,7 +48966,7 @@ Parameters:
 
 - ###### **`metadata`**
 
-  (`dict[str, Any] | None`, default: `None` ) – Optional new metadata (will merge with existing)
+  (`dict[str, Any] | None`, default: `None` ) – Optional new metadata, replacing the existing metadata (not merged)
 
 - ###### **`new_name`**
 
@@ -36048,7 +48974,7 @@ Parameters:
 
 - ###### **`status`**
 
-  (`str | None`, default: `None` ) – Optional new status for the file
+  (`str | None`, default: `None` ) – Optional new status for the file; an unknown status leaves it unchanged
 
 - ###### **`visibility`**
 
@@ -36074,6 +49000,8 @@ upload_files(files: list[UploadFileData]) -> tuple[list[FilesystemRecord], int, 
 
 Upload multiple files to the filesystem.
 
+Files the service rejects, and files whose metadata does not match the schema, are logged, counted as failed and left out of the returned list. A single-file upload raises instead. The files are sent 100 per call (the service's cap), each call once under `CLIENT_UPLOAD_TIMEOUT`: the service cannot recognise a resent upload. A file without a type is sent as OTHER.
+
 Parameters:
 
 - ###### **`files`**
@@ -36083,6 +49011,10 @@ Parameters:
 Returns:
 
 - `tuple[list[FilesystemRecord], int, int]` – tuple\[list[FilesystemRecord], int, int\]: List of uploaded files, total uploaded count, total failed count
+
+Raises:
+
+- `FilesystemServiceError` – If the only file of the upload has invalid metadata, two files share a name, or the first call fails; a later call's failure counts its files as failed.
 
 #### UploadFileData
 
@@ -36130,7 +49062,7 @@ DefaultFilesystem(mission_id: str, setup_id: str, setup_version_id: str)
 
 Default filesystem implementation.
 
-This implementation provides a local filesystem-based storage solution with support for all filesystem operations defined in the strategy. Files are stored in a temporary directory with proper metadata tracking.
+This implementation provides a local filesystem-based storage solution with support for all filesystem operations defined in the strategy. Files are stored in a temporary directory with proper metadata tracking. A stored record is never changed in place: an update stores a new one, so a record already handed out keeps what it said, as with the service. As on the wire, an empty file is refused and a status reads `FILE_STATUS_<NAME>`.
 
 Parameters:
 
@@ -36150,8 +49082,9 @@ Methods:
 
 - **`close`** – Release resources held by this strategy. No-op by default.
 - **`delete_files`** – Delete multiple files.
-- **`get_file`** – Get a specific file by ID or name.
+- **`get_file`** – Get a specific file by its id; a name is not looked up (get_files filters by name).
 - **`get_files`** – List files with filtering, sorting, and pagination.
+- **`iter_files`** – Yield every file matching the filters, holding one page in memory at a time.
 - **`update_file`** – Update file metadata, content, or both.
 - **`upload_files`** – Upload multiple files to the system.
 
@@ -36180,6 +49113,8 @@ This method supports batch deletion of files with options for:
 - Force deletion of files in use
 - Individual error reporting per file
 
+As the service, it only accepts a filter naming the files by ids, names or prefix, in a mission or setup context, and leaves a soft-deleted file alone unless the filter asks for the DELETED status.
+
 Parameters:
 
 - ###### **`filters`**
@@ -36200,7 +49135,7 @@ Returns:
 
 Raises:
 
-- `FilesystemServiceError` – If there is an error deleting the files
+- `FilesystemServiceError` – If the filter names no file or a refused context, or there is an error deleting the files
 
 ###### get_file
 
@@ -36210,9 +49145,7 @@ get_file(
 ) -> FilesystemRecord
 ```
 
-Get a specific file by ID or name.
-
-This method fetches detailed information about a single file, with optional content inclusion. Supports lookup by either unique ID or name within a context.
+Get a specific file by its id; a name is not looked up (`get_files` filters by name).
 
 Parameters:
 
@@ -36222,7 +49155,7 @@ Parameters:
 
 - ###### **`context`**
 
-  (`Context`, default: `MISSIONS` ) – The context of the files (mission or setup)
+  (`Context`, default: `MISSIONS` ) – The context of the files (mission or setup); a PUBLIC file is read under any context
 
 - ###### **`include_content`**
 
@@ -36234,7 +49167,7 @@ Returns:
 
 Raises:
 
-- `FilesystemServiceError` – If there is an error retrieving the file
+- `FilesystemServiceError` – If there is an error retrieving the file, or the context is refused
 
 ###### get_files
 
@@ -36266,15 +49199,15 @@ Parameters:
 
 - ###### **`list_size`**
 
-  (`int`, default: `100` ) – Number of files to return per page
+  (`int`, default: `100` ) – Number of files to return per page (1 to 100)
 
 - ###### **`offset`**
 
-  (`int`, default: `0` ) – Offset to start listing files from
+  (`int`, default: `0` ) – Offset to start listing files from (0 or more)
 
 - ###### **`order`**
 
-  (`str | None`, default: `None` ) – Fields to order results by (example: "created_at:asc,name:desc")
+  (`str | None`, default: `None` ) – Field to order results by (name, size_bytes, created_at or updated_at), optionally suffixed :desc; as on the wire, keys after the first are dropped
 
 - ###### **`include_content`**
 
@@ -36286,7 +49219,45 @@ Returns:
 
 Raises:
 
-- `FilesystemServiceError` – If there is an error listing the files
+- `FilesystemServiceError` – If the page, the order or the context is invalid, or there is an error listing the files
+
+###### iter_files
+
+```python
+iter_files(
+    filters: FileFilter,
+    *,
+    page_size: int = 100,
+    order: str = "created_at",
+    include_content: bool = False,
+) -> AsyncIterator[FilesystemRecord]
+```
+
+Yield every file matching the filters, holding one page in memory at a time.
+
+Pages are read in a stable `order` (oldest first by default) until one comes back empty or the offset reaches the total the service reports; a backend that reports no total is read until a short page, and one that repeats a page (ignoring the offset) is read once. A file added during the walk sorts after the files already read and is yielded; a file removed during it shifts the later pages, so one file may be skipped.
+
+Parameters:
+
+- ###### **`filters`**
+
+  (`FileFilter`) – Filter criteria for the files
+
+- ###### **`page_size`**
+
+  (`int`, default: `100` ) – Files read per call (1 to 100)
+
+- ###### **`order`**
+
+  (`str`, default: `'created_at'` ) – Field to order the pages by, optionally suffixed :desc; must keep its order across calls
+
+- ###### **`include_content`**
+
+  (`bool`, default: `False` ) – Whether to include file content in each record
+
+Yields:
+
+- `AsyncIterator[FilesystemRecord]` – Each matching file record, page after page.
 
 ###### update_file
 
@@ -36321,7 +49292,7 @@ Parameters:
 
 - ###### **`content`**
 
-  (`bytes | None`, default: `None` ) – Optional new content of the file
+  (`bytes | None`, default: `None` ) – Optional new content of the file; empty is refused, as on the wire
 
 - ###### **`type`**
 
@@ -36333,15 +49304,15 @@ Parameters:
 
 - ###### **`metadata`**
 
-  (`dict[str, Any] | None`, default: `None` ) – Optional new metadata (will merge with existing)
+  (`dict[str, Any] | None`, default: `None` ) – Optional new metadata, replacing the existing metadata (not merged)
 
 - ###### **`new_name`**
 
-  (`str | None`, default: `None` ) – Optional new name for the file
+  (`str | None`, default: `None` ) – Optional new name for the file; a name another file holds is refused
 
 - ###### **`status`**
 
-  (`str | None`, default: `None` ) – Optional new status for the file
+  (`str | None`, default: `None` ) – Optional new status for the file, stored as FILE_STATUS\_<NAME>; an unknown or UNSPECIFIED status is no change
 
 - ###### **`visibility`**
 
@@ -36357,7 +49328,7 @@ Returns:
 
 Raises:
 
-- `FilesystemServiceError` – If there is an error during update
+- `FilesystemServiceError` – If there is an error during update, or no change is requested
 
 ###### upload_files
 
@@ -36367,7 +49338,7 @@ upload_files(files: list[UploadFileData]) -> tuple[list[FilesystemRecord], int, 
 
 Upload multiple files to the system.
 
-This method allows batch uploading of files with validation and error handling for each individual file. Files are processed atomically - if one fails, others may still succeed.
+This method allows batch uploading of files with validation and error handling for each individual file. Files are processed atomically - if one fails, others may still succeed. A replaced file keeps its record. An empty file fails, as the protocol refuses it.
 
 Parameters:
 
@@ -36396,10 +49367,14 @@ Classes:
 ```
               flowchart TD
               digitalkin.services.filesystem.exceptions.FilesystemServiceError[FilesystemServiceError]
+              digitalkin.exceptions.DigitalKinError[DigitalKinError]
 
-              
+                              digitalkin.exceptions.DigitalKinError --> digitalkin.services.filesystem.exceptions.FilesystemServiceError
+                
+
 
               click digitalkin.services.filesystem.exceptions.FilesystemServiceError href "" "digitalkin.services.filesystem.exceptions.FilesystemServiceError"
+              click digitalkin.exceptions.DigitalKinError href "" "digitalkin.exceptions.DigitalKinError"
 ```
 
 Base exception for Filesystem service errors.
@@ -36495,8 +49470,9 @@ Methods:
 
 - **`close`** – Release resources held by this strategy. No-op by default.
 - **`delete_files`** – Delete multiple files.
-- **`get_file`** – Get a specific file by ID or name.
+- **`get_file`** – Get a specific file by its id.
 - **`get_files`** – Get multiple files by various criteria.
+- **`iter_files`** – Yield every file matching the filters, holding one page in memory at a time.
 - **`update_file`** – Update file metadata, content, or both.
 - **`upload_files`** – Upload multiple files to the system.
 
@@ -36525,6 +49501,8 @@ This method supports batch deletion of files with options for:
 - Force deletion of files in use
 - Individual error reporting per file
 
+Every matching file is deleted, however many match. The filter must name the files by ids, names or prefix, in a mission or setup context; USERS and ORGANIZATIONS are refused.
+
 Parameters:
 
 - ###### **`filters`**
@@ -36551,9 +49529,11 @@ get_file(
 ) -> FilesystemRecord
 ```
 
-Get a specific file by ID or name.
+Get a specific file by its id.
 
-This method fetches detailed information about a single file, with optional content inclusion. Supports lookup by either unique ID or name within a context.
+A name is not an id: names are not unique, so finding a file by name is a `get_files` call with `FileFilter(names=[...])`.
+
+A soft-deleted file is not found.
 
 Parameters:
 
@@ -36563,7 +49543,7 @@ Parameters:
 
 - ###### **`context`**
 
-  (`Context`, default: `MISSIONS` ) – The context of the file (mission/setup, or user/organization for cross-owner reads)
+  (`Context`, default: `MISSIONS` ) – The context of the file: mission or setup; a PUBLIC file is read under any context
 
 - ###### **`include_content`**
 
@@ -36571,7 +49551,11 @@ Parameters:
 
 Returns:
 
-- `FilesystemRecord` – tuple\[FilesystemRecord, bytes | None\]: Metadata about the retrieved file and optional content
+- **`FilesystemRecord`** ( `FilesystemRecord` ) – The file, with its content when include_content is set.
+
+Raises:
+
+- `FilesystemServiceError` – No file of that id in the context, or a refused context.
 
 ###### get_files
 
@@ -36597,6 +49581,8 @@ This method provides efficient retrieval of multiple files using:
 - Optional content inclusion
 - Total count of matching files
 
+Soft-deleted files are left out unless the filter asks for the DELETED status. The filter context is mission, setup, or USERS (the caller's files across owners); ORGANIZATIONS is refused.
+
 Parameters:
 
 - ###### **`filters`**
@@ -36605,7 +49591,7 @@ Parameters:
 
 - ###### **`list_size`**
 
-  (`int`, default: `100` ) – Number of files to return per page
+  (`int`, default: `100` ) – Number of files to return per page (1 to 100)
 
 - ###### **`offset`**
 
@@ -36613,7 +49599,7 @@ Parameters:
 
 - ###### **`order`**
 
-  (`str | None`, default: `None` ) – Field to order results by
+  (`str | None`, default: `None` ) – Field to order results by, optionally suffixed :desc (e.g. created_at:desc)
 
 - ###### **`include_content`**
 
@@ -36622,6 +49608,48 @@ Parameters:
 Returns:
 
 - `tuple[list[FilesystemRecord], int]` – tuple\[list[FilesystemRecord], int\]: List of files and total count
+
+Raises:
+
+- `FilesystemServiceError` – If the filter context is refused.
+
+###### iter_files
+
+```python
+iter_files(
+    filters: FileFilter,
+    *,
+    page_size: int = 100,
+    order: str = "created_at",
+    include_content: bool = False,
+) -> AsyncIterator[FilesystemRecord]
+```
+
+Yield every file matching the filters, holding one page in memory at a time.
+
+Pages are read in a stable `order` (oldest first by default) until one comes back empty or the offset reaches the total the service reports; a backend that reports no total is read until a short page, and one that repeats a page (ignoring the offset) is read once. A file added during the walk sorts after the files already read and is yielded; a file removed during it shifts the later pages, so one file may be skipped.
+
+Parameters:
+
+- ###### **`filters`**
+
+  (`FileFilter`) – Filter criteria for the files
+
+- ###### **`page_size`**
+
+  (`int`, default: `100` ) – Files read per call (1 to 100)
+
+- ###### **`order`**
+
+  (`str`, default: `'created_at'` ) – Field to order the pages by, optionally suffixed :desc; must keep its order across calls
+
+- ###### **`include_content`**
+
+  (`bool`, default: `False` ) – Whether to include file content in each record
+
+Yields:
+
+- `AsyncIterator[FilesystemRecord]` – Each matching file record, page after page.
 
 ###### update_file
 
@@ -36668,7 +49696,7 @@ Parameters:
 
 - ###### **`metadata`**
 
-  (`dict[str, Any] | None`, default: `None` ) – Optional new metadata (will merge with existing)
+  (`dict[str, Any] | None`, default: `None` ) – Optional new metadata, replacing the existing metadata (not merged)
 
 - ###### **`new_name`**
 
@@ -36698,7 +49726,7 @@ upload_files(files: list[UploadFileData]) -> tuple[list[FilesystemRecord], int, 
 
 Upload multiple files to the system.
 
-This method allows batch uploading of files with validation and error handling for each individual file. Files are processed atomically - if one fails, others may still succeed.
+This method allows batch uploading of files with validation and error handling for each individual file. Files are processed atomically - if one fails, others may still succeed. A batch naming one file twice is refused whole, as the service refuses it.
 
 Parameters:
 
@@ -36709,6 +49737,10 @@ Parameters:
 Returns:
 
 - `tuple[list[FilesystemRecord], int, int]` – tuple\[list[FilesystemRecord], int, int\]: List of uploaded files, total uploaded count, total failed count
+
+Raises:
+
+- `FilesystemServiceError` – If two files of the batch share a name.
 
 ##### UploadFileData
 
@@ -36794,18 +49826,40 @@ Parameters:
 
 Methods:
 
+- **`channel_cache_key`** – Return the channel cache key for a config.
 - **`close`** – Release this instance's pooled gRPC channel ref.
 - **`close_all_cached_channels`** – Close all cached channels, reset cache, and clear circuit breakers.
 - **`close_channel`** – Release this instance's ref on the cached channel.
 - **`delete_files`** – Delete multiple files from the filesystem.
-- **`evict_cached_channel`** – Force-close and remove a cached channel regardless of refcount.
+- **`evict_cached_channel`** – Drop a cached channel so the next dial to key opens a fresh connection.
 - **`exec_grpc_query`** – Execute a gRPC query with circuit breaker protection and retry.
-- **`get_file`** – Get a file from the filesystem.
+- **`get_file`** – Get a file from the filesystem by its id; a name is not looked up (get_files filters by name).
 - **`get_files`** – Get multiple files from the filesystem.
 - **`handle_grpc_errors`** – Handle gRPC errors for the given operation.
-- **`release_cached_channel`** – Decrement refcount for a cache key and close channel when last ref is released.
+- **`iter_files`** – Yield every file matching the filters, holding one page in memory at a time.
+- **`raise_on_error`** – Raise when a <Domain>Result outcome holds an OperationError.
+- **`release_cached_channel`** – Release one ref on channel and close it when the last ref is released.
+- **`successful_results`** – Keep the <Domain>Result items of a bulk response that hold an item.
 - **`update_file`** – Update a file in the filesystem.
 - **`upload_files`** – Upload multiple files to the filesystem.
+
+###### channel_cache_key
+
+```python
+channel_cache_key(config: ClientConfig) -> str
+```
+
+Return the channel cache key for a config.
+
+Parameters:
+
+- ###### **`config`**
+
+  (`ClientConfig`) – Client configuration for the channel.
+
+Returns:
+
+- `str` – address:security:compression.
 
 ###### close
 
@@ -36833,7 +49887,7 @@ close_channel() -> None
 
 Release this instance's ref on the cached channel.
 
-The underlying channel is only closed when the last ref is released. When the last ref is released, the corresponding circuit breaker singleton is also removed to prevent unbounded accumulation.
+The underlying channel is only closed when the last ref is released. The service's circuit breaker and bulkhead are removed with it, unless another holder of the same `service_name` (on another channel) still serves the service.
 
 ###### delete_files
 
@@ -36844,6 +49898,8 @@ delete_files(
 ```
 
 Delete multiple files from the filesystem.
+
+The service only accepts a filter naming the files by ids, names or prefix, and deletes at most 100 files per call: ids are sent 100 per call, and a name or prefix deletion is sent again until a call deletes no file it had not deleted yet.
 
 Parameters:
 
@@ -36863,15 +49919,19 @@ Returns:
 
 - `tuple[dict[str, bool], int, int]` – tuple\[dict[str, bool], int, int\]: Results per file, total deleted count, total failed count
 
+Raises:
+
+- `FilesystemServiceError` – If the first call fails, or the context is refused; a later call's failure counts its ids as failed.
+
 ###### evict_cached_channel
 
 ```python
 evict_cached_channel(key: str) -> None
 ```
 
-Force-close and remove a cached channel regardless of refcount.
+Drop a cached channel so the next dial to `key` opens a fresh connection.
 
-Guarantees a fresh connection on re-dial: a channel left cached after a peer died can be wedged mid-reconnect, so a resume must not reuse it. A missing key is a no-op.
+A channel left cached after a peer died can be wedged mid-reconnect, so a resume must not reuse it. Current holders keep the evicted channel until they release it; it is closed on their last release. A missing key is a no-op.
 
 Parameters:
 
@@ -36887,6 +49947,8 @@ exec_grpc_query(
     request: Any,
     timeout: float | None = None,
     metadata: tuple[tuple[str, str], ...] | None = None,
+    *,
+    retry: bool = True,
 ) -> Any
 ```
 
@@ -36912,7 +49974,11 @@ Parameters:
 
 - ###### **`metadata`**
 
-  (`tuple[tuple[str, str], ...] | None`, default: `None` ) – Optional gRPC metadata pairs (e.g. an idempotency key); the same metadata is sent on every retry attempt.
+  (`tuple[tuple[str, str], ...] | None`, default: `None` ) – Optional gRPC metadata pairs; the same metadata is sent on every retry attempt. Without an x-idempotency-key among them, one is minted for this call: a resend the server already applied is recognised by a backend that reads it. A caller that sends the same write again later (a parked cost) passes its own.
+
+- ###### **`retry`**
+
+  (`bool`, default: `True` ) – Resend on a transient status. False sends the call once: for a write the backend cannot recognise as a resend.
 
 Returns:
 
@@ -36920,7 +49986,9 @@ Returns:
 
 Raises:
 
-- `ServerError` – gRPC error with status code and details for caller to handle.
+- `PermissionDeniedError` – The peer answered PERMISSION_DENIED (counted as an answer by the breaker).
+- `TransientServerError` – The circuit is open, or every attempt ended on a retryable status.
+- `ServerError` – The peer answered any other status, final for this request.
 
 ###### get_file
 
@@ -36930,7 +49998,7 @@ get_file(
 ) -> FilesystemRecord
 ```
 
-Get a file from the filesystem.
+Get a file from the filesystem by its id; a name is not looked up (`get_files` filters by name).
 
 Parameters:
 
@@ -36940,7 +50008,7 @@ Parameters:
 
 - ###### **`context`**
 
-  (`Context`, default: `MISSIONS` ) – The context of the file (mission/setup, or user/organization for cross-owner reads)
+  (`Context`, default: `MISSIONS` ) – The context of the file: mission or setup; a PUBLIC file is read under any context
 
 - ###### **`include_content`**
 
@@ -36952,7 +50020,7 @@ Returns:
 
 Raises:
 
-- `FilesystemServiceError` – If there is an error retrieving the file
+- `FilesystemServiceError` – If there is an error retrieving the file, or the backend refuses the context
 
 ###### get_files
 
@@ -36977,7 +50045,7 @@ Parameters:
 
 - ###### **`list_size`**
 
-  (`int`, default: `100` ) – Number of files to return per page
+  (`int`, default: `100` ) – Number of files to return per page (1 to 100)
 
 - ###### **`offset`**
 
@@ -36985,7 +50053,7 @@ Parameters:
 
 - ###### **`order`**
 
-  (`str | None`, default: `None` ) – Field to order results by
+  (`str | None`, default: `None` ) – Field to order results by, optionally suffixed :desc (e.g. created_at:desc)
 
 - ###### **`include_content`**
 
@@ -36994,6 +50062,10 @@ Parameters:
 Returns:
 
 - `tuple[list[FilesystemRecord], int]` – tuple\[list[FilesystemRecord], int\]: List of files and total count
+
+Raises:
+
+- `FilesystemServiceError` – If the call fails, or the filter context is refused.
 
 ###### handle_grpc_errors
 
@@ -37022,22 +50094,117 @@ Yields:
 Raises:
 
 - `PermissionDeniedError` – Re-raised as-is so the authz status is never masked.
-- `ServerError` – For gRPC-related errors.
+- `TransientServerError` – No answer confirmed the call, unless failed_call_as_service_error is set.
+- `ServerError` – For gRPC-related errors, unless failed_call_as_service_error is set.
 - `service_error_class` – For service-specific errors if provided.
+
+###### iter_files
+
+```python
+iter_files(
+    filters: FileFilter,
+    *,
+    page_size: int = 100,
+    order: str = "created_at",
+    include_content: bool = False,
+) -> AsyncIterator[FilesystemRecord]
+```
+
+Yield every file matching the filters, holding one page in memory at a time.
+
+Pages are read in a stable `order` (oldest first by default) until one comes back empty or the offset reaches the total the service reports; a backend that reports no total is read until a short page, and one that repeats a page (ignoring the offset) is read once. A file added during the walk sorts after the files already read and is yielded; a file removed during it shifts the later pages, so one file may be skipped.
+
+Parameters:
+
+- ###### **`filters`**
+
+  (`FileFilter`) – Filter criteria for the files
+
+- ###### **`page_size`**
+
+  (`int`, default: `100` ) – Files read per call (1 to 100)
+
+- ###### **`order`**
+
+  (`str`, default: `'created_at'` ) – Field to order the pages by, optionally suffixed :desc; must keep its order across calls
+
+- ###### **`include_content`**
+
+  (`bool`, default: `False` ) – Whether to include file content in each record
+
+Yields:
+
+- `AsyncIterator[FilesystemRecord]` – Each matching file record, page after page.
+
+###### raise_on_error
+
+```python
+raise_on_error(result: Any, service_error_class: type[Exception]) -> None
+```
+
+Raise when a `<Domain>Result` outcome holds an `OperationError`.
+
+Parameters:
+
+- ###### **`result`**
+
+  (`Any`) – A <Domain>Result message (oneof outcome with an error branch).
+
+- ###### **`service_error_class`**
+
+  (`type[Exception]`) – Exception raised with the error code and message.
+
+Raises:
+
+- `service_error_class` – When the outcome is an OperationError.
 
 ###### release_cached_channel
 
 ```python
-release_cached_channel(key: str) -> None
+release_cached_channel(key: str, channel: Channel) -> bool
 ```
 
-Decrement refcount for a cache key and close channel when last ref is released.
+Release one ref on `channel` and close it when the last ref is released.
+
+The ref is matched by channel identity: a holder of a channel that was evicted (and replaced under the same key) never decrements the replacement's refcount.
 
 Parameters:
 
 - ###### **`key`**
 
-  (`str`) – Channel cache key to release.
+  (`str`) – Channel cache key the channel was acquired under.
+
+- ###### **`channel`**
+
+  (`Channel`) – The channel the caller holds.
+
+Returns:
+
+- `bool` – True when this released the last ref and the channel was closed.
+
+###### successful_results
+
+```python
+successful_results(operation: str, results: Iterable[Any]) -> list[Any]
+```
+
+Keep the `<Domain>Result` items of a bulk response that hold an item.
+
+Every item holding an `OperationError` is dropped and logged with its content.
+
+Parameters:
+
+- ###### **`operation`**
+
+  (`str`) – RPC name, for the log line.
+
+- ###### **`results`**
+
+  (`Iterable[Any]`) – The results of a list or batch response.
+
+Returns:
+
+- `list[Any]` – The results whose outcome is not an OperationError, in order.
 
 ###### update_file
 
@@ -37057,6 +50224,8 @@ update_file(
 
 Update a file in the filesystem.
 
+Only the given fields are sent; every other field is left unchanged by the service.
+
 Parameters:
 
 - ###### **`file_id`**
@@ -37069,7 +50238,7 @@ Parameters:
 
 - ###### **`type`**
 
-  (`FileType | None`, default: `None` ) – Optional new type of data
+  (`FileType | None`, default: `None` ) – Optional new type of data; UNSPECIFIED leaves it unchanged
 
 - ###### **`content_type`**
 
@@ -37077,7 +50246,7 @@ Parameters:
 
 - ###### **`metadata`**
 
-  (`dict[str, Any] | None`, default: `None` ) – Optional new metadata (will merge with existing)
+  (`dict[str, Any] | None`, default: `None` ) – Optional new metadata, replacing the existing metadata (not merged)
 
 - ###### **`new_name`**
 
@@ -37085,7 +50254,7 @@ Parameters:
 
 - ###### **`status`**
 
-  (`str | None`, default: `None` ) – Optional new status for the file
+  (`str | None`, default: `None` ) – Optional new status for the file; an unknown status leaves it unchanged
 
 - ###### **`visibility`**
 
@@ -37111,6 +50280,8 @@ upload_files(files: list[UploadFileData]) -> tuple[list[FilesystemRecord], int, 
 
 Upload multiple files to the filesystem.
 
+Files the service rejects, and files whose metadata does not match the schema, are logged, counted as failed and left out of the returned list. A single-file upload raises instead. The files are sent 100 per call (the service's cap), each call once under `CLIENT_UPLOAD_TIMEOUT`: the service cannot recognise a resent upload. A file without a type is sent as OTHER.
+
 Parameters:
 
 - ###### **`files`**
@@ -37120,6 +50291,10 @@ Parameters:
 Returns:
 
 - `tuple[list[FilesystemRecord], int, int]` – tuple\[list[FilesystemRecord], int, int\]: List of uploaded files, total uploaded count, total failed count
+
+Raises:
+
+- `FilesystemServiceError` – If the only file of the upload has invalid metadata, two files share a name, or the first call fails; a later call's failure counts its files as failed.
 
 ### identity
 
@@ -37400,7 +50575,6 @@ Modules:
 - **`default_registry`** – Default registry implementation.
 - **`exceptions`** – Registry-specific exceptions.
 - **`grpc_registry`** – gRPC Registry client implementation.
-- **`registry_models`** – Registry data models.
 - **`registry_strategy`** – Abstract base class for registry strategies.
 
 Classes:
@@ -37408,7 +50582,6 @@ Classes:
 - **`DefaultRegistry`** – Default registry strategy using in-memory storage.
 - **`GrpcRegistry`** – gRPC-based registry client.
 - **`ModuleInfo`** – Module information from registry.
-- **`ModuleStatusInfo`** – Module status response.
 - **`RegistryModuleNotFoundError`** – Raised when a module is not found in the registry.
 - **`RegistryModuleStatus`** – Module status in the registry.
 - **`RegistryModuleType`** – Module type in the registry.
@@ -37440,23 +50613,43 @@ DefaultRegistry(*args: Any, **kwargs: Any)
 
 Default registry strategy using in-memory storage.
 
+The catalog is provisioned before any module registers, as the registry's is: rows are placed with `add_module` and `add_setup`; `register` only updates a row the catalog holds.
+
 Methods:
 
+- **`add_module`** – Provision a module row in the in-memory catalog, as the registry holds it before any registration.
 - **`add_setup`** – Add a setup to the in-memory store (helper for testing).
 - **`close`** – Release resources held by this strategy. No-op by default.
 - **`deregister`** – Deregister a module from the registry.
 - **`discover_by_id`** – Get module info by ID.
 - **`get_service_setup`** – Fetch a service setup's setup_version content JSON.
 - **`get_setup`** – Get setup info from the in-memory store.
-- **`get_status`** – Get module status.
-- **`heartbeat`** – Send heartbeat to keep module active.
-- **`register`** – Register a module with the registry.
+- **`heartbeat`** – Answer a heartbeat with the module's status; the registry writes only its heartbeat time.
+- **`register`** – Register a module the catalog already holds.
 - **`search`** – Search the module catalog (module blueprints; needs a setup to be invocable).
 - **`search_kins`** – Kin registry view: modules of type ARCHETYPE.
 - **`search_services`** – Service registry view: modules of type SERVICE.
 - **`search_setups`** – Search the setup catalog (configured, invocable module instances).
 - **`search_tools`** – Tool registry view: modules of type TOOL_MODULE.
 - **`wait_for_ready`** – Local registry is always ready (in-memory store).
+
+##### add_module
+
+```python
+add_module(module: ModuleInfo, visibility: RegistryVisibility = PUBLIC) -> None
+```
+
+Provision a module row in the in-memory catalog, as the registry holds it before any registration.
+
+Parameters:
+
+- ###### **`module`**
+
+  (`ModuleInfo`) – The row to store, keyed by its module_id; a row of the same id is replaced.
+
+- ###### **`visibility`**
+
+  (`RegistryVisibility`, default: `PUBLIC` ) – The row's visibility; only a PUBLIC module is listed by search.
 
 ##### add_setup
 
@@ -37556,29 +50749,7 @@ Parameters:
 
 Returns:
 
-- `SetupInfo | None` – SetupInfo if present, None otherwise.
-
-##### get_status
-
-```python
-get_status(module_id: str) -> ModuleStatusInfo
-```
-
-Get module status.
-
-Parameters:
-
-- ###### **`module_id`**
-
-  (`str`) – The module identifier.
-
-Returns:
-
-- `ModuleStatusInfo` – ModuleStatusInfo with current status.
-
-Raises:
-
-- `RegistryModuleNotFoundError` – If module not found.
+- `SetupInfo | None` – SetupInfo if present, None otherwise: an ARCHIVED (deleted) setup has left the catalog.
 
 ##### heartbeat
 
@@ -37586,7 +50757,7 @@ Raises:
 heartbeat(module_id: str) -> RegistryModuleStatus
 ```
 
-Send heartbeat to keep module active.
+Answer a heartbeat with the module's status; the registry writes only its heartbeat time.
 
 Parameters:
 
@@ -37596,7 +50767,7 @@ Parameters:
 
 Returns:
 
-- `RegistryModuleStatus` – Current module status after heartbeat.
+- `RegistryModuleStatus` – The status the row holds, unchanged; UNSPECIFIED when the row holds none.
 
 Raises:
 
@@ -37612,12 +50783,13 @@ register(
     version: str,
     module_type: RegistryModuleType = UNSPECIFIED,
     documentation: str = "",
+    schemas: dict[str, dict[str, Any]] | None = None,
 ) -> ModuleInfo | None
 ```
 
-Register a module with the registry.
+Register a module the catalog already holds.
 
-Note: Updates existing module or creates new one in local storage.
+Registration updates the row's address, port, version and, when given, documentation. The row keeps its name, tags, type and status, as the registry's update does.
 
 Parameters:
 
@@ -37639,15 +50811,23 @@ Parameters:
 
 - ###### **`module_type`**
 
-  (`RegistryModuleType`, default: `UNSPECIFIED` ) – Declared module type; UNSPECIFIED preserves the existing record's type.
+  (`RegistryModuleType`, default: `UNSPECIFIED` ) – Declared module type; the registry refuses UNSPECIFIED.
 
 - ###### **`documentation`**
 
-  (`str`, default: `''` ) – Internal documentation for registry index search.
+  (`str`, default: `''` ) – Internal documentation for registry index search; empty keeps the row's.
+
+- ###### **`schemas`**
+
+  (`dict[str, dict[str, Any]] | None`, default: `None` ) – JSON schemas keyed by RegisterModuleRequest field; the seven are required and checked, not stored: ModuleInfo holds no schemas.
 
 Returns:
 
-- `ModuleInfo | None` – ModuleInfo if successful, None otherwise.
+- `ModuleInfo | None` – The updated row, or None when the catalog holds no module_id, as the registry answers.
+
+Raises:
+
+- `RegistryServiceError` – If address or version is empty, port is outside 1-65535, module_type is UNSPECIFIED or a schema is missing, as GrpcRegistry raises on INVALID_ARGUMENT; the row is left unchanged.
 
 ##### search
 
@@ -37698,7 +50878,15 @@ Parameters:
 
 Returns:
 
-- `list[ModuleInfo]` – List of matching modules.
+- `list[ModuleInfo]` – List of matching PUBLIC modules, the only ones the registry's catalog lists, as trimmed
+- `list[ModuleInfo]` – ModuleInfo (address/port are never populated by search — resolve via discover_by_id
+- `list[ModuleInfo]` – when wiring communication).
+
+Raises:
+
+- `KeyError` – If module_type names no RegistryModuleType member.
+- `ValueError` – If module_type is UNSPECIFIED, which the registry refuses.
+- `RegistryServiceError` – If limit is outside 1-100 or offset is negative.
 
 ##### search_kins
 
@@ -37833,7 +51021,7 @@ Parameters:
 
 - ###### **`statuses`**
 
-  (`list[RegistrySetupStatus] | None`, default: `None` ) – Filter by setup status. None = no filter.
+  (`list[RegistrySetupStatus] | None`, default: `None` ) – Filter by setup status. None = every status but ARCHIVED, as the registry.
 
 - ###### **`visibilities`**
 
@@ -37862,6 +51050,11 @@ Parameters:
 Returns:
 
 - `list[SetupSummary]` – Matching setups as SetupSummary (no config field by construction).
+
+Raises:
+
+- `ValueError` – If a type, status or visibility filter holds UNSPECIFIED, which the registry refuses.
+- `RegistryServiceError` – If limit is outside 1-100 or offset is negative.
 
 ##### search_tools
 
@@ -37970,26 +51163,46 @@ This client communicates with the Service Provider's Registry service to perform
 
 Methods:
 
+- **`channel_cache_key`** – Return the channel cache key for a config.
 - **`close`** – Release this instance's pooled gRPC channel ref.
 - **`close_all_cached_channels`** – Close all cached channels, reset cache, and clear circuit breakers.
 - **`close_channel`** – Release this instance's ref on the cached channel.
 - **`deregister`** – Deregister a module from the registry.
 - **`discover_by_id`** – Get module info by ID.
-- **`evict_cached_channel`** – Force-close and remove a cached channel regardless of refcount.
+- **`evict_cached_channel`** – Drop a cached channel so the next dial to key opens a fresh connection.
 - **`exec_grpc_query`** – Execute a gRPC query with circuit breaker protection and retry.
 - **`get_service_setup`** – Fetch a service setup's setup_version content JSON.
 - **`get_setup`** – Get setup info.
-- **`get_status`** – Get module status by fetching the module.
 - **`handle_grpc_errors`** – Handle gRPC errors for the given operation.
 - **`heartbeat`** – Send heartbeat to keep module active.
+- **`raise_on_error`** – Raise when a <Domain>Result outcome holds an OperationError.
 - **`register`** – Register a module with the registry.
-- **`release_cached_channel`** – Decrement refcount for a cache key and close channel when last ref is released.
+- **`release_cached_channel`** – Release one ref on channel and close it when the last ref is released.
 - **`search`** – Search the module catalog (module blueprints; needs a setup to be invocable).
 - **`search_kins`** – Kin registry view: modules of type ARCHETYPE.
 - **`search_services`** – Service registry view: modules of type SERVICE.
 - **`search_setups`** – Search the setup catalog (configured, invocable module instances).
 - **`search_tools`** – Tool registry view: modules of type TOOL_MODULE.
+- **`successful_results`** – Keep the <Domain>Result items of a bulk response that hold an item.
 - **`wait_for_ready`** – Probe the registry via the standard gRPC Health Check service.
+
+##### channel_cache_key
+
+```python
+channel_cache_key(config: ClientConfig) -> str
+```
+
+Return the channel cache key for a config.
+
+Parameters:
+
+- ###### **`config`**
+
+  (`ClientConfig`) – Client configuration for the channel.
+
+Returns:
+
+- `str` – address:security:compression.
 
 ##### close
 
@@ -38017,7 +51230,7 @@ close_channel() -> None
 
 Release this instance's ref on the cached channel.
 
-The underlying channel is only closed when the last ref is released. When the last ref is released, the corresponding circuit breaker singleton is also removed to prevent unbounded accumulation.
+The underlying channel is only closed when the last ref is released. The service's circuit breaker and bulkhead are removed with it, unless another holder of the same `service_name` (on another channel) still serves the service.
 
 ##### deregister
 
@@ -38059,9 +51272,9 @@ Returns:
 
 Raises:
 
-- `RegistryModuleNotFoundError` – If module not found.
+- `RegistryModuleNotFoundError` – If the registry answers NOT_FOUND.
 - `PermissionDeniedError` – If the caller is not permitted.
-- `RegistryServiceError` – If gRPC call fails.
+- `RegistryServiceError` – If gRPC call fails or the registry answers another error.
 
 ##### evict_cached_channel
 
@@ -38069,9 +51282,9 @@ Raises:
 evict_cached_channel(key: str) -> None
 ```
 
-Force-close and remove a cached channel regardless of refcount.
+Drop a cached channel so the next dial to `key` opens a fresh connection.
 
-Guarantees a fresh connection on re-dial: a channel left cached after a peer died can be wedged mid-reconnect, so a resume must not reuse it. A missing key is a no-op.
+A channel left cached after a peer died can be wedged mid-reconnect, so a resume must not reuse it. Current holders keep the evicted channel until they release it; it is closed on their last release. A missing key is a no-op.
 
 Parameters:
 
@@ -38087,6 +51300,8 @@ exec_grpc_query(
     request: Any,
     timeout: float | None = None,
     metadata: tuple[tuple[str, str], ...] | None = None,
+    *,
+    retry: bool = True,
 ) -> Any
 ```
 
@@ -38112,7 +51327,11 @@ Parameters:
 
 - ###### **`metadata`**
 
-  (`tuple[tuple[str, str], ...] | None`, default: `None` ) – Optional gRPC metadata pairs (e.g. an idempotency key); the same metadata is sent on every retry attempt.
+  (`tuple[tuple[str, str], ...] | None`, default: `None` ) – Optional gRPC metadata pairs; the same metadata is sent on every retry attempt. Without an x-idempotency-key among them, one is minted for this call: a resend the server already applied is recognised by a backend that reads it. A caller that sends the same write again later (a parked cost) passes its own.
+
+- ###### **`retry`**
+
+  (`bool`, default: `True` ) – Resend on a transient status. False sends the call once: for a write the backend cannot recognise as a resend.
 
 Returns:
 
@@ -38120,7 +51339,9 @@ Returns:
 
 Raises:
 
-- `ServerError` – gRPC error with status code and details for caller to handle.
+- `PermissionDeniedError` – The peer answered PERMISSION_DENIED (counted as an answer by the breaker).
+- `TransientServerError` – The circuit is open, or every attempt ended on a retryable status.
+- `ServerError` – The peer answered any other status, final for this request.
 
 ##### get_service_setup
 
@@ -38158,36 +51379,12 @@ Parameters:
 
 Returns:
 
-- `SetupInfo | None` – SetupInfo if successful, None otherwise.
+- `SetupInfo | None` – SetupInfo if successful, None if the registry answers NOT_FOUND, as a status or in-band.
 
 Raises:
 
 - `PermissionDeniedError` – If the caller is not permitted.
-- `RegistryServiceError` – If gRPC call fails.
-
-##### get_status
-
-```python
-get_status(module_id: str) -> ModuleStatusInfo
-```
-
-Get module status by fetching the module.
-
-Parameters:
-
-- ###### **`module_id`**
-
-  (`str`) – The module identifier.
-
-Returns:
-
-- `ModuleStatusInfo` – ModuleStatusInfo with current status.
-
-Raises:
-
-- `RegistryModuleNotFoundError` – If module not found.
-- `PermissionDeniedError` – If the caller is not permitted.
-- `RegistryServiceError` – If gRPC call fails.
+- `RegistryServiceError` – If gRPC call fails or the registry answers another error.
 
 ##### handle_grpc_errors
 
@@ -38216,7 +51413,8 @@ Yields:
 Raises:
 
 - `PermissionDeniedError` – Re-raised as-is so the authz status is never masked.
-- `ServerError` – For gRPC-related errors.
+- `TransientServerError` – No answer confirmed the call, unless failed_call_as_service_error is set.
+- `ServerError` – For gRPC-related errors, unless failed_call_as_service_error is set.
 - `service_error_class` – For service-specific errors if provided.
 
 ##### heartbeat
@@ -38239,8 +51437,31 @@ Returns:
 
 Raises:
 
+- `RegistryModuleNotFoundError` – If the registry answers the NOT_FOUND status.
 - `PermissionDeniedError` – If the caller is not permitted.
 - `RegistryServiceError` – If gRPC call fails.
+
+##### raise_on_error
+
+```python
+raise_on_error(result: Any, service_error_class: type[Exception]) -> None
+```
+
+Raise when a `<Domain>Result` outcome holds an `OperationError`.
+
+Parameters:
+
+- ###### **`result`**
+
+  (`Any`) – A <Domain>Result message (oneof outcome with an error branch).
+
+- ###### **`service_error_class`**
+
+  (`type[Exception]`) – Exception raised with the error code and message.
+
+Raises:
+
+- `service_error_class` – When the outcome is an OperationError.
 
 ##### register
 
@@ -38252,6 +51473,7 @@ register(
     version: str,
     module_type: RegistryModuleType = UNSPECIFIED,
     documentation: str = "",
+    schemas: dict[str, dict[str, Any]] | None = None,
 ) -> ModuleInfo | None
 ```
 
@@ -38285,28 +51507,44 @@ Parameters:
 
   (`str`, default: `''` ) – Internal documentation for registry index search.
 
+- ###### **`schemas`**
+
+  (`dict[str, dict[str, Any]] | None`, default: `None` ) – JSON schemas keyed by RegisterModuleRequest field (input_schema, ...).
+
 Returns:
 
-- `ModuleInfo | None` – ModuleInfo if successful, None if module not found.
+- `ModuleInfo | None` – ModuleInfo if successful, None if the registry answers with an error (e.g. module not found).
 
 Raises:
 
+- `ValueError` – If module_type has no proto counterpart; the registry refuses UNSPECIFIED.
+- `ParseError` – If a schemas key is not a RegisterModuleRequest field.
 - `PermissionDeniedError` – If the caller is not permitted.
 - `RegistryServiceError` – If gRPC call fails.
 
 ##### release_cached_channel
 
 ```python
-release_cached_channel(key: str) -> None
+release_cached_channel(key: str, channel: Channel) -> bool
 ```
 
-Decrement refcount for a cache key and close channel when last ref is released.
+Release one ref on `channel` and close it when the last ref is released.
+
+The ref is matched by channel identity: a holder of a channel that was evicted (and replaced under the same key) never decrements the replacement's refcount.
 
 Parameters:
 
 - ###### **`key`**
 
-  (`str`) – Channel cache key to release.
+  (`str`) – Channel cache key the channel was acquired under.
+
+- ###### **`channel`**
+
+  (`Channel`) – The channel the caller holds.
+
+Returns:
+
+- `bool` – True when this released the last ref and the channel was closed.
 
 ##### search
 
@@ -38579,6 +51817,30 @@ Returns:
 
 - `list[ModuleInfo]` – List of matching tool modules.
 
+##### successful_results
+
+```python
+successful_results(operation: str, results: Iterable[Any]) -> list[Any]
+```
+
+Keep the `<Domain>Result` items of a bulk response that hold an item.
+
+Every item holding an `OperationError` is dropped and logged with its content.
+
+Parameters:
+
+- ###### **`operation`**
+
+  (`str`) – RPC name, for the log line.
+
+- ###### **`results`**
+
+  (`Iterable[Any]`) – The results of a list or batch response.
+
+Returns:
+
+- `list[Any]` – The results whose outcome is not an OperationError, in order.
+
 ##### wait_for_ready
 
 ```python
@@ -38610,19 +51872,6 @@ Returns:
 
 Module information from registry.
 
-#### ModuleStatusInfo
-
-```
-              flowchart TD
-              digitalkin.services.registry.ModuleStatusInfo[ModuleStatusInfo]
-
-              
-
-              click digitalkin.services.registry.ModuleStatusInfo href "" "digitalkin.services.registry.ModuleStatusInfo"
-```
-
-Module status response.
-
 #### RegistryModuleNotFoundError
 
 ```python
@@ -38633,13 +51882,17 @@ RegistryModuleNotFoundError(module_id: str)
               flowchart TD
               digitalkin.services.registry.RegistryModuleNotFoundError[RegistryModuleNotFoundError]
               digitalkin.services.registry.exceptions.RegistryServiceError[RegistryServiceError]
+              digitalkin.exceptions.DigitalKinError[DigitalKinError]
 
                               digitalkin.services.registry.exceptions.RegistryServiceError --> digitalkin.services.registry.RegistryModuleNotFoundError
+                                digitalkin.exceptions.DigitalKinError --> digitalkin.services.registry.exceptions.RegistryServiceError
                 
+
 
 
               click digitalkin.services.registry.RegistryModuleNotFoundError href "" "digitalkin.services.registry.RegistryModuleNotFoundError"
               click digitalkin.services.registry.exceptions.RegistryServiceError href "" "digitalkin.services.registry.exceptions.RegistryServiceError"
+              click digitalkin.exceptions.DigitalKinError href "" "digitalkin.exceptions.DigitalKinError"
 ```
 
 Raised when a module is not found in the registry.
@@ -38676,17 +51929,21 @@ Module status in the registry.
 
 Module type in the registry.
 
-Member names mirror the proto `ModuleType` enum (minus the `MODULE_TYPE_` prefix): they are looked up by name from the wire value, so they must match.
+Member names mirror the proto `module.v1.ModuleType` enum: they are looked up by name from the wire value, so they must match.
 
 #### RegistryServiceError
 
 ```
               flowchart TD
               digitalkin.services.registry.RegistryServiceError[RegistryServiceError]
+              digitalkin.exceptions.DigitalKinError[DigitalKinError]
 
-              
+                              digitalkin.exceptions.DigitalKinError --> digitalkin.services.registry.RegistryServiceError
+                
+
 
               click digitalkin.services.registry.RegistryServiceError href "" "digitalkin.services.registry.RegistryServiceError"
+              click digitalkin.exceptions.DigitalKinError href "" "digitalkin.exceptions.DigitalKinError"
 ```
 
 Base exception for registry service errors.
@@ -38726,7 +51983,6 @@ Methods:
 - **`discover_by_id`** – Get module info by ID.
 - **`get_service_setup`** – Fetch a service setup's setup_version content JSON.
 - **`get_setup`** – Get setup info.
-- **`get_status`** – Get module status.
 - **`heartbeat`** – Send heartbeat to keep module active.
 - **`register`** – Register a module with the registry.
 - **`search`** – Search the module catalog (module blueprints; needs a setup to be invocable).
@@ -38798,14 +52054,6 @@ get_setup(setup_id: str) -> SetupInfo | None
 
 Get setup info.
 
-##### get_status
-
-```python
-get_status(module_id: str) -> ModuleStatusInfo
-```
-
-Get module status.
-
 ##### heartbeat
 
 ```python
@@ -38838,6 +52086,7 @@ register(
     version: str,
     module_type: RegistryModuleType = UNSPECIFIED,
     documentation: str = "",
+    schemas: dict[str, dict[str, Any]] | None = None,
 ) -> ModuleInfo | None
 ```
 
@@ -38870,6 +52119,10 @@ Parameters:
 - ###### **`documentation`**
 
   (`str`, default: `''` ) – Internal documentation for registry index search.
+
+- ###### **`schemas`**
+
+  (`dict[str, dict[str, Any]] | None`, default: `None` ) – JSON schemas keyed by RegisterModuleRequest field (input_schema, ...).
 
 Returns:
 
@@ -39187,23 +52440,43 @@ DefaultRegistry(*args: Any, **kwargs: Any)
 
 Default registry strategy using in-memory storage.
 
+The catalog is provisioned before any module registers, as the registry's is: rows are placed with `add_module` and `add_setup`; `register` only updates a row the catalog holds.
+
 Methods:
 
+- **`add_module`** – Provision a module row in the in-memory catalog, as the registry holds it before any registration.
 - **`add_setup`** – Add a setup to the in-memory store (helper for testing).
 - **`close`** – Release resources held by this strategy. No-op by default.
 - **`deregister`** – Deregister a module from the registry.
 - **`discover_by_id`** – Get module info by ID.
 - **`get_service_setup`** – Fetch a service setup's setup_version content JSON.
 - **`get_setup`** – Get setup info from the in-memory store.
-- **`get_status`** – Get module status.
-- **`heartbeat`** – Send heartbeat to keep module active.
-- **`register`** – Register a module with the registry.
+- **`heartbeat`** – Answer a heartbeat with the module's status; the registry writes only its heartbeat time.
+- **`register`** – Register a module the catalog already holds.
 - **`search`** – Search the module catalog (module blueprints; needs a setup to be invocable).
 - **`search_kins`** – Kin registry view: modules of type ARCHETYPE.
 - **`search_services`** – Service registry view: modules of type SERVICE.
 - **`search_setups`** – Search the setup catalog (configured, invocable module instances).
 - **`search_tools`** – Tool registry view: modules of type TOOL_MODULE.
 - **`wait_for_ready`** – Local registry is always ready (in-memory store).
+
+###### add_module
+
+```python
+add_module(module: ModuleInfo, visibility: RegistryVisibility = PUBLIC) -> None
+```
+
+Provision a module row in the in-memory catalog, as the registry holds it before any registration.
+
+Parameters:
+
+- ###### **`module`**
+
+  (`ModuleInfo`) – The row to store, keyed by its module_id; a row of the same id is replaced.
+
+- ###### **`visibility`**
+
+  (`RegistryVisibility`, default: `PUBLIC` ) – The row's visibility; only a PUBLIC module is listed by search.
 
 ###### add_setup
 
@@ -39303,29 +52576,7 @@ Parameters:
 
 Returns:
 
-- `SetupInfo | None` – SetupInfo if present, None otherwise.
-
-###### get_status
-
-```python
-get_status(module_id: str) -> ModuleStatusInfo
-```
-
-Get module status.
-
-Parameters:
-
-- ###### **`module_id`**
-
-  (`str`) – The module identifier.
-
-Returns:
-
-- `ModuleStatusInfo` – ModuleStatusInfo with current status.
-
-Raises:
-
-- `RegistryModuleNotFoundError` – If module not found.
+- `SetupInfo | None` – SetupInfo if present, None otherwise: an ARCHIVED (deleted) setup has left the catalog.
 
 ###### heartbeat
 
@@ -39333,7 +52584,7 @@ Raises:
 heartbeat(module_id: str) -> RegistryModuleStatus
 ```
 
-Send heartbeat to keep module active.
+Answer a heartbeat with the module's status; the registry writes only its heartbeat time.
 
 Parameters:
 
@@ -39343,7 +52594,7 @@ Parameters:
 
 Returns:
 
-- `RegistryModuleStatus` – Current module status after heartbeat.
+- `RegistryModuleStatus` – The status the row holds, unchanged; UNSPECIFIED when the row holds none.
 
 Raises:
 
@@ -39359,12 +52610,13 @@ register(
     version: str,
     module_type: RegistryModuleType = UNSPECIFIED,
     documentation: str = "",
+    schemas: dict[str, dict[str, Any]] | None = None,
 ) -> ModuleInfo | None
 ```
 
-Register a module with the registry.
+Register a module the catalog already holds.
 
-Note: Updates existing module or creates new one in local storage.
+Registration updates the row's address, port, version and, when given, documentation. The row keeps its name, tags, type and status, as the registry's update does.
 
 Parameters:
 
@@ -39386,15 +52638,23 @@ Parameters:
 
 - ###### **`module_type`**
 
-  (`RegistryModuleType`, default: `UNSPECIFIED` ) – Declared module type; UNSPECIFIED preserves the existing record's type.
+  (`RegistryModuleType`, default: `UNSPECIFIED` ) – Declared module type; the registry refuses UNSPECIFIED.
 
 - ###### **`documentation`**
 
-  (`str`, default: `''` ) – Internal documentation for registry index search.
+  (`str`, default: `''` ) – Internal documentation for registry index search; empty keeps the row's.
+
+- ###### **`schemas`**
+
+  (`dict[str, dict[str, Any]] | None`, default: `None` ) – JSON schemas keyed by RegisterModuleRequest field; the seven are required and checked, not stored: ModuleInfo holds no schemas.
 
 Returns:
 
-- `ModuleInfo | None` – ModuleInfo if successful, None otherwise.
+- `ModuleInfo | None` – The updated row, or None when the catalog holds no module_id, as the registry answers.
+
+Raises:
+
+- `RegistryServiceError` – If address or version is empty, port is outside 1-65535, module_type is UNSPECIFIED or a schema is missing, as GrpcRegistry raises on INVALID_ARGUMENT; the row is left unchanged.
 
 ###### search
 
@@ -39445,7 +52705,15 @@ Parameters:
 
 Returns:
 
-- `list[ModuleInfo]` – List of matching modules.
+- `list[ModuleInfo]` – List of matching PUBLIC modules, the only ones the registry's catalog lists, as trimmed
+- `list[ModuleInfo]` – ModuleInfo (address/port are never populated by search — resolve via discover_by_id
+- `list[ModuleInfo]` – when wiring communication).
+
+Raises:
+
+- `KeyError` – If module_type names no RegistryModuleType member.
+- `ValueError` – If module_type is UNSPECIFIED, which the registry refuses.
+- `RegistryServiceError` – If limit is outside 1-100 or offset is negative.
 
 ###### search_kins
 
@@ -39580,7 +52848,7 @@ Parameters:
 
 - ###### **`statuses`**
 
-  (`list[RegistrySetupStatus] | None`, default: `None` ) – Filter by setup status. None = no filter.
+  (`list[RegistrySetupStatus] | None`, default: `None` ) – Filter by setup status. None = every status but ARCHIVED, as the registry.
 
 - ###### **`visibilities`**
 
@@ -39609,6 +52877,11 @@ Parameters:
 Returns:
 
 - `list[SetupSummary]` – Matching setups as SetupSummary (no config field by construction).
+
+Raises:
+
+- `ValueError` – If a type, status or visibility filter holds UNSPECIFIED, which the registry refuses.
+- `RegistryServiceError` – If limit is outside 1-100 or offset is negative.
 
 ###### search_tools
 
@@ -39697,13 +52970,17 @@ InvalidStatusError(status: int)
               flowchart TD
               digitalkin.services.registry.exceptions.InvalidStatusError[InvalidStatusError]
               digitalkin.services.registry.exceptions.RegistryServiceError[RegistryServiceError]
+              digitalkin.exceptions.DigitalKinError[DigitalKinError]
 
                               digitalkin.services.registry.exceptions.RegistryServiceError --> digitalkin.services.registry.exceptions.InvalidStatusError
+                                digitalkin.exceptions.DigitalKinError --> digitalkin.services.registry.exceptions.RegistryServiceError
                 
+
 
 
               click digitalkin.services.registry.exceptions.InvalidStatusError href "" "digitalkin.services.registry.exceptions.InvalidStatusError"
               click digitalkin.services.registry.exceptions.RegistryServiceError href "" "digitalkin.services.registry.exceptions.RegistryServiceError"
+              click digitalkin.exceptions.DigitalKinError href "" "digitalkin.exceptions.DigitalKinError"
 ```
 
 Raised when an invalid status is provided.
@@ -39724,13 +53001,17 @@ ModuleAlreadyExistsError(module_id: str)
               flowchart TD
               digitalkin.services.registry.exceptions.ModuleAlreadyExistsError[ModuleAlreadyExistsError]
               digitalkin.services.registry.exceptions.RegistryServiceError[RegistryServiceError]
+              digitalkin.exceptions.DigitalKinError[DigitalKinError]
 
                               digitalkin.services.registry.exceptions.RegistryServiceError --> digitalkin.services.registry.exceptions.ModuleAlreadyExistsError
+                                digitalkin.exceptions.DigitalKinError --> digitalkin.services.registry.exceptions.RegistryServiceError
                 
+
 
 
               click digitalkin.services.registry.exceptions.ModuleAlreadyExistsError href "" "digitalkin.services.registry.exceptions.ModuleAlreadyExistsError"
               click digitalkin.services.registry.exceptions.RegistryServiceError href "" "digitalkin.services.registry.exceptions.RegistryServiceError"
+              click digitalkin.exceptions.DigitalKinError href "" "digitalkin.exceptions.DigitalKinError"
 ```
 
 Raised when attempting to register an already-registered module.
@@ -39751,13 +53032,17 @@ RegistryModuleNotFoundError(module_id: str)
               flowchart TD
               digitalkin.services.registry.exceptions.RegistryModuleNotFoundError[RegistryModuleNotFoundError]
               digitalkin.services.registry.exceptions.RegistryServiceError[RegistryServiceError]
+              digitalkin.exceptions.DigitalKinError[DigitalKinError]
 
                               digitalkin.services.registry.exceptions.RegistryServiceError --> digitalkin.services.registry.exceptions.RegistryModuleNotFoundError
+                                digitalkin.exceptions.DigitalKinError --> digitalkin.services.registry.exceptions.RegistryServiceError
                 
+
 
 
               click digitalkin.services.registry.exceptions.RegistryModuleNotFoundError href "" "digitalkin.services.registry.exceptions.RegistryModuleNotFoundError"
               click digitalkin.services.registry.exceptions.RegistryServiceError href "" "digitalkin.services.registry.exceptions.RegistryServiceError"
+              click digitalkin.exceptions.DigitalKinError href "" "digitalkin.exceptions.DigitalKinError"
 ```
 
 Raised when a module is not found in the registry.
@@ -39773,10 +53058,14 @@ Parameters:
 ```
               flowchart TD
               digitalkin.services.registry.exceptions.RegistryServiceError[RegistryServiceError]
+              digitalkin.exceptions.DigitalKinError[DigitalKinError]
 
-              
+                              digitalkin.exceptions.DigitalKinError --> digitalkin.services.registry.exceptions.RegistryServiceError
+                
+
 
               click digitalkin.services.registry.exceptions.RegistryServiceError href "" "digitalkin.services.registry.exceptions.RegistryServiceError"
+              click digitalkin.exceptions.DigitalKinError href "" "digitalkin.exceptions.DigitalKinError"
 ```
 
 Base exception for registry service errors.
@@ -39834,26 +53123,46 @@ This client communicates with the Service Provider's Registry service to perform
 
 Methods:
 
+- **`channel_cache_key`** – Return the channel cache key for a config.
 - **`close`** – Release this instance's pooled gRPC channel ref.
 - **`close_all_cached_channels`** – Close all cached channels, reset cache, and clear circuit breakers.
 - **`close_channel`** – Release this instance's ref on the cached channel.
 - **`deregister`** – Deregister a module from the registry.
 - **`discover_by_id`** – Get module info by ID.
-- **`evict_cached_channel`** – Force-close and remove a cached channel regardless of refcount.
+- **`evict_cached_channel`** – Drop a cached channel so the next dial to key opens a fresh connection.
 - **`exec_grpc_query`** – Execute a gRPC query with circuit breaker protection and retry.
 - **`get_service_setup`** – Fetch a service setup's setup_version content JSON.
 - **`get_setup`** – Get setup info.
-- **`get_status`** – Get module status by fetching the module.
 - **`handle_grpc_errors`** – Handle gRPC errors for the given operation.
 - **`heartbeat`** – Send heartbeat to keep module active.
+- **`raise_on_error`** – Raise when a <Domain>Result outcome holds an OperationError.
 - **`register`** – Register a module with the registry.
-- **`release_cached_channel`** – Decrement refcount for a cache key and close channel when last ref is released.
+- **`release_cached_channel`** – Release one ref on channel and close it when the last ref is released.
 - **`search`** – Search the module catalog (module blueprints; needs a setup to be invocable).
 - **`search_kins`** – Kin registry view: modules of type ARCHETYPE.
 - **`search_services`** – Service registry view: modules of type SERVICE.
 - **`search_setups`** – Search the setup catalog (configured, invocable module instances).
 - **`search_tools`** – Tool registry view: modules of type TOOL_MODULE.
+- **`successful_results`** – Keep the <Domain>Result items of a bulk response that hold an item.
 - **`wait_for_ready`** – Probe the registry via the standard gRPC Health Check service.
+
+###### channel_cache_key
+
+```python
+channel_cache_key(config: ClientConfig) -> str
+```
+
+Return the channel cache key for a config.
+
+Parameters:
+
+- ###### **`config`**
+
+  (`ClientConfig`) – Client configuration for the channel.
+
+Returns:
+
+- `str` – address:security:compression.
 
 ###### close
 
@@ -39881,7 +53190,7 @@ close_channel() -> None
 
 Release this instance's ref on the cached channel.
 
-The underlying channel is only closed when the last ref is released. When the last ref is released, the corresponding circuit breaker singleton is also removed to prevent unbounded accumulation.
+The underlying channel is only closed when the last ref is released. The service's circuit breaker and bulkhead are removed with it, unless another holder of the same `service_name` (on another channel) still serves the service.
 
 ###### deregister
 
@@ -39923,9 +53232,9 @@ Returns:
 
 Raises:
 
-- `RegistryModuleNotFoundError` – If module not found.
+- `RegistryModuleNotFoundError` – If the registry answers NOT_FOUND.
 - `PermissionDeniedError` – If the caller is not permitted.
-- `RegistryServiceError` – If gRPC call fails.
+- `RegistryServiceError` – If gRPC call fails or the registry answers another error.
 
 ###### evict_cached_channel
 
@@ -39933,9 +53242,9 @@ Raises:
 evict_cached_channel(key: str) -> None
 ```
 
-Force-close and remove a cached channel regardless of refcount.
+Drop a cached channel so the next dial to `key` opens a fresh connection.
 
-Guarantees a fresh connection on re-dial: a channel left cached after a peer died can be wedged mid-reconnect, so a resume must not reuse it. A missing key is a no-op.
+A channel left cached after a peer died can be wedged mid-reconnect, so a resume must not reuse it. Current holders keep the evicted channel until they release it; it is closed on their last release. A missing key is a no-op.
 
 Parameters:
 
@@ -39951,6 +53260,8 @@ exec_grpc_query(
     request: Any,
     timeout: float | None = None,
     metadata: tuple[tuple[str, str], ...] | None = None,
+    *,
+    retry: bool = True,
 ) -> Any
 ```
 
@@ -39976,7 +53287,11 @@ Parameters:
 
 - ###### **`metadata`**
 
-  (`tuple[tuple[str, str], ...] | None`, default: `None` ) – Optional gRPC metadata pairs (e.g. an idempotency key); the same metadata is sent on every retry attempt.
+  (`tuple[tuple[str, str], ...] | None`, default: `None` ) – Optional gRPC metadata pairs; the same metadata is sent on every retry attempt. Without an x-idempotency-key among them, one is minted for this call: a resend the server already applied is recognised by a backend that reads it. A caller that sends the same write again later (a parked cost) passes its own.
+
+- ###### **`retry`**
+
+  (`bool`, default: `True` ) – Resend on a transient status. False sends the call once: for a write the backend cannot recognise as a resend.
 
 Returns:
 
@@ -39984,7 +53299,9 @@ Returns:
 
 Raises:
 
-- `ServerError` – gRPC error with status code and details for caller to handle.
+- `PermissionDeniedError` – The peer answered PERMISSION_DENIED (counted as an answer by the breaker).
+- `TransientServerError` – The circuit is open, or every attempt ended on a retryable status.
+- `ServerError` – The peer answered any other status, final for this request.
 
 ###### get_service_setup
 
@@ -40022,36 +53339,12 @@ Parameters:
 
 Returns:
 
-- `SetupInfo | None` – SetupInfo if successful, None otherwise.
+- `SetupInfo | None` – SetupInfo if successful, None if the registry answers NOT_FOUND, as a status or in-band.
 
 Raises:
 
 - `PermissionDeniedError` – If the caller is not permitted.
-- `RegistryServiceError` – If gRPC call fails.
-
-###### get_status
-
-```python
-get_status(module_id: str) -> ModuleStatusInfo
-```
-
-Get module status by fetching the module.
-
-Parameters:
-
-- ###### **`module_id`**
-
-  (`str`) – The module identifier.
-
-Returns:
-
-- `ModuleStatusInfo` – ModuleStatusInfo with current status.
-
-Raises:
-
-- `RegistryModuleNotFoundError` – If module not found.
-- `PermissionDeniedError` – If the caller is not permitted.
-- `RegistryServiceError` – If gRPC call fails.
+- `RegistryServiceError` – If gRPC call fails or the registry answers another error.
 
 ###### handle_grpc_errors
 
@@ -40080,7 +53373,8 @@ Yields:
 Raises:
 
 - `PermissionDeniedError` – Re-raised as-is so the authz status is never masked.
-- `ServerError` – For gRPC-related errors.
+- `TransientServerError` – No answer confirmed the call, unless failed_call_as_service_error is set.
+- `ServerError` – For gRPC-related errors, unless failed_call_as_service_error is set.
 - `service_error_class` – For service-specific errors if provided.
 
 ###### heartbeat
@@ -40103,8 +53397,31 @@ Returns:
 
 Raises:
 
+- `RegistryModuleNotFoundError` – If the registry answers the NOT_FOUND status.
 - `PermissionDeniedError` – If the caller is not permitted.
 - `RegistryServiceError` – If gRPC call fails.
+
+###### raise_on_error
+
+```python
+raise_on_error(result: Any, service_error_class: type[Exception]) -> None
+```
+
+Raise when a `<Domain>Result` outcome holds an `OperationError`.
+
+Parameters:
+
+- ###### **`result`**
+
+  (`Any`) – A <Domain>Result message (oneof outcome with an error branch).
+
+- ###### **`service_error_class`**
+
+  (`type[Exception]`) – Exception raised with the error code and message.
+
+Raises:
+
+- `service_error_class` – When the outcome is an OperationError.
 
 ###### register
 
@@ -40116,6 +53433,7 @@ register(
     version: str,
     module_type: RegistryModuleType = UNSPECIFIED,
     documentation: str = "",
+    schemas: dict[str, dict[str, Any]] | None = None,
 ) -> ModuleInfo | None
 ```
 
@@ -40149,28 +53467,44 @@ Parameters:
 
   (`str`, default: `''` ) – Internal documentation for registry index search.
 
+- ###### **`schemas`**
+
+  (`dict[str, dict[str, Any]] | None`, default: `None` ) – JSON schemas keyed by RegisterModuleRequest field (input_schema, ...).
+
 Returns:
 
-- `ModuleInfo | None` – ModuleInfo if successful, None if module not found.
+- `ModuleInfo | None` – ModuleInfo if successful, None if the registry answers with an error (e.g. module not found).
 
 Raises:
 
+- `ValueError` – If module_type has no proto counterpart; the registry refuses UNSPECIFIED.
+- `ParseError` – If a schemas key is not a RegisterModuleRequest field.
 - `PermissionDeniedError` – If the caller is not permitted.
 - `RegistryServiceError` – If gRPC call fails.
 
 ###### release_cached_channel
 
 ```python
-release_cached_channel(key: str) -> None
+release_cached_channel(key: str, channel: Channel) -> bool
 ```
 
-Decrement refcount for a cache key and close channel when last ref is released.
+Release one ref on `channel` and close it when the last ref is released.
+
+The ref is matched by channel identity: a holder of a channel that was evicted (and replaced under the same key) never decrements the replacement's refcount.
 
 Parameters:
 
 - ###### **`key`**
 
-  (`str`) – Channel cache key to release.
+  (`str`) – Channel cache key the channel was acquired under.
+
+- ###### **`channel`**
+
+  (`Channel`) – The channel the caller holds.
+
+Returns:
+
+- `bool` – True when this released the last ref and the channel was closed.
 
 ###### search
 
@@ -40443,6 +53777,30 @@ Returns:
 
 - `list[ModuleInfo]` – List of matching tool modules.
 
+###### successful_results
+
+```python
+successful_results(operation: str, results: Iterable[Any]) -> list[Any]
+```
+
+Keep the `<Domain>Result` items of a bulk response that hold an item.
+
+Every item holding an `OperationError` is dropped and logged with its content.
+
+Parameters:
+
+- ###### **`operation`**
+
+  (`str`) – RPC name, for the log line.
+
+- ###### **`results`**
+
+  (`Iterable[Any]`) – The results of a list or batch response.
+
+Returns:
+
+- `list[Any]` – The results whose outcome is not an OperationError, in order.
+
 ###### wait_for_ready
 
 ```python
@@ -40460,29 +53818,6 @@ Parameters:
 Returns:
 
 - `bool` – True if the server responded SERVING, False otherwise.
-
-#### registry_models
-
-Registry data models.
-
-This module contains Pydantic models for registry service data structures.
-
-Classes:
-
-- **`ModuleStatusInfo`** – Module status response.
-
-##### ModuleStatusInfo
-
-```
-              flowchart TD
-              digitalkin.services.registry.registry_models.ModuleStatusInfo[ModuleStatusInfo]
-
-              
-
-              click digitalkin.services.registry.registry_models.ModuleStatusInfo href "" "digitalkin.services.registry.registry_models.ModuleStatusInfo"
-```
-
-Module status response.
 
 #### registry_strategy
 
@@ -40527,7 +53862,6 @@ Methods:
 - **`discover_by_id`** – Get module info by ID.
 - **`get_service_setup`** – Fetch a service setup's setup_version content JSON.
 - **`get_setup`** – Get setup info.
-- **`get_status`** – Get module status.
 - **`heartbeat`** – Send heartbeat to keep module active.
 - **`register`** – Register a module with the registry.
 - **`search`** – Search the module catalog (module blueprints; needs a setup to be invocable).
@@ -40599,14 +53933,6 @@ get_setup(setup_id: str) -> SetupInfo | None
 
 Get setup info.
 
-###### get_status
-
-```python
-get_status(module_id: str) -> ModuleStatusInfo
-```
-
-Get module status.
-
 ###### heartbeat
 
 ```python
@@ -40639,6 +53965,7 @@ register(
     version: str,
     module_type: RegistryModuleType = UNSPECIFIED,
     documentation: str = "",
+    schemas: dict[str, dict[str, Any]] | None = None,
 ) -> ModuleInfo | None
 ```
 
@@ -40671,6 +53998,10 @@ Parameters:
 - ###### **`documentation`**
 
   (`str`, default: `''` ) – Internal documentation for registry index search.
+
+- ###### **`schemas`**
+
+  (`dict[str, dict[str, Any]] | None`, default: `None` ) – JSON schemas keyed by RegisterModuleRequest field (input_schema, ...).
 
 Returns:
 
@@ -41021,16 +54352,22 @@ Methods:
 ##### add_secret
 
 ```python
-add_secret(secret_data: dict[str, Any]) -> None
+add_secret(secret_data: dict[str, str]) -> None
 ```
 
 Add a secret to the in-memory database (helper for testing).
+
+The secret service answers a flat object of strings, each value decrypted on its own, so only that shape is accepted: a module meets the production shape from its first local run.
 
 Parameters:
 
 - ###### **`secret_data`**
 
-  (`dict[str, Any]`) – Dictionary containing secret values.
+  (`dict[str, str]`) – Secret values by key, every key and value a string.
+
+Raises:
+
+- `ValueError` – If secret_data is not a dict of strings (a number, a bool, None, a list or a nested object).
 
 ##### close
 
@@ -41107,14 +54444,35 @@ Parameters:
 
 Methods:
 
+- **`channel_cache_key`** – Return the channel cache key for a config.
 - **`close`** – Release this instance's pooled gRPC channel ref.
 - **`close_all_cached_channels`** – Close all cached channels, reset cache, and clear circuit breakers.
 - **`close_channel`** – Release this instance's ref on the cached channel.
-- **`evict_cached_channel`** – Force-close and remove a cached channel regardless of refcount.
+- **`evict_cached_channel`** – Drop a cached channel so the next dial to key opens a fresh connection.
 - **`exec_grpc_query`** – Execute a gRPC query with circuit breaker protection and retry.
 - **`get_secret`** – Resolve the secret object attached to this setup.
 - **`handle_grpc_errors`** – Handle gRPC errors for the given operation.
-- **`release_cached_channel`** – Decrement refcount for a cache key and close channel when last ref is released.
+- **`raise_on_error`** – Raise when a <Domain>Result outcome holds an OperationError.
+- **`release_cached_channel`** – Release one ref on channel and close it when the last ref is released.
+- **`successful_results`** – Keep the <Domain>Result items of a bulk response that hold an item.
+
+##### channel_cache_key
+
+```python
+channel_cache_key(config: ClientConfig) -> str
+```
+
+Return the channel cache key for a config.
+
+Parameters:
+
+- ###### **`config`**
+
+  (`ClientConfig`) – Client configuration for the channel.
+
+Returns:
+
+- `str` – address:security:compression.
 
 ##### close
 
@@ -41142,7 +54500,7 @@ close_channel() -> None
 
 Release this instance's ref on the cached channel.
 
-The underlying channel is only closed when the last ref is released. When the last ref is released, the corresponding circuit breaker singleton is also removed to prevent unbounded accumulation.
+The underlying channel is only closed when the last ref is released. The service's circuit breaker and bulkhead are removed with it, unless another holder of the same `service_name` (on another channel) still serves the service.
 
 ##### evict_cached_channel
 
@@ -41150,9 +54508,9 @@ The underlying channel is only closed when the last ref is released. When the la
 evict_cached_channel(key: str) -> None
 ```
 
-Force-close and remove a cached channel regardless of refcount.
+Drop a cached channel so the next dial to `key` opens a fresh connection.
 
-Guarantees a fresh connection on re-dial: a channel left cached after a peer died can be wedged mid-reconnect, so a resume must not reuse it. A missing key is a no-op.
+A channel left cached after a peer died can be wedged mid-reconnect, so a resume must not reuse it. Current holders keep the evicted channel until they release it; it is closed on their last release. A missing key is a no-op.
 
 Parameters:
 
@@ -41168,6 +54526,8 @@ exec_grpc_query(
     request: Any,
     timeout: float | None = None,
     metadata: tuple[tuple[str, str], ...] | None = None,
+    *,
+    retry: bool = True,
 ) -> Any
 ```
 
@@ -41193,7 +54553,11 @@ Parameters:
 
 - ###### **`metadata`**
 
-  (`tuple[tuple[str, str], ...] | None`, default: `None` ) – Optional gRPC metadata pairs (e.g. an idempotency key); the same metadata is sent on every retry attempt.
+  (`tuple[tuple[str, str], ...] | None`, default: `None` ) – Optional gRPC metadata pairs; the same metadata is sent on every retry attempt. Without an x-idempotency-key among them, one is minted for this call: a resend the server already applied is recognised by a backend that reads it. A caller that sends the same write again later (a parked cost) passes its own.
+
+- ###### **`retry`**
+
+  (`bool`, default: `True` ) – Resend on a transient status. False sends the call once: for a write the backend cannot recognise as a resend.
 
 Returns:
 
@@ -41201,7 +54565,9 @@ Returns:
 
 Raises:
 
-- `ServerError` – gRPC error with status code and details for caller to handle.
+- `PermissionDeniedError` – The peer answered PERMISSION_DENIED (counted as an answer by the breaker).
+- `TransientServerError` – The circuit is open, or every attempt ended on a retryable status.
+- `ServerError` – The peer answered any other status, final for this request.
 
 ##### get_secret
 
@@ -41211,13 +54577,17 @@ get_secret() -> dict[str, Any] | None
 
 Resolve the secret object attached to this setup.
 
+The service answers the keys the module's secret schema declares and the user bound: `{}` when it declares none, an optional key without binding absent.
+
 Returns:
 
-- `dict[str, Any] | None` – The secret values, or None if not found.
+- `dict[str, Any] | None` – The secret values (strings), or None when the service answers NOT_FOUND, as a status
+- `dict[str, Any] | None` – (unknown mission or setup) or as the result's error.
 
 Raises:
 
-- `SecretServiceError` – If the gRPC operation fails.
+- `PermissionDeniedError` – If the service rejects the call with PERMISSION_DENIED.
+- `SecretServiceError` – If a required key has no binding (FAILED_PRECONDITION), the gRPC operation fails, or the answer holds another error or no secret.
 
 ##### handle_grpc_errors
 
@@ -41246,32 +54616,93 @@ Yields:
 Raises:
 
 - `PermissionDeniedError` – Re-raised as-is so the authz status is never masked.
-- `ServerError` – For gRPC-related errors.
+- `TransientServerError` – No answer confirmed the call, unless failed_call_as_service_error is set.
+- `ServerError` – For gRPC-related errors, unless failed_call_as_service_error is set.
 - `service_error_class` – For service-specific errors if provided.
+
+##### raise_on_error
+
+```python
+raise_on_error(result: Any, service_error_class: type[Exception]) -> None
+```
+
+Raise when a `<Domain>Result` outcome holds an `OperationError`.
+
+Parameters:
+
+- ###### **`result`**
+
+  (`Any`) – A <Domain>Result message (oneof outcome with an error branch).
+
+- ###### **`service_error_class`**
+
+  (`type[Exception]`) – Exception raised with the error code and message.
+
+Raises:
+
+- `service_error_class` – When the outcome is an OperationError.
 
 ##### release_cached_channel
 
 ```python
-release_cached_channel(key: str) -> None
+release_cached_channel(key: str, channel: Channel) -> bool
 ```
 
-Decrement refcount for a cache key and close channel when last ref is released.
+Release one ref on `channel` and close it when the last ref is released.
+
+The ref is matched by channel identity: a holder of a channel that was evicted (and replaced under the same key) never decrements the replacement's refcount.
 
 Parameters:
 
 - ###### **`key`**
 
-  (`str`) – Channel cache key to release.
+  (`str`) – Channel cache key the channel was acquired under.
+
+- ###### **`channel`**
+
+  (`Channel`) – The channel the caller holds.
+
+Returns:
+
+- `bool` – True when this released the last ref and the channel was closed.
+
+##### successful_results
+
+```python
+successful_results(operation: str, results: Iterable[Any]) -> list[Any]
+```
+
+Keep the `<Domain>Result` items of a bulk response that hold an item.
+
+Every item holding an `OperationError` is dropped and logged with its content.
+
+Parameters:
+
+- ###### **`operation`**
+
+  (`str`) – RPC name, for the log line.
+
+- ###### **`results`**
+
+  (`Iterable[Any]`) – The results of a list or batch response.
+
+Returns:
+
+- `list[Any]` – The results whose outcome is not an OperationError, in order.
 
 #### SecretServiceError
 
 ```
               flowchart TD
               digitalkin.services.secret.SecretServiceError[SecretServiceError]
+              digitalkin.exceptions.DigitalKinError[DigitalKinError]
 
-              
+                              digitalkin.exceptions.DigitalKinError --> digitalkin.services.secret.SecretServiceError
+                
+
 
               click digitalkin.services.secret.SecretServiceError href "" "digitalkin.services.secret.SecretServiceError"
+              click digitalkin.exceptions.DigitalKinError href "" "digitalkin.exceptions.DigitalKinError"
 ```
 
 Base exception for Secret service errors.
@@ -41334,11 +54765,12 @@ Resolve the secret object attached to this setup.
 
 Returns:
 
-- `dict[str, Any] | None` – The secret values (matching the module's secret_schema), or None if not found.
+- `dict[str, Any] | None` – The secret values: a flat dict of strings holding the keys of the module's secret_schema
+- `dict[str, Any] | None` – the user bound ({} when it declares none), or None if the setup or mission is not found.
 
 Raises:
 
-- `SecretServiceError` – If the service call fails.
+- `SecretServiceError` – If the service call fails, or a required secret key has no binding.
 
 #### default_secret
 
@@ -41396,16 +54828,22 @@ Methods:
 ###### add_secret
 
 ```python
-add_secret(secret_data: dict[str, Any]) -> None
+add_secret(secret_data: dict[str, str]) -> None
 ```
 
 Add a secret to the in-memory database (helper for testing).
+
+The secret service answers a flat object of strings, each value decrypted on its own, so only that shape is accepted: a module meets the production shape from its first local run.
 
 Parameters:
 
 - ###### **`secret_data`**
 
-  (`dict[str, Any]`) – Dictionary containing secret values.
+  (`dict[str, str]`) – Secret values by key, every key and value a string.
+
+Raises:
+
+- `ValueError` – If secret_data is not a dict of strings (a number, a bool, None, a list or a nested object).
 
 ###### close
 
@@ -41440,10 +54878,14 @@ Classes:
 ```
               flowchart TD
               digitalkin.services.secret.exceptions.SecretServiceError[SecretServiceError]
+              digitalkin.exceptions.DigitalKinError[DigitalKinError]
 
-              
+                              digitalkin.exceptions.DigitalKinError --> digitalkin.services.secret.exceptions.SecretServiceError
+                
+
 
               click digitalkin.services.secret.exceptions.SecretServiceError href "" "digitalkin.services.secret.exceptions.SecretServiceError"
+              click digitalkin.exceptions.DigitalKinError href "" "digitalkin.exceptions.DigitalKinError"
 ```
 
 Base exception for Secret service errors.
@@ -41511,14 +54953,35 @@ Parameters:
 
 Methods:
 
+- **`channel_cache_key`** – Return the channel cache key for a config.
 - **`close`** – Release this instance's pooled gRPC channel ref.
 - **`close_all_cached_channels`** – Close all cached channels, reset cache, and clear circuit breakers.
 - **`close_channel`** – Release this instance's ref on the cached channel.
-- **`evict_cached_channel`** – Force-close and remove a cached channel regardless of refcount.
+- **`evict_cached_channel`** – Drop a cached channel so the next dial to key opens a fresh connection.
 - **`exec_grpc_query`** – Execute a gRPC query with circuit breaker protection and retry.
 - **`get_secret`** – Resolve the secret object attached to this setup.
 - **`handle_grpc_errors`** – Handle gRPC errors for the given operation.
-- **`release_cached_channel`** – Decrement refcount for a cache key and close channel when last ref is released.
+- **`raise_on_error`** – Raise when a <Domain>Result outcome holds an OperationError.
+- **`release_cached_channel`** – Release one ref on channel and close it when the last ref is released.
+- **`successful_results`** – Keep the <Domain>Result items of a bulk response that hold an item.
+
+###### channel_cache_key
+
+```python
+channel_cache_key(config: ClientConfig) -> str
+```
+
+Return the channel cache key for a config.
+
+Parameters:
+
+- ###### **`config`**
+
+  (`ClientConfig`) – Client configuration for the channel.
+
+Returns:
+
+- `str` – address:security:compression.
 
 ###### close
 
@@ -41546,7 +55009,7 @@ close_channel() -> None
 
 Release this instance's ref on the cached channel.
 
-The underlying channel is only closed when the last ref is released. When the last ref is released, the corresponding circuit breaker singleton is also removed to prevent unbounded accumulation.
+The underlying channel is only closed when the last ref is released. The service's circuit breaker and bulkhead are removed with it, unless another holder of the same `service_name` (on another channel) still serves the service.
 
 ###### evict_cached_channel
 
@@ -41554,9 +55017,9 @@ The underlying channel is only closed when the last ref is released. When the la
 evict_cached_channel(key: str) -> None
 ```
 
-Force-close and remove a cached channel regardless of refcount.
+Drop a cached channel so the next dial to `key` opens a fresh connection.
 
-Guarantees a fresh connection on re-dial: a channel left cached after a peer died can be wedged mid-reconnect, so a resume must not reuse it. A missing key is a no-op.
+A channel left cached after a peer died can be wedged mid-reconnect, so a resume must not reuse it. Current holders keep the evicted channel until they release it; it is closed on their last release. A missing key is a no-op.
 
 Parameters:
 
@@ -41572,6 +55035,8 @@ exec_grpc_query(
     request: Any,
     timeout: float | None = None,
     metadata: tuple[tuple[str, str], ...] | None = None,
+    *,
+    retry: bool = True,
 ) -> Any
 ```
 
@@ -41597,7 +55062,11 @@ Parameters:
 
 - ###### **`metadata`**
 
-  (`tuple[tuple[str, str], ...] | None`, default: `None` ) – Optional gRPC metadata pairs (e.g. an idempotency key); the same metadata is sent on every retry attempt.
+  (`tuple[tuple[str, str], ...] | None`, default: `None` ) – Optional gRPC metadata pairs; the same metadata is sent on every retry attempt. Without an x-idempotency-key among them, one is minted for this call: a resend the server already applied is recognised by a backend that reads it. A caller that sends the same write again later (a parked cost) passes its own.
+
+- ###### **`retry`**
+
+  (`bool`, default: `True` ) – Resend on a transient status. False sends the call once: for a write the backend cannot recognise as a resend.
 
 Returns:
 
@@ -41605,7 +55074,9 @@ Returns:
 
 Raises:
 
-- `ServerError` – gRPC error with status code and details for caller to handle.
+- `PermissionDeniedError` – The peer answered PERMISSION_DENIED (counted as an answer by the breaker).
+- `TransientServerError` – The circuit is open, or every attempt ended on a retryable status.
+- `ServerError` – The peer answered any other status, final for this request.
 
 ###### get_secret
 
@@ -41615,13 +55086,17 @@ get_secret() -> dict[str, Any] | None
 
 Resolve the secret object attached to this setup.
 
+The service answers the keys the module's secret schema declares and the user bound: `{}` when it declares none, an optional key without binding absent.
+
 Returns:
 
-- `dict[str, Any] | None` – The secret values, or None if not found.
+- `dict[str, Any] | None` – The secret values (strings), or None when the service answers NOT_FOUND, as a status
+- `dict[str, Any] | None` – (unknown mission or setup) or as the result's error.
 
 Raises:
 
-- `SecretServiceError` – If the gRPC operation fails.
+- `PermissionDeniedError` – If the service rejects the call with PERMISSION_DENIED.
+- `SecretServiceError` – If a required key has no binding (FAILED_PRECONDITION), the gRPC operation fails, or the answer holds another error or no secret.
 
 ###### handle_grpc_errors
 
@@ -41650,22 +55125,79 @@ Yields:
 Raises:
 
 - `PermissionDeniedError` – Re-raised as-is so the authz status is never masked.
-- `ServerError` – For gRPC-related errors.
+- `TransientServerError` – No answer confirmed the call, unless failed_call_as_service_error is set.
+- `ServerError` – For gRPC-related errors, unless failed_call_as_service_error is set.
 - `service_error_class` – For service-specific errors if provided.
+
+###### raise_on_error
+
+```python
+raise_on_error(result: Any, service_error_class: type[Exception]) -> None
+```
+
+Raise when a `<Domain>Result` outcome holds an `OperationError`.
+
+Parameters:
+
+- ###### **`result`**
+
+  (`Any`) – A <Domain>Result message (oneof outcome with an error branch).
+
+- ###### **`service_error_class`**
+
+  (`type[Exception]`) – Exception raised with the error code and message.
+
+Raises:
+
+- `service_error_class` – When the outcome is an OperationError.
 
 ###### release_cached_channel
 
 ```python
-release_cached_channel(key: str) -> None
+release_cached_channel(key: str, channel: Channel) -> bool
 ```
 
-Decrement refcount for a cache key and close channel when last ref is released.
+Release one ref on `channel` and close it when the last ref is released.
+
+The ref is matched by channel identity: a holder of a channel that was evicted (and replaced under the same key) never decrements the replacement's refcount.
 
 Parameters:
 
 - ###### **`key`**
 
-  (`str`) – Channel cache key to release.
+  (`str`) – Channel cache key the channel was acquired under.
+
+- ###### **`channel`**
+
+  (`Channel`) – The channel the caller holds.
+
+Returns:
+
+- `bool` – True when this released the last ref and the channel was closed.
+
+###### successful_results
+
+```python
+successful_results(operation: str, results: Iterable[Any]) -> list[Any]
+```
+
+Keep the `<Domain>Result` items of a bulk response that hold an item.
+
+Every item holding an `OperationError` is dropped and logged with its content.
+
+Parameters:
+
+- ###### **`operation`**
+
+  (`str`) – RPC name, for the log line.
+
+- ###### **`results`**
+
+  (`Iterable[Any]`) – The results of a list or batch response.
+
+Returns:
+
+- `list[Any]` – The results whose outcome is not an OperationError, in order.
 
 #### secret_strategy
 
@@ -41733,11 +55265,12 @@ Resolve the secret object attached to this setup.
 
 Returns:
 
-- `dict[str, Any] | None` – The secret values (matching the module's secret_schema), or None if not found.
+- `dict[str, Any] | None` – The secret values: a flat dict of strings holding the keys of the module's secret_schema
+- `dict[str, Any] | None` – the user bound ({} when it declares none), or None if the setup or mission is not found.
 
 Raises:
 
-- `SecretServiceError` – If the service call fails.
+- `SecretServiceError` – If the service call fails, or a required secret key has no binding.
 
 ### services_config
 
@@ -41793,7 +55326,7 @@ Methods:
 
 - **`get_strategy_config`** – Get the configuration for a specific strategy.
 - **`init_strategy`** – Initialize a specific strategy.
-- **`update_mode`** – Update the strategy mode.
+- **`update_mode`** – Update the strategy mode, closing the cached singletons of the previous mode.
 - **`valid_strategy_names`** – Get the list of valid strategy names.
 
 Attributes:
@@ -41879,6 +55412,8 @@ get_strategy_config(name: str) -> dict[str, Any]
 
 Get the configuration for a specific strategy.
 
+In REMOTE mode, communication also gets the AssociateTask backend, unless the module names its own: the user_profile client config, else the environment's.
+
 Parameters:
 
 - ###### **`name`**
@@ -41929,7 +55464,7 @@ Raises:
 update_mode(mode: ServicesMode) -> None
 ```
 
-Update the strategy mode.
+Update the strategy mode, closing the cached singletons of the previous mode.
 
 Parameters:
 
@@ -42037,17 +55572,25 @@ DefaultSetup()
 
 In-memory implementation of the setup strategy (same contract as GrpcSetup).
 
+A write is held to the rules the backend enforces (a name of 1 to 255 characters, a version label of at most 128, an object content a protobuf Struct can carry, a page offset of 0 or more), is built whole before it changes anything, and stores its content as the Struct carries it. Every answer is a copy: changing it, or the dict a write was given, leaves the store as is.
+
 Methods:
 
 - **`__post_init__`** – Lifecycle hook for post-initialization. Subclasses override with specific params.
 - **`change_visibility`** – Change a setup's visibility scope.
 - **`create_service_setup`** – Create a service setup — a shareable configuration document.
 - **`create_setup`** – Create a new setup; identifiers are generated locally.
-- **`delete_setup`** – Delete a setup by its unique identifier.
+- **`create_setup_version`** – Cut a new version of a setup.
+- **`delete_setup`** – Archive a setup, as the backend's soft delete does.
+- **`delete_setup_version`** – Delete a setup version by its unique identifier.
 - **`get_setup`** – Retrieve a setup by its unique identifier.
+- **`get_setup_version`** – Retrieve a setup version by its unique identifier.
 - **`list_setup_versions`** – List a setup's versions, most recent first.
+- **`list_setups`** – List setups, optionally filtered.
+- **`page_limit`** – Resolve a requested page size the AIP-158 way, before any call.
 - **`set_current_setup_version`** – Activate an existing version of a setup, making it the current one.
 - **`update_setup`** – Update a setup's name and current version content.
+- **`update_setup_version`** – Edit a setup version in place; only the supplied fields change.
 
 ###### __post_init__
 
@@ -42137,7 +55680,30 @@ Returns:
 
 Raises:
 
-- `ValueError` – If name or content is invalid.
+- `ValueError` – If name (1 to 255 characters) or content (an object a Struct carries) is invalid, or documentation is over 300 characters.
+
+###### create_setup_version
+
+```python
+create_setup_version(setup_dict: dict[str, Any]) -> SetupVersionData
+```
+
+Cut a new version of a setup.
+
+Parameters:
+
+- ###### **`setup_dict`**
+
+  (`dict[str, Any]`) – Dictionary with 'setup_id', 'version' (the label), 'content', optional 'structure', optional 'documentation' and optional 'set_as_current' (defaults to False: the version is staged).
+
+Returns:
+
+- `SetupVersionData` – The created version.
+
+Raises:
+
+- `ValueError` – If setup_id, version or content is missing, the version label is over 128 characters, or output_format_spec or documentation is oversized.
+- `SetupServiceError` – setup_id does not exist.
 
 ###### delete_setup
 
@@ -42145,7 +55711,9 @@ Raises:
 delete_setup(setup_dict: dict[str, Any]) -> bool
 ```
 
-Delete a setup by its unique identifier.
+Archive a setup, as the backend's soft delete does.
+
+The setup and its versions are then not found, and drop out of `list_setups` unless its ARCHIVED status is asked for; `update_setup` and `change_visibility` still reach it.
 
 Parameters:
 
@@ -42155,7 +55723,25 @@ Parameters:
 
 Returns:
 
-- **`bool`** ( `bool` ) – Success status of deletion.
+- **`bool`** ( `bool` ) – True once archived, again for an archived setup; False when the setup does not exist.
+
+###### delete_setup_version
+
+```python
+delete_setup_version(setup_dict: dict[str, Any]) -> bool
+```
+
+Delete a setup version by its unique identifier.
+
+Parameters:
+
+- ###### **`setup_dict`**
+
+  (`dict[str, Any]`) – Dictionary with the 'setup_version_id'.
+
+Returns:
+
+- **`bool`** ( `bool` ) – True once deleted, False when the version does not exist or is the one its setup currently serves (activate another version first).
 
 ###### get_setup
 
@@ -42173,12 +55759,34 @@ Parameters:
 
 Returns:
 
-- `SetupData` – The setup shaped as GetSetupResponse would carry it — see
-- `SetupData` – meth:\_as_wire_read for the three ways that differs from the stored record.
+- `SetupData` – A copy of the setup serving its current version or, with a 'version', the version
+- `SetupData` – carrying that label; with a 'structure_key', its content projected to that path.
 
 Raises:
 
-- `SetupServiceError` – setup_id does not exist.
+- `SetupNotFoundError` – setup_id does not exist or is archived, no version carries the label, or structure_key names a path the content does not have — the backend answers NOT_FOUND there rather than the whole document.
+
+###### get_setup_version
+
+```python
+get_setup_version(setup_dict: dict[str, Any]) -> SetupVersionData
+```
+
+Retrieve a setup version by its unique identifier.
+
+Parameters:
+
+- ###### **`setup_dict`**
+
+  (`dict[str, Any]`) – Dictionary with the 'setup_version_id'.
+
+Returns:
+
+- `SetupVersionData` – The requested version.
+
+Raises:
+
+- `SetupServiceError` – setup_version_id does not exist.
 
 ###### list_setup_versions
 
@@ -42192,7 +55800,7 @@ Parameters:
 
 - ###### **`setup_dict`**
 
-  (`dict[str, Any]`) – Dictionary with 'setup_id' and optional 'limit' / 'offset'.
+  (`dict[str, Any]`) – Dictionary with 'setup_id' and optional 'limit' (0 asks for 20, above 100 gives 100) / 'offset'.
 
 Returns:
 
@@ -42200,7 +55808,52 @@ Returns:
 
 Raises:
 
+- `ValueError` – If the limit or the offset is negative.
 - `SetupServiceError` – setup_id does not exist.
+
+###### list_setups
+
+```python
+list_setups(setup_dict: dict[str, Any]) -> SetupPage
+```
+
+List setups, optionally filtered.
+
+Parameters:
+
+- ###### **`setup_dict`**
+
+  (`dict[str, Any]`) – Dictionary with optional 'organization_id', 'owner_id' and 'module_id' filters, optional 'statuses' (RegistrySetupStatus members or their names; without them, every status but ARCHIVED) and optional 'limit' (0 asks for 20, above 100 gives 100) / 'offset'.
+
+Returns:
+
+- `SetupPage` – The requested page, in creation order, and the total count of matching setups.
+
+Raises:
+
+- `ValueError` – If a status is UNSPECIFIED or unknown, or the limit or the offset is negative.
+
+###### page_limit
+
+```python
+page_limit(limit: Any) -> int
+```
+
+Resolve a requested page size the AIP-158 way, before any call.
+
+Parameters:
+
+- ###### **`limit`**
+
+  (`Any`) – The requested size; None or 0 asks for the default.
+
+Returns:
+
+- `int` – 20 for None or 0, the size itself up to 100, 100 above it.
+
+Raises:
+
+- `ValueError` – The size is negative.
 
 ###### set_current_setup_version
 
@@ -42222,7 +55875,7 @@ Returns:
 
 Raises:
 
-- `SetupServiceError` – setup_id does not exist, or the version does not belong to it.
+- `SetupNotFoundError` – setup_id does not exist, or the version does not belong to it.
 
 ###### update_setup
 
@@ -42236,7 +55889,7 @@ Parameters:
 
 - ###### **`setup_dict`**
 
-  (`dict[str, Any]`) – Dictionary with 'setup_id', 'name', 'content', optional 'set_as_current' (defaults to True), optional 'documentation' and optional 'structure'. The map belongs to the content it describes, so a revision carries only the map its own call supplied; omitting it leaves the new revision without one. Omitting the documentation clears it, matching the wire.
+  (`dict[str, Any]`) – Dictionary with 'setup_id', 'name', 'content', optional 'set_as_current' (defaults to True), optional 'documentation' and optional 'structure'. The map belongs to the content it describes, so a revision carries only the map its own call supplied; omitting it leaves the new revision without one. Omitting the documentation leaves the new revision without it, matching the wire.
 
 Returns:
 
@@ -42245,7 +55898,30 @@ Returns:
 Raises:
 
 - `SetupServiceError` – setup_id does not exist.
-- `ValueError` – If the update payload is invalid.
+- `ValueError` – If the update payload is invalid, the name is over 255 characters, or documentation is over 300 characters.
+
+###### update_setup_version
+
+```python
+update_setup_version(setup_dict: dict[str, Any]) -> SetupVersionData
+```
+
+Edit a setup version in place; only the supplied fields change.
+
+Parameters:
+
+- ###### **`setup_dict`**
+
+  (`dict[str, Any]`) – Dictionary with 'setup_version_id' and at least one of 'version', 'content', 'documentation' ("" clears it) or 'structure'. A missing or None field is left unchanged.
+
+Returns:
+
+- `SetupVersionData` – The updated version; the setup it is current on sees the edit too.
+
+Raises:
+
+- `ValueError` – If no field is supplied, content is not an object, the version label is over 128 characters, or output_format_spec or documentation is oversized.
+- `SetupServiceError` – setup_version_id does not exist.
 
 #### exceptions
 
@@ -42253,17 +55929,43 @@ Exceptions for the setup service.
 
 Classes:
 
+- **`SetupNotFoundError`** – The setup, version or structure key a call names does not exist (or the setup is archived).
 - **`SetupServiceError`** – Base exception for Setup service errors.
+
+##### SetupNotFoundError
+
+```
+              flowchart TD
+              digitalkin.services.setup.exceptions.SetupNotFoundError[SetupNotFoundError]
+              digitalkin.services.setup.exceptions.SetupServiceError[SetupServiceError]
+              digitalkin.exceptions.DigitalKinError[DigitalKinError]
+
+                              digitalkin.services.setup.exceptions.SetupServiceError --> digitalkin.services.setup.exceptions.SetupNotFoundError
+                                digitalkin.exceptions.DigitalKinError --> digitalkin.services.setup.exceptions.SetupServiceError
+                
+
+
+
+              click digitalkin.services.setup.exceptions.SetupNotFoundError href "" "digitalkin.services.setup.exceptions.SetupNotFoundError"
+              click digitalkin.services.setup.exceptions.SetupServiceError href "" "digitalkin.services.setup.exceptions.SetupServiceError"
+              click digitalkin.exceptions.DigitalKinError href "" "digitalkin.exceptions.DigitalKinError"
+```
+
+The setup, version or structure key a call names does not exist (or the setup is archived).
 
 ##### SetupServiceError
 
 ```
               flowchart TD
               digitalkin.services.setup.exceptions.SetupServiceError[SetupServiceError]
+              digitalkin.exceptions.DigitalKinError[DigitalKinError]
 
-              
+                              digitalkin.exceptions.DigitalKinError --> digitalkin.services.setup.exceptions.SetupServiceError
+                
+
 
               click digitalkin.services.setup.exceptions.SetupServiceError href "" "digitalkin.services.setup.exceptions.SetupServiceError"
+              click digitalkin.exceptions.DigitalKinError href "" "digitalkin.exceptions.DigitalKinError"
 ```
 
 Base exception for Setup service errors.
@@ -42275,6 +55977,7 @@ Digital Kin Setup Service gRPC Client.
 Classes:
 
 - **`GrpcSetup`** – gRPC client implementation for the Setup service.
+- **`SetupServicesStub`** – SetupService and SetupVersionService RPCs bound to one channel.
 
 ##### GrpcSetup
 
@@ -42301,26 +56004,33 @@ GrpcSetup()
 
 gRPC client implementation for the Setup service.
 
-Communicates with the remote SetupService gRPC server to manage setup configurations. Owner/organisation/module of a created setup are resolved server-side from the request context metadata.
+Communicates with the remote SetupService and SetupVersionService to manage setup configurations. Owner/organization/module of a created setup are resolved server-side from the request context metadata. The backend answers a missing or archived setup, version or key with the `NOT_FOUND` status, raised as `SetupNotFoundError`.
 
 Methods:
 
 - **`__post_init__`** – Init the channel from a config file.
 - **`change_visibility`** – Change a setup's visibility scope.
+- **`channel_cache_key`** – Return the channel cache key for a config.
 - **`close`** – Release this instance's pooled gRPC channel ref.
 - **`close_all_cached_channels`** – Close all cached channels, reset cache, and clear circuit breakers.
 - **`close_channel`** – Release this instance's ref on the cached channel.
 - **`create_service_setup`** – Create a service setup — a shareable configuration document.
-- **`create_setup`** – Create a new setup; owner/organisation/module derive from the request context.
-- **`delete_setup`** – Delete a setup by its unique identifier.
-- **`evict_cached_channel`** – Force-close and remove a cached channel regardless of refcount.
+- **`create_setup`** – Create a new setup; owner/organization/module derive from the request context.
+- **`create_setup_version`** – Cut a new version of a setup. Horizon does not serve it: it answers UNIMPLEMENTED (use update_setup).
+- **`delete_setup`** – Delete a setup by its unique identifier: the backend archives it, and an archived setup reads as not found.
+- **`delete_setup_version`** – Delete a setup version by its unique identifier. Horizon answers UNIMPLEMENTED.
+- **`evict_cached_channel`** – Drop a cached channel so the next dial to key opens a fresh connection.
 - **`exec_grpc_query`** – Execute a gRPC query with circuit breaker protection and retry.
 - **`get_setup`** – Retrieve a setup by its unique identifier.
+- **`get_setup_version`** – Retrieve a setup version by its unique identifier.
 - **`handle_grpc_errors`** – Context manager for consistent gRPC error handling with detailed logging.
 - **`list_setup_versions`** – List a setup's versions, most recent first.
-- **`release_cached_channel`** – Decrement refcount for a cache key and close channel when last ref is released.
+- **`list_setups`** – List setups, optionally filtered. Horizon does not serve it: it answers UNIMPLEMENTED.
+- **`page_limit`** – Resolve a requested page size the AIP-158 way, before any call.
+- **`release_cached_channel`** – Release one ref on channel and close it when the last ref is released.
 - **`set_current_setup_version`** – Activate an existing version of a setup, making it the current one.
 - **`update_setup`** – Update a setup's name and current version content.
+- **`update_setup_version`** – Edit a setup version in place; only the supplied fields are sent. Horizon answers UNIMPLEMENTED.
 
 ###### __post_init__
 
@@ -42354,7 +56064,25 @@ Raises:
 
 - `ValueError` – If setup_id is missing or visibility is not a valid scope.
 - `ServerError` – If gRPC operation fails.
-- `SetupServiceError` – If the server reports failure or an unexpected error occurs.
+- `SetupServiceError` – If the result holds an OperationError or an unexpected error occurs.
+
+###### channel_cache_key
+
+```python
+channel_cache_key(config: ClientConfig) -> str
+```
+
+Return the channel cache key for a config.
+
+Parameters:
+
+- ###### **`config`**
+
+  (`ClientConfig`) – Client configuration for the channel.
+
+Returns:
+
+- `str` – address:security:compression.
 
 ###### close
 
@@ -42382,7 +56110,7 @@ close_channel() -> None
 
 Release this instance's ref on the cached channel.
 
-The underlying channel is only closed when the last ref is released. When the last ref is released, the corresponding circuit breaker singleton is also removed to prevent unbounded accumulation.
+The underlying channel is only closed when the last ref is released. The service's circuit breaker and bulkhead are removed with it, unless another holder of the same `service_name` (on another channel) still serves the service.
 
 ###### create_service_setup
 
@@ -42427,7 +56155,7 @@ Returns:
 create_setup(setup_dict: dict[str, Any]) -> SetupData
 ```
 
-Create a new setup; owner/organisation/module derive from the request context.
+Create a new setup; owner/organization/module derive from the request context.
 
 Parameters:
 
@@ -42441,9 +56169,33 @@ Returns:
 
 Raises:
 
-- `ValueError` – If name or content is missing, or output_format_spec is oversized.
+- `ValueError` – If name or content is missing, content holds a NaN or infinite number, or output_format_spec or documentation is oversized.
 - `ServerError` – If gRPC operation fails.
-- `SetupServiceError` – If the server reports failure or an unexpected error occurs.
+- `SetupServiceError` – If the result holds an OperationError or an unexpected error occurs.
+
+###### create_setup_version
+
+```python
+create_setup_version(setup_dict: dict[str, Any]) -> SetupVersionData
+```
+
+Cut a new version of a setup. Horizon does not serve it: it answers `UNIMPLEMENTED` (use `update_setup`).
+
+Parameters:
+
+- ###### **`setup_dict`**
+
+  (`dict[str, Any]`) – Dictionary with 'setup_id', 'version' (the label), 'content', optional 'structure', optional 'documentation' and optional 'set_as_current' (defaults to False: the version is staged).
+
+Returns:
+
+- `SetupVersionData` – The created version.
+
+Raises:
+
+- `ValueError` – If setup_id, version or content is missing, content holds a NaN or infinite number, or output_format_spec or documentation is oversized.
+- `ServerError` – If gRPC operation fails.
+- `SetupServiceError` – If the result holds an OperationError or an unexpected error occurs.
 
 ###### delete_setup
 
@@ -42451,7 +56203,7 @@ Raises:
 delete_setup(setup_dict: dict[str, Any]) -> bool
 ```
 
-Delete a setup by its unique identifier.
+Delete a setup by its unique identifier: the backend archives it, and an archived setup reads as not found.
 
 Parameters:
 
@@ -42461,11 +56213,35 @@ Parameters:
 
 Returns:
 
-- **`bool`** ( `bool` ) – Success status of deletion.
+- **`bool`** ( `bool` ) – True once archived, again for an archived setup; False when the setup does not exist (the NOT_FOUND status) or the result holds an OperationError.
 
 Raises:
 
 - `ValueError` – If the setup_id is missing.
+- `ServerError` – If gRPC operation fails.
+- `SetupServiceError` – For any unexpected internal error.
+
+###### delete_setup_version
+
+```python
+delete_setup_version(setup_dict: dict[str, Any]) -> bool
+```
+
+Delete a setup version by its unique identifier. Horizon answers `UNIMPLEMENTED`.
+
+Parameters:
+
+- ###### **`setup_dict`**
+
+  (`dict[str, Any]`) – Dictionary with the 'setup_version_id'.
+
+Returns:
+
+- **`bool`** ( `bool` ) – True once deleted, False when the version does not exist (the NOT_FOUND status) or the result holds an OperationError.
+
+Raises:
+
+- `ValueError` – If the setup_version_id is missing.
 - `ServerError` – If gRPC operation fails.
 - `SetupServiceError` – For any unexpected internal error.
 
@@ -42475,9 +56251,9 @@ Raises:
 evict_cached_channel(key: str) -> None
 ```
 
-Force-close and remove a cached channel regardless of refcount.
+Drop a cached channel so the next dial to `key` opens a fresh connection.
 
-Guarantees a fresh connection on re-dial: a channel left cached after a peer died can be wedged mid-reconnect, so a resume must not reuse it. A missing key is a no-op.
+A channel left cached after a peer died can be wedged mid-reconnect, so a resume must not reuse it. Current holders keep the evicted channel until they release it; it is closed on their last release. A missing key is a no-op.
 
 Parameters:
 
@@ -42493,6 +56269,8 @@ exec_grpc_query(
     request: Any,
     timeout: float | None = None,
     metadata: tuple[tuple[str, str], ...] | None = None,
+    *,
+    retry: bool = True,
 ) -> Any
 ```
 
@@ -42518,7 +56296,11 @@ Parameters:
 
 - ###### **`metadata`**
 
-  (`tuple[tuple[str, str], ...] | None`, default: `None` ) – Optional gRPC metadata pairs (e.g. an idempotency key); the same metadata is sent on every retry attempt.
+  (`tuple[tuple[str, str], ...] | None`, default: `None` ) – Optional gRPC metadata pairs; the same metadata is sent on every retry attempt. Without an x-idempotency-key among them, one is minted for this call: a resend the server already applied is recognised by a backend that reads it. A caller that sends the same write again later (a parked cost) passes its own.
+
+- ###### **`retry`**
+
+  (`bool`, default: `True` ) – Resend on a transient status. False sends the call once: for a write the backend cannot recognise as a resend.
 
 Returns:
 
@@ -42526,7 +56308,9 @@ Returns:
 
 Raises:
 
-- `ServerError` – gRPC error with status code and details for caller to handle.
+- `PermissionDeniedError` – The peer answered PERMISSION_DENIED (counted as an answer by the breaker).
+- `TransientServerError` – The circuit is open, or every attempt ended on a retryable status.
+- `ServerError` – The peer answered any other status, final for this request.
 
 ###### get_setup
 
@@ -42540,18 +56324,43 @@ Parameters:
 
 - ###### **`setup_dict`**
 
-  (`dict[str, Any]`) – Dictionary with 'setup_id', optional 'version' and optional 'structure_key'. The wire takes one key path; the server projects the version content down to it.
+  (`dict[str, Any]`) – Dictionary with 'setup_id', optional 'version' and optional 'structure_key', a key path in the JsonStructure grammar. The server projects the version content down to the path when JsonStructure.dotted can write it in the server's form; any other path is resolved here on the whole content.
 
 Returns:
 
-- `SetupData` – The setup with its current version populated. structure is empty —
-- `SetupData` – GetSetupResponse carries no structure field.
+- `SetupData` – The setup with its current version populated, its content {structure_key: part}
+- `SetupData` – when a key is given.
 
 Raises:
 
-- `ValueError` – If the setup_id is missing.
+- `ValueError` – If the setup_id is missing or the structure_key is malformed.
 - `ServerError` – If gRPC operation fails.
-- `SetupServiceError` – For any unexpected internal error.
+- `SetupNotFoundError` – The setup is missing or archived, no version carries the label, or the content has no structure_key.
+- `SetupServiceError` – If the result holds an OperationError or an unexpected error occurs.
+
+###### get_setup_version
+
+```python
+get_setup_version(setup_dict: dict[str, Any]) -> SetupVersionData
+```
+
+Retrieve a setup version by its unique identifier.
+
+Parameters:
+
+- ###### **`setup_dict`**
+
+  (`dict[str, Any]`) – Dictionary with the 'setup_version_id'.
+
+Returns:
+
+- `SetupVersionData` – The requested version.
+
+Raises:
+
+- `ValueError` – If the setup_version_id is missing.
+- `ServerError` – If gRPC operation fails.
+- `SetupServiceError` – If the result holds an OperationError or an unexpected error occurs.
 
 ###### handle_grpc_errors
 
@@ -42575,8 +56384,9 @@ Raises:
 
 - `PermissionDeniedError` – Service rejected the call with PERMISSION_DENIED.
 - `ValueError` – Pydantic model validation failed - response data is malformed.
+- `SetupNotFoundError` – The service answered the NOT_FOUND status.
 - `ServerError` – gRPC communication failed - remote service returned error or is unreachable.
-- `SetupServiceError` – Unexpected error during setup operation - includes connection/timeout issues.
+- `SetupServiceError` – The result carried an OperationError, or an unexpected error occurred during the setup operation - includes connection/timeout issues.
 
 ###### list_setup_versions
 
@@ -42590,31 +56400,91 @@ Parameters:
 
 - ###### **`setup_dict`**
 
-  (`dict[str, Any]`) – Dictionary with 'setup_id' and optional 'limit' / 'offset'.
+  (`dict[str, Any]`) – Dictionary with 'setup_id' and optional 'limit' (0 asks for 20, above 100 gives 100) / 'offset'.
 
 Returns:
 
-- `SetupVersionPage` – The requested page, its total count and the currently active version id.
+- `SetupVersionPage` – The requested page, its total count and the currently active version id. A result
+- `SetupVersionPage` – holding an OperationError, or a version that cannot be read (no content, no creation
+- `SetupVersionPage` – time, a NaN), is dropped from the page and logged.
 
 Raises:
 
-- `ValueError` – If the setup_id is missing.
+- `ValueError` – If the setup_id is missing or the limit is negative.
 - `ServerError` – If gRPC operation fails.
 - `SetupServiceError` – For any unexpected internal error.
+
+###### list_setups
+
+```python
+list_setups(setup_dict: dict[str, Any]) -> SetupPage
+```
+
+List setups, optionally filtered. Horizon does not serve it: it answers `UNIMPLEMENTED`.
+
+Parameters:
+
+- ###### **`setup_dict`**
+
+  (`dict[str, Any]`) – Dictionary with optional 'organization_id', 'owner_id' and 'module_id' filters, optional 'statuses' (RegistrySetupStatus members or their names) and optional 'limit' (0 asks for 20, above 100 gives 100) / 'offset'.
+
+Returns:
+
+- `SetupPage` – The requested page and the total count of matching setups. A result holding an
+- `SetupPage` – OperationError, a setup that has no version yet, or one that cannot be read (no
+- `SetupPage` – content, no creation time, a NaN), is dropped and logged.
+
+Raises:
+
+- `ValueError` – If a status is UNSPECIFIED or unknown, or the limit is negative.
+- `ServerError` – If gRPC operation fails.
+- `SetupServiceError` – For any unexpected internal error.
+
+###### page_limit
+
+```python
+page_limit(limit: Any) -> int
+```
+
+Resolve a requested page size the AIP-158 way, before any call.
+
+Parameters:
+
+- ###### **`limit`**
+
+  (`Any`) – The requested size; None or 0 asks for the default.
+
+Returns:
+
+- `int` – 20 for None or 0, the size itself up to 100, 100 above it.
+
+Raises:
+
+- `ValueError` – The size is negative.
 
 ###### release_cached_channel
 
 ```python
-release_cached_channel(key: str) -> None
+release_cached_channel(key: str, channel: Channel) -> bool
 ```
 
-Decrement refcount for a cache key and close channel when last ref is released.
+Release one ref on `channel` and close it when the last ref is released.
+
+The ref is matched by channel identity: a holder of a channel that was evicted (and replaced under the same key) never decrements the replacement's refcount.
 
 Parameters:
 
 - ###### **`key`**
 
-  (`str`) – Channel cache key to release.
+  (`str`) – Channel cache key the channel was acquired under.
+
+- ###### **`channel`**
+
+  (`Channel`) – The channel the caller holds.
+
+Returns:
+
+- `bool` – True when this released the last ref and the channel was closed.
 
 ###### set_current_setup_version
 
@@ -42638,7 +56508,7 @@ Raises:
 
 - `ValueError` – If setup_id or setup_version_id is missing.
 - `ServerError` – If gRPC operation fails.
-- `SetupServiceError` – If the server reports failure or an unexpected error occurs.
+- `SetupServiceError` – If the result holds an OperationError or an unexpected error occurs.
 
 ###### update_setup
 
@@ -42660,9 +56530,58 @@ Returns:
 
 Raises:
 
-- `ValueError` – If setup_id, name or content is missing, or output_format_spec is oversized.
+- `ValueError` – If setup_id, name or content is missing, content holds a NaN or infinite number, or output_format_spec or documentation is oversized.
 - `ServerError` – If gRPC operation fails.
-- `SetupServiceError` – If the server reports failure or an unexpected error occurs.
+- `SetupServiceError` – If the result holds an OperationError or an unexpected error occurs.
+
+###### update_setup_version
+
+```python
+update_setup_version(setup_dict: dict[str, Any]) -> SetupVersionData
+```
+
+Edit a setup version in place; only the supplied fields are sent. Horizon answers `UNIMPLEMENTED`.
+
+Parameters:
+
+- ###### **`setup_dict`**
+
+  (`dict[str, Any]`) – Dictionary with 'setup_version_id' and at least one of 'version', 'content', 'documentation' ("" clears it) or 'structure'. A missing or None field stays unset on the wire, so the server leaves it unchanged.
+
+Returns:
+
+- `SetupVersionData` – The updated version.
+
+Raises:
+
+- `ValueError` – If setup_version_id is missing, no field is supplied, content is not an object or holds a NaN or infinite number, or output_format_spec or documentation is oversized.
+- `ServerError` – If gRPC operation fails.
+- `SetupServiceError` – If the result holds an OperationError or an unexpected error occurs.
+
+##### SetupServicesStub
+
+```python
+SetupServicesStub(channel: Channel)
+```
+
+```
+              flowchart TD
+              digitalkin.services.setup.grpc_setup.SetupServicesStub[SetupServicesStub]
+
+              
+
+              click digitalkin.services.setup.grpc_setup.SetupServicesStub href "" "digitalkin.services.setup.grpc_setup.SetupServicesStub"
+```
+
+SetupService and SetupVersionService RPCs bound to one channel.
+
+`exec_grpc_query` resolves every RPC on `self.stub`; one stub carrying both services keeps the version RPCs on the same retry and circuit-breaker path.
+
+Parameters:
+
+- ###### **`channel`**
+
+  (`Channel`) – The setup backend channel.
 
 #### setup_strategy
 
@@ -42671,6 +56590,7 @@ This module contains the abstract base class for setup strategies.
 Classes:
 
 - **`SetupData`** – Pydantic model for Setup data validation.
+- **`SetupPage`** – A page of setups matching a listing's filters.
 - **`SetupStrategy`** – Abstract base class for setup strategies.
 - **`SetupVersionData`** – Pydantic model for SetupVersion data validation.
 - **`SetupVersionPage`** – A page of a setup's versions, most recent first.
@@ -42688,9 +56608,26 @@ Classes:
 
 Pydantic model for Setup data validation.
 
-`status`/`visibility` are coerced to their SDK enums: a proto enum name (`READY`, `VISIBILITY_PRIVATE`) or any-case string maps to the matching member, and an empty value (backends that predate the fields) becomes `UNSPECIFIED`.
+`status`/`visibility` are coerced to their SDK enums by name: a proto enum name (`READY`, `PRIVATE`) or any-case string maps to the matching member, and an empty or unmirrored value becomes `UNSPECIFIED`.
 
 The setup's documentation lives on the version that carries it — read it at `current_setup_version.documentation`.
+
+`organisation_id` also validates from the wire name `organization_id`.
+
+A validation error never repeats its input: the content of its version may hold a secret.
+
+##### SetupPage
+
+```
+              flowchart TD
+              digitalkin.services.setup.setup_strategy.SetupPage[SetupPage]
+
+              
+
+              click digitalkin.services.setup.setup_strategy.SetupPage href "" "digitalkin.services.setup.setup_strategy.SetupPage"
+```
+
+A page of setups matching a listing's filters.
 
 ##### SetupStrategy
 
@@ -42709,7 +56646,7 @@ SetupStrategy()
 
 Abstract base class for setup strategies.
 
-Mirrors the SetupService protocol: setup-level CRUD, visibility change, and the two read/activate version RPCs. Versions are still created only as a side effect of `update_setup` — there is no standalone create/update/delete for them.
+Mirrors the SetupService protocol (setup-level CRUD, listing, visibility change) and the SetupVersionService protocol (version CRUD, listing, activation).
 
 Methods:
 
@@ -42717,11 +56654,17 @@ Methods:
 - **`change_visibility`** – Change a setup's visibility scope.
 - **`create_service_setup`** – Create a service setup — a shareable configuration document.
 - **`create_setup`** – Create a new setup; owner/organisation/module derive from the request context.
-- **`delete_setup`** – Delete a setup by its unique identifier.
+- **`create_setup_version`** – Cut a new version of a setup.
+- **`delete_setup`** – Delete a setup by its unique identifier: the backend archives it, and an archived setup reads as not found.
+- **`delete_setup_version`** – Delete a setup version by its unique identifier.
 - **`get_setup`** – Retrieve a setup by its unique identifier.
+- **`get_setup_version`** – Retrieve a setup version by its unique identifier.
 - **`list_setup_versions`** – List a setup's versions, most recent first.
+- **`list_setups`** – List setups, optionally filtered.
+- **`page_limit`** – Resolve a requested page size the AIP-158 way, before any call.
 - **`set_current_setup_version`** – Activate an existing version of a setup, making it the current one.
 - **`update_setup`** – Update a setup's name and current version content.
+- **`update_setup_version`** – Edit a setup version in place; only the supplied fields change.
 
 ###### __post_init__
 
@@ -42804,13 +56747,31 @@ Returns:
 
 - `SetupData` – The created setup with its initial version.
 
+###### create_setup_version
+
+```python
+create_setup_version(setup_dict: dict[str, Any]) -> SetupVersionData
+```
+
+Cut a new version of a setup.
+
+Parameters:
+
+- ###### **`setup_dict`**
+
+  (`dict[str, Any]`) – Dictionary with 'setup_id', 'version' (the label), 'content', optional 'structure', optional 'documentation' and optional 'set_as_current' (defaults to False: the version is staged).
+
+Returns:
+
+- `SetupVersionData` – The created version.
+
 ###### delete_setup
 
 ```python
 delete_setup(setup_dict: dict[str, Any]) -> bool
 ```
 
-Delete a setup by its unique identifier.
+Delete a setup by its unique identifier: the backend archives it, and an archived setup reads as not found.
 
 Parameters:
 
@@ -42820,7 +56781,25 @@ Parameters:
 
 Returns:
 
-- **`bool`** ( `bool` ) – Success status of deletion.
+- **`bool`** ( `bool` ) – True once archived, again for an archived setup; False when the setup could not be deleted (e.g. not found).
+
+###### delete_setup_version
+
+```python
+delete_setup_version(setup_dict: dict[str, Any]) -> bool
+```
+
+Delete a setup version by its unique identifier.
+
+Parameters:
+
+- ###### **`setup_dict`**
+
+  (`dict[str, Any]`) – Dictionary with the 'setup_version_id'.
+
+Returns:
+
+- **`bool`** ( `bool` ) – True once deleted, False when the version could not be deleted.
 
 ###### get_setup
 
@@ -42834,11 +56813,29 @@ Parameters:
 
 - ###### **`setup_dict`**
 
-  (`dict[str, Any]`) – Dictionary with 'setup_id', optional 'version', and optional 'structure_key'. One key path projects the version content down to that path; omitting it (or passing an empty string, which the wire cannot tell apart) returns the whole document.
+  (`dict[str, Any]`) – Dictionary with 'setup_id', optional 'version', and optional 'structure_key'. One key path projects the version content down to that path, and a path the content does not have is refused as not found; omitting it or passing an empty string returns the whole document.
 
 Returns:
 
 - `SetupData` – The setup with its current version populated.
+
+###### get_setup_version
+
+```python
+get_setup_version(setup_dict: dict[str, Any]) -> SetupVersionData
+```
+
+Retrieve a setup version by its unique identifier.
+
+Parameters:
+
+- ###### **`setup_dict`**
+
+  (`dict[str, Any]`) – Dictionary with the 'setup_version_id'.
+
+Returns:
+
+- `SetupVersionData` – The requested version.
 
 ###### list_setup_versions
 
@@ -42852,11 +56849,51 @@ Parameters:
 
 - ###### **`setup_dict`**
 
-  (`dict[str, Any]`) – Dictionary with 'setup_id' and optional 'limit' / 'offset'.
+  (`dict[str, Any]`) – Dictionary with 'setup_id' and optional 'limit' / 'offset' (see :meth:page_limit).
 
 Returns:
 
 - `SetupVersionPage` – The requested page, its total count and the currently active version id.
+
+###### list_setups
+
+```python
+list_setups(setup_dict: dict[str, Any]) -> SetupPage
+```
+
+List setups, optionally filtered.
+
+Parameters:
+
+- ###### **`setup_dict`**
+
+  (`dict[str, Any]`) – Dictionary with optional 'organization_id', 'owner_id' and 'module_id' filters, optional 'statuses' (RegistrySetupStatus members or their names; UNSPECIFIED is refused) and optional 'limit' / 'offset' (see :meth:page_limit).
+
+Returns:
+
+- `SetupPage` – The requested page and the total count of matching setups.
+
+###### page_limit
+
+```python
+page_limit(limit: Any) -> int
+```
+
+Resolve a requested page size the AIP-158 way, before any call.
+
+Parameters:
+
+- ###### **`limit`**
+
+  (`Any`) – The requested size; None or 0 asks for the default.
+
+Returns:
+
+- `int` – 20 for None or 0, the size itself up to 100, 100 above it.
+
+Raises:
+
+- `ValueError` – The size is negative.
 
 ###### set_current_setup_version
 
@@ -42894,6 +56931,24 @@ Returns:
 
 - `SetupData` – The updated setup with its current version.
 
+###### update_setup_version
+
+```python
+update_setup_version(setup_dict: dict[str, Any]) -> SetupVersionData
+```
+
+Edit a setup version in place; only the supplied fields change.
+
+Parameters:
+
+- ###### **`setup_dict`**
+
+  (`dict[str, Any]`) – Dictionary with 'setup_version_id' and at least one of 'version', 'content', 'documentation' ("" clears it) or 'structure'. A missing or None field is left unchanged.
+
+Returns:
+
+- `SetupVersionData` – The updated version.
+
 ##### SetupVersionData
 
 ```
@@ -42907,9 +56962,13 @@ Returns:
 
 Pydantic model for SetupVersion data validation.
 
-`structure` maps a leaf key path in `content` to a description of what is there, written by the agent that created or updated the setup and used to fetch one key of a large configuration (see :class:`~digitalkin.utils.json_structure.JsonStructure`). It belongs to the services surface; other setup kinds leave it empty.
+`structure` maps a leaf key path in `content` to a description of what is there, written by the agent that created or updated the setup and used to fetch one key of a large configuration (see :class:`~digitalkin.utils.json_structure.JsonStructure`). It belongs to the services surface; other setup kinds leave it empty. `None` means the version was cut without one, as opposed to `{}`, a carried empty map.
 
-`documentation` is free text indexed by the registry search. It is cut with the version that carries it, and `SetupVersion` returns it as of protocol 1.0.2.dev2 — before that the field existed only on the write requests and always read back empty.
+`documentation` is free text indexed by the registry search, cut with the version that carries it.
+
+`creation_date` also validates from the wire name `created_at`.
+
+A validation error never repeats its input: the content may hold a secret, and the error is logged.
 
 ##### SetupVersionPage
 
@@ -42937,7 +56996,7 @@ Modules:
 
 Classes:
 
-- **`DefaultStorage`** – Persist records in a local JSON file for quick local development.
+- **`DefaultStorage`** – Persist records in local JSON files for quick local development.
 - **`GrpcStorage`** – gRPC client implementation for the Storage service.
 - **`StorageStrategy`** – Define CRUD + list/remove-collection against a collection/record store.
 
@@ -42970,20 +57029,21 @@ DefaultStorage(
               click digitalkin.services.base_strategy.BaseStrategy href "" "digitalkin.services.base_strategy.BaseStrategy"
 ```
 
-Persist records in a local JSON file for quick local development.
+Persist records in local JSON files for quick local development.
 
-a JSON object of
+Mission records live in `<mission_id>_<name>.json`, setup-version records in `<setup_version_id>_<name>.json`, read by every mission of that setup version. A file is a JSON list of StorageRecord fields (an older file: an object of them). A payload goes through JSON as through the service: dumped by alias, every number read back as a `Struct` double. The service's database layer also rewrites a payload, which is not imitated here: it drops null fields and null list items, strips control characters from strings, and turns a list held in a list held in a list into an object keyed by index.
 
-{ ":": { ... StorageRecord fields ... },
+Each save rewrites a file whole from this instance's memory. The setup-version file, written by every mission of the setup version, is read again before each read and write of that scope, so a write keeps the records other missions stored. The mission file has a single writer: two instances writing it (two modules of a mission run from the same directory) keep only the last writer's view. An entry this instance cannot load (another module's collection, a payload its schema now refuses) is written back as it was read. A file that holds no list of records is moved aside to `<file>.<UTC time>.bak`, never overwritten.
 
 Methods:
 
 - **`close`** – Release resources held by this strategy. No-op by default.
-- **`list`** – Get all records in a collection under the given scope.
+- **`list`** – Get one page of a collection under the given scope.
+- **`list_page`** – Get one page of a collection under the given scope, and where the next page starts.
 - **`read`** – Get a record by key under the given scope.
 - **`remove`** – Delete a record from the storage under the given scope.
 - **`remove_collection`** – Wipe a collection clean under the given scope.
-- **`store`** – Store a new record in the storage.
+- **`store`** – Create a record, or replace the one stored under the same key.
 - **`update`** – Validate & overwrite an existing record under the given scope.
 - **`upsert`** – Insert or update a record atomically under the given scope.
 
@@ -43008,7 +57068,9 @@ list(
 ) -> list[StorageRecord]
 ```
 
-Get all records in a collection under the given scope.
+Get one page of a collection under the given scope.
+
+Use `list_page` to read a whole collection: the count of records a page returns says nothing about the end of the listing.
 
 Parameters:
 
@@ -43018,11 +57080,11 @@ Parameters:
 
 - ###### **`context`**
 
-  (`Context`, default: `MISSIONS` ) – Which context to list (default: "mission"). "user"/"organization" list across an owner and require owner_id.
+  (`Context`, default: `MISSIONS` ) – Which context to list (default: MISSIONS). USERS lists, across owners, the records the caller may read; UNSPECIFIED and ORGANIZATIONS raise ValueError.
 
 - ###### **`visibilities`**
 
-  (`list[Visibility] | None`, default: `None` ) – Optional read-access scopes to filter by (None = no filter).
+  (`list[Visibility] | None`, default: `None` ) – Optional read-access scopes to filter by (None = no filter). UNSPECIFIED constrains nothing — every stored record carries a concrete scope — so it is dropped.
 
 - ###### **`record_id`**
 
@@ -43030,7 +57092,7 @@ Parameters:
 
 - ###### **`limit`**
 
-  (`int`, default: `0` ) – Max records to return; 0 means the service default (20, capped at 100).
+  (`int`, default: `0` ) – Max records to return, capped at 100 with a warning; 0 means the service default of 20.
 
 - ###### **`offset`**
 
@@ -43039,6 +57101,59 @@ Parameters:
 Returns:
 
 - `list[StorageRecord]` – A list of storage records under the resolved context.
+
+##### list_page
+
+```python
+list_page(
+    collection: str,
+    context: Context = MISSIONS,
+    visibilities: list[Visibility] | None = None,
+    record_id: str = "",
+    limit: int = 0,
+    offset: int = 0,
+) -> tuple[list[StorageRecord], int | None]
+```
+
+Get one page of a collection under the given scope, and where the next page starts.
+
+The end of a listing is decided from the page the service cut, never from the records read: a record this client cannot read (another module's payload, an unknown enum) is left out of its page, so a short or even empty page may have a next one. Read until the next offset is None::
+
+```text
+offset = 0
+while offset is not None:
+    records, offset = await storage.list_page("notes", limit=100, offset=offset)
+```
+
+Parameters:
+
+- ###### **`collection`**
+
+  (`str`) – The unique name for the record type
+
+- ###### **`context`**
+
+  (`Context`, default: `MISSIONS` ) – Which context to list (default: MISSIONS). USERS lists, across owners, the records the caller may read; UNSPECIFIED and ORGANIZATIONS raise ValueError.
+
+- ###### **`visibilities`**
+
+  (`list[Visibility] | None`, default: `None` ) – Optional read-access scopes to filter by (None = no filter). UNSPECIFIED constrains nothing — every stored record carries a concrete scope — so it is dropped.
+
+- ###### **`record_id`**
+
+  (`str`, default: `''` ) – Restrict to this record id; empty means no filter.
+
+- ###### **`limit`**
+
+  (`int`, default: `0` ) – Max records to return, capped at 100 with a warning; 0 means the service default of 20.
+
+- ###### **`offset`**
+
+  (`int`, default: `0` ) – Records to skip before returning results.
+
+Returns:
+
+- `tuple[list[StorageRecord], int | None]` – The records read from the page, and the offset of the next page (None when this page is the last).
 
 ##### read
 
@@ -43101,12 +57216,12 @@ Returns:
 ##### remove_collection
 
 ```python
-remove_collection(
-    collection: str, context: Context = MISSIONS, record_id: str = ""
-) -> bool
+remove_collection(collection: str, context: Context = MISSIONS) -> bool
 ```
 
 Wipe a collection clean under the given scope.
+
+Use `remove` to delete a single record.
 
 Parameters:
 
@@ -43117,10 +57232,6 @@ Parameters:
 - ###### **`context`**
 
   (`Context`, default: `MISSIONS` ) – Which context the records live under (default: "mission").
-
-- ###### **`record_id`**
-
-  (`str`, default: `''` ) – Restrict removal to this record id; empty wipes the whole collection.
 
 Returns:
 
@@ -43139,7 +57250,9 @@ store(
 ) -> StorageRecord
 ```
 
-Store a new record in the storage.
+Create a record, or replace the one stored under the same key.
+
+The storage service's CreateRecord is an upsert. A replaced record keeps its `storage_id` and creation date, and takes the new payload, data type and scope: UNSPECIFIED stores PRIVATE, even over a PUBLIC record. On the service the owner's quota is counted before the write, a replace included, so rewrite an existing record with `update` or `upsert`.
 
 Parameters:
 
@@ -43169,11 +57282,12 @@ Parameters:
 
 Returns:
 
-- `StorageRecord` – The ID of the created record
+- `StorageRecord` – The stored record.
 
 Raises:
 
 - `ValueError` – If the data type is invalid or if validation fails
+- `StorageServiceError` – If the payload is empty, the quota is full (gRPC RESOURCE_EXHAUSTED) or the call fails.
 
 ##### update
 
@@ -43215,6 +57329,10 @@ Returns:
 
 - **`StorageRecord`** ( `StorageRecord | None` ) – The modified record
 
+Raises:
+
+- `StorageServiceError` – If the payload is empty or the call fails.
+
 ##### upsert
 
 ```python
@@ -43230,7 +57348,7 @@ upsert(
 
 Insert or update a record atomically under the given scope.
 
-If a record with the given collection/record_id exists under that context it is updated; otherwise a new record is created. The operation is protected by a per-record lock to prevent races.
+The update is tried first; when it finds no record, a new one is created. The operation is protected by a per-record lock to prevent races.
 
 Parameters:
 
@@ -43265,7 +57383,7 @@ Returns:
 Raises:
 
 - `ValueError` – If the data type is invalid or if validation fails
-- `StorageServiceError` – If update of an existing record fails unexpectedly
+- `StorageServiceError` – If the payload is empty, or the write fails (on the service, the create after a missed update counts against the quota).
 
 #### GrpcStorage
 
@@ -43285,6 +57403,7 @@ GrpcStorage(
               digitalkin.services.storage.storage_strategy.StorageStrategy[StorageStrategy]
               digitalkin.services.base_strategy.BaseStrategy[BaseStrategy]
               digitalkin.grpc_servers.utils.grpc_client_wrapper.GrpcClientWrapper[GrpcClientWrapper]
+              digitalkin.grpc_servers.utils.grpc_error_handler.GrpcErrorHandlerMixin[GrpcErrorHandlerMixin]
 
                               digitalkin.services.storage.storage_strategy.StorageStrategy --> digitalkin.services.storage.GrpcStorage
                                 digitalkin.services.base_strategy.BaseStrategy --> digitalkin.services.storage.storage_strategy.StorageStrategy
@@ -43292,31 +57411,57 @@ GrpcStorage(
 
                 digitalkin.grpc_servers.utils.grpc_client_wrapper.GrpcClientWrapper --> digitalkin.services.storage.GrpcStorage
                 
+                digitalkin.grpc_servers.utils.grpc_error_handler.GrpcErrorHandlerMixin --> digitalkin.services.storage.GrpcStorage
+                
 
 
               click digitalkin.services.storage.GrpcStorage href "" "digitalkin.services.storage.GrpcStorage"
               click digitalkin.services.storage.storage_strategy.StorageStrategy href "" "digitalkin.services.storage.storage_strategy.StorageStrategy"
               click digitalkin.services.base_strategy.BaseStrategy href "" "digitalkin.services.base_strategy.BaseStrategy"
               click digitalkin.grpc_servers.utils.grpc_client_wrapper.GrpcClientWrapper href "" "digitalkin.grpc_servers.utils.grpc_client_wrapper.GrpcClientWrapper"
+              click digitalkin.grpc_servers.utils.grpc_error_handler.GrpcErrorHandlerMixin href "" "digitalkin.grpc_servers.utils.grpc_error_handler.GrpcErrorHandlerMixin"
 ```
 
 gRPC client implementation for the Storage service.
 
 Methods:
 
+- **`channel_cache_key`** – Return the channel cache key for a config.
 - **`close`** – Release this instance's pooled gRPC channel ref.
 - **`close_all_cached_channels`** – Close all cached channels, reset cache, and clear circuit breakers.
 - **`close_channel`** – Release this instance's ref on the cached channel.
-- **`evict_cached_channel`** – Force-close and remove a cached channel regardless of refcount.
+- **`evict_cached_channel`** – Drop a cached channel so the next dial to key opens a fresh connection.
 - **`exec_grpc_query`** – Execute a gRPC query with circuit breaker protection and retry.
-- **`list`** – Get all records in a collection under the given scope.
+- **`handle_grpc_errors`** – Handle gRPC errors for the given operation.
+- **`list`** – Get one page of a collection under the given scope.
+- **`list_page`** – Get one page of a collection under the given scope, and where the next page starts.
+- **`raise_on_error`** – Raise when a <Domain>Result outcome holds an OperationError.
 - **`read`** – Get a record by key under the given scope.
-- **`release_cached_channel`** – Decrement refcount for a cache key and close channel when last ref is released.
+- **`release_cached_channel`** – Release one ref on channel and close it when the last ref is released.
 - **`remove`** – Delete a record from the storage under the given scope.
 - **`remove_collection`** – Wipe a collection clean under the given scope.
-- **`store`** – Store a new record in the storage.
+- **`store`** – Create a record, or replace the one stored under the same key.
+- **`successful_results`** – Keep the <Domain>Result items of a bulk response that hold an item.
 - **`update`** – Validate & overwrite an existing record under the given scope.
 - **`upsert`** – Insert or update a record atomically under the given scope.
+
+##### channel_cache_key
+
+```python
+channel_cache_key(config: ClientConfig) -> str
+```
+
+Return the channel cache key for a config.
+
+Parameters:
+
+- ###### **`config`**
+
+  (`ClientConfig`) – Client configuration for the channel.
+
+Returns:
+
+- `str` – address:security:compression.
 
 ##### close
 
@@ -43344,7 +57489,7 @@ close_channel() -> None
 
 Release this instance's ref on the cached channel.
 
-The underlying channel is only closed when the last ref is released. When the last ref is released, the corresponding circuit breaker singleton is also removed to prevent unbounded accumulation.
+The underlying channel is only closed when the last ref is released. The service's circuit breaker and bulkhead are removed with it, unless another holder of the same `service_name` (on another channel) still serves the service.
 
 ##### evict_cached_channel
 
@@ -43352,9 +57497,9 @@ The underlying channel is only closed when the last ref is released. When the la
 evict_cached_channel(key: str) -> None
 ```
 
-Force-close and remove a cached channel regardless of refcount.
+Drop a cached channel so the next dial to `key` opens a fresh connection.
 
-Guarantees a fresh connection on re-dial: a channel left cached after a peer died can be wedged mid-reconnect, so a resume must not reuse it. A missing key is a no-op.
+A channel left cached after a peer died can be wedged mid-reconnect, so a resume must not reuse it. Current holders keep the evicted channel until they release it; it is closed on their last release. A missing key is a no-op.
 
 Parameters:
 
@@ -43370,6 +57515,8 @@ exec_grpc_query(
     request: Any,
     timeout: float | None = None,
     metadata: tuple[tuple[str, str], ...] | None = None,
+    *,
+    retry: bool = True,
 ) -> Any
 ```
 
@@ -43395,7 +57542,11 @@ Parameters:
 
 - ###### **`metadata`**
 
-  (`tuple[tuple[str, str], ...] | None`, default: `None` ) – Optional gRPC metadata pairs (e.g. an idempotency key); the same metadata is sent on every retry attempt.
+  (`tuple[tuple[str, str], ...] | None`, default: `None` ) – Optional gRPC metadata pairs; the same metadata is sent on every retry attempt. Without an x-idempotency-key among them, one is minted for this call: a resend the server already applied is recognised by a backend that reads it. A caller that sends the same write again later (a parked cost) passes its own.
+
+- ###### **`retry`**
+
+  (`bool`, default: `True` ) – Resend on a transient status. False sends the call once: for a write the backend cannot recognise as a resend.
 
 Returns:
 
@@ -43403,7 +57554,40 @@ Returns:
 
 Raises:
 
-- `ServerError` – gRPC error with status code and details for caller to handle.
+- `PermissionDeniedError` – The peer answered PERMISSION_DENIED (counted as an answer by the breaker).
+- `TransientServerError` – The circuit is open, or every attempt ended on a retryable status.
+- `ServerError` – The peer answered any other status, final for this request.
+
+##### handle_grpc_errors
+
+```python
+handle_grpc_errors(
+    operation: str, service_error_class: type[Exception] | None = None
+) -> AsyncGenerator[Any, Any]
+```
+
+Handle gRPC errors for the given operation.
+
+Parameters:
+
+- ###### **`operation`**
+
+  (`str`) – Name of the operation being performed.
+
+- ###### **`service_error_class`**
+
+  (`type[Exception] | None`, default: `None` ) – Optional specific service exception class to raise. If not provided, uses the generic ServerError.
+
+Yields:
+
+- `AsyncGenerator[Any, Any]` – Context for the operation.
+
+Raises:
+
+- `PermissionDeniedError` – Re-raised as-is so the authz status is never masked.
+- `TransientServerError` – No answer confirmed the call, unless failed_call_as_service_error is set.
+- `ServerError` – For gRPC-related errors, unless failed_call_as_service_error is set.
+- `service_error_class` – For service-specific errors if provided.
 
 ##### list
 
@@ -43418,7 +57602,9 @@ list(
 ) -> list[StorageRecord]
 ```
 
-Get all records in a collection under the given scope.
+Get one page of a collection under the given scope.
+
+Use `list_page` to read a whole collection: the count of records a page returns says nothing about the end of the listing.
 
 Parameters:
 
@@ -43428,11 +57614,11 @@ Parameters:
 
 - ###### **`context`**
 
-  (`Context`, default: `MISSIONS` ) – Which context to list (default: "mission"). "user"/"organization" list across an owner and require owner_id.
+  (`Context`, default: `MISSIONS` ) – Which context to list (default: MISSIONS). USERS lists, across owners, the records the caller may read; UNSPECIFIED and ORGANIZATIONS raise ValueError.
 
 - ###### **`visibilities`**
 
-  (`list[Visibility] | None`, default: `None` ) – Optional read-access scopes to filter by (None = no filter).
+  (`list[Visibility] | None`, default: `None` ) – Optional read-access scopes to filter by (None = no filter). UNSPECIFIED constrains nothing — every stored record carries a concrete scope — so it is dropped.
 
 - ###### **`record_id`**
 
@@ -43440,7 +57626,7 @@ Parameters:
 
 - ###### **`limit`**
 
-  (`int`, default: `0` ) – Max records to return; 0 means the service default (20, capped at 100).
+  (`int`, default: `0` ) – Max records to return, capped at 100 with a warning; 0 means the service default of 20.
 
 - ###### **`offset`**
 
@@ -43449,6 +57635,81 @@ Parameters:
 Returns:
 
 - `list[StorageRecord]` – A list of storage records under the resolved context.
+
+##### list_page
+
+```python
+list_page(
+    collection: str,
+    context: Context = MISSIONS,
+    visibilities: list[Visibility] | None = None,
+    record_id: str = "",
+    limit: int = 0,
+    offset: int = 0,
+) -> tuple[list[StorageRecord], int | None]
+```
+
+Get one page of a collection under the given scope, and where the next page starts.
+
+The end of a listing is decided from the page the service cut, never from the records read: a record this client cannot read (another module's payload, an unknown enum) is left out of its page, so a short or even empty page may have a next one. Read until the next offset is None::
+
+```text
+offset = 0
+while offset is not None:
+    records, offset = await storage.list_page("notes", limit=100, offset=offset)
+```
+
+Parameters:
+
+- ###### **`collection`**
+
+  (`str`) – The unique name for the record type
+
+- ###### **`context`**
+
+  (`Context`, default: `MISSIONS` ) – Which context to list (default: MISSIONS). USERS lists, across owners, the records the caller may read; UNSPECIFIED and ORGANIZATIONS raise ValueError.
+
+- ###### **`visibilities`**
+
+  (`list[Visibility] | None`, default: `None` ) – Optional read-access scopes to filter by (None = no filter). UNSPECIFIED constrains nothing — every stored record carries a concrete scope — so it is dropped.
+
+- ###### **`record_id`**
+
+  (`str`, default: `''` ) – Restrict to this record id; empty means no filter.
+
+- ###### **`limit`**
+
+  (`int`, default: `0` ) – Max records to return, capped at 100 with a warning; 0 means the service default of 20.
+
+- ###### **`offset`**
+
+  (`int`, default: `0` ) – Records to skip before returning results.
+
+Returns:
+
+- `tuple[list[StorageRecord], int | None]` – The records read from the page, and the offset of the next page (None when this page is the last).
+
+##### raise_on_error
+
+```python
+raise_on_error(result: Any, service_error_class: type[Exception]) -> None
+```
+
+Raise when a `<Domain>Result` outcome holds an `OperationError`.
+
+Parameters:
+
+- ###### **`result`**
+
+  (`Any`) – A <Domain>Result message (oneof outcome with an error branch).
+
+- ###### **`service_error_class`**
+
+  (`type[Exception]`) – Exception raised with the error code and message.
+
+Raises:
+
+- `service_error_class` – When the outcome is an OperationError.
 
 ##### read
 
@@ -43485,16 +57746,26 @@ Returns:
 ##### release_cached_channel
 
 ```python
-release_cached_channel(key: str) -> None
+release_cached_channel(key: str, channel: Channel) -> bool
 ```
 
-Decrement refcount for a cache key and close channel when last ref is released.
+Release one ref on `channel` and close it when the last ref is released.
+
+The ref is matched by channel identity: a holder of a channel that was evicted (and replaced under the same key) never decrements the replacement's refcount.
 
 Parameters:
 
 - ###### **`key`**
 
-  (`str`) – Channel cache key to release.
+  (`str`) – Channel cache key the channel was acquired under.
+
+- ###### **`channel`**
+
+  (`Channel`) – The channel the caller holds.
+
+Returns:
+
+- `bool` – True when this released the last ref and the channel was closed.
 
 ##### remove
 
@@ -43525,12 +57796,12 @@ Returns:
 ##### remove_collection
 
 ```python
-remove_collection(
-    collection: str, context: Context = MISSIONS, record_id: str = ""
-) -> bool
+remove_collection(collection: str, context: Context = MISSIONS) -> bool
 ```
 
 Wipe a collection clean under the given scope.
+
+Use `remove` to delete a single record.
 
 Parameters:
 
@@ -43541,10 +57812,6 @@ Parameters:
 - ###### **`context`**
 
   (`Context`, default: `MISSIONS` ) – Which context the records live under (default: "mission").
-
-- ###### **`record_id`**
-
-  (`str`, default: `''` ) – Restrict removal to this record id; empty wipes the whole collection.
 
 Returns:
 
@@ -43563,7 +57830,9 @@ store(
 ) -> StorageRecord
 ```
 
-Store a new record in the storage.
+Create a record, or replace the one stored under the same key.
+
+The storage service's CreateRecord is an upsert. A replaced record keeps its `storage_id` and creation date, and takes the new payload, data type and scope: UNSPECIFIED stores PRIVATE, even over a PUBLIC record. On the service the owner's quota is counted before the write, a replace included, so rewrite an existing record with `update` or `upsert`.
 
 Parameters:
 
@@ -43593,11 +57862,36 @@ Parameters:
 
 Returns:
 
-- `StorageRecord` – The ID of the created record
+- `StorageRecord` – The stored record.
 
 Raises:
 
 - `ValueError` – If the data type is invalid or if validation fails
+- `StorageServiceError` – If the payload is empty, the quota is full (gRPC RESOURCE_EXHAUSTED) or the call fails.
+
+##### successful_results
+
+```python
+successful_results(operation: str, results: Iterable[Any]) -> list[Any]
+```
+
+Keep the `<Domain>Result` items of a bulk response that hold an item.
+
+Every item holding an `OperationError` is dropped and logged with its content.
+
+Parameters:
+
+- ###### **`operation`**
+
+  (`str`) – RPC name, for the log line.
+
+- ###### **`results`**
+
+  (`Iterable[Any]`) – The results of a list or batch response.
+
+Returns:
+
+- `list[Any]` – The results whose outcome is not an OperationError, in order.
 
 ##### update
 
@@ -43639,6 +57933,10 @@ Returns:
 
 - **`StorageRecord`** ( `StorageRecord | None` ) – The modified record
 
+Raises:
+
+- `StorageServiceError` – If the payload is empty or the call fails.
+
 ##### upsert
 
 ```python
@@ -43654,7 +57952,7 @@ upsert(
 
 Insert or update a record atomically under the given scope.
 
-If a record with the given collection/record_id exists under that context it is updated; otherwise a new record is created. The operation is protected by a per-record lock to prevent races.
+The update is tried first; when it finds no record, a new one is created. The operation is protected by a per-record lock to prevent races.
 
 Parameters:
 
@@ -43689,7 +57987,7 @@ Returns:
 Raises:
 
 - `ValueError` – If the data type is invalid or if validation fails
-- `StorageServiceError` – If update of an existing record fails unexpectedly
+- `StorageServiceError` – If the payload is empty, or the write fails (on the service, the create after a missed update counts against the quota).
 
 #### StorageStrategy
 
@@ -43719,7 +58017,18 @@ Define CRUD + list/remove-collection against a collection/record store.
 
 Records are scoped by a `context` string (the proto field), which is either `self.mission_id` (mission scope, the default) or `self.setup_version_id` (setup-version scope). Both attributes are expected to already contain the full prefix (`missions:<id>` / `setup_versions:<id>`).
 
-Public methods accept a `context: Context` kind (default `Context.MISSIONS`); internally we resolve it to the matching context string and pass that to the abstract `_store/_read/_update/_remove/_list/_remove_collection`. `Context.USERS`/`Context.ORGANIZATIONS` are read-only cross-owner scopes usable only for listing.
+Public methods accept a `context: Context` kind (default `Context.MISSIONS`); internally we resolve it to the matching context string and pass that to the abstract `_store/_read/_update/_remove/_list/_remove_collection`. `Context.USERS` is a read-only cross-owner scope, usable only for listing. `Context.UNSPECIFIED` and `Context.ORGANIZATIONS` name no storage scope (the storage service refuses both), so they raise `ValueError` before any call.
+
+The storage service keeps at most 10 records per collection and 50 per mission for each owner, and a payload of at most 4 MiB of JSON by default; it refuses an empty payload.
+
+`Context.SETUP` on the storage service:
+
+- A write goes to the current version of the setup the task's mission runs, whichever module writes; a read goes to the current version of the setup named in `x-setup-id`, which the SDK stamps with the calling module's own setup. A tool module run inside an archetype's mission therefore writes under the archetype's setup and reads under its own: it does not read back its own SETUP writes.
+- A chat mission cannot create a SETUP record (`store`, or `upsert` of an absent key) nor remove a SETUP collection: both raise `PermissionDeniedError`. Its `update` and `remove` of an existing SETUP record are not refused by that rule; the record owner's access applies.
+- Every SETUP record is stored PUBLIC, whatever scope is asked.
+- Each user writing a key holds a record of their own under it. `read` returns one of them, picked in no set order, and `update` or `upsert` of a record another user owns is refused with `PermissionDeniedError`. A module used by several users should not share a SETUP key.
+
+`DefaultStorage` keys SETUP records by this strategy's `setup_version_id`, one record per key.
 
 Parameters:
 
@@ -43742,11 +58051,12 @@ Parameters:
 Methods:
 
 - **`close`** – Release resources held by this strategy. No-op by default.
-- **`list`** – Get all records in a collection under the given scope.
+- **`list`** – Get one page of a collection under the given scope.
+- **`list_page`** – Get one page of a collection under the given scope, and where the next page starts.
 - **`read`** – Get a record by key under the given scope.
 - **`remove`** – Delete a record from the storage under the given scope.
 - **`remove_collection`** – Wipe a collection clean under the given scope.
-- **`store`** – Store a new record in the storage.
+- **`store`** – Create a record, or replace the one stored under the same key.
 - **`update`** – Validate & overwrite an existing record under the given scope.
 - **`upsert`** – Insert or update a record atomically under the given scope.
 
@@ -43771,7 +58081,9 @@ list(
 ) -> list[StorageRecord]
 ```
 
-Get all records in a collection under the given scope.
+Get one page of a collection under the given scope.
+
+Use `list_page` to read a whole collection: the count of records a page returns says nothing about the end of the listing.
 
 Parameters:
 
@@ -43781,11 +58093,11 @@ Parameters:
 
 - ###### **`context`**
 
-  (`Context`, default: `MISSIONS` ) – Which context to list (default: "mission"). "user"/"organization" list across an owner and require owner_id.
+  (`Context`, default: `MISSIONS` ) – Which context to list (default: MISSIONS). USERS lists, across owners, the records the caller may read; UNSPECIFIED and ORGANIZATIONS raise ValueError.
 
 - ###### **`visibilities`**
 
-  (`list[Visibility] | None`, default: `None` ) – Optional read-access scopes to filter by (None = no filter).
+  (`list[Visibility] | None`, default: `None` ) – Optional read-access scopes to filter by (None = no filter). UNSPECIFIED constrains nothing — every stored record carries a concrete scope — so it is dropped.
 
 - ###### **`record_id`**
 
@@ -43793,7 +58105,7 @@ Parameters:
 
 - ###### **`limit`**
 
-  (`int`, default: `0` ) – Max records to return; 0 means the service default (20, capped at 100).
+  (`int`, default: `0` ) – Max records to return, capped at 100 with a warning; 0 means the service default of 20.
 
 - ###### **`offset`**
 
@@ -43802,6 +58114,59 @@ Parameters:
 Returns:
 
 - `list[StorageRecord]` – A list of storage records under the resolved context.
+
+##### list_page
+
+```python
+list_page(
+    collection: str,
+    context: Context = MISSIONS,
+    visibilities: list[Visibility] | None = None,
+    record_id: str = "",
+    limit: int = 0,
+    offset: int = 0,
+) -> tuple[list[StorageRecord], int | None]
+```
+
+Get one page of a collection under the given scope, and where the next page starts.
+
+The end of a listing is decided from the page the service cut, never from the records read: a record this client cannot read (another module's payload, an unknown enum) is left out of its page, so a short or even empty page may have a next one. Read until the next offset is None::
+
+```text
+offset = 0
+while offset is not None:
+    records, offset = await storage.list_page("notes", limit=100, offset=offset)
+```
+
+Parameters:
+
+- ###### **`collection`**
+
+  (`str`) – The unique name for the record type
+
+- ###### **`context`**
+
+  (`Context`, default: `MISSIONS` ) – Which context to list (default: MISSIONS). USERS lists, across owners, the records the caller may read; UNSPECIFIED and ORGANIZATIONS raise ValueError.
+
+- ###### **`visibilities`**
+
+  (`list[Visibility] | None`, default: `None` ) – Optional read-access scopes to filter by (None = no filter). UNSPECIFIED constrains nothing — every stored record carries a concrete scope — so it is dropped.
+
+- ###### **`record_id`**
+
+  (`str`, default: `''` ) – Restrict to this record id; empty means no filter.
+
+- ###### **`limit`**
+
+  (`int`, default: `0` ) – Max records to return, capped at 100 with a warning; 0 means the service default of 20.
+
+- ###### **`offset`**
+
+  (`int`, default: `0` ) – Records to skip before returning results.
+
+Returns:
+
+- `tuple[list[StorageRecord], int | None]` – The records read from the page, and the offset of the next page (None when this page is the last).
 
 ##### read
 
@@ -43864,12 +58229,12 @@ Returns:
 ##### remove_collection
 
 ```python
-remove_collection(
-    collection: str, context: Context = MISSIONS, record_id: str = ""
-) -> bool
+remove_collection(collection: str, context: Context = MISSIONS) -> bool
 ```
 
 Wipe a collection clean under the given scope.
+
+Use `remove` to delete a single record.
 
 Parameters:
 
@@ -43880,10 +58245,6 @@ Parameters:
 - ###### **`context`**
 
   (`Context`, default: `MISSIONS` ) – Which context the records live under (default: "mission").
-
-- ###### **`record_id`**
-
-  (`str`, default: `''` ) – Restrict removal to this record id; empty wipes the whole collection.
 
 Returns:
 
@@ -43902,7 +58263,9 @@ store(
 ) -> StorageRecord
 ```
 
-Store a new record in the storage.
+Create a record, or replace the one stored under the same key.
+
+The storage service's CreateRecord is an upsert. A replaced record keeps its `storage_id` and creation date, and takes the new payload, data type and scope: UNSPECIFIED stores PRIVATE, even over a PUBLIC record. On the service the owner's quota is counted before the write, a replace included, so rewrite an existing record with `update` or `upsert`.
 
 Parameters:
 
@@ -43932,11 +58295,12 @@ Parameters:
 
 Returns:
 
-- `StorageRecord` – The ID of the created record
+- `StorageRecord` – The stored record.
 
 Raises:
 
 - `ValueError` – If the data type is invalid or if validation fails
+- `StorageServiceError` – If the payload is empty, the quota is full (gRPC RESOURCE_EXHAUSTED) or the call fails.
 
 ##### update
 
@@ -43978,6 +58342,10 @@ Returns:
 
 - **`StorageRecord`** ( `StorageRecord | None` ) – The modified record
 
+Raises:
+
+- `StorageServiceError` – If the payload is empty or the call fails.
+
 ##### upsert
 
 ```python
@@ -43993,7 +58361,7 @@ upsert(
 
 Insert or update a record atomically under the given scope.
 
-If a record with the given collection/record_id exists under that context it is updated; otherwise a new record is created. The operation is protected by a per-record lock to prevent races.
+The update is tried first; when it finds no record, a new one is created. The operation is protected by a per-record lock to prevent races.
 
 Parameters:
 
@@ -44028,7 +58396,7 @@ Returns:
 Raises:
 
 - `ValueError` – If the data type is invalid or if validation fails
-- `StorageServiceError` – If update of an existing record fails unexpectedly
+- `StorageServiceError` – If the payload is empty, or the write fails (on the service, the create after a missed update counts against the quota).
 
 #### default_storage
 
@@ -44036,7 +58404,7 @@ This module implements the default storage strategy.
 
 Classes:
 
-- **`DefaultStorage`** – Persist records in a local JSON file for quick local development.
+- **`DefaultStorage`** – Persist records in local JSON files for quick local development.
 
 ##### DefaultStorage
 
@@ -44067,20 +58435,21 @@ DefaultStorage(
               click digitalkin.services.base_strategy.BaseStrategy href "" "digitalkin.services.base_strategy.BaseStrategy"
 ```
 
-Persist records in a local JSON file for quick local development.
+Persist records in local JSON files for quick local development.
 
-a JSON object of
+Mission records live in `<mission_id>_<name>.json`, setup-version records in `<setup_version_id>_<name>.json`, read by every mission of that setup version. A file is a JSON list of StorageRecord fields (an older file: an object of them). A payload goes through JSON as through the service: dumped by alias, every number read back as a `Struct` double. The service's database layer also rewrites a payload, which is not imitated here: it drops null fields and null list items, strips control characters from strings, and turns a list held in a list held in a list into an object keyed by index.
 
-{ ":": { ... StorageRecord fields ... },
+Each save rewrites a file whole from this instance's memory. The setup-version file, written by every mission of the setup version, is read again before each read and write of that scope, so a write keeps the records other missions stored. The mission file has a single writer: two instances writing it (two modules of a mission run from the same directory) keep only the last writer's view. An entry this instance cannot load (another module's collection, a payload its schema now refuses) is written back as it was read. A file that holds no list of records is moved aside to `<file>.<UTC time>.bak`, never overwritten.
 
 Methods:
 
 - **`close`** – Release resources held by this strategy. No-op by default.
-- **`list`** – Get all records in a collection under the given scope.
+- **`list`** – Get one page of a collection under the given scope.
+- **`list_page`** – Get one page of a collection under the given scope, and where the next page starts.
 - **`read`** – Get a record by key under the given scope.
 - **`remove`** – Delete a record from the storage under the given scope.
 - **`remove_collection`** – Wipe a collection clean under the given scope.
-- **`store`** – Store a new record in the storage.
+- **`store`** – Create a record, or replace the one stored under the same key.
 - **`update`** – Validate & overwrite an existing record under the given scope.
 - **`upsert`** – Insert or update a record atomically under the given scope.
 
@@ -44105,7 +58474,9 @@ list(
 ) -> list[StorageRecord]
 ```
 
-Get all records in a collection under the given scope.
+Get one page of a collection under the given scope.
+
+Use `list_page` to read a whole collection: the count of records a page returns says nothing about the end of the listing.
 
 Parameters:
 
@@ -44115,11 +58486,11 @@ Parameters:
 
 - ###### **`context`**
 
-  (`Context`, default: `MISSIONS` ) – Which context to list (default: "mission"). "user"/"organization" list across an owner and require owner_id.
+  (`Context`, default: `MISSIONS` ) – Which context to list (default: MISSIONS). USERS lists, across owners, the records the caller may read; UNSPECIFIED and ORGANIZATIONS raise ValueError.
 
 - ###### **`visibilities`**
 
-  (`list[Visibility] | None`, default: `None` ) – Optional read-access scopes to filter by (None = no filter).
+  (`list[Visibility] | None`, default: `None` ) – Optional read-access scopes to filter by (None = no filter). UNSPECIFIED constrains nothing — every stored record carries a concrete scope — so it is dropped.
 
 - ###### **`record_id`**
 
@@ -44127,7 +58498,7 @@ Parameters:
 
 - ###### **`limit`**
 
-  (`int`, default: `0` ) – Max records to return; 0 means the service default (20, capped at 100).
+  (`int`, default: `0` ) – Max records to return, capped at 100 with a warning; 0 means the service default of 20.
 
 - ###### **`offset`**
 
@@ -44136,6 +58507,59 @@ Parameters:
 Returns:
 
 - `list[StorageRecord]` – A list of storage records under the resolved context.
+
+###### list_page
+
+```python
+list_page(
+    collection: str,
+    context: Context = MISSIONS,
+    visibilities: list[Visibility] | None = None,
+    record_id: str = "",
+    limit: int = 0,
+    offset: int = 0,
+) -> tuple[list[StorageRecord], int | None]
+```
+
+Get one page of a collection under the given scope, and where the next page starts.
+
+The end of a listing is decided from the page the service cut, never from the records read: a record this client cannot read (another module's payload, an unknown enum) is left out of its page, so a short or even empty page may have a next one. Read until the next offset is None::
+
+```text
+offset = 0
+while offset is not None:
+    records, offset = await storage.list_page("notes", limit=100, offset=offset)
+```
+
+Parameters:
+
+- ###### **`collection`**
+
+  (`str`) – The unique name for the record type
+
+- ###### **`context`**
+
+  (`Context`, default: `MISSIONS` ) – Which context to list (default: MISSIONS). USERS lists, across owners, the records the caller may read; UNSPECIFIED and ORGANIZATIONS raise ValueError.
+
+- ###### **`visibilities`**
+
+  (`list[Visibility] | None`, default: `None` ) – Optional read-access scopes to filter by (None = no filter). UNSPECIFIED constrains nothing — every stored record carries a concrete scope — so it is dropped.
+
+- ###### **`record_id`**
+
+  (`str`, default: `''` ) – Restrict to this record id; empty means no filter.
+
+- ###### **`limit`**
+
+  (`int`, default: `0` ) – Max records to return, capped at 100 with a warning; 0 means the service default of 20.
+
+- ###### **`offset`**
+
+  (`int`, default: `0` ) – Records to skip before returning results.
+
+Returns:
+
+- `tuple[list[StorageRecord], int | None]` – The records read from the page, and the offset of the next page (None when this page is the last).
 
 ###### read
 
@@ -44198,12 +58622,12 @@ Returns:
 ###### remove_collection
 
 ```python
-remove_collection(
-    collection: str, context: Context = MISSIONS, record_id: str = ""
-) -> bool
+remove_collection(collection: str, context: Context = MISSIONS) -> bool
 ```
 
 Wipe a collection clean under the given scope.
+
+Use `remove` to delete a single record.
 
 Parameters:
 
@@ -44214,10 +58638,6 @@ Parameters:
 - ###### **`context`**
 
   (`Context`, default: `MISSIONS` ) – Which context the records live under (default: "mission").
-
-- ###### **`record_id`**
-
-  (`str`, default: `''` ) – Restrict removal to this record id; empty wipes the whole collection.
 
 Returns:
 
@@ -44236,7 +58656,9 @@ store(
 ) -> StorageRecord
 ```
 
-Store a new record in the storage.
+Create a record, or replace the one stored under the same key.
+
+The storage service's CreateRecord is an upsert. A replaced record keeps its `storage_id` and creation date, and takes the new payload, data type and scope: UNSPECIFIED stores PRIVATE, even over a PUBLIC record. On the service the owner's quota is counted before the write, a replace included, so rewrite an existing record with `update` or `upsert`.
 
 Parameters:
 
@@ -44266,11 +58688,12 @@ Parameters:
 
 Returns:
 
-- `StorageRecord` – The ID of the created record
+- `StorageRecord` – The stored record.
 
 Raises:
 
 - `ValueError` – If the data type is invalid or if validation fails
+- `StorageServiceError` – If the payload is empty, the quota is full (gRPC RESOURCE_EXHAUSTED) or the call fails.
 
 ###### update
 
@@ -44312,6 +58735,10 @@ Returns:
 
 - **`StorageRecord`** ( `StorageRecord | None` ) – The modified record
 
+Raises:
+
+- `StorageServiceError` – If the payload is empty or the call fails.
+
 ###### upsert
 
 ```python
@@ -44327,7 +58754,7 @@ upsert(
 
 Insert or update a record atomically under the given scope.
 
-If a record with the given collection/record_id exists under that context it is updated; otherwise a new record is created. The operation is protected by a per-record lock to prevent races.
+The update is tried first; when it finds no record, a new one is created. The operation is protected by a per-record lock to prevent races.
 
 Parameters:
 
@@ -44362,7 +58789,7 @@ Returns:
 Raises:
 
 - `ValueError` – If the data type is invalid or if validation fails
-- `StorageServiceError` – If update of an existing record fails unexpectedly
+- `StorageServiceError` – If the payload is empty, or the write fails (on the service, the create after a missed update counts against the quota).
 
 #### exceptions
 
@@ -44377,10 +58804,14 @@ Classes:
 ```
               flowchart TD
               digitalkin.services.storage.exceptions.StorageServiceError[StorageServiceError]
+              digitalkin.exceptions.DigitalKinError[DigitalKinError]
 
-              
+                              digitalkin.exceptions.DigitalKinError --> digitalkin.services.storage.exceptions.StorageServiceError
+                
+
 
               click digitalkin.services.storage.exceptions.StorageServiceError href "" "digitalkin.services.storage.exceptions.StorageServiceError"
+              click digitalkin.exceptions.DigitalKinError href "" "digitalkin.exceptions.DigitalKinError"
 ```
 
 Base exception for storage service errors.
@@ -44411,6 +58842,7 @@ GrpcStorage(
               digitalkin.services.storage.storage_strategy.StorageStrategy[StorageStrategy]
               digitalkin.services.base_strategy.BaseStrategy[BaseStrategy]
               digitalkin.grpc_servers.utils.grpc_client_wrapper.GrpcClientWrapper[GrpcClientWrapper]
+              digitalkin.grpc_servers.utils.grpc_error_handler.GrpcErrorHandlerMixin[GrpcErrorHandlerMixin]
 
                               digitalkin.services.storage.storage_strategy.StorageStrategy --> digitalkin.services.storage.grpc_storage.GrpcStorage
                                 digitalkin.services.base_strategy.BaseStrategy --> digitalkin.services.storage.storage_strategy.StorageStrategy
@@ -44418,31 +58850,57 @@ GrpcStorage(
 
                 digitalkin.grpc_servers.utils.grpc_client_wrapper.GrpcClientWrapper --> digitalkin.services.storage.grpc_storage.GrpcStorage
                 
+                digitalkin.grpc_servers.utils.grpc_error_handler.GrpcErrorHandlerMixin --> digitalkin.services.storage.grpc_storage.GrpcStorage
+                
 
 
               click digitalkin.services.storage.grpc_storage.GrpcStorage href "" "digitalkin.services.storage.grpc_storage.GrpcStorage"
               click digitalkin.services.storage.storage_strategy.StorageStrategy href "" "digitalkin.services.storage.storage_strategy.StorageStrategy"
               click digitalkin.services.base_strategy.BaseStrategy href "" "digitalkin.services.base_strategy.BaseStrategy"
               click digitalkin.grpc_servers.utils.grpc_client_wrapper.GrpcClientWrapper href "" "digitalkin.grpc_servers.utils.grpc_client_wrapper.GrpcClientWrapper"
+              click digitalkin.grpc_servers.utils.grpc_error_handler.GrpcErrorHandlerMixin href "" "digitalkin.grpc_servers.utils.grpc_error_handler.GrpcErrorHandlerMixin"
 ```
 
 gRPC client implementation for the Storage service.
 
 Methods:
 
+- **`channel_cache_key`** – Return the channel cache key for a config.
 - **`close`** – Release this instance's pooled gRPC channel ref.
 - **`close_all_cached_channels`** – Close all cached channels, reset cache, and clear circuit breakers.
 - **`close_channel`** – Release this instance's ref on the cached channel.
-- **`evict_cached_channel`** – Force-close and remove a cached channel regardless of refcount.
+- **`evict_cached_channel`** – Drop a cached channel so the next dial to key opens a fresh connection.
 - **`exec_grpc_query`** – Execute a gRPC query with circuit breaker protection and retry.
-- **`list`** – Get all records in a collection under the given scope.
+- **`handle_grpc_errors`** – Handle gRPC errors for the given operation.
+- **`list`** – Get one page of a collection under the given scope.
+- **`list_page`** – Get one page of a collection under the given scope, and where the next page starts.
+- **`raise_on_error`** – Raise when a <Domain>Result outcome holds an OperationError.
 - **`read`** – Get a record by key under the given scope.
-- **`release_cached_channel`** – Decrement refcount for a cache key and close channel when last ref is released.
+- **`release_cached_channel`** – Release one ref on channel and close it when the last ref is released.
 - **`remove`** – Delete a record from the storage under the given scope.
 - **`remove_collection`** – Wipe a collection clean under the given scope.
-- **`store`** – Store a new record in the storage.
+- **`store`** – Create a record, or replace the one stored under the same key.
+- **`successful_results`** – Keep the <Domain>Result items of a bulk response that hold an item.
 - **`update`** – Validate & overwrite an existing record under the given scope.
 - **`upsert`** – Insert or update a record atomically under the given scope.
+
+###### channel_cache_key
+
+```python
+channel_cache_key(config: ClientConfig) -> str
+```
+
+Return the channel cache key for a config.
+
+Parameters:
+
+- ###### **`config`**
+
+  (`ClientConfig`) – Client configuration for the channel.
+
+Returns:
+
+- `str` – address:security:compression.
 
 ###### close
 
@@ -44470,7 +58928,7 @@ close_channel() -> None
 
 Release this instance's ref on the cached channel.
 
-The underlying channel is only closed when the last ref is released. When the last ref is released, the corresponding circuit breaker singleton is also removed to prevent unbounded accumulation.
+The underlying channel is only closed when the last ref is released. The service's circuit breaker and bulkhead are removed with it, unless another holder of the same `service_name` (on another channel) still serves the service.
 
 ###### evict_cached_channel
 
@@ -44478,9 +58936,9 @@ The underlying channel is only closed when the last ref is released. When the la
 evict_cached_channel(key: str) -> None
 ```
 
-Force-close and remove a cached channel regardless of refcount.
+Drop a cached channel so the next dial to `key` opens a fresh connection.
 
-Guarantees a fresh connection on re-dial: a channel left cached after a peer died can be wedged mid-reconnect, so a resume must not reuse it. A missing key is a no-op.
+A channel left cached after a peer died can be wedged mid-reconnect, so a resume must not reuse it. Current holders keep the evicted channel until they release it; it is closed on their last release. A missing key is a no-op.
 
 Parameters:
 
@@ -44496,6 +58954,8 @@ exec_grpc_query(
     request: Any,
     timeout: float | None = None,
     metadata: tuple[tuple[str, str], ...] | None = None,
+    *,
+    retry: bool = True,
 ) -> Any
 ```
 
@@ -44521,7 +58981,11 @@ Parameters:
 
 - ###### **`metadata`**
 
-  (`tuple[tuple[str, str], ...] | None`, default: `None` ) – Optional gRPC metadata pairs (e.g. an idempotency key); the same metadata is sent on every retry attempt.
+  (`tuple[tuple[str, str], ...] | None`, default: `None` ) – Optional gRPC metadata pairs; the same metadata is sent on every retry attempt. Without an x-idempotency-key among them, one is minted for this call: a resend the server already applied is recognised by a backend that reads it. A caller that sends the same write again later (a parked cost) passes its own.
+
+- ###### **`retry`**
+
+  (`bool`, default: `True` ) – Resend on a transient status. False sends the call once: for a write the backend cannot recognise as a resend.
 
 Returns:
 
@@ -44529,7 +58993,40 @@ Returns:
 
 Raises:
 
-- `ServerError` – gRPC error with status code and details for caller to handle.
+- `PermissionDeniedError` – The peer answered PERMISSION_DENIED (counted as an answer by the breaker).
+- `TransientServerError` – The circuit is open, or every attempt ended on a retryable status.
+- `ServerError` – The peer answered any other status, final for this request.
+
+###### handle_grpc_errors
+
+```python
+handle_grpc_errors(
+    operation: str, service_error_class: type[Exception] | None = None
+) -> AsyncGenerator[Any, Any]
+```
+
+Handle gRPC errors for the given operation.
+
+Parameters:
+
+- ###### **`operation`**
+
+  (`str`) – Name of the operation being performed.
+
+- ###### **`service_error_class`**
+
+  (`type[Exception] | None`, default: `None` ) – Optional specific service exception class to raise. If not provided, uses the generic ServerError.
+
+Yields:
+
+- `AsyncGenerator[Any, Any]` – Context for the operation.
+
+Raises:
+
+- `PermissionDeniedError` – Re-raised as-is so the authz status is never masked.
+- `TransientServerError` – No answer confirmed the call, unless failed_call_as_service_error is set.
+- `ServerError` – For gRPC-related errors, unless failed_call_as_service_error is set.
+- `service_error_class` – For service-specific errors if provided.
 
 ###### list
 
@@ -44544,7 +59041,9 @@ list(
 ) -> list[StorageRecord]
 ```
 
-Get all records in a collection under the given scope.
+Get one page of a collection under the given scope.
+
+Use `list_page` to read a whole collection: the count of records a page returns says nothing about the end of the listing.
 
 Parameters:
 
@@ -44554,11 +59053,11 @@ Parameters:
 
 - ###### **`context`**
 
-  (`Context`, default: `MISSIONS` ) – Which context to list (default: "mission"). "user"/"organization" list across an owner and require owner_id.
+  (`Context`, default: `MISSIONS` ) – Which context to list (default: MISSIONS). USERS lists, across owners, the records the caller may read; UNSPECIFIED and ORGANIZATIONS raise ValueError.
 
 - ###### **`visibilities`**
 
-  (`list[Visibility] | None`, default: `None` ) – Optional read-access scopes to filter by (None = no filter).
+  (`list[Visibility] | None`, default: `None` ) – Optional read-access scopes to filter by (None = no filter). UNSPECIFIED constrains nothing — every stored record carries a concrete scope — so it is dropped.
 
 - ###### **`record_id`**
 
@@ -44566,7 +59065,7 @@ Parameters:
 
 - ###### **`limit`**
 
-  (`int`, default: `0` ) – Max records to return; 0 means the service default (20, capped at 100).
+  (`int`, default: `0` ) – Max records to return, capped at 100 with a warning; 0 means the service default of 20.
 
 - ###### **`offset`**
 
@@ -44575,6 +59074,81 @@ Parameters:
 Returns:
 
 - `list[StorageRecord]` – A list of storage records under the resolved context.
+
+###### list_page
+
+```python
+list_page(
+    collection: str,
+    context: Context = MISSIONS,
+    visibilities: list[Visibility] | None = None,
+    record_id: str = "",
+    limit: int = 0,
+    offset: int = 0,
+) -> tuple[list[StorageRecord], int | None]
+```
+
+Get one page of a collection under the given scope, and where the next page starts.
+
+The end of a listing is decided from the page the service cut, never from the records read: a record this client cannot read (another module's payload, an unknown enum) is left out of its page, so a short or even empty page may have a next one. Read until the next offset is None::
+
+```text
+offset = 0
+while offset is not None:
+    records, offset = await storage.list_page("notes", limit=100, offset=offset)
+```
+
+Parameters:
+
+- ###### **`collection`**
+
+  (`str`) – The unique name for the record type
+
+- ###### **`context`**
+
+  (`Context`, default: `MISSIONS` ) – Which context to list (default: MISSIONS). USERS lists, across owners, the records the caller may read; UNSPECIFIED and ORGANIZATIONS raise ValueError.
+
+- ###### **`visibilities`**
+
+  (`list[Visibility] | None`, default: `None` ) – Optional read-access scopes to filter by (None = no filter). UNSPECIFIED constrains nothing — every stored record carries a concrete scope — so it is dropped.
+
+- ###### **`record_id`**
+
+  (`str`, default: `''` ) – Restrict to this record id; empty means no filter.
+
+- ###### **`limit`**
+
+  (`int`, default: `0` ) – Max records to return, capped at 100 with a warning; 0 means the service default of 20.
+
+- ###### **`offset`**
+
+  (`int`, default: `0` ) – Records to skip before returning results.
+
+Returns:
+
+- `tuple[list[StorageRecord], int | None]` – The records read from the page, and the offset of the next page (None when this page is the last).
+
+###### raise_on_error
+
+```python
+raise_on_error(result: Any, service_error_class: type[Exception]) -> None
+```
+
+Raise when a `<Domain>Result` outcome holds an `OperationError`.
+
+Parameters:
+
+- ###### **`result`**
+
+  (`Any`) – A <Domain>Result message (oneof outcome with an error branch).
+
+- ###### **`service_error_class`**
+
+  (`type[Exception]`) – Exception raised with the error code and message.
+
+Raises:
+
+- `service_error_class` – When the outcome is an OperationError.
 
 ###### read
 
@@ -44611,16 +59185,26 @@ Returns:
 ###### release_cached_channel
 
 ```python
-release_cached_channel(key: str) -> None
+release_cached_channel(key: str, channel: Channel) -> bool
 ```
 
-Decrement refcount for a cache key and close channel when last ref is released.
+Release one ref on `channel` and close it when the last ref is released.
+
+The ref is matched by channel identity: a holder of a channel that was evicted (and replaced under the same key) never decrements the replacement's refcount.
 
 Parameters:
 
 - ###### **`key`**
 
-  (`str`) – Channel cache key to release.
+  (`str`) – Channel cache key the channel was acquired under.
+
+- ###### **`channel`**
+
+  (`Channel`) – The channel the caller holds.
+
+Returns:
+
+- `bool` – True when this released the last ref and the channel was closed.
 
 ###### remove
 
@@ -44651,12 +59235,12 @@ Returns:
 ###### remove_collection
 
 ```python
-remove_collection(
-    collection: str, context: Context = MISSIONS, record_id: str = ""
-) -> bool
+remove_collection(collection: str, context: Context = MISSIONS) -> bool
 ```
 
 Wipe a collection clean under the given scope.
+
+Use `remove` to delete a single record.
 
 Parameters:
 
@@ -44667,10 +59251,6 @@ Parameters:
 - ###### **`context`**
 
   (`Context`, default: `MISSIONS` ) – Which context the records live under (default: "mission").
-
-- ###### **`record_id`**
-
-  (`str`, default: `''` ) – Restrict removal to this record id; empty wipes the whole collection.
 
 Returns:
 
@@ -44689,7 +59269,9 @@ store(
 ) -> StorageRecord
 ```
 
-Store a new record in the storage.
+Create a record, or replace the one stored under the same key.
+
+The storage service's CreateRecord is an upsert. A replaced record keeps its `storage_id` and creation date, and takes the new payload, data type and scope: UNSPECIFIED stores PRIVATE, even over a PUBLIC record. On the service the owner's quota is counted before the write, a replace included, so rewrite an existing record with `update` or `upsert`.
 
 Parameters:
 
@@ -44719,11 +59301,36 @@ Parameters:
 
 Returns:
 
-- `StorageRecord` – The ID of the created record
+- `StorageRecord` – The stored record.
 
 Raises:
 
 - `ValueError` – If the data type is invalid or if validation fails
+- `StorageServiceError` – If the payload is empty, the quota is full (gRPC RESOURCE_EXHAUSTED) or the call fails.
+
+###### successful_results
+
+```python
+successful_results(operation: str, results: Iterable[Any]) -> list[Any]
+```
+
+Keep the `<Domain>Result` items of a bulk response that hold an item.
+
+Every item holding an `OperationError` is dropped and logged with its content.
+
+Parameters:
+
+- ###### **`operation`**
+
+  (`str`) – RPC name, for the log line.
+
+- ###### **`results`**
+
+  (`Iterable[Any]`) – The results of a list or batch response.
+
+Returns:
+
+- `list[Any]` – The results whose outcome is not an OperationError, in order.
 
 ###### update
 
@@ -44765,6 +59372,10 @@ Returns:
 
 - **`StorageRecord`** ( `StorageRecord | None` ) – The modified record
 
+Raises:
+
+- `StorageServiceError` – If the payload is empty or the call fails.
+
 ###### upsert
 
 ```python
@@ -44780,7 +59391,7 @@ upsert(
 
 Insert or update a record atomically under the given scope.
 
-If a record with the given collection/record_id exists under that context it is updated; otherwise a new record is created. The operation is protected by a per-record lock to prevent races.
+The update is tried first; when it finds no record, a new one is created. The operation is protected by a per-record lock to prevent races.
 
 Parameters:
 
@@ -44815,7 +59426,7 @@ Returns:
 Raises:
 
 - `ValueError` – If the data type is invalid or if validation fails
-- `StorageServiceError` – If update of an existing record fails unexpectedly
+- `StorageServiceError` – If the payload is empty, or the write fails (on the service, the create after a missed update counts against the quota).
 
 #### storage_strategy
 
@@ -44867,7 +59478,18 @@ Define CRUD + list/remove-collection against a collection/record store.
 
 Records are scoped by a `context` string (the proto field), which is either `self.mission_id` (mission scope, the default) or `self.setup_version_id` (setup-version scope). Both attributes are expected to already contain the full prefix (`missions:<id>` / `setup_versions:<id>`).
 
-Public methods accept a `context: Context` kind (default `Context.MISSIONS`); internally we resolve it to the matching context string and pass that to the abstract `_store/_read/_update/_remove/_list/_remove_collection`. `Context.USERS`/`Context.ORGANIZATIONS` are read-only cross-owner scopes usable only for listing.
+Public methods accept a `context: Context` kind (default `Context.MISSIONS`); internally we resolve it to the matching context string and pass that to the abstract `_store/_read/_update/_remove/_list/_remove_collection`. `Context.USERS` is a read-only cross-owner scope, usable only for listing. `Context.UNSPECIFIED` and `Context.ORGANIZATIONS` name no storage scope (the storage service refuses both), so they raise `ValueError` before any call.
+
+The storage service keeps at most 10 records per collection and 50 per mission for each owner, and a payload of at most 4 MiB of JSON by default; it refuses an empty payload.
+
+`Context.SETUP` on the storage service:
+
+- A write goes to the current version of the setup the task's mission runs, whichever module writes; a read goes to the current version of the setup named in `x-setup-id`, which the SDK stamps with the calling module's own setup. A tool module run inside an archetype's mission therefore writes under the archetype's setup and reads under its own: it does not read back its own SETUP writes.
+- A chat mission cannot create a SETUP record (`store`, or `upsert` of an absent key) nor remove a SETUP collection: both raise `PermissionDeniedError`. Its `update` and `remove` of an existing SETUP record are not refused by that rule; the record owner's access applies.
+- Every SETUP record is stored PUBLIC, whatever scope is asked.
+- Each user writing a key holds a record of their own under it. `read` returns one of them, picked in no set order, and `update` or `upsert` of a record another user owns is refused with `PermissionDeniedError`. A module used by several users should not share a SETUP key.
+
+`DefaultStorage` keys SETUP records by this strategy's `setup_version_id`, one record per key.
 
 Parameters:
 
@@ -44890,11 +59512,12 @@ Parameters:
 Methods:
 
 - **`close`** – Release resources held by this strategy. No-op by default.
-- **`list`** – Get all records in a collection under the given scope.
+- **`list`** – Get one page of a collection under the given scope.
+- **`list_page`** – Get one page of a collection under the given scope, and where the next page starts.
 - **`read`** – Get a record by key under the given scope.
 - **`remove`** – Delete a record from the storage under the given scope.
 - **`remove_collection`** – Wipe a collection clean under the given scope.
-- **`store`** – Store a new record in the storage.
+- **`store`** – Create a record, or replace the one stored under the same key.
 - **`update`** – Validate & overwrite an existing record under the given scope.
 - **`upsert`** – Insert or update a record atomically under the given scope.
 
@@ -44919,7 +59542,9 @@ list(
 ) -> list[StorageRecord]
 ```
 
-Get all records in a collection under the given scope.
+Get one page of a collection under the given scope.
+
+Use `list_page` to read a whole collection: the count of records a page returns says nothing about the end of the listing.
 
 Parameters:
 
@@ -44929,11 +59554,11 @@ Parameters:
 
 - ###### **`context`**
 
-  (`Context`, default: `MISSIONS` ) – Which context to list (default: "mission"). "user"/"organization" list across an owner and require owner_id.
+  (`Context`, default: `MISSIONS` ) – Which context to list (default: MISSIONS). USERS lists, across owners, the records the caller may read; UNSPECIFIED and ORGANIZATIONS raise ValueError.
 
 - ###### **`visibilities`**
 
-  (`list[Visibility] | None`, default: `None` ) – Optional read-access scopes to filter by (None = no filter).
+  (`list[Visibility] | None`, default: `None` ) – Optional read-access scopes to filter by (None = no filter). UNSPECIFIED constrains nothing — every stored record carries a concrete scope — so it is dropped.
 
 - ###### **`record_id`**
 
@@ -44941,7 +59566,7 @@ Parameters:
 
 - ###### **`limit`**
 
-  (`int`, default: `0` ) – Max records to return; 0 means the service default (20, capped at 100).
+  (`int`, default: `0` ) – Max records to return, capped at 100 with a warning; 0 means the service default of 20.
 
 - ###### **`offset`**
 
@@ -44950,6 +59575,59 @@ Parameters:
 Returns:
 
 - `list[StorageRecord]` – A list of storage records under the resolved context.
+
+###### list_page
+
+```python
+list_page(
+    collection: str,
+    context: Context = MISSIONS,
+    visibilities: list[Visibility] | None = None,
+    record_id: str = "",
+    limit: int = 0,
+    offset: int = 0,
+) -> tuple[list[StorageRecord], int | None]
+```
+
+Get one page of a collection under the given scope, and where the next page starts.
+
+The end of a listing is decided from the page the service cut, never from the records read: a record this client cannot read (another module's payload, an unknown enum) is left out of its page, so a short or even empty page may have a next one. Read until the next offset is None::
+
+```text
+offset = 0
+while offset is not None:
+    records, offset = await storage.list_page("notes", limit=100, offset=offset)
+```
+
+Parameters:
+
+- ###### **`collection`**
+
+  (`str`) – The unique name for the record type
+
+- ###### **`context`**
+
+  (`Context`, default: `MISSIONS` ) – Which context to list (default: MISSIONS). USERS lists, across owners, the records the caller may read; UNSPECIFIED and ORGANIZATIONS raise ValueError.
+
+- ###### **`visibilities`**
+
+  (`list[Visibility] | None`, default: `None` ) – Optional read-access scopes to filter by (None = no filter). UNSPECIFIED constrains nothing — every stored record carries a concrete scope — so it is dropped.
+
+- ###### **`record_id`**
+
+  (`str`, default: `''` ) – Restrict to this record id; empty means no filter.
+
+- ###### **`limit`**
+
+  (`int`, default: `0` ) – Max records to return, capped at 100 with a warning; 0 means the service default of 20.
+
+- ###### **`offset`**
+
+  (`int`, default: `0` ) – Records to skip before returning results.
+
+Returns:
+
+- `tuple[list[StorageRecord], int | None]` – The records read from the page, and the offset of the next page (None when this page is the last).
 
 ###### read
 
@@ -45012,12 +59690,12 @@ Returns:
 ###### remove_collection
 
 ```python
-remove_collection(
-    collection: str, context: Context = MISSIONS, record_id: str = ""
-) -> bool
+remove_collection(collection: str, context: Context = MISSIONS) -> bool
 ```
 
 Wipe a collection clean under the given scope.
+
+Use `remove` to delete a single record.
 
 Parameters:
 
@@ -45028,10 +59706,6 @@ Parameters:
 - ###### **`context`**
 
   (`Context`, default: `MISSIONS` ) – Which context the records live under (default: "mission").
-
-- ###### **`record_id`**
-
-  (`str`, default: `''` ) – Restrict removal to this record id; empty wipes the whole collection.
 
 Returns:
 
@@ -45050,7 +59724,9 @@ store(
 ) -> StorageRecord
 ```
 
-Store a new record in the storage.
+Create a record, or replace the one stored under the same key.
+
+The storage service's CreateRecord is an upsert. A replaced record keeps its `storage_id` and creation date, and takes the new payload, data type and scope: UNSPECIFIED stores PRIVATE, even over a PUBLIC record. On the service the owner's quota is counted before the write, a replace included, so rewrite an existing record with `update` or `upsert`.
 
 Parameters:
 
@@ -45080,11 +59756,12 @@ Parameters:
 
 Returns:
 
-- `StorageRecord` – The ID of the created record
+- `StorageRecord` – The stored record.
 
 Raises:
 
 - `ValueError` – If the data type is invalid or if validation fails
+- `StorageServiceError` – If the payload is empty, the quota is full (gRPC RESOURCE_EXHAUSTED) or the call fails.
 
 ###### update
 
@@ -45126,6 +59803,10 @@ Returns:
 
 - **`StorageRecord`** ( `StorageRecord | None` ) – The modified record
 
+Raises:
+
+- `StorageServiceError` – If the payload is empty or the call fails.
+
 ###### upsert
 
 ```python
@@ -45141,7 +59822,7 @@ upsert(
 
 Insert or update a record atomically under the given scope.
 
-If a record with the given collection/record_id exists under that context it is updated; otherwise a new record is created. The operation is protected by a per-record lock to prevent races.
+The update is tried first; when it finds no record, a new one is created. The operation is protected by a per-record lock to prevent races.
 
 Parameters:
 
@@ -45176,7 +59857,7 @@ Returns:
 Raises:
 
 - `ValueError` – If the data type is invalid or if validation fails
-- `StorageServiceError` – If update of an existing record fails unexpectedly
+- `StorageServiceError` – If the payload is empty, or the write fails (on the service, the create after a missed update counts against the quota).
 
 ### task_manager
 
@@ -45304,7 +59985,7 @@ Parameters:
 
 Methods:
 
-- **`close`** – Release the shared listener reference.
+- **`close`** – Release the shared listener reference once; a repeated close is a no-op.
 - **`send_signal`** – Publish a signal to Redis pub/sub.
 
 ##### close
@@ -45313,7 +59994,7 @@ Methods:
 close() -> None
 ```
 
-Release the shared listener reference.
+Release the shared listener reference once; a repeated close is a no-op.
 
 ##### send_signal
 
@@ -45480,10 +60161,14 @@ Classes:
 ```
               flowchart TD
               digitalkin.services.task_manager.exceptions.TaskManagerServiceError[TaskManagerServiceError]
+              digitalkin.exceptions.DigitalKinError[DigitalKinError]
 
-              
+                              digitalkin.exceptions.DigitalKinError --> digitalkin.services.task_manager.exceptions.TaskManagerServiceError
+                
+
 
               click digitalkin.services.task_manager.exceptions.TaskManagerServiceError href "" "digitalkin.services.task_manager.exceptions.TaskManagerServiceError"
+              click digitalkin.exceptions.DigitalKinError href "" "digitalkin.exceptions.DigitalKinError"
 ```
 
 Error raised by task manager service operations.
@@ -45535,7 +60220,7 @@ Parameters:
 
 Methods:
 
-- **`close`** – Release the shared listener reference.
+- **`close`** – Release the shared listener reference once; a repeated close is a no-op.
 - **`send_signal`** – Publish a signal to Redis pub/sub.
 
 ###### close
@@ -45544,7 +60229,7 @@ Methods:
 close() -> None
 ```
 
-Release the shared listener reference.
+Release the shared listener reference once; a repeated close is a no-op.
 
 ###### send_signal
 
@@ -45707,16 +60392,19 @@ Parameters:
 ##### check_resource_access
 
 ```python
-check_resource_access(resource_type: int, resource_id: str) -> bool
+check_resource_access(
+    resource: Literal["setup_id", "module_id", "mission_id", "storage_id", "file_id"],
+    resource_id: str,
+) -> bool
 ```
 
 Local strategy: grant access (no access backend in local mode).
 
 Parameters:
 
-- ###### **`resource_type`**
+- ###### **`resource`**
 
-  (`int`) – The ResourceType enum value.
+  (`Literal['setup_id', 'module_id', 'mission_id', 'storage_id', 'file_id']`) – The resource kind.
 
 - ###### **`resource_id`**
 
@@ -45742,9 +60430,11 @@ get_user_profile() -> dict[str, Any] | None
 
 Get user profile from in-memory storage.
 
+Local mode has no cost backend totalling the mission, so `mission_cost` is 0.0 unless the stored profile carries one.
+
 Returns:
 
-- `dict[str, Any] | None` – User profile data, or None if not found.
+- `dict[str, Any] | None` – A copy of the stored profile plus mission_cost, or None if not found.
 
 #### GrpcUserProfile
 
@@ -45801,29 +60491,53 @@ Parameters:
 
 Methods:
 
+- **`channel_cache_key`** – Return the channel cache key for a config.
 - **`check_resource_access`** – Check whether the caller may access a resource (e.g. a setup).
 - **`close`** – Release this instance's pooled gRPC channel ref.
 - **`close_all_cached_channels`** – Close all cached channels, reset cache, and clear circuit breakers.
 - **`close_channel`** – Release this instance's ref on the cached channel.
-- **`evict_cached_channel`** – Force-close and remove a cached channel regardless of refcount.
+- **`evict_cached_channel`** – Drop a cached channel so the next dial to key opens a fresh connection.
 - **`exec_grpc_query`** – Execute a gRPC query with circuit breaker protection and retry.
 - **`get_user_profile`** – Get user profile by mission_id (which maps to user_id).
 - **`handle_grpc_errors`** – Handle gRPC errors for the given operation.
-- **`release_cached_channel`** – Decrement refcount for a cache key and close channel when last ref is released.
+- **`raise_on_error`** – Raise when a <Domain>Result outcome holds an OperationError.
+- **`release_cached_channel`** – Release one ref on channel and close it when the last ref is released.
+- **`successful_results`** – Keep the <Domain>Result items of a bulk response that hold an item.
+
+##### channel_cache_key
+
+```python
+channel_cache_key(config: ClientConfig) -> str
+```
+
+Return the channel cache key for a config.
+
+Parameters:
+
+- ###### **`config`**
+
+  (`ClientConfig`) – Client configuration for the channel.
+
+Returns:
+
+- `str` – address:security:compression.
 
 ##### check_resource_access
 
 ```python
-check_resource_access(resource_type: int, resource_id: str) -> bool
+check_resource_access(
+    resource: Literal["setup_id", "module_id", "mission_id", "storage_id", "file_id"],
+    resource_id: str,
+) -> bool
 ```
 
 Check whether the caller may access a resource (e.g. a setup).
 
 Parameters:
 
-- ###### **`resource_type`**
+- ###### **`resource`**
 
-  (`int`) – The ResourceType enum value (e.g. RESOURCE_TYPE_SETUP).
+  (`Literal['setup_id', 'module_id', 'mission_id', 'storage_id', 'file_id']`) – The CheckResourceAccessRequest.resource oneof field naming the resource kind.
 
 - ###### **`resource_id`**
 
@@ -45835,6 +60549,7 @@ Returns:
 
 Raises:
 
+- `ResourceNotFoundError` – The service answers the NOT_FOUND status: it holds no such resource, or the id is not a plain table:id. Raised past the handler, which would re-raise it as its base.
 - `UserProfileServiceError` – If the gRPC operation fails.
 
 ##### close
@@ -45863,7 +60578,7 @@ close_channel() -> None
 
 Release this instance's ref on the cached channel.
 
-The underlying channel is only closed when the last ref is released. When the last ref is released, the corresponding circuit breaker singleton is also removed to prevent unbounded accumulation.
+The underlying channel is only closed when the last ref is released. The service's circuit breaker and bulkhead are removed with it, unless another holder of the same `service_name` (on another channel) still serves the service.
 
 ##### evict_cached_channel
 
@@ -45871,9 +60586,9 @@ The underlying channel is only closed when the last ref is released. When the la
 evict_cached_channel(key: str) -> None
 ```
 
-Force-close and remove a cached channel regardless of refcount.
+Drop a cached channel so the next dial to `key` opens a fresh connection.
 
-Guarantees a fresh connection on re-dial: a channel left cached after a peer died can be wedged mid-reconnect, so a resume must not reuse it. A missing key is a no-op.
+A channel left cached after a peer died can be wedged mid-reconnect, so a resume must not reuse it. Current holders keep the evicted channel until they release it; it is closed on their last release. A missing key is a no-op.
 
 Parameters:
 
@@ -45889,6 +60604,8 @@ exec_grpc_query(
     request: Any,
     timeout: float | None = None,
     metadata: tuple[tuple[str, str], ...] | None = None,
+    *,
+    retry: bool = True,
 ) -> Any
 ```
 
@@ -45914,7 +60631,11 @@ Parameters:
 
 - ###### **`metadata`**
 
-  (`tuple[tuple[str, str], ...] | None`, default: `None` ) – Optional gRPC metadata pairs (e.g. an idempotency key); the same metadata is sent on every retry attempt.
+  (`tuple[tuple[str, str], ...] | None`, default: `None` ) – Optional gRPC metadata pairs; the same metadata is sent on every retry attempt. Without an x-idempotency-key among them, one is minted for this call: a resend the server already applied is recognised by a backend that reads it. A caller that sends the same write again later (a parked cost) passes its own.
+
+- ###### **`retry`**
+
+  (`bool`, default: `True` ) – Resend on a transient status. False sends the call once: for a write the backend cannot recognise as a resend.
 
 Returns:
 
@@ -45922,7 +60643,9 @@ Returns:
 
 Raises:
 
-- `ServerError` – gRPC error with status code and details for caller to handle.
+- `PermissionDeniedError` – The peer answered PERMISSION_DENIED (counted as an answer by the breaker).
+- `TransientServerError` – The circuit is open, or every attempt ended on a retryable status.
+- `ServerError` – The peer answered any other status, final for this request.
 
 ##### get_user_profile
 
@@ -45934,11 +60657,13 @@ Get user profile by mission_id (which maps to user_id).
 
 Returns:
 
-- `dict[str, Any] | None` – User profile data, or None if not found.
+- `dict[str, Any] | None` – User profile data, or None when the service answers NOT_FOUND, as a status (the
+- `dict[str, Any] | None` – service's answer for a mission without profile) or as the result's error.
 
 Raises:
 
-- `UserProfileServiceError` – If the gRPC operation fails.
+- `PermissionDeniedError` – If the service rejects the call with PERMISSION_DENIED.
+- `UserProfileServiceError` – If the gRPC operation fails, or the answer holds another error or no profile.
 
 ##### handle_grpc_errors
 
@@ -45967,32 +60692,93 @@ Yields:
 Raises:
 
 - `PermissionDeniedError` – Re-raised as-is so the authz status is never masked.
-- `ServerError` – For gRPC-related errors.
+- `TransientServerError` – No answer confirmed the call, unless failed_call_as_service_error is set.
+- `ServerError` – For gRPC-related errors, unless failed_call_as_service_error is set.
 - `service_error_class` – For service-specific errors if provided.
+
+##### raise_on_error
+
+```python
+raise_on_error(result: Any, service_error_class: type[Exception]) -> None
+```
+
+Raise when a `<Domain>Result` outcome holds an `OperationError`.
+
+Parameters:
+
+- ###### **`result`**
+
+  (`Any`) – A <Domain>Result message (oneof outcome with an error branch).
+
+- ###### **`service_error_class`**
+
+  (`type[Exception]`) – Exception raised with the error code and message.
+
+Raises:
+
+- `service_error_class` – When the outcome is an OperationError.
 
 ##### release_cached_channel
 
 ```python
-release_cached_channel(key: str) -> None
+release_cached_channel(key: str, channel: Channel) -> bool
 ```
 
-Decrement refcount for a cache key and close channel when last ref is released.
+Release one ref on `channel` and close it when the last ref is released.
+
+The ref is matched by channel identity: a holder of a channel that was evicted (and replaced under the same key) never decrements the replacement's refcount.
 
 Parameters:
 
 - ###### **`key`**
 
-  (`str`) – Channel cache key to release.
+  (`str`) – Channel cache key the channel was acquired under.
+
+- ###### **`channel`**
+
+  (`Channel`) – The channel the caller holds.
+
+Returns:
+
+- `bool` – True when this released the last ref and the channel was closed.
+
+##### successful_results
+
+```python
+successful_results(operation: str, results: Iterable[Any]) -> list[Any]
+```
+
+Keep the `<Domain>Result` items of a bulk response that hold an item.
+
+Every item holding an `OperationError` is dropped and logged with its content.
+
+Parameters:
+
+- ###### **`operation`**
+
+  (`str`) – RPC name, for the log line.
+
+- ###### **`results`**
+
+  (`Iterable[Any]`) – The results of a list or batch response.
+
+Returns:
+
+- `list[Any]` – The results whose outcome is not an OperationError, in order.
 
 #### UserProfileServiceError
 
 ```
               flowchart TD
               digitalkin.services.user_profile.UserProfileServiceError[UserProfileServiceError]
+              digitalkin.exceptions.DigitalKinError[DigitalKinError]
 
-              
+                              digitalkin.exceptions.DigitalKinError --> digitalkin.services.user_profile.UserProfileServiceError
+                
+
 
               click digitalkin.services.user_profile.UserProfileServiceError href "" "digitalkin.services.user_profile.UserProfileServiceError"
+              click digitalkin.exceptions.DigitalKinError href "" "digitalkin.exceptions.DigitalKinError"
 ```
 
 Base exception for UserProfile service errors.
@@ -46041,16 +60827,19 @@ Methods:
 ##### check_resource_access
 
 ```python
-check_resource_access(resource_type: int, resource_id: str) -> bool
+check_resource_access(
+    resource: Literal["setup_id", "module_id", "mission_id", "storage_id", "file_id"],
+    resource_id: str,
+) -> bool
 ```
 
 Check whether the caller may access a resource.
 
 Parameters:
 
-- ###### **`resource_type`**
+- ###### **`resource`**
 
-  (`int`) – The ResourceType enum value (e.g. RESOURCE_TYPE_SETUP).
+  (`Literal['setup_id', 'module_id', 'mission_id', 'storage_id', 'file_id']`) – The resource kind, named after the CheckResourceAccessRequest.resource oneof field.
 
 - ###### **`resource_id`**
 
@@ -46062,6 +60851,7 @@ Returns:
 
 Raises:
 
+- `ResourceNotFoundError` – The service holds no such resource (a UserProfileServiceError).
 - `UserProfileServiceError` – If the service call fails.
 
 ##### close
@@ -46161,16 +60951,19 @@ Parameters:
 ###### check_resource_access
 
 ```python
-check_resource_access(resource_type: int, resource_id: str) -> bool
+check_resource_access(
+    resource: Literal["setup_id", "module_id", "mission_id", "storage_id", "file_id"],
+    resource_id: str,
+) -> bool
 ```
 
 Local strategy: grant access (no access backend in local mode).
 
 Parameters:
 
-- ###### **`resource_type`**
+- ###### **`resource`**
 
-  (`int`) – The ResourceType enum value.
+  (`Literal['setup_id', 'module_id', 'mission_id', 'storage_id', 'file_id']`) – The resource kind.
 
 - ###### **`resource_id`**
 
@@ -46196,9 +60989,11 @@ get_user_profile() -> dict[str, Any] | None
 
 Get user profile from in-memory storage.
 
+Local mode has no cost backend totalling the mission, so `mission_cost` is 0.0 unless the stored profile carries one.
+
 Returns:
 
-- `dict[str, Any] | None` – User profile data, or None if not found.
+- `dict[str, Any] | None` – A copy of the stored profile plus mission_cost, or None if not found.
 
 #### exceptions
 
@@ -46206,17 +61001,43 @@ Exceptions for the user profile service.
 
 Classes:
 
+- **`ResourceNotFoundError`** – The access check does not know the resource: no such record, or an id that is not table:id.
 - **`UserProfileServiceError`** – Base exception for UserProfile service errors.
+
+##### ResourceNotFoundError
+
+```
+              flowchart TD
+              digitalkin.services.user_profile.exceptions.ResourceNotFoundError[ResourceNotFoundError]
+              digitalkin.services.user_profile.exceptions.UserProfileServiceError[UserProfileServiceError]
+              digitalkin.exceptions.DigitalKinError[DigitalKinError]
+
+                              digitalkin.services.user_profile.exceptions.UserProfileServiceError --> digitalkin.services.user_profile.exceptions.ResourceNotFoundError
+                                digitalkin.exceptions.DigitalKinError --> digitalkin.services.user_profile.exceptions.UserProfileServiceError
+                
+
+
+
+              click digitalkin.services.user_profile.exceptions.ResourceNotFoundError href "" "digitalkin.services.user_profile.exceptions.ResourceNotFoundError"
+              click digitalkin.services.user_profile.exceptions.UserProfileServiceError href "" "digitalkin.services.user_profile.exceptions.UserProfileServiceError"
+              click digitalkin.exceptions.DigitalKinError href "" "digitalkin.exceptions.DigitalKinError"
+```
+
+The access check does not know the resource: no such record, or an id that is not `table:id`.
 
 ##### UserProfileServiceError
 
 ```
               flowchart TD
               digitalkin.services.user_profile.exceptions.UserProfileServiceError[UserProfileServiceError]
+              digitalkin.exceptions.DigitalKinError[DigitalKinError]
 
-              
+                              digitalkin.exceptions.DigitalKinError --> digitalkin.services.user_profile.exceptions.UserProfileServiceError
+                
+
 
               click digitalkin.services.user_profile.exceptions.UserProfileServiceError href "" "digitalkin.services.user_profile.exceptions.UserProfileServiceError"
+              click digitalkin.exceptions.DigitalKinError href "" "digitalkin.exceptions.DigitalKinError"
 ```
 
 Base exception for UserProfile service errors.
@@ -46284,29 +61105,53 @@ Parameters:
 
 Methods:
 
+- **`channel_cache_key`** – Return the channel cache key for a config.
 - **`check_resource_access`** – Check whether the caller may access a resource (e.g. a setup).
 - **`close`** – Release this instance's pooled gRPC channel ref.
 - **`close_all_cached_channels`** – Close all cached channels, reset cache, and clear circuit breakers.
 - **`close_channel`** – Release this instance's ref on the cached channel.
-- **`evict_cached_channel`** – Force-close and remove a cached channel regardless of refcount.
+- **`evict_cached_channel`** – Drop a cached channel so the next dial to key opens a fresh connection.
 - **`exec_grpc_query`** – Execute a gRPC query with circuit breaker protection and retry.
 - **`get_user_profile`** – Get user profile by mission_id (which maps to user_id).
 - **`handle_grpc_errors`** – Handle gRPC errors for the given operation.
-- **`release_cached_channel`** – Decrement refcount for a cache key and close channel when last ref is released.
+- **`raise_on_error`** – Raise when a <Domain>Result outcome holds an OperationError.
+- **`release_cached_channel`** – Release one ref on channel and close it when the last ref is released.
+- **`successful_results`** – Keep the <Domain>Result items of a bulk response that hold an item.
+
+###### channel_cache_key
+
+```python
+channel_cache_key(config: ClientConfig) -> str
+```
+
+Return the channel cache key for a config.
+
+Parameters:
+
+- ###### **`config`**
+
+  (`ClientConfig`) – Client configuration for the channel.
+
+Returns:
+
+- `str` – address:security:compression.
 
 ###### check_resource_access
 
 ```python
-check_resource_access(resource_type: int, resource_id: str) -> bool
+check_resource_access(
+    resource: Literal["setup_id", "module_id", "mission_id", "storage_id", "file_id"],
+    resource_id: str,
+) -> bool
 ```
 
 Check whether the caller may access a resource (e.g. a setup).
 
 Parameters:
 
-- ###### **`resource_type`**
+- ###### **`resource`**
 
-  (`int`) – The ResourceType enum value (e.g. RESOURCE_TYPE_SETUP).
+  (`Literal['setup_id', 'module_id', 'mission_id', 'storage_id', 'file_id']`) – The CheckResourceAccessRequest.resource oneof field naming the resource kind.
 
 - ###### **`resource_id`**
 
@@ -46318,6 +61163,7 @@ Returns:
 
 Raises:
 
+- `ResourceNotFoundError` – The service answers the NOT_FOUND status: it holds no such resource, or the id is not a plain table:id. Raised past the handler, which would re-raise it as its base.
 - `UserProfileServiceError` – If the gRPC operation fails.
 
 ###### close
@@ -46346,7 +61192,7 @@ close_channel() -> None
 
 Release this instance's ref on the cached channel.
 
-The underlying channel is only closed when the last ref is released. When the last ref is released, the corresponding circuit breaker singleton is also removed to prevent unbounded accumulation.
+The underlying channel is only closed when the last ref is released. The service's circuit breaker and bulkhead are removed with it, unless another holder of the same `service_name` (on another channel) still serves the service.
 
 ###### evict_cached_channel
 
@@ -46354,9 +61200,9 @@ The underlying channel is only closed when the last ref is released. When the la
 evict_cached_channel(key: str) -> None
 ```
 
-Force-close and remove a cached channel regardless of refcount.
+Drop a cached channel so the next dial to `key` opens a fresh connection.
 
-Guarantees a fresh connection on re-dial: a channel left cached after a peer died can be wedged mid-reconnect, so a resume must not reuse it. A missing key is a no-op.
+A channel left cached after a peer died can be wedged mid-reconnect, so a resume must not reuse it. Current holders keep the evicted channel until they release it; it is closed on their last release. A missing key is a no-op.
 
 Parameters:
 
@@ -46372,6 +61218,8 @@ exec_grpc_query(
     request: Any,
     timeout: float | None = None,
     metadata: tuple[tuple[str, str], ...] | None = None,
+    *,
+    retry: bool = True,
 ) -> Any
 ```
 
@@ -46397,7 +61245,11 @@ Parameters:
 
 - ###### **`metadata`**
 
-  (`tuple[tuple[str, str], ...] | None`, default: `None` ) – Optional gRPC metadata pairs (e.g. an idempotency key); the same metadata is sent on every retry attempt.
+  (`tuple[tuple[str, str], ...] | None`, default: `None` ) – Optional gRPC metadata pairs; the same metadata is sent on every retry attempt. Without an x-idempotency-key among them, one is minted for this call: a resend the server already applied is recognised by a backend that reads it. A caller that sends the same write again later (a parked cost) passes its own.
+
+- ###### **`retry`**
+
+  (`bool`, default: `True` ) – Resend on a transient status. False sends the call once: for a write the backend cannot recognise as a resend.
 
 Returns:
 
@@ -46405,7 +61257,9 @@ Returns:
 
 Raises:
 
-- `ServerError` – gRPC error with status code and details for caller to handle.
+- `PermissionDeniedError` – The peer answered PERMISSION_DENIED (counted as an answer by the breaker).
+- `TransientServerError` – The circuit is open, or every attempt ended on a retryable status.
+- `ServerError` – The peer answered any other status, final for this request.
 
 ###### get_user_profile
 
@@ -46417,11 +61271,13 @@ Get user profile by mission_id (which maps to user_id).
 
 Returns:
 
-- `dict[str, Any] | None` – User profile data, or None if not found.
+- `dict[str, Any] | None` – User profile data, or None when the service answers NOT_FOUND, as a status (the
+- `dict[str, Any] | None` – service's answer for a mission without profile) or as the result's error.
 
 Raises:
 
-- `UserProfileServiceError` – If the gRPC operation fails.
+- `PermissionDeniedError` – If the service rejects the call with PERMISSION_DENIED.
+- `UserProfileServiceError` – If the gRPC operation fails, or the answer holds another error or no profile.
 
 ###### handle_grpc_errors
 
@@ -46450,22 +61306,79 @@ Yields:
 Raises:
 
 - `PermissionDeniedError` – Re-raised as-is so the authz status is never masked.
-- `ServerError` – For gRPC-related errors.
+- `TransientServerError` – No answer confirmed the call, unless failed_call_as_service_error is set.
+- `ServerError` – For gRPC-related errors, unless failed_call_as_service_error is set.
 - `service_error_class` – For service-specific errors if provided.
+
+###### raise_on_error
+
+```python
+raise_on_error(result: Any, service_error_class: type[Exception]) -> None
+```
+
+Raise when a `<Domain>Result` outcome holds an `OperationError`.
+
+Parameters:
+
+- ###### **`result`**
+
+  (`Any`) – A <Domain>Result message (oneof outcome with an error branch).
+
+- ###### **`service_error_class`**
+
+  (`type[Exception]`) – Exception raised with the error code and message.
+
+Raises:
+
+- `service_error_class` – When the outcome is an OperationError.
 
 ###### release_cached_channel
 
 ```python
-release_cached_channel(key: str) -> None
+release_cached_channel(key: str, channel: Channel) -> bool
 ```
 
-Decrement refcount for a cache key and close channel when last ref is released.
+Release one ref on `channel` and close it when the last ref is released.
+
+The ref is matched by channel identity: a holder of a channel that was evicted (and replaced under the same key) never decrements the replacement's refcount.
 
 Parameters:
 
 - ###### **`key`**
 
-  (`str`) – Channel cache key to release.
+  (`str`) – Channel cache key the channel was acquired under.
+
+- ###### **`channel`**
+
+  (`Channel`) – The channel the caller holds.
+
+Returns:
+
+- `bool` – True when this released the last ref and the channel was closed.
+
+###### successful_results
+
+```python
+successful_results(operation: str, results: Iterable[Any]) -> list[Any]
+```
+
+Keep the `<Domain>Result` items of a bulk response that hold an item.
+
+Every item holding an `OperationError` is dropped and logged with its content.
+
+Parameters:
+
+- ###### **`operation`**
+
+  (`str`) – RPC name, for the log line.
+
+- ###### **`results`**
+
+  (`Iterable[Any]`) – The results of a list or batch response.
+
+Returns:
+
+- `list[Any]` – The results whose outcome is not an OperationError, in order.
 
 #### user_profile_strategy
 
@@ -46519,16 +61432,19 @@ Methods:
 ###### check_resource_access
 
 ```python
-check_resource_access(resource_type: int, resource_id: str) -> bool
+check_resource_access(
+    resource: Literal["setup_id", "module_id", "mission_id", "storage_id", "file_id"],
+    resource_id: str,
+) -> bool
 ```
 
 Check whether the caller may access a resource.
 
 Parameters:
 
-- ###### **`resource_type`**
+- ###### **`resource`**
 
-  (`int`) – The ResourceType enum value (e.g. RESOURCE_TYPE_SETUP).
+  (`Literal['setup_id', 'module_id', 'mission_id', 'storage_id', 'file_id']`) – The resource kind, named after the CheckResourceAccessRequest.resource oneof field.
 
 - ###### **`resource_id`**
 
@@ -46540,6 +61456,7 @@ Returns:
 
 Raises:
 
+- `ResourceNotFoundError` – The service holds no such resource (a UserProfileServiceError).
 - `UserProfileServiceError` – If the service call fails.
 
 ###### close
@@ -46581,7 +61498,7 @@ Modules:
 - **`env_manager`** – Turn a module process's environment into the runtime configuration it needs.
 - **`env_template`** – Render a .env template from the declared settings classes.
 - **`exceptions`** – Exceptions for the DigitalKin utils package.
-- **`json_structure`** – Read a JSON document at the key paths a setup's structure map names.
+- **`json_structure`** – Read and edit a JSON document at the key paths a setup's structure map names.
 - **`llm_ready_schema`** – LLM-ready JSON schema generation for Pydantic models.
 - **`package_discover`** – Secure module discovery and import utility for trigger handlers.
 - **`proto_utils`** – Protobuf conversion utilities.
@@ -47251,7 +62168,7 @@ Dynamic schema utilities for runtime value refresh in Pydantic models.
 
 Mark fields as dynamic with `Annotated` metadata so their schema values can be refreshed at runtime via sync or async fetchers.
 
-See `docs/api/dynamic_schema.md` and `tests/utils/test_dynamic_schema.py`.
+See `docs/module_authoring.md` and `tests/utils/test_dynamic_schema.py`.
 
 Classes:
 
@@ -47468,6 +62385,7 @@ Methods:
 - **`server_credentials`** – Key, certificate and root CA the module serves with in secure mode.
 - **`services_mode`** – Execution mode of the service strategies.
 - **`unset_required`** – Names of the env_required variables left empty in the given settings.
+- **`variable_name`** – Environment variable a settings field is read from, as pydantic-settings reads it.
 
 ##### client_config
 
@@ -47499,7 +62417,7 @@ server_credentials() -> Credentials
 
 Key, certificate and root CA the module serves with in secure mode.
 
-Mirrors :meth:`client_config`: `SERVER_CHANNEL_CREDENTIALS__*` names the files explicitly, otherwise they are read from the `CERTIFICATE_CERT_VOLUME` directory. The root CA is returned only when `SERVER_CHANNEL_MTLS` is set, because handing it to gRPC turns on client authentication.
+Mirrors :meth:`client_config`: `SERVER_CHANNEL_CREDENTIALS__*` names the files explicitly, otherwise they are read from the `CERTIFICATE_CERT_VOLUME` directory. The root CA is returned only when `SERVER_CHANNEL_MTLS` is set, because handing it to gRPC turns on client authentication; under mTLS an explicit key pair without an explicit root takes the volume's `ca.crt`.
 
 Resolved on demand rather than cached: the server reads it once at startup.
 
@@ -47529,6 +62447,8 @@ unset_required(*settings: BaseSettings) -> list[str]
 
 Names of the `env_required` variables left empty in the given settings.
 
+Composed settings (a field holding another `BaseSettings`) are walked too, each under its own prefix, exactly as the template renders them.
+
 The same marker drives the minimum `.env` template, so what the template calls required is exactly what a module refuses to boot without.
 
 Parameters:
@@ -47539,7 +62459,31 @@ Parameters:
 
 Returns:
 
-- `list[str]` – The environment variable names whose value is empty.
+- `list[str]` – The environment variable names whose value is empty: None, or an empty string or collection.
+
+##### variable_name
+
+```python
+variable_name(settings: type[BaseSettings], field_name: str) -> str
+```
+
+Environment variable a settings field is read from, as pydantic-settings reads it.
+
+The validation alias replaces the prefixed field name (the first choice of an `AliasChoices`, the first key of an `AliasPath`); the serialization `alias` is never read. The name keeps its case only in a `case_sensitive` class.
+
+Parameters:
+
+- ###### **`settings`**
+
+  (`type[BaseSettings]`) – The settings class declaring the field.
+
+- ###### **`field_name`**
+
+  (`str`) – The field's attribute name.
+
+Returns:
+
+- `str` – The variable name.
 
 ### env_template
 
@@ -47623,10 +62567,14 @@ Classes:
 ```
               flowchart TD
               digitalkin.utils.exceptions.DiscoveryError[DiscoveryError]
+              digitalkin.exceptions.DigitalKinError[DigitalKinError]
 
-              
+                              digitalkin.exceptions.DigitalKinError --> digitalkin.utils.exceptions.DiscoveryError
+                
+
 
               click digitalkin.utils.exceptions.DiscoveryError href "" "digitalkin.utils.exceptions.DiscoveryError"
+              click digitalkin.exceptions.DigitalKinError href "" "digitalkin.exceptions.DigitalKinError"
 ```
 
 Raised when discovery fails due to invalid inputs.
@@ -47636,27 +62584,31 @@ Raised when discovery fails due to invalid inputs.
 ```
               flowchart TD
               digitalkin.utils.exceptions.UnsafePackageError[UnsafePackageError]
+              digitalkin.exceptions.DigitalKinError[DigitalKinError]
 
-              
+                              digitalkin.exceptions.DigitalKinError --> digitalkin.utils.exceptions.UnsafePackageError
+                
+
 
               click digitalkin.utils.exceptions.UnsafePackageError href "" "digitalkin.utils.exceptions.UnsafePackageError"
+              click digitalkin.exceptions.DigitalKinError href "" "digitalkin.exceptions.DigitalKinError"
 ```
 
 Raised when security constraints are violated during package discovery.
 
 ### json_structure
 
-Read a JSON document at the key paths a setup's structure map names.
+Read and edit a JSON document at the key paths a setup's structure map names.
 
-The *structure* is `{leaf key path: description}`, written by the agent that creates or updates a service setup and stored by the backend alongside the content. The SDK does not build it and does not judge it: `clip` bounds each description's length and nothing else, and `resolve` reads the paths it names so `DefaultSetup` can project content the way the backend does for `GetSetupRequest.structure_key`.
+The *structure* is `{leaf key path: description}`, written by the agent that creates or updates a service setup and stored by the backend alongside the content. The SDK does not build it and does not judge it: `clip` bounds each description's length and nothing else, and `resolve` reads the paths it names so `DefaultSetup` can project content the way the backend does for `GetSetupRequest.structure_key`. `patch`, `append` and `remove` edit one element in the same grammar, for the services manager actions of the same names; `prune`, `misplaced` and `forget` keep the map in step with those edits.
 
-The path grammar is a cross-repo contract: the agent writes it, the backend resolves it against stored JSON, and this reads it the same way. Three rules, normative:
+The path grammar is the SDK's: the agent writes it and this reads it. Three rules, normative:
 
 - a plain object key joins with `.` — `prompts.system`;
 - a key that is empty or carries `.` `[` `]` `"` `\\` is bracket-quoted with `"`, with `"` and `\\` backslash-escaped — `limits["max.tokens"]`;
 - a list element is indexed — `tools[0]`.
 
-A resolver that splits naively on `.` gets the second rule wrong silently, returning the wrong key or nothing. That is the one real interop risk in the design.
+The setup backend does not read the second rule: it matches the whole text against a top-level key, else reads `[n]` as an index and splits on `.`. `dotted` writes a path in that form; a path it cannot express is read whole and resolved here.
 
 Classes:
 
@@ -47668,8 +62620,100 @@ Length-bounding and path access over the structure map.
 
 Methods:
 
+- **`append`** – Add a new element in place: a missing object key, or one more item of a list.
+- **`canonical`** – Write a list index joined with "." (items.0.title) the grammar's way (items[0].title).
+- **`child`** – Name the element segment under path in the path grammar.
 - **`clip`** – Bound each description's length, leaving every entry in place.
+- **`dotted`** – Write a path the way the setup backend resolves GetSetupRequest.structure_key.
+- **`fit`** – Measure the longest start (or end) of text that fits budget characters as a JSON string.
+- **`forget`** – Update a map for the removal of the element at path.
+- **`misplaced`** – List the entries that do not describe the element written at path.
+- **`nested`** – Find two paths where one names an element inside the other.
+- **`page`** – Cut one page out of a list or an object (its keys sorted).
+- **`patch`** – Replace, in place, the value at a path that already exists.
+- **`place`** – Write value at path in place, whatever is there.
+- **`prune`** – Drop the map entries describing the element at path: itself and everything under it.
+- **`remove`** – Remove, in place, the element at a path that exists: an object key or a list item.
 - **`resolve`** – Read the values at exactly paths.
+
+##### append
+
+```python
+append(content: dict[str, Any], path: str, value: Any) -> str
+```
+
+Add a new element in place: a missing object key, or one more item of a list.
+
+A path naming a list pushes `value` at its end. A path whose tail is missing creates it, along with any missing parent objects. `content` is left untouched on refusal.
+
+Parameters:
+
+- ###### **`content`**
+
+  (`dict[str, Any]`) – The document to edit.
+
+- ###### **`path`**
+
+  (`str`) – A key path in the grammar above.
+
+- ###### **`value`**
+
+  (`Any`) – The JSON value to add.
+
+Returns:
+
+- `str` – The path of the added element, which resolve reads back.
+
+Raises:
+
+- `ValueError` – The path is empty or malformed, names an existing value that is not a list, or crosses a list index or a non-object that does not exist.
+
+##### canonical
+
+```python
+canonical(content: Any, path: str) -> str
+```
+
+Write a list index joined with "." (`items.0.title`) the grammar's way (`items[0].title`).
+
+Models (Gemini) often index a list that way. The setup backend reads both forms, but this grammar, the map and the edits key a list element by its bracket form only. A digit key becomes an index only where `content` holds a list at that point: an object key `"0"` stays a key, and so does a digit key below an element that does not exist yet.
+
+Parameters:
+
+- ###### **`content`**
+
+  (`Any`) – The document the path addresses.
+
+- ###### **`path`**
+
+  (`str`) – A key path from the model.
+
+Returns:
+
+- `str` – The path in the grammar's form; path itself when it has nothing to rewrite or is malformed
+- `str` – (the caller's own parse refuses it).
+
+##### child
+
+```python
+child(path: str | None, segment: str | int) -> str
+```
+
+Name the element `segment` under `path` in the path grammar.
+
+Parameters:
+
+- ###### **`path`**
+
+  (`str | None`) – The parent's key path; None for the document root.
+
+- ###### **`segment`**
+
+  (`str | int`) – An object key or a list index.
+
+Returns:
+
+- `str` – The child's key path, its key bracket-quoted when the grammar requires it.
 
 ##### clip
 
@@ -47691,6 +62735,288 @@ Returns:
 
 - `dict[str, str]` – The same entries, each description at most \_DESCRIPTION_CHARS long with a
 - `dict[str, str]` – trailing ellipsis where it was cut.
+
+##### dotted
+
+```python
+dotted(path: str) -> str | None
+```
+
+Write a path the way the setup backend resolves `GetSetupRequest.structure_key`.
+
+The backend matches the whole text against a top-level key first, then splits on `.` after reading `[n]` as an index; it knows no quoting. One key is sent bare only when that walk reads the same key (no `.`, no `[n]`): `["notes.md"]` absent at the top would be walked to `notes` → `md`. A longer path is sent when none of its keys is empty or holds `.` `[` `]` and no index is negative. The empty path (the whole document) and a leading index (the content is an object) are not sent.
+
+Parameters:
+
+- ###### **`path`**
+
+  (`str`) – A key path in the grammar above.
+
+Returns:
+
+- `str | None` – The path in the backend's form, or None when the backend cannot address it as this grammar does.
+
+Raises:
+
+- `ValueError` – The path is malformed.
+
+##### fit
+
+```python
+fit(text: str, budget: int, *, tail: bool = False) -> int
+```
+
+Measure the longest start (or end) of `text` that fits `budget` characters as a JSON string.
+
+Escapes count (a quote takes two characters, a control character six), and so do the two quotes.
+
+Parameters:
+
+- ###### **`text`**
+
+  (`str`) – The text to measure.
+
+- ###### **`budget`**
+
+  (`int`) – The most JSON characters the piece may take.
+
+- ###### **`tail`**
+
+  (`bool`, default: `False` ) – Measure the end of text instead of its start.
+
+Returns:
+
+- `int` – The piece's length in characters, from 0 to len(text).
+
+##### forget
+
+```python
+forget(structure: dict[str, str], path: str) -> dict[str, str]
+```
+
+Update a map for the removal of the element at `path`.
+
+The element's entries are dropped (:meth:`prune`). When it was a list item, the entries of the later items of that list move down one index, as the items did; each renamed entry is logged. A stored entry that cannot be parsed is kept as is.
+
+Parameters:
+
+- ###### **`structure`**
+
+  (`dict[str, str]`) – The stored map; left untouched.
+
+- ###### **`path`**
+
+  (`str`) – A key path in the grammar above, naming the removed element.
+
+Returns:
+
+- `dict[str, str]` – The map describing the content after the removal.
+
+Raises:
+
+- `ValueError` – path is empty, malformed, or carries a negative list index.
+
+##### misplaced
+
+```python
+misplaced(entries: dict[str, str], content: dict[str, Any], path: str) -> list[str]
+```
+
+List the entries that do not describe the element written at `path`.
+
+An edit's entries must name that element or something inside it, and resolve in the edited content. Anything else would describe another element — an item pushed onto a list lands at an index the caller may have guessed wrong — or a key that is not there.
+
+Parameters:
+
+- ###### **`entries`**
+
+  (`dict[str, str]`) – The map entries the edit carries.
+
+- ###### **`content`**
+
+  (`dict[str, Any]`) – The edited document.
+
+- ###### **`path`**
+
+  (`str`) – The path of the written element.
+
+Returns:
+
+- `list[str]` – The misplaced entry paths, in order; empty when every entry is in place.
+
+Raises:
+
+- `ValueError` – path or an entry is empty, malformed, or carries a negative list index; a refused entry is named in the message.
+
+##### nested
+
+```python
+nested(paths: list[str]) -> tuple[str, str] | None
+```
+
+Find two paths where one names an element inside the other.
+
+Parameters:
+
+- ###### **`paths`**
+
+  (`list[str]`) – Key paths in the grammar above.
+
+Returns:
+
+- `tuple[str, str] | None` – The first (outer, inner) pair found, or None; equal paths are not nested.
+
+Raises:
+
+- `ValueError` – A path is empty, malformed, or carries a negative list index.
+
+##### page
+
+```python
+page(
+    value: list[Any] | dict[str, Any], offset: int, limit: int | None, budget: int
+) -> tuple[list[Any] | dict[str, Any], int | None]
+```
+
+Cut one page out of a list or an object (its keys sorted).
+
+A page holds items from `offset` while there are fewer than `limit` and its JSON stays within `budget` characters; it always holds one item when one remains, so paging progresses even past an item larger than the budget. An object is paged in sorted key order: a protobuf Struct comes back in a different key order from one read to the next, so a position in its stored order would skip or repeat keys across pages.
+
+Parameters:
+
+- ###### **`value`**
+
+  (`list[Any] | dict[str, Any]`) – The list or object to page.
+
+- ###### **`offset`**
+
+  (`int`) – The first item of the page.
+
+- ###### **`limit`**
+
+  (`int | None`) – The most items the page may hold; None for as many as fit.
+
+- ###### **`budget`**
+
+  (`int`) – The most JSON characters a page may take.
+
+Returns:
+
+- `tuple[list[Any] | dict[str, Any], int | None]` – The page, of the same type as value, and the offset of the next page, None after the last.
+
+##### patch
+
+```python
+patch(content: dict[str, Any], path: str, value: Any) -> None
+```
+
+Replace, in place, the value at a path that already exists.
+
+Parameters:
+
+- ###### **`content`**
+
+  (`dict[str, Any]`) – The document to edit.
+
+- ###### **`path`**
+
+  (`str`) – A key path in the grammar above, naming an existing element.
+
+- ###### **`value`**
+
+  (`Any`) – The JSON value to put there.
+
+Raises:
+
+- `ValueError` – The path is empty, malformed, or names nothing in content.
+
+##### place
+
+```python
+place(content: dict[str, Any], path: str, value: Any, at: int | None = None) -> bool
+```
+
+Write `value` at `path` in place, whatever is there.
+
+A list at `path` gets `value` pushed onto it (each of its items when `value` is a list), or inserted at index `at`; another existing value is replaced; a missing path is created as `append` does.
+
+Parameters:
+
+- ###### **`content`**
+
+  (`dict[str, Any]`) – The document to edit.
+
+- ###### **`path`**
+
+  (`str`) – A key path in the grammar above.
+
+- ###### **`value`**
+
+  (`Any`) – The JSON value to write.
+
+- ###### **`at`**
+
+  (`int | None`, default: `None` ) – Where to insert in the list at path; None pushes at its end.
+
+Returns:
+
+- `bool` – True when an existing value other than a list was replaced.
+
+Raises:
+
+- `ValueError` – The path is malformed or crosses a list index or a non-object that does not exist, or at is given for a value that is not a list or is out of its bounds.
+
+##### prune
+
+```python
+prune(structure: dict[str, str], path: str) -> dict[str, str]
+```
+
+Drop the map entries describing the element at `path`: itself and everything under it.
+
+Called before an edit's own entries go in, so the map never keeps describing what the edit replaced. Entries are compared segment by segment, so `["llm"].model` is under `llm`. A stored entry that cannot be parsed is kept: the map is never judged.
+
+Parameters:
+
+- ###### **`structure`**
+
+  (`dict[str, str]`) – The stored map; left untouched.
+
+- ###### **`path`**
+
+  (`str`) – A key path in the grammar above, naming the edited element.
+
+Returns:
+
+- `dict[str, str]` – The entries outside that element.
+
+Raises:
+
+- `ValueError` – path is empty, malformed, or carries a negative list index.
+
+##### remove
+
+```python
+remove(content: dict[str, Any], path: str) -> None
+```
+
+Remove, in place, the element at a path that exists: an object key or a list item.
+
+Removing a list item moves every later item down one index.
+
+Parameters:
+
+- ###### **`content`**
+
+  (`dict[str, Any]`) – The document to edit.
+
+- ###### **`path`**
+
+  (`str`) – A key path in the grammar above, naming an existing element.
+
+Raises:
+
+- `ValueError` – The path is empty, malformed, carries a negative index, or names nothing.
 
 ##### resolve
 
@@ -47749,6 +63075,8 @@ sort(value: JsonSchemaValue, parent_key: str | None = None) -> JsonSchemaValue
 
 Sort the keys of the schema in a specific order.
 
+The field names under `properties` keep their declared order.
+
 Parameters:
 
 - ###### **`value`**
@@ -47779,6 +63107,8 @@ inline_refs(schema: dict) -> dict
 ```
 
 Recursively resolve and inline all $ref in the schema.
+
+A `$ref` is read only where a subschema is expected (`properties` values, `items`, `anyOf` entries, `$defs`...), never inside `default`, `const`, `enum` or `examples`, and never as a property name. The keys beside a `$ref` (a field's description, default) are kept over the definition's. A definition met again inside itself is not inlined: only the keys beside that `$ref` remain.
 
 Parameters:
 
@@ -48060,11 +63390,14 @@ Classes:
 
 Compile a Pydantic model from a config-setup JSON schema and validate content against it.
 
-Mirrors the schema's own strictness rather than a loose superset: objects reject non-objects, arrays type their elements, `enum`/`const` become closed `Literal` choices, a field is nullable only when the schema says so, undeclared keys are forbidden unless `additionalProperties` is `true`, scalars are validated in strict mode (no `"2"`→number or `true`→number coercion), strings reject control characters, and numeric/array/string constraints are enforced. An empty schema is a no-op; the module's own `ConfigSetupModule` stays the authoritative check.
+Mirrors the schema's own strictness rather than a loose superset: objects reject non-objects, arrays type their elements, `enum`/`const` become closed `Literal` choices (a boolean and a number never stand for each other), every `anyOf`/`oneOf` branch and every listed type is accepted, a field is nullable only when the schema says so, undeclared keys are forbidden unless `additionalProperties` is `true` or a schema they must match, scalars are validated in strict mode (no `"2"`→number or `true`→number coercion), strings reject control characters, and numeric/array/string constraints are enforced on the type they apply to, wherever the schema declares them (property, union branch, `items`, `$ref` target, `additionalProperties`). An empty schema is a no-op; the module's own `ConfigSetupModule` stays the authoritative check.
 
 Methods:
 
 - **`reject_control_chars`** – Refuse C0 control characters (except tab/newline/carriage-return) in a string.
+- **`reject_escaped_text`** – Refuse a text whose line breaks and accents were written out as escape sequences.
+- **`reject_non_finite_numbers`** – Refuse a NaN or infinite number, which JSON cannot hold.
+- **`reject_oversized_documentation`** – Refuse a setup documentation longer than the protocol carries.
 - **`reject_oversized_output_format_spec`** – Refuse an output_format_spec that reaches the length the setup cannot carry.
 - **`reject_unsafe_keys`** – Refuse content keys carrying characters persistence silently drops or mangles.
 - **`validate`** – Validate content against schema.
@@ -48084,6 +63417,74 @@ Returns:
 Raises:
 
 - `ValueError` – The string carries a control character (e.g. a NUL byte or ANSI escape), which downstream consumers persist verbatim and mis-render.
+
+##### reject_escaped_text
+
+```python
+reject_escaped_text(value: Any) -> Any
+```
+
+Refuse a text whose line breaks and accents were written out as escape sequences.
+
+A model sometimes escapes a text a second time inside its tool call: the value then holds the characters `\\n` and `\\u00e9` instead of a line break and an `é`, and is stored that way with `success:true`. Such a text is all ASCII, has no real line break, and holds a `\\uXXXX` sequence or at least two `\\n`; one `\\n` (a Windows path, a regex) is left alone. Recurses through nested objects and arrays.
+
+Parameters:
+
+- ###### **`value`**
+
+  (`Any`) – A text, or the content (or part of it) about to be written.
+
+Returns:
+
+- `Any` – The value unchanged when no text looks escaped twice.
+
+Raises:
+
+- `ValueError` – A text looks escaped twice; the message names its path.
+
+##### reject_non_finite_numbers
+
+```python
+reject_non_finite_numbers(content: dict[str, Any]) -> dict[str, Any]
+```
+
+Refuse a NaN or infinite number, which JSON cannot hold.
+
+A protobuf Struct carries one, so the backend stores the write, but the answer cannot be read back (`MessageToDict` refuses it): the caller is told a stored write failed, and a retry stores it twice. Recurses through nested objects and arrays.
+
+Parameters:
+
+- ###### **`content`**
+
+  (`dict[str, Any]`) – The setup content about to be written.
+
+Returns:
+
+- `dict[str, Any]` – The content unchanged when every number is finite.
+
+Raises:
+
+- `ValueError` – A number is NaN or infinite; the message names its path.
+
+##### reject_oversized_documentation
+
+```python
+reject_oversized_documentation(documentation: str) -> None
+```
+
+Refuse a setup documentation longer than the protocol carries.
+
+`documentation` is `max_len: 300` on the setup requests, versions and registry summaries. Reject before the write, with the actual size, rather than leave the backend to refuse it with an error that names neither the field nor the limit.
+
+Parameters:
+
+- ###### **`documentation`**
+
+  (`str`) – The documentation about to be written.
+
+Raises:
+
+- `ValueError` – It is over 300 characters.
 
 ##### reject_oversized_output_format_spec
 

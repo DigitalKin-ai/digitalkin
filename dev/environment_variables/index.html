@@ -1,0 +1,2396 @@
+
+<!doctype html>
+<html lang="en" class="no-js">
+  <head>
+    
+      <meta charset="utf-8">
+      <meta name="viewport" content="width=device-width,initial-scale=1">
+      
+        <meta name="description" content="A modular framework for building AI agents with gRPC servers and flexible service strategies">
+      
+      
+      
+        <link rel="canonical" href="https://digitalkin.com/dev/environment_variables/">
+      
+      
+        <link rel="prev" href="../operations/">
+      
+      
+        <link rel="next" href="../testing/">
+      
+      
+        
+      
+      
+      <link rel="icon" href="../assets/logo.png">
+      <meta name="generator" content="mkdocs-ProperDocs 1.6.7, mkdocs-material-9.8.0">
+    
+    
+      
+        <title>Environment variables - DigitalKin</title>
+      
+    
+    
+      <link rel="stylesheet" href="../assets/stylesheets/main.57a0d79d.min.css">
+      
+        
+        <link rel="stylesheet" href="../assets/stylesheets/palette.fb2fffe2.min.css">
+      
+      
+
+
+    
+    
+      
+    
+    
+      
+        
+        
+        <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+        <link rel="stylesheet" href="https://fonts.googleapis.com/css?family=Roboto:300,300i,400,400i,700,700i%7CRoboto+Mono:400,400i,700,700i&display=fallback">
+        <style>:root{--md-text-font:"Roboto";--md-code-font:"Roboto Mono"}</style>
+      
+    
+    
+      <link rel="stylesheet" href="../assets/_markdown_exec_pyodide.css">
+    
+      <link rel="stylesheet" href="../assets/_mkdocstrings.css">
+    
+    <script>__md_scope=new URL("..",location),__md_hash=e=>[...e].reduce(((e,_)=>(e<<5)-e+_.charCodeAt(0)),0),__md_get=(e,_=localStorage,t=__md_scope)=>JSON.parse(_.getItem(t.pathname+"."+e)),__md_set=(e,_,t=localStorage,a=__md_scope)=>{try{t.setItem(a.pathname+"."+e,JSON.stringify(_))}catch(e){}}</script>
+    
+      
+
+    
+    
+  </head>
+  
+  
+    
+    
+      
+    
+    
+    
+    
+    <body dir="ltr" data-md-color-scheme="default" data-md-color-primary="indigo" data-md-color-accent="indigo">
+  
+    
+    <input class="md-toggle" data-md-toggle="drawer" type="checkbox" id="__drawer" autocomplete="off">
+    <input class="md-toggle" data-md-toggle="search" type="checkbox" id="__search" autocomplete="off">
+    <label class="md-overlay" for="__drawer"></label>
+    <div data-md-component="skip">
+      
+        
+        <a href="#environment-variables" class="md-skip">
+          Skip to content
+        </a>
+      
+    </div>
+    <div data-md-component="announce">
+      
+    </div>
+    
+      <div data-md-color-scheme="default" data-md-component="outdated" hidden>
+        
+      </div>
+    
+    
+      
+
+  
+
+<header class="md-header md-header--shadow md-header--lifted" data-md-component="header">
+  <nav class="md-header__inner md-grid" aria-label="Header">
+    <a href=".." title="DigitalKin" class="md-header__button md-logo" aria-label="DigitalKin" data-md-component="logo">
+      
+  <img src="../assets/logo.png" alt="logo">
+
+    </a>
+    <label class="md-header__button md-icon" for="__drawer">
+      
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M3 6h18v2H3zm0 5h18v2H3zm0 5h18v2H3z"/></svg>
+    </label>
+    <div class="md-header__title" data-md-component="header-title">
+      <div class="md-header__ellipsis">
+        <div class="md-header__topic">
+          <span class="md-ellipsis">
+            DigitalKin
+          </span>
+        </div>
+        <div class="md-header__topic" data-md-component="header-topic">
+          <span class="md-ellipsis">
+            
+              Environment variables
+            
+          </span>
+        </div>
+      </div>
+    </div>
+    
+      
+        <form class="md-header__option" data-md-component="palette">
+  
+    
+    
+    
+    <input class="md-option" data-md-color-media="(prefers-color-scheme)" data-md-color-scheme="default" data-md-color-primary="indigo" data-md-color-accent="indigo"  aria-label="Switch to light mode"  type="radio" name="__palette" id="__palette_0">
+    
+      <label class="md-header__button md-icon" title="Switch to light mode" for="__palette_1" hidden>
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="m14.3 16-.7-2h-3.2l-.7 2H7.8L11 7h2l3.2 9zM20 8.69V4h-4.69L12 .69 8.69 4H4v4.69L.69 12 4 15.31V20h4.69L12 23.31 15.31 20H20v-4.69L23.31 12zm-9.15 3.96h2.3L12 9z"/></svg>
+      </label>
+    
+  
+    
+    
+    
+    <input class="md-option" data-md-color-media="(prefers-color-scheme: light)" data-md-color-scheme="default" data-md-color-primary="teal" data-md-color-accent="purple"  aria-label="Switch to dark mode"  type="radio" name="__palette" id="__palette_1">
+    
+      <label class="md-header__button md-icon" title="Switch to dark mode" for="__palette_2" hidden>
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 7a5 5 0 0 1 5 5 5 5 0 0 1-5 5 5 5 0 0 1-5-5 5 5 0 0 1 5-5m0 2a3 3 0 0 0-3 3 3 3 0 0 0 3 3 3 3 0 0 0 3-3 3 3 0 0 0-3-3m0-7 2.39 3.42C13.65 5.15 12.84 5 12 5s-1.65.15-2.39.42zM3.34 7l4.16-.35A7.2 7.2 0 0 0 5.94 8.5c-.44.74-.69 1.5-.83 2.29zm.02 10 1.76-3.77a7.131 7.131 0 0 0 2.38 4.14zM20.65 7l-1.77 3.79a7.02 7.02 0 0 0-2.38-4.15zm-.01 10-4.14.36c.59-.51 1.12-1.14 1.54-1.86.42-.73.69-1.5.83-2.29zM12 22l-2.41-3.44c.74.27 1.55.44 2.41.44.82 0 1.63-.17 2.37-.44z"/></svg>
+      </label>
+    
+  
+    
+    
+    
+    <input class="md-option" data-md-color-media="(prefers-color-scheme: dark)" data-md-color-scheme="slate" data-md-color-primary="black" data-md-color-accent="lime"  aria-label="Switch to system preference"  type="radio" name="__palette" id="__palette_2">
+    
+      <label class="md-header__button md-icon" title="Switch to system preference" for="__palette_0" hidden>
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="m17.75 4.09-2.53 1.94.91 3.06-2.63-1.81-2.63 1.81.91-3.06-2.53-1.94L12.44 4l1.06-3 1.06 3zm3.5 6.91-1.64 1.25.59 1.98-1.7-1.17-1.7 1.17.59-1.98L15.75 11l2.06-.05L18.5 9l.69 1.95zm-2.28 4.95c.83-.08 1.72 1.1 1.19 1.85-.32.45-.66.87-1.08 1.27C15.17 23 8.84 23 4.94 19.07c-3.91-3.9-3.91-10.24 0-14.14.4-.4.82-.76 1.27-1.08.75-.53 1.93.36 1.85 1.19-.27 2.86.69 5.83 2.89 8.02a9.96 9.96 0 0 0 8.02 2.89m-1.64 2.02a12.08 12.08 0 0 1-7.8-3.47c-2.17-2.19-3.33-5-3.49-7.82-2.81 3.14-2.7 7.96.31 10.98 3.02 3.01 7.84 3.12 10.98.31"/></svg>
+      </label>
+    
+  
+</form>
+      
+    
+    
+      <script>var palette=__md_get("__palette");if(palette&&palette.color){if("(prefers-color-scheme)"===palette.color.media){var media=matchMedia("(prefers-color-scheme: light)"),input=document.querySelector(media.matches?"[data-md-color-media='(prefers-color-scheme: light)']":"[data-md-color-media='(prefers-color-scheme: dark)']");palette.color.media=input.getAttribute("data-md-color-media"),palette.color.scheme=input.getAttribute("data-md-color-scheme"),palette.color.primary=input.getAttribute("data-md-color-primary"),palette.color.accent=input.getAttribute("data-md-color-accent")}for(var[key,value]of Object.entries(palette.color))document.body.setAttribute("data-md-color-"+key,value)}</script>
+    
+    
+    
+      
+      
+        <label class="md-header__button md-icon" for="__search">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 3A6.5 6.5 0 0 1 16 9.5c0 1.61-.59 3.09-1.56 4.23l.27.27h.79l5 5-1.5 1.5-5-5v-.79l-.27-.27A6.52 6.52 0 0 1 9.5 16 6.5 6.5 0 0 1 3 9.5 6.5 6.5 0 0 1 9.5 3m0 2C7 5 5 7 5 9.5S7 14 9.5 14 14 12 14 9.5 12 5 9.5 5"/></svg>
+        </label>
+        <div class="md-search" data-md-component="search" role="dialog">
+  <label class="md-search__overlay" for="__search"></label>
+  <div class="md-search__inner" role="search">
+    <form class="md-search__form" name="search">
+      <input type="text" class="md-search__input" name="query" aria-label="Search" placeholder="Search" autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false" data-md-component="search-query" required>
+      <label class="md-search__icon md-icon" for="__search">
+        
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 3A6.5 6.5 0 0 1 16 9.5c0 1.61-.59 3.09-1.56 4.23l.27.27h.79l5 5-1.5 1.5-5-5v-.79l-.27-.27A6.52 6.52 0 0 1 9.5 16 6.5 6.5 0 0 1 3 9.5 6.5 6.5 0 0 1 9.5 3m0 2C7 5 5 7 5 9.5S7 14 9.5 14 14 12 14 9.5 12 5 9.5 5"/></svg>
+        
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M20 11v2H8l5.5 5.5-1.42 1.42L4.16 12l7.92-7.92L13.5 5.5 8 11z"/></svg>
+      </label>
+      <nav class="md-search__options" aria-label="Search">
+        
+        <button type="reset" class="md-search__icon md-icon" title="Clear" aria-label="Clear" tabindex="-1">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M19 6.41 17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg>
+        </button>
+      </nav>
+      
+        <div class="md-search__suggest" data-md-component="search-suggest"></div>
+      
+    </form>
+    <div class="md-search__output">
+      <div class="md-search__scrollwrap" tabindex="0" data-md-scrollfix>
+        <div class="md-search-result" data-md-component="search-result">
+          <div class="md-search-result__meta">
+            Initializing search
+          </div>
+          <ol class="md-search-result__list" role="presentation"></ol>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+      
+    
+    
+      <div class="md-header__source">
+        <a href="https://github.com/DigitalKin-ai/digitalkin" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M439.6 236.1 244 40.5c-5.4-5.5-12.8-8.5-20.4-8.5s-15 3-20.4 8.4L162.5 81l51.5 51.5c27.1-9.1 52.7 16.8 43.4 43.7l49.7 49.7c34.2-11.8 61.2 31 35.5 56.7-26.5 26.5-70.2-2.9-56-37.3L240.3 199v121.9c25.3 12.5 22.3 41.8 9.1 55-6.4 6.4-15.2 10.1-24.3 10.1s-17.8-3.6-24.3-10.1c-17.6-17.6-11.1-46.9 11.2-56v-123c-20.8-8.5-24.6-30.7-18.6-45L142.6 101 8.5 235.1C3 240.6 0 247.9 0 255.5s3 15 8.5 20.4l195.6 195.7c5.4 5.4 12.7 8.4 20.4 8.4s15-3 20.4-8.4l194.7-194.7c5.4-5.4 8.4-12.8 8.4-20.4s-3-15-8.4-20.4"/></svg>
+  </div>
+  <div class="md-source__repository">
+    DigitalKin-ai/digitalkin
+  </div>
+</a>
+      </div>
+    
+  </nav>
+  
+    
+      
+<nav class="md-tabs" aria-label="Tabs" data-md-component="tabs">
+  <div class="md-grid">
+    <ul class="md-tabs__list">
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href=".." class="md-tabs__link">
+        
+  
+  
+    
+  
+  Home
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../architecture/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  Architecture
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../module_authoring/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  Writing modules
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    
+    
+      <li class="md-tabs__item">
+        <a href="../gateway_protocol/" class="md-tabs__link">
+          
+  
+  
+  Contracts
+
+        </a>
+      </li>
+    
+  
+
+      
+        
+  
+  
+  
+    
+  
+  
+    
+    
+      <li class="md-tabs__item md-tabs__item--active">
+        <a href="../operations/" class="md-tabs__link">
+          
+  
+  
+  Operations
+
+        </a>
+      </li>
+    
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../testing/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  Testing
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../changelog/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  Changelog
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../api/api/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  API reference
+
+      </a>
+    </li>
+  
+
+      
+    </ul>
+  </div>
+</nav>
+    
+  
+</header>
+    
+    <div class="md-container" data-md-component="container">
+      
+      
+        
+      
+      <main class="md-main" data-md-component="main">
+        <div class="md-main__inner md-grid">
+          
+            
+              
+              <div class="md-sidebar md-sidebar--primary" data-md-component="sidebar" data-md-type="navigation" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+
+  
+
+
+<nav class="md-nav md-nav--primary md-nav--lifted" aria-label="Navigation" data-md-level="0">
+  <label class="md-nav__title" for="__drawer">
+    <a href=".." title="DigitalKin" class="md-nav__button md-logo" aria-label="DigitalKin" data-md-component="logo">
+      
+  <img src="../assets/logo.png" alt="logo">
+
+    </a>
+    DigitalKin
+  </label>
+  
+    <div class="md-nav__source">
+      <a href="https://github.com/DigitalKin-ai/digitalkin" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M439.6 236.1 244 40.5c-5.4-5.5-12.8-8.5-20.4-8.5s-15 3-20.4 8.4L162.5 81l51.5 51.5c27.1-9.1 52.7 16.8 43.4 43.7l49.7 49.7c34.2-11.8 61.2 31 35.5 56.7-26.5 26.5-70.2-2.9-56-37.3L240.3 199v121.9c25.3 12.5 22.3 41.8 9.1 55-6.4 6.4-15.2 10.1-24.3 10.1s-17.8-3.6-24.3-10.1c-17.6-17.6-11.1-46.9 11.2-56v-123c-20.8-8.5-24.6-30.7-18.6-45L142.6 101 8.5 235.1C3 240.6 0 247.9 0 255.5s3 15 8.5 20.4l195.6 195.7c5.4 5.4 12.7 8.4 20.4 8.4s15-3 20.4-8.4l194.7-194.7c5.4-5.4 8.4-12.8 8.4-20.4s-3-15-8.4-20.4"/></svg>
+  </div>
+  <div class="md-source__repository">
+    DigitalKin-ai/digitalkin
+  </div>
+</a>
+    </div>
+  
+  <ul class="md-nav__list" data-md-scrollfix>
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href=".." class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Home
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../architecture/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Architecture
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../module_authoring/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Writing modules
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+      
+      
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_4" >
+        
+          
+          <label class="md-nav__link" for="__nav_4" id="__nav_4_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Contracts
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_4_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_4">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Contracts
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../gateway_protocol/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Gateway protocol
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../agui_events/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    AG-UI events
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+    
+  
+  
+  
+    
+    
+    
+    
+      
+        
+        
+      
+      
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--active md-nav__item--section md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_5" checked>
+        
+          
+          <label class="md-nav__link" for="__nav_5" id="__nav_5_label" tabindex="">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Operations
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_5_label" aria-expanded="true">
+          <label class="md-nav__title" for="__nav_5">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Operations
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../operations/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Deploy and tune
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+    
+  
+  
+  
+    <li class="md-nav__item md-nav__item--active">
+      
+      <input class="md-nav__toggle md-toggle" type="checkbox" id="__toc">
+      
+      
+        
+      
+      
+        <label class="md-nav__link md-nav__link--active" for="__toc">
+          
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Environment variables
+  
+
+    
+  </span>
+  
+  
+
+          <span class="md-nav__icon md-icon"></span>
+        </label>
+      
+      <a href="./" class="md-nav__link md-nav__link--active">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Environment variables
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+      
+        
+
+<nav class="md-nav md-nav--secondary" aria-label="Table of contents">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      Table of contents
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#what-a-module-gets-for-free" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        What a module gets for free
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="What a module gets for free">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#sdk-variable-families" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        SDK variable families
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#adding-variables-to-a-module" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Adding variables to a module
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Adding variables to a module">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#reading-a-variable" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Reading a variable
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#refusing-to-boot-without-the-required-variables" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Refusing to boot without the required variables
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#testing" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Testing
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#field-markers" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Field markers
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#generating-the-templates" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Generating the templates
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Generating the templates">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#in-a-module" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        In a module
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#adding-a-variable-to-the-sdk" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Adding a variable to the SDK
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Adding a variable to the SDK">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#does-it-belong-in-the-sdk" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Does it belong in the SDK?
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#steps" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Steps
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#special-cases" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Special cases
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#pitfalls" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Pitfalls
+      
+    </span>
+  </a>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+      
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../testing/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Testing
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+      
+      
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_7" >
+        
+          
+          <div class="md-nav__link md-nav__container">
+            <a href="../changelog/" class="md-nav__link ">
+              
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Changelog
+  
+
+    
+  </span>
+  
+  
+
+            </a>
+            
+              
+              <label class="md-nav__link " for="__nav_7" id="__nav_7_label" tabindex="0">
+                <span class="md-nav__icon md-icon"></span>
+              </label>
+            
+          </div>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_7_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_7">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Changelog
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../changelog/1.0.7/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    1.0.7
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../changelog/1.0.6/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    1.0.6
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../changelog/1.0.5/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    1.0.5
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../changelog/1.0.4/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    1.0.4
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../changelog/1.0.2/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    1.0.2
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../changelog/1.0.2.dev7/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    1.0.2.dev7
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../changelog/1.0.2.dev6/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    1.0.2.dev6
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../changelog/0.4.4/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    0.4.4
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../changelog/0.4.3/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    0.4.3
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../changelog/0.4.2/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    0.4.2
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../changelog/0.4.1/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    0.4.1
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../changelog/0.4.0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    0.4.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../changelog/0.3.5.dev0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    0.3.5.dev0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../api/api/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    API reference
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+  </ul>
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+            
+              
+              <div class="md-sidebar md-sidebar--secondary" data-md-component="sidebar" data-md-type="toc" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+<nav class="md-nav md-nav--secondary" aria-label="Table of contents">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      Table of contents
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#what-a-module-gets-for-free" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        What a module gets for free
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="What a module gets for free">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#sdk-variable-families" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        SDK variable families
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#adding-variables-to-a-module" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Adding variables to a module
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Adding variables to a module">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#reading-a-variable" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Reading a variable
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#refusing-to-boot-without-the-required-variables" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Refusing to boot without the required variables
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#testing" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Testing
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#field-markers" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Field markers
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#generating-the-templates" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Generating the templates
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Generating the templates">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#in-a-module" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        In a module
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#adding-a-variable-to-the-sdk" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Adding a variable to the SDK
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Adding a variable to the SDK">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#does-it-belong-in-the-sdk" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Does it belong in the SDK?
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#steps" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Steps
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#special-cases" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Special cases
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#pitfalls" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Pitfalls
+      
+    </span>
+  </a>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+          
+          
+            <div class="md-content" data-md-component="content">
+              
+                
+
+
+
+  
+
+
+  <nav class="md-path" aria-label="Navigation" >
+    <ol class="md-path__list">
+      
+        
+  
+  
+    <li class="md-path__item">
+      <a href=".." class="md-path__link">
+        
+  <span class="md-ellipsis">
+    Home
+  </span>
+
+      </a>
+    </li>
+  
+
+      
+      
+        
+  
+  
+    
+    
+      <li class="md-path__item">
+        <a href="../operations/" class="md-path__link">
+          
+  <span class="md-ellipsis">
+    Operations
+  </span>
+
+        </a>
+      </li>
+    
+  
+
+      
+    </ol>
+  </nav>
+
+              
+              <article class="md-content__inner md-typeset">
+                
+                  
+
+
+  
+    <a href="https://github.com/DigitalKin-ai/digitalkin/edit/main/docs/environment_variables.md" title="Edit this page" class="md-content__button md-icon" rel="edit">
+      
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M10 20H6V4h7v5h5v3.1l2-2V8l-6-6H6c-1.1 0-2 .9-2 2v16c0 1.1.9 2 2 2h4zm10.2-7c.1 0 .3.1.4.2l1.3 1.3c.2.2.2.6 0 .8l-1 1-2.1-2.1 1-1c.1-.1.2-.2.4-.2m0 3.9L14.1 23H12v-2.1l6.1-6.1z"/></svg>
+    </a>
+  
+  
+    
+      
+    
+    <a href="https://github.com/DigitalKin-ai/digitalkin/raw/main/docs/environment_variables.md" title="View source of this page" class="md-content__button md-icon">
+      
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M17 18c.56 0 1 .44 1 1s-.44 1-1 1-1-.44-1-1 .44-1 1-1m0-3c-2.73 0-5.06 1.66-6 4 .94 2.34 3.27 4 6 4s5.06-1.66 6-4c-.94-2.34-3.27-4-6-4m0 6.5a2.5 2.5 0 0 1-2.5-2.5 2.5 2.5 0 0 1 2.5-2.5 2.5 2.5 0 0 1 2.5 2.5 2.5 2.5 0 0 1-2.5 2.5M9.27 20H6V4h7v5h5v4.07c.7.08 1.36.25 2 .49V8l-6-6H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h4.5a8.2 8.2 0 0 1-1.23-2"/></svg>
+    </a>
+  
+
+
+<h1 id="environment-variables">Environment Variables<a class="headerlink" href="#environment-variables" title="Permanent link">¤</a></h1>
+<p>Every environment variable the SDK or a module reads is a field on a
+<a href="https://docs.pydantic.dev/latest/concepts/pydantic_settings/">pydantic-settings</a>
+class. Nothing calls <code>os.environ</code> or <code>os.getenv</code> directly: the settings class is
+the single place a variable is declared, typed, defaulted and documented, and the
+<code>.env</code> templates are generated from it.</p>
+<p>There are two layers:</p>
+<table>
+<thead>
+<tr>
+<th>Layer</th>
+<th>Declared in</th>
+<th>Read through</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>SDK</strong> — server, client, Redis, gateway, task manager</td>
+<td><code>digitalkin.models.settings</code></td>
+<td>the <code>get_*_settings()</code> singletons and <code>EnvManager</code></td>
+</tr>
+<tr>
+<td><strong>Module</strong> — its own providers, tool module ids</td>
+<td>the module's <code>env.py</code></td>
+<td>a subclass of <code>EnvManager</code></td>
+</tr>
+</tbody>
+</table>
+<h2 id="what-a-module-gets-for-free">What a module gets for free<a class="headerlink" href="#what-a-module-gets-for-free" title="Permanent link">¤</a></h2>
+<p><code>EnvManager</code> (<code>digitalkin.utils.env_manager</code>) turns the process environment into
+the configuration every module needs, so a module no longer declares a
+<code>ClientConfig</code>:</p>
+<ul>
+<li><strong>Services mode.</strong> <code>EnvManager.services_mode()</code> reads the <code>-d/--dev-mode</code>
+  launch flag first, then <code>SERVICE_MODE</code> (default <code>remote</code>).</li>
+<li><strong>Services-provider client.</strong> <code>EnvManager.client_config()</code> builds one
+  <code>ClientConfig</code> per process from the <code>CLIENT_*</code> variables. In remote mode,
+  <code>ModuleServer</code> uses it to reach the registry, and <code>ServicesConfig</code> hands it to
+  every remote strategy (<code>GrpcStorage</code>, <code>GrpcCost</code>, …) that was not given one.</li>
+<li><strong>Certificates.</strong> In secure mode, credentials come from the explicit
+  <code>CLIENT_CHANNEL_CREDENTIALS__*</code> / <code>SERVER_CHANNEL_CREDENTIALS__*</code> paths when set,
+  otherwise from the certificate volumes:</li>
+</ul>
+<table>
+<thead>
+<tr>
+<th>Side</th>
+<th>Volume</th>
+<th>Files</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>client</td>
+<td><code>CERTIFICATE_SERVICES_PROVIDER_CERT_VOLUME</code></td>
+<td><code>client.key</code>, <code>client.crt</code>, <code>ca.crt</code></td>
+</tr>
+<tr>
+<td>server</td>
+<td><code>CERTIFICATE_CERT_VOLUME</code></td>
+<td><code>server.key</code>, <code>server.crt</code>, <code>ca.crt</code></td>
+</tr>
+</tbody>
+</table>
+<p>The server's <code>ca.crt</code> is used only when <code>SERVER_CHANNEL_MTLS=true</code>: handing a
+  root CA to gRPC turns on client authentication. A missing file raises
+  <code>SecurityError</code> at startup, so secure mode fails closed.
+- <strong>Security mode.</strong> <code>CLIENT_CHANNEL_SECURITY</code> and <code>SERVER_CHANNEL_SECURITY</code> accept
+  only <code>secure</code> or <code>insecure</code> (case and surrounding spaces ignored). Any other value
+  (<code>secured</code>, <code>tls</code>, <code>true</code>, empty) refuses to start with a message quoting it,
+  instead of running in plaintext.</p>
+<p>The module server is therefore just:</p>
+<div class="language-python highlight"><pre><span></span><code><span class="n">module_server</span> <span class="o">=</span> <span class="n">ModuleServer</span><span class="p">(</span><span class="n">MyModule</span><span class="p">)</span>
+</code></pre></div>
+<p>and <code>services_config_params</code> only declares what is specific to the module:</p>
+<div class="language-python highlight"><pre><span></span><code><span class="n">services_config_params</span><span class="p">:</span> <span class="n">ClassVar</span><span class="p">[</span><span class="nb">dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="nb">dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">Any</span> <span class="o">|</span> <span class="kc">None</span><span class="p">]</span> <span class="o">|</span> <span class="kc">None</span><span class="p">]]</span> <span class="o">=</span> <span class="p">{</span>
+    <span class="s2">"storage"</span><span class="p">:</span> <span class="p">{</span><span class="s2">"config"</span><span class="p">:</span> <span class="p">{</span><span class="s2">"chat_history"</span><span class="p">:</span> <span class="n">ChatHistory</span><span class="p">}},</span>
+    <span class="s2">"cost"</span><span class="p">:</span> <span class="p">{</span><span class="s2">"config"</span><span class="p">:</span> <span class="p">{</span><span class="s2">"llm_input"</span><span class="p">:</span> <span class="n">CostConfig</span><span class="p">(</span><span class="o">...</span><span class="p">)}},</span>
+<span class="p">}</span>
+</code></pre></div>
+<p>An explicit <code>"client_config"</code> entry still wins over the environment. Use one only
+when a single service must reach a different host.</p>
+<h3 id="sdk-variable-families">SDK variable families<a class="headerlink" href="#sdk-variable-families" title="Permanent link">¤</a></h3>
+<p><code>.env.exemple</code> at the repository root lists every variable with its default and
+description; <code>.env.minimum</code> lists the ones a deployment must set. Both are
+generated from the classes below.</p>
+<table>
+<thead>
+<tr>
+<th>Prefix</th>
+<th>Settings class</th>
+<th>Configures</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>SERVER_</code></td>
+<td><code>ServerSettings</code></td>
+<td>module gRPC server: concurrency, workers, reflection, health check</td>
+</tr>
+<tr>
+<td><code>SERVER_CHANNEL_</code></td>
+<td><code>ServerChannelSettings</code></td>
+<td>listen address, security, advertised host</td>
+</tr>
+<tr>
+<td><code>SERVER_GRPC_</code></td>
+<td><code>GrpcServerSettings</code></td>
+<td>compression and <code>SERVER_GRPC_OPTIONS_*</code> channel options</td>
+</tr>
+<tr>
+<td><code>CLIENT_</code></td>
+<td><code>ClientSettings</code></td>
+<td>unary query retries, backoff and deadline, parked-cost flush budget</td>
+</tr>
+<tr>
+<td><code>CLIENT_CHANNEL_</code></td>
+<td><code>ClientChannelSettings</code></td>
+<td>services-provider address and security</td>
+</tr>
+<tr>
+<td><code>CLIENT_GRPC_</code></td>
+<td><code>GrpcClientSettings</code></td>
+<td>compression and <code>CLIENT_GRPC_OPTIONS_*</code> channel options</td>
+</tr>
+<tr>
+<td><code>CLIENT_GRPC_RETRY_</code></td>
+<td><code>GrpcClientRetrySettings</code></td>
+<td>channel-level retry policy</td>
+</tr>
+<tr>
+<td><code>CLIENT_CIRCUIT_BREAKER_</code></td>
+<td><code>CircuitBreakerSettings</code></td>
+<td>per-service circuit breaker</td>
+</tr>
+<tr>
+<td><code>CERTIFICATE_</code></td>
+<td><code>CertificateSettings</code></td>
+<td>certificate volumes</td>
+</tr>
+<tr>
+<td><code>SERVICE_MODE</code>, <code>DIGITALKIN_MODULE_</code></td>
+<td><code>ModuleSettings</code></td>
+<td>services mode, module id, timezone, tool resolution</td>
+</tr>
+<tr>
+<td><code>DIGITALKIN_MODULE_SERVICER_</code></td>
+<td><code>ModuleServicerSettings</code></td>
+<td>per-setup-version cache size and TTL</td>
+</tr>
+<tr>
+<td><code>DIGITALKIN_REDIS_</code></td>
+<td><code>RedisSettings</code>, <code>RedisPoolSettings</code></td>
+<td>Redis URL, pools and TTLs</td>
+</tr>
+<tr>
+<td><code>DIGITALKIN_SIGNAL_</code></td>
+<td><code>RedisSignalSettings</code></td>
+<td>signal delivery</td>
+</tr>
+<tr>
+<td><code>DIGITALKIN_GATEWAY_</code></td>
+<td><code>GatewaySettings</code> and its nested classes</td>
+<td>streams, dial-back, queues</td>
+</tr>
+<tr>
+<td><code>DIGITALKIN_M2M_</code></td>
+<td><code>GatewayM2MSettings</code></td>
+<td>module-to-module calls</td>
+</tr>
+<tr>
+<td><code>DIGITALKIN_TASK_MANAGER_</code>, <code>DIGITALKIN_JOB_MANAGER_</code></td>
+<td><code>TaskManagerSettings</code>, <code>JobManagerSettings</code></td>
+<td>admission, concurrency, backpressure</td>
+</tr>
+<tr>
+<td><code>DIGITALKIN_BULKHEAD_</code></td>
+<td><code>BulkheadSettings</code>, <code>BulkheadServiceSettings</code></td>
+<td>per-service concurrency limits</td>
+</tr>
+<tr>
+<td><code>DIGITALKIN_LOG_</code>, <code>DIGITALKIN_QUEUE_</code>, <code>DIGITALKIN_REGISTRY_</code></td>
+<td><code>LoggingSettings</code>, <code>QueueSettings</code>, <code>RegistrySettings</code></td>
+<td>logging, queue sizes, registry search</td>
+</tr>
+<tr>
+<td><code>DIGITALKIN_AGUI_</code></td>
+<td><code>AgUiSettings</code></td>
+<td>AG-UI sources caps, inline attachment size, mission title attempts and timeout</td>
+</tr>
+<tr>
+<td><code>LITELLM_</code></td>
+<td><code>LiteLLMSettings</code></td>
+<td>LiteLLM proxy URL and token (<code>litellm</code> extra)</td>
+</tr>
+<tr>
+<td><code>LANGFUSE_</code></td>
+<td><code>LangfuseSettings</code></td>
+<td>Langfuse keys, URL, environment (<code>langfuse</code> extra)</td>
+</tr>
+<tr>
+<td><code>DIGITALKIN_COMPACTION_</code></td>
+<td><code>CompactionSettings</code></td>
+<td>history compaction threshold and summary model (<code>agno</code> extra)</td>
+</tr>
+<tr>
+<td><code>DIGITALKIN_SERVICES_MANAGER_</code></td>
+<td><code>ServicesManagerSettings</code></td>
+<td>largest service map / part returned whole, page budgets, text page overlap, parallel <code>generate</code></td>
+</tr>
+<tr>
+<td><code>DIGITALKIN_</code></td>
+<td><code>ProfilingSettings</code></td>
+<td>profiler, uvloop</td>
+</tr>
+</tbody>
+</table>
+<h2 id="adding-variables-to-a-module">Adding variables to a module<a class="headerlink" href="#adding-variables-to-a-module" title="Permanent link">¤</a></h2>
+<p>A module declares its own variables in <code>src/&lt;package&gt;/env.py</code>: one settings class
+per concern, and a subclass of <code>EnvManager</code> that exposes them. The subclass
+inherits <code>services_mode()</code>, <code>client_config()</code> and the certificate resolution, and
+shares the SDK's cached <code>ClientConfig</code> instead of building a second one.</p>
+<div class="language-python highlight"><pre><span></span><code><span class="sd">"""Environment-driven configuration for the module."""</span>
+
+<span class="kn">from</span><span class="w"> </span><span class="nn">typing</span><span class="w"> </span><span class="kn">import</span> <span class="n">ClassVar</span>
+
+<span class="kn">from</span><span class="w"> </span><span class="nn">digitalkin.utils.env_manager</span><span class="w"> </span><span class="kn">import</span> <span class="n">EnvManager</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">pydantic</span><span class="w"> </span><span class="kn">import</span> <span class="n">Field</span><span class="p">,</span> <span class="n">SecretStr</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">pydantic_settings</span><span class="w"> </span><span class="kn">import</span> <span class="n">BaseSettings</span><span class="p">,</span> <span class="n">SettingsConfigDict</span>
+
+
+<span class="k">class</span><span class="w"> </span><span class="nc">ProxySettings</span><span class="p">(</span><span class="n">BaseSettings</span><span class="p">):</span>
+<span class="w">    </span><span class="sd">"""LLM proxy endpoint and bearer token."""</span>
+
+    <span class="n">model_config</span> <span class="o">=</span> <span class="n">SettingsConfigDict</span><span class="p">(</span><span class="n">env_prefix</span><span class="o">=</span><span class="s2">"LITELLM_"</span><span class="p">,</span> <span class="n">case_sensitive</span><span class="o">=</span><span class="kc">False</span><span class="p">)</span>
+
+    <span class="n">base_url</span><span class="p">:</span> <span class="nb">str</span> <span class="o">=</span> <span class="n">Field</span><span class="p">(</span><span class="n">default</span><span class="o">=</span><span class="s2">"https://litellm.example.com/"</span><span class="p">,</span> <span class="n">description</span><span class="o">=</span><span class="s2">"LLM proxy base URL."</span><span class="p">)</span>
+    <span class="n">api_key</span><span class="p">:</span> <span class="n">SecretStr</span> <span class="o">=</span> <span class="n">Field</span><span class="p">(</span>
+        <span class="n">default</span><span class="o">=</span><span class="n">SecretStr</span><span class="p">(</span><span class="s2">""</span><span class="p">),</span>
+        <span class="n">description</span><span class="o">=</span><span class="s2">"Bearer token for the LLM proxy."</span><span class="p">,</span>
+        <span class="n">json_schema_extra</span><span class="o">=</span><span class="p">{</span><span class="s2">"env_required"</span><span class="p">:</span> <span class="kc">True</span><span class="p">,</span> <span class="s2">"env_example"</span><span class="p">:</span> <span class="s2">"sk-xxxx"</span><span class="p">},</span>
+    <span class="p">)</span>
+
+
+<span class="k">class</span><span class="w"> </span><span class="nc">MyModuleEnvManager</span><span class="p">(</span><span class="n">EnvManager</span><span class="p">):</span>
+<span class="w">    </span><span class="sd">"""SDK ``EnvManager`` extended with the module's own variables."""</span>
+
+    <span class="n">_proxy</span><span class="p">:</span> <span class="n">ClassVar</span><span class="p">[</span><span class="n">ProxySettings</span> <span class="o">|</span> <span class="kc">None</span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span>
+
+    <span class="nd">@classmethod</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">proxy</span><span class="p">(</span><span class="bp">cls</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">ProxySettings</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""Process-wide ``ProxySettings`` singleton.</span>
+
+<span class="sd">        Returns:</span>
+<span class="sd">            The shared ``ProxySettings`` instance.</span>
+<span class="sd">        """</span>
+        <span class="k">if</span> <span class="bp">cls</span><span class="o">.</span><span class="n">_proxy</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="bp">cls</span><span class="o">.</span><span class="n">_proxy</span> <span class="o">=</span> <span class="n">ProxySettings</span><span class="p">()</span>
+        <span class="k">return</span> <span class="bp">cls</span><span class="o">.</span><span class="n">_proxy</span>
+
+    <span class="nd">@classmethod</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">missing_required</span><span class="p">(</span><span class="bp">cls</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">list</span><span class="p">[</span><span class="nb">str</span><span class="p">]:</span>
+<span class="w">        </span><span class="sd">"""Required variables the environment leaves empty.</span>
+
+<span class="sd">        Returns:</span>
+<span class="sd">            The missing variable names, empty when the module can boot.</span>
+<span class="sd">        """</span>
+        <span class="k">return</span> <span class="bp">cls</span><span class="o">.</span><span class="n">unset_required</span><span class="p">(</span><span class="bp">cls</span><span class="o">.</span><span class="n">proxy</span><span class="p">())</span>
+
+    <span class="nd">@classmethod</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">reset</span><span class="p">(</span><span class="bp">cls</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""Drop every cached setting. Tests call this after mutating env."""</span>
+        <span class="nb">super</span><span class="p">()</span><span class="o">.</span><span class="n">reset</span><span class="p">()</span>
+        <span class="bp">cls</span><span class="o">.</span><span class="n">_proxy</span> <span class="o">=</span> <span class="kc">None</span>
+</code></pre></div>
+<p>The <code>archetype-ada</code> module repository (<code>src/archetype_ada/env.py</code>) is a complete example.</p>
+<h3 id="reading-a-variable">Reading a variable<a class="headerlink" href="#reading-a-variable" title="Permanent link">¤</a></h3>
+<p>Read through the manager at the point of use, never at import time:</p>
+<div class="language-python highlight"><pre><span></span><code><span class="n">token</span> <span class="o">=</span> <span class="n">MyModuleEnvManager</span><span class="o">.</span><span class="n">proxy</span><span class="p">()</span><span class="o">.</span><span class="n">api_key</span><span class="o">.</span><span class="n">get_secret_value</span><span class="p">()</span>
+</code></pre></div>
+<p>Inside a pydantic <code>Field</code>, keep the lambda. Inlining the call would read the
+environment once, when the class is defined:</p>
+<div class="language-python highlight"><pre><span></span><code><span class="n">base_url</span><span class="p">:</span> <span class="nb">str</span> <span class="o">=</span> <span class="n">Field</span><span class="p">(</span><span class="n">default_factory</span><span class="o">=</span><span class="k">lambda</span><span class="p">:</span> <span class="n">MyModuleEnvManager</span><span class="o">.</span><span class="n">proxy</span><span class="p">()</span><span class="o">.</span><span class="n">base_url</span><span class="p">)</span>
+</code></pre></div>
+<h3 id="refusing-to-boot-without-the-required-variables">Refusing to boot without the required variables<a class="headerlink" href="#refusing-to-boot-without-the-required-variables" title="Permanent link">¤</a></h3>
+<p><code>unset_required()</code> reports every field marked <code>env_required</code> whose value is empty,
+descending into composed settings (<code>ServerSettings.channel</code>) under their own prefix,
+as the template renders them.
+The same marker selects the variables of the minimum template, so the boot check
+and <code>.env.minimum</code> cannot disagree. Check it in the entry point, before building
+the server:</p>
+<div class="language-python highlight"><pre><span></span><code><span class="n">missing</span> <span class="o">=</span> <span class="n">MyModuleEnvManager</span><span class="o">.</span><span class="n">missing_required</span><span class="p">()</span>
+<span class="k">if</span> <span class="n">missing</span><span class="p">:</span>
+    <span class="n">msg</span> <span class="o">=</span> <span class="sa">f</span><span class="s2">"Required environment variable(s) not set: </span><span class="si">{</span><span class="s1">', '</span><span class="o">.</span><span class="n">join</span><span class="p">(</span><span class="n">missing</span><span class="p">)</span><span class="si">}</span><span class="s2">"</span>
+    <span class="k">raise</span> <span class="ne">OSError</span><span class="p">(</span><span class="n">msg</span><span class="p">)</span>
+<span class="n">module_server</span> <span class="o">=</span> <span class="n">ModuleServer</span><span class="p">(</span><span class="n">MyModule</span><span class="p">)</span>
+</code></pre></div>
+<p>A secret that must be set defaults to empty and carries an <code>env_example</code>
+placeholder. A non-empty default such as <code>"modules:xxxx"</code> would satisfy the check,
+and the module would run with the placeholder.</p>
+<h3 id="testing">Testing<a class="headerlink" href="#testing" title="Permanent link">¤</a></h3>
+<p>Settings are cached per process. Reset them around every test so a
+<code>monkeypatch.setenv</code> in one test never leaks into the next:</p>
+<div class="language-python highlight"><pre><span></span><code><span class="nd">@pytest</span><span class="o">.</span><span class="n">fixture</span><span class="p">(</span><span class="n">autouse</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span>
+<span class="k">def</span><span class="w"> </span><span class="nf">_reset_env_manager</span><span class="p">():</span>
+    <span class="n">MyModuleEnvManager</span><span class="o">.</span><span class="n">reset</span><span class="p">()</span>
+    <span class="k">yield</span>
+    <span class="n">MyModuleEnvManager</span><span class="o">.</span><span class="n">reset</span><span class="p">()</span>
+</code></pre></div>
+<h2 id="field-markers">Field markers<a class="headerlink" href="#field-markers" title="Permanent link">¤</a></h2>
+<p>The generator and <code>unset_required()</code> read three markers from <code>json_schema_extra</code>:</p>
+<table>
+<thead>
+<tr>
+<th>Marker</th>
+<th>Effect</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>{"env_required": True}</code></td>
+<td>listed in the minimum template; reported by <code>unset_required()</code> when empty</td>
+</tr>
+<tr>
+<td><code>{"env_example": "sk-xxxx"}</code></td>
+<td>shown in the templates instead of the runtime default</td>
+</tr>
+<tr>
+<td><code>{"env_example": ""}</code></td>
+<td>rendered commented out — for defaults computed on the running machine, such as <code>cpu_count() * 200</code>, which must not be frozen into a committed file</td>
+</tr>
+</tbody>
+</table>
+<p>A variable with no default and no marker is rendered commented out, so copying a
+template never feeds an empty string to a typed field.</p>
+<p>A default with whitespace, <code>#</code>, <code>$</code> or a quote is quoted so <code>sh</code>, Compose and
+python-dotenv read it literally. One that holds a single quote or a backslash pair
+next to a <code>$</code> or a backtick has no such quoting (<code>sh</code> expands inside the double
+quotes python-dotenv needs): it is rendered commented out, with a note, and the
+field's default applies.</p>
+<p>Classes are listed by declaring module, then alphabetically within a module (not
+in declaration order).</p>
+<h2 id="generating-the-templates">Generating the templates<a class="headerlink" href="#generating-the-templates" title="Permanent link">¤</a></h2>
+<p><code>digitalkin.utils.env_template</code> renders a <code>.env</code> template from every
+<code>BaseSettings</code> class of the packages it is given:</p>
+<div class="language-bash highlight"><pre><span></span><code>python<span class="w"> </span>-m<span class="w"> </span>digitalkin.utils.env_template<span class="w"> </span>--package<span class="w"> </span>digitalkin.models.settings<span class="w"> </span>--output<span class="w"> </span>.env.exemple
+python<span class="w"> </span>-m<span class="w"> </span>digitalkin.utils.env_template<span class="w"> </span>--package<span class="w"> </span>digitalkin.models.settings<span class="w"> </span>--minimum<span class="w"> </span>--output<span class="w"> </span>.env.minimum
+</code></pre></div>
+<p><code>--check</code> compares instead of writing, and exits 1 when the file is out of date.
+The SDK wires it three ways:</p>
+<table>
+<thead>
+<tr>
+<th>Where</th>
+<th>What</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>task env-template</code></td>
+<td>regenerates both files</td>
+</tr>
+<tr>
+<td>pre-commit hook <code>env-template</code></td>
+<td>regenerates <strong>and stages</strong> both files when a file under <code>models/settings/</code> or the generator changes, so they ship in the same commit</td>
+</tr>
+<tr>
+<td>CI, lint job</td>
+<td><code>task env-template-check</code> fails the build when a template is stale</td>
+</tr>
+</tbody>
+</table>
+<p>Never edit the generated files by hand. The next run overwrites the change, and
+an unstaged manual edit conflicts with the hook's own rewrite: pre-commit then
+rolls the whole commit back.</p>
+<h3 id="in-a-module">In a module<a class="headerlink" href="#in-a-module" title="Permanent link">¤</a></h3>
+<p>Pass the SDK package and the module's <code>env.py</code>. Module templates include the SDK
+variables, so one file documents the whole deployment:</p>
+<div class="language-yaml highlight"><pre><span></span><code><span class="c1"># taskfile.yaml</span>
+<span class="nt">env-template</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">cmds</span><span class="p">:</span>
+<span class="w">    </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">uv run python -m digitalkin.utils.env_template --package digitalkin.models.settings --package my_module.env --output .env.example</span>
+<span class="w">    </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">uv run python -m digitalkin.utils.env_template --package digitalkin.models.settings --package my_module.env --minimum --output .env.minimum</span>
+</code></pre></div>
+<div class="language-yaml highlight"><pre><span></span><code><span class="c1"># .pre-commit-config.yaml</span>
+<span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">repo</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">local</span>
+<span class="w">  </span><span class="nt">hooks</span><span class="p">:</span>
+<span class="w">    </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">id</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">env-template</span>
+<span class="w">      </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">env-template</span>
+<span class="w">      </span><span class="nt">entry</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">bash -c 'uv run task env-template &amp;&amp; git add -- .env.example .env.minimum'</span>
+<span class="w">      </span><span class="nt">language</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">system</span>
+<span class="w">      </span><span class="nt">pass_filenames</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">false</span>
+<span class="w">      </span><span class="nt">files</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">^src/my_module/env\.py$</span>
+</code></pre></div>
+<p>The generator imports the module package, so the package must be installed in the
+module's virtual environment:</p>
+<ul>
+<li><code>pyproject.toml</code> needs a <code>[build-system]</code> table. Without it, uv treats the
+  project as virtual, never installs it, and the generator fails with
+  <code>ModuleNotFoundError</code>.</li>
+<li>When the dev tools live in an extra, sync with <code>uv sync --extra dev</code>. A plain
+  <code>uv sync</code> removes every package that is not in the resolved default set,
+  pre-commit and pytest included.</li>
+</ul>
+<p>The hook only watches the module's <code>env.py</code>. A new SDK release can add variables
+without triggering it, so run <code>task env-template-check</code> in the module's CI.</p>
+<h2 id="adding-a-variable-to-the-sdk">Adding a variable to the SDK<a class="headerlink" href="#adding-a-variable-to-the-sdk" title="Permanent link">¤</a></h2>
+<h3 id="does-it-belong-in-the-sdk">Does it belong in the SDK?<a class="headerlink" href="#does-it-belong-in-the-sdk" title="Permanent link">¤</a></h3>
+<p>Add it to the SDK when it configures SDK machinery that every module runs:
+the server, the gRPC clients, Redis, the gateway, the task and job managers,
+logging. Keep it in the module's <code>env.py</code> when only one module reads it, or when
+it configures a provider the module calls (an LLM proxy, a vector store, a
+tracing backend).</p>
+<h3 id="steps">Steps<a class="headerlink" href="#steps" title="Permanent link">¤</a></h3>
+<ol>
+<li><strong>Pick the settings class</strong> for the component, from the
+   <a href="#sdk-variable-families">family table</a>. Add a new class in
+   <code>src/digitalkin/models/settings/</code> only for a new component, with an
+   <code>env_prefix</code> following the existing families.</li>
+<li>
+<p><strong>Declare the field</strong> with a keyword default and a description — the
+   description becomes the template comment:</p>
+<div class="language-python highlight"><pre><span></span><code><span class="n">stream_batch_size</span><span class="p">:</span> <span class="nb">int</span> <span class="o">=</span> <span class="n">Field</span><span class="p">(</span><span class="n">default</span><span class="o">=</span><span class="mi">50</span><span class="p">,</span> <span class="n">gt</span><span class="o">=</span><span class="mi">0</span><span class="p">,</span> <span class="n">description</span><span class="o">=</span><span class="s2">"Entries per stream read."</span><span class="p">)</span>
+</code></pre></div>
+</li>
+</ol>
+<p>Always write <code>Field(default=...)</code>. With a positional default, the pydantic
+   mypy plugin treats the field as required in the synthesized <code>__init__</code>.</p>
+<ol>
+<li>
+<p><strong>Expose a new class</strong> through a cached getter, or compose it into its parent
+   settings class (as <code>ServerSettings.channel</code> does):</p>
+<div class="language-python highlight"><pre><span></span><code><span class="nd">@lru_cache</span><span class="p">(</span><span class="n">maxsize</span><span class="o">=</span><span class="mi">1</span><span class="p">)</span>
+<span class="k">def</span><span class="w"> </span><span class="nf">get_stream_settings</span><span class="p">()</span> <span class="o">-&gt;</span> <span class="n">StreamSettings</span><span class="p">:</span>
+    <span class="k">return</span> <span class="n">StreamSettings</span><span class="p">()</span>
+</code></pre></div>
+</li>
+</ol>
+<p>Register the getter in <code>_SETTINGS_FACTORIES</code> in <code>tests/conftest.py</code>, so its
+   cache is cleared before each test.</p>
+<ol>
+<li><strong>Read it at the point of use</strong> — <code>get_stream_settings().stream_batch_size</code> —
+   never in a module-level constant.</li>
+<li><strong>Regenerate the templates</strong> with <code>task env-template</code>. The pre-commit hook
+   does it on commit if you forget.</li>
+</ol>
+<h3 id="special-cases">Special cases<a class="headerlink" href="#special-cases" title="Permanent link">¤</a></h3>
+<table>
+<thead>
+<tr>
+<th>Situation</th>
+<th>Pattern</th>
+<th>Example</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>unprefixed or historical name</td>
+<td><code>validation_alias="NAME"</code></td>
+<td><code>ModuleSettings.services_mode</code> → <code>SERVICE_MODE</code></td>
+</tr>
+<tr>
+<td>name built at runtime</td>
+<td>pass <code>_env_prefix</code> from <code>__init__</code>; the generator skips such fields</td>
+<td><code>BulkheadServiceSettings("storage")</code> → <code>DIGITALKIN_BULKHEAD_STORAGE_MAX</code></td>
+</tr>
+<tr>
+<td>secret</td>
+<td><code>SecretStr</code>, rendered in clear only in the templates</td>
+<td><code>RedisPoolSettings.url</code></td>
+</tr>
+<tr>
+<td>list, dict, tuple, nested model</td>
+<td>the template writes the default as JSON, as pydantic-settings parses it</td>
+<td><code>X_TAGS='["a","b"]'</code></td>
+</tr>
+<tr>
+<td>multi-line description</td>
+<td>every line is a comment in the template</td>
+<td>any <code>Field(description="a\nb")</code></td>
+</tr>
+<tr>
+<td>default computed on the machine</td>
+<td><code>json_schema_extra={"env_example": ""}</code></td>
+<td><code>ServerSettings.max_concurrent_rpcs</code></td>
+</tr>
+<tr>
+<td>nested model</td>
+<td><code>env_nested_delimiter="__"</code> on the class</td>
+<td><code>SERVER_CHANNEL_CREDENTIALS__KEY_PATH</code></td>
+</tr>
+<tr>
+<td>gRPC channel option</td>
+<td>field with an <code>alias</code>, added to the <code>options</code> property</td>
+<td><code>SERVER_GRPC_OPTIONS_KEEPALIVE_TIME</code></td>
+</tr>
+</tbody>
+</table>
+<p>Renaming or removing a variable breaks every deployment that sets it: commit it as
+<code>feat!:</code> or <code>fix!:</code>.</p>
+<h2 id="pitfalls">Pitfalls<a class="headerlink" href="#pitfalls" title="Permanent link">¤</a></h2>
+<ul>
+<li><strong>Unknown variables are ignored silently.</strong> pydantic-settings only reads declared
+  fields: a misspelt variable changes nothing and raises nothing. The generated
+  template is the reference for exact names.</li>
+<li><strong>Declare only what your code reads.</strong> A declared field that nothing consumes
+  is dead configuration: it documents a knob that does nothing.</li>
+<li><strong>Settings are cached.</strong> A test that changes the environment must clear the
+  cache — the conftest fixture and <code>EnvManager.reset()</code> do it.</li>
+</ul>
+
+
+
+
+
+
+
+
+
+
+
+
+                
+              </article>
+            </div>
+          
+          
+<script>var target=document.getElementById(location.hash.slice(1));target&&target.name&&(target.checked=target.name.startsWith("__tabbed_"))</script>
+        </div>
+        
+          <button type="button" class="md-top md-icon" data-md-component="top" hidden>
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M13 20h-2V8l-5.5 5.5-1.42-1.42L12 4.16l7.92 7.92-1.42 1.42L13 8z"/></svg>
+  Back to top
+</button>
+        
+      </main>
+      
+        <footer class="md-footer">
+  
+    
+      
+      <nav class="md-footer__inner md-grid" aria-label="Footer" >
+        
+          
+          <a href="../operations/" class="md-footer__link md-footer__link--prev" aria-label="Previous: Deploy and tune">
+            <div class="md-footer__button md-icon">
+              
+              <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M20 11v2H8l5.5 5.5-1.42 1.42L4.16 12l7.92-7.92L13.5 5.5 8 11z"/></svg>
+            </div>
+            <div class="md-footer__title">
+              <span class="md-footer__direction">
+                Previous
+              </span>
+              <div class="md-ellipsis">
+                Deploy and tune
+              </div>
+            </div>
+          </a>
+        
+        
+          
+          <a href="../testing/" class="md-footer__link md-footer__link--next" aria-label="Next: Testing">
+            <div class="md-footer__title">
+              <span class="md-footer__direction">
+                Next
+              </span>
+              <div class="md-ellipsis">
+                Testing
+              </div>
+            </div>
+            <div class="md-footer__button md-icon">
+              
+              <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M4 11v2h12l-5.5 5.5 1.42 1.42L19.84 12l-7.92-7.92L10.5 5.5 16 11z"/></svg>
+            </div>
+          </a>
+        
+      </nav>
+    
+  
+  <div class="md-footer-meta md-typeset">
+    <div class="md-footer-meta__inner md-grid">
+      <div class="md-copyright">
+  
+    <div class="md-copyright__highlight">
+      Copyright &copy; 2025 Digitalkin
+    </div>
+  
+  
+    Made with
+    <a href="https://squidfunk.github.io/mkdocs-material/" target="_blank" rel="noopener">
+      Material for MkDocs
+    </a>
+  
+</div>
+      
+        
+<div class="md-social">
+  
+    
+    
+    
+    
+      
+      
+    
+    <a href="https://github.com/digitalkin-ai" target="_blank" rel="noopener" title="github.com" class="md-social__link">
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M173.9 397.4c0 2-2.3 3.6-5.2 3.6-3.3.3-5.6-1.3-5.6-3.6 0-2 2.3-3.6 5.2-3.6 3-.3 5.6 1.3 5.6 3.6m-31.1-4.5c-.7 2 1.3 4.3 4.3 4.9 2.6 1 5.6 0 6.2-2s-1.3-4.3-4.3-5.2c-2.6-.7-5.5.3-6.2 2.3m44.2-1.7c-2.9.7-4.9 2.6-4.6 4.9.3 2 2.9 3.3 5.9 2.6 2.9-.7 4.9-2.6 4.6-4.6-.3-1.9-3-3.2-5.9-2.9M252.8 8C114.1 8 8 113.3 8 252c0 110.9 69.8 205.8 169.5 239.2 12.8 2.3 17.3-5.6 17.3-12.1 0-6.2-.3-40.4-.3-61.4 0 0-70 15-84.7-29.8 0 0-11.4-29.1-27.8-36.6 0 0-22.9-15.7 1.6-15.4 0 0 24.9 2 38.6 25.8 21.9 38.6 58.6 27.5 72.9 20.9 2.3-16 8.8-27.1 16-33.7-55.9-6.2-112.3-14.3-112.3-110.5 0-27.5 7.6-41.3 23.6-58.9-2.6-6.5-11.1-33.3 2.6-67.9 20.9-6.5 69 27 69 27 20-5.6 41.5-8.5 62.8-8.5s42.8 2.9 62.8 8.5c0 0 48.1-33.6 69-27 13.7 34.7 5.2 61.4 2.6 67.9 16 17.7 25.8 31.5 25.8 58.9 0 96.5-58.9 104.2-114.8 110.5 9.2 7.9 17 22.9 17 46.4 0 33.7-.3 75.4-.3 83.6 0 6.5 4.6 14.4 17.3 12.1C436.2 457.8 504 362.9 504 252 504 113.3 391.5 8 252.8 8M105.2 352.9c-1.3 1-1 3.3.7 5.2 1.6 1.6 3.9 2.3 5.2 1 1.3-1 1-3.3-.7-5.2-1.6-1.6-3.9-2.3-5.2-1m-10.8-8.1c-.7 1.3.3 2.9 2.3 3.9 1.6 1 3.6.7 4.3-.7.7-1.3-.3-2.9-2.3-3.9-2-.6-3.6-.3-4.3.7m32.4 35.6c-1.6 1.3-1 4.3 1.3 6.2 2.3 2.3 5.2 2.6 6.5 1 1.3-1.3.7-4.3-1.3-6.2-2.2-2.3-5.2-2.6-6.5-1m-11.4-14.7c-1.6 1-1.6 3.6 0 5.9s4.3 3.3 5.6 2.3c1.6-1.3 1.6-3.9 0-6.2-1.4-2.3-4-3.3-5.6-2"/></svg>
+    </a>
+  
+    
+    
+    
+    
+      
+      
+    
+    <a href="https://pypi.org/project/digitalkin/" target="_blank" rel="noopener" title="pypi.org" class="md-social__link">
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M439.8 200.5c-7.7-30.9-22.3-54.2-53.4-54.2h-40.1v47.4c0 36.8-31.2 67.8-66.8 67.8H172.7c-29.2 0-53.4 25-53.4 54.3v101.8c0 29 25.2 46 53.4 54.3 33.8 9.9 66.3 11.7 106.8 0 26.9-7.8 53.4-23.5 53.4-54.3v-40.7H226.2v-13.6h160.2c31.1 0 42.6-21.7 53.4-54.2 11.2-33.5 10.7-65.7 0-108.6M286.2 444.7a20.4 20.4 0 1 1 0-40.7 20.4 20.4 0 1 1 0 40.7M167.8 248.1h106.8c29.7 0 53.4-24.5 53.4-54.3V91.9c0-29-24.4-50.7-53.4-55.6-35.8-5.9-74.7-5.6-106.8.1-45.2 8-53.4 24.7-53.4 55.6v40.7h106.9v13.6h-147c-31.1 0-58.3 18.7-66.8 54.2-9.8 40.7-10.2 66.1 0 108.6 7.6 31.6 25.7 54.2 56.8 54.2H101v-48.8c0-35.3 30.5-66.4 66.8-66.4m-6.6-183.4a20.4 20.4 0 1 1 0 40.8 20.4 20.4 0 1 1 0-40.8"/></svg>
+    </a>
+  
+</div>
+      
+    </div>
+  </div>
+</footer>
+      
+    </div>
+    <div class="md-dialog" data-md-component="dialog">
+      <div class="md-dialog__inner md-typeset"></div>
+    </div>
+    
+    
+    
+      
+      
+      <script id="__config" type="application/json">{"annotate": null, "base": "..", "features": ["announce.dismiss", "content.action.edit", "content.action.view", "content.code.annotate", "content.code.copy", "content.tooltips", "navigation.footer", "navigation.instant.preview", "navigation.path", "navigation.sections", "navigation.tabs", "navigation.tabs.sticky", "navigation.top", "search.highlight", "search.suggest", "toc.follow"], "search": "../assets/javascripts/workers/search.a7633da7.min.js", "tags": null, "translations": {"clipboard.copied": "Copied to clipboard", "clipboard.copy": "Copy to clipboard", "search.result.more.one": "1 more on this page", "search.result.more.other": "# more on this page", "search.result.none": "No matching documents", "search.result.one": "1 matching document", "search.result.other": "# matching documents", "search.result.placeholder": "Type to start searching", "search.result.term.missing": "Missing", "select.version": "Select version"}, "version": {"default": "stable", "provider": "mike"}}</script>
+    
+    
+      <script src="../assets/javascripts/bundle.c21346df.min.js"></script>
+      
+        <script src="../assets/_markdown_exec_pyodide.js"></script>
+      
+    
+  </body>
+</html>
