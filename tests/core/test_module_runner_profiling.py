@@ -103,12 +103,19 @@ class TestProfilerSelection:
         assert await stack.redis.protocols("t-prof") == ["script_out", "<eos>"]
 
     async def test_env_changed_between_two_runs_of_one_runner_is_honoured(
-        self, stack: RunnerStack, profilers: list[_RecordingProfiler], monkeypatch: pytest.MonkeyPatch
+        self,
+        stack: RunnerStack,
+        profilers: list[_RecordingProfiler],
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Any,
     ) -> None:
         """Under the old import-time global both runs would have been ``NONE``."""
         setup = await stack.create_setup("s", {})
         await stack.run("t-1", setup.id)
-        stack.configure(monkeypatch, {"DIGITALKIN_PROFILER": "yappi"})
+        # The yappi run writes a real profile: into tmp_path, never the default ./profiles of the working directory.
+        stack.configure(
+            monkeypatch, {"DIGITALKIN_PROFILER": "yappi", "DIGITALKIN_PROFILE_OUTPUT_DIR": str(tmp_path / "profiles")}
+        )
         await stack.run("t-2", setup.id)
         stack.configure(monkeypatch, {"DIGITALKIN_PROFILER": "none"})
         await stack.run("t-3", setup.id)
@@ -120,6 +127,7 @@ class TestProfilerSelection:
             ("t-2", ProfilerMode.YAPPI),
             ("t-3", ProfilerMode.NONE),
         ]
+        assert [path.name.split("_")[0] for path in (tmp_path / "profiles").iterdir()] == ["t-2"]
 
 
 @pytest.mark.lifecycle

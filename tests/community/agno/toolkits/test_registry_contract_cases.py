@@ -1571,6 +1571,23 @@ class TestWriteLockRegistry:
 
         assert "setups:locked" not in RegistryActionCtx.locks
 
+    @pytest.mark.regression
+    @pytest.mark.parametrize(("action", "fields"), [("delete", {}), ("change_visibility", {"visibility": "private"})])
+    async def test_delete_and_change_visibility_wait_for_a_write_in_progress(
+        self, action: str, fields: dict[str, Any]
+    ) -> None:
+        """Neither may land in the middle of a read-modify-write of the same service (DEV-1154)."""
+        world = RegistryWorld()
+        setup_id = await _service(world, {"n": 1})
+
+        async with RegistryActionCtx.lock(setup_id):
+            call = asyncio.create_task(_call(world, "service", action=action, setup_id=setup_id, **fields))
+            await asyncio.sleep(0.05)
+            assert not call.done()
+        env, _ = await call
+
+        assert env["metadata"]["success"] is True, env
+
     @pytest.mark.parametrize("action", ["patch", "update"])
     async def test_parallel_staged_writes_of_one_service_never_interleave(self, action: str) -> None:
         """Each write saves and reads the history back before the next one starts, whatever the action."""

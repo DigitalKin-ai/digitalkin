@@ -305,8 +305,10 @@ class DeleteAction(RegistryAction):
         Returns:
             ``True`` on success.
         """
-        await ctx.ensure_kind(self.setup_id, orphan_ok=True)
-        return await ctx.setup.delete_setup({"setup_id": self.setup_id})
+        # The service's lock: a delete never lands in the middle of a read-modify-write of this process.
+        async with ctx.lock(self.setup_id):
+            await ctx.ensure_kind(self.setup_id, orphan_ok=True)
+            return await ctx.setup.delete_setup({"setup_id": self.setup_id})
 
 
 class ChangeVisibilityAction(RegistryAction):
@@ -333,8 +335,10 @@ class ChangeVisibilityAction(RegistryAction):
         Returns:
             The setup with its updated visibility.
         """
-        await ctx.ensure_kind(self.setup_id)
-        await ctx.setup.change_visibility({"setup_id": self.setup_id, "visibility": self.visibility})
+        # The service's lock: the change never lands in the middle of a read-modify-write of this process.
+        async with ctx.lock(self.setup_id):
+            await ctx.ensure_kind(self.setup_id)
+            await ctx.setup.change_visibility({"setup_id": self.setup_id, "visibility": self.visibility})
         # change_visibility composes its response from a snapshot read before the write, so a
         # concurrent update makes it echo a stale version/content. Re-read the committed state so the
         # response reflects the write (and any concurrent one), not a pre-write in-memory object.

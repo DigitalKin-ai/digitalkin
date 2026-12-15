@@ -2383,6 +2383,65 @@ class TestDottedListIndex:
 
         assert (await self._read(manager, setup_id))[1] == {"items[0].title": "first title"}
 
+    @pytest.mark.regression
+    async def test_load_takes_a_dotted_index(self) -> None:
+        manager, setup_id = await self._service({})
+
+        env = _env(await manager.services_manager(LoadServiceAction(setup_id=setup_id, key="items.1.title")))
+
+        assert list(env["output"].values()) == ["b"]
+
+    @pytest.mark.regression
+    async def test_a_generate_section_takes_a_dotted_index(self) -> None:
+        manager, setup_id = await self._service({"items[0]": "the first item"})
+        manager.bind_writer(_Writer({"first": ['{"title": "A"}']}))  # type: ignore[arg-type]
+
+        env = _env(
+            await manager.services_manager(
+                GenerateServiceAction(
+                    setup_id=setup_id,
+                    brief="b",
+                    sections=[ServiceSection(path="items.0", instructions="write first", summary="the new first")],
+                )
+            )
+        )
+
+        content, structure = await self._read(manager, setup_id)
+        assert env["output"]["sections"][0]["path"] == "items[0]"
+        assert content["items"] == [{"title": "A"}, {"title": "b"}]
+        assert structure == {"items[0]": "the new first"}
+
+
+@pytest.mark.regression
+class TestStructureOrder:
+    """A paged map lists a list's items in index order: ``items[2]`` before ``items[10]`` (DEV-1154)."""
+
+    @staticmethod
+    async def _service() -> tuple[ServicesManager, str]:
+        manager = ServicesManager(*_stores())
+        created = await manager.services_manager(
+            CreateServiceAction(
+                name="Catalog",
+                content={"items": [{"title": str(index)} for index in range(12)]},
+                structure={f"items[{index}].title": f"title {index}" for index in range(12)},
+            )
+        )
+        return manager, _env(created)["output"]["setup_id"]
+
+    async def test_a_structure_page_sorts_indexes_as_numbers(self) -> None:
+        manager, setup_id = await self._service()
+
+        env = _env(await manager.services_manager(StructureServiceAction(setup_id=setup_id, offset=0)))
+
+        assert list(env["output"]["entries"]) == [f"items[{index}].title" for index in range(12)]
+
+    async def test_a_search_page_sorts_indexes_as_numbers(self) -> None:
+        manager, setup_id = await self._service()
+
+        env = _env(await manager.services_manager(SearchStructureServiceAction(setup_id=setup_id, query="title")))
+
+        assert list(env["output"]["entries"]) == [f"items[{index}].title" for index in range(12)]
+
 
 @pytest.mark.contract
 class TestWriteReceipts:
@@ -3419,6 +3478,54 @@ class TestGenerate:
         assert setup.setups[setup_id].current_setup_version.content["catalog"] == {
             "products": [{"id": 0}, {"id": 1}, {"id": 2}]
         }
+
+    @pytest.mark.regression
+    async def test_a_list_wrapped_in_its_own_key_is_unwrapped(self) -> None:
+        """A writer answering ``{"products": [...]}`` for the list ``products`` pushes the items, not the object."""
+        writer = _Writer({"slice": [json.dumps({"products": json.loads(self._products(0, 2))})]})
+        manager, setup, setup_id = await self._service(writer, {"products": [{"id": -1}]})
+
+        env = _env(
+            await manager.services_manager(
+                GenerateServiceAction(setup_id=setup_id, brief="b", sections=[self._section("products", "slice")])
+            )
+        )
+
+        assert setup.setups[setup_id].current_setup_version.content["products"] == [{"id": -1}, {"id": 0}, {"id": 1}]
+        assert env["output"]["sections"][0]["items"] == 2
+
+    async def test_an_item_holding_another_key_is_kept_whole(self) -> None:
+        writer = _Writer({"slice": ['{"members": [1, 2]}']})
+        manager, setup, setup_id = await self._service(writer, {"groups": []})
+
+        await manager.services_manager(
+            GenerateServiceAction(setup_id=setup_id, brief="b", sections=[self._section("groups", "slice")])
+        )
+
+        assert setup.setups[setup_id].current_setup_version.content["groups"] == [{"members": [1, 2]}]
+
+    @pytest.mark.regression
+    async def test_a_reply_cut_at_the_output_limit_is_not_asked_again(self) -> None:
+        """Asking the same size again is cut again: the section fails at once and says to split it."""
+        cut = self._products(0, 40)[:-30]
+        writer = _Writer({"big": [cut, cut], "intro": ['"Welcome"']})
+        manager, _, setup_id = await self._service(writer, {"products": []})
+
+        env = _env(
+            await manager.services_manager(
+                GenerateServiceAction(
+                    setup_id=setup_id,
+                    brief="b",
+                    sections=[self._section("products", "big"), self._section("intro", "intro")],
+                )
+            )
+        )
+
+        assert len(writer.requests) == 2, "one call per section, no retry of the cut one"
+        [failed] = env["output"]["failed"]
+        assert failed["path"] == "products"
+        assert "output limit" in failed["reason"]
+        assert "split" in failed["reason"]
 
     async def test_invalid_json_is_retried_once(self) -> None:
         writer = _Writer({"intro": ["Sure! here it is", '"Welcome"']})

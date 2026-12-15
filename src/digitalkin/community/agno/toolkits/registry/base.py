@@ -33,7 +33,7 @@ from digitalkin.logger import logger
 from digitalkin.models.services.registry import RegistryModuleType
 from digitalkin.modules.tool_error import ToolError
 from digitalkin.services.registry.exceptions import RegistryModuleNotFoundError, RegistryServiceError
-from digitalkin.services.setup.exceptions import SetupServiceError
+from digitalkin.services.setup.exceptions import SetupNotFoundError, SetupServiceError
 from digitalkin.utils.json_structure import JsonStructure
 from digitalkin.utils.proto_utils import ProtoUtils
 from digitalkin.utils.setup_content_validator import SetupContentValidator
@@ -232,7 +232,8 @@ class RegistryActionCtx(BaseActionCtx):
             ValueError: The setup's backing module is not of this manager's type.
             RegistryModuleNotFoundError: The backing module cannot be resolved and ``orphan_ok``
                 is not set.
-            SetupServiceError: The setup does not exist, or ``key`` names nothing in its configuration.
+            SetupNotFoundError: ``key`` names nothing in the configuration, whichever read found that out.
+            SetupServiceError: The setup does not exist.
         """
         try:
             setup = await self.setup.get_setup({"setup_id": setup_id, "structure_key": key or ""})
@@ -250,7 +251,11 @@ class RegistryActionCtx(BaseActionCtx):
             path = JsonStructure.canonical(version.content, key)
             found = JsonStructure.resolve(version.content, [path])
             if not found:
-                raise
+                # The model reads one "not found" whatever answered: never the setup service's raw gRPC refusal.
+                # TODO(validate): KEYED-READ-NOT-FOUND a load of a missing key answers "no path", never the gRPC text
+                logger.info("[VALIDATE KEYED-READ-NOT-FOUND] keyed read of %s: %s not found", setup_id, key)
+                msg = f"setup_id = {setup_id}: no path {key} in the configuration"
+                raise SetupNotFoundError(msg) from error
             # TODO(validate): KEYED-READ-LOCAL a keyed read the setup service refuses is resolved on the whole setup
             logger.info("[VALIDATE KEYED-READ-LOCAL] keyed read of %s: %s resolved locally as %s", setup_id, key, path)
             return setup.model_copy(

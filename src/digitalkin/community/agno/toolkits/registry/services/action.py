@@ -327,7 +327,9 @@ class StructureServiceAction(RegistryAction):
             )
             raise ValueError(msg)
         offset = self.offset or 0
-        page, next_offset = JsonStructure.page(dict(sorted(entries.items())), offset, self.limit, budget)
+        # TODO(validate): STRUCTURE-INDEX-ORDER a paged structure lists items[2] before items[10]
+        logger.debug("[VALIDATE STRUCTURE-INDEX-ORDER] structure page of %s at %d", self.setup_id, offset)
+        page, next_offset = JsonStructure.page(entries, offset, self.limit, budget, paths=True)
         return {"entries": page, "offset": offset, "total": len(entries), "next_offset": next_offset}
 
 
@@ -356,15 +358,13 @@ class SearchStructureServiceAction(RegistryAction):
         """
         setup = await ctx.ensure_kind(self.setup_id)
         words = self.query.lower().split()
-        matches = dict(
-            sorted(
-                (path, text)
-                for path, text in (setup.current_setup_version.structure or {}).items()
-                if all(word in f"{path} {text}".lower() for word in words)
-            )
-        )
+        matches = {
+            path: text
+            for path, text in (setup.current_setup_version.structure or {}).items()
+            if all(word in f"{path} {text}".lower() for word in words)
+        }
         budget = get_services_manager_settings().structure_max_chars
-        page, next_offset = JsonStructure.page(matches, self.offset, self.limit, budget)
+        page, next_offset = JsonStructure.page(matches, self.offset, self.limit, budget, paths=True)
         return {"entries": page, "offset": self.offset, "total": len(matches), "next_offset": next_offset}
 
 
@@ -1071,6 +1071,20 @@ class GenerateServiceAction(RegistryAction, LiteralEscapes):
                 try:
                     value = json.loads(text)
                 except json.JSONDecodeError as error:
+                    if text and (error.pos >= len(text) or error.msg.startswith("Unterminated string")):
+                        # The JSON stops mid-value: the reply hit the model's output limit, and asking the same
+                        # size again would be cut again.
+                        # TODO(validate): WRITER-CUT a section cut at the output limit fails at once with "split it"
+                        logger.warning(
+                            "[VALIDATE WRITER-CUT] generate: section %s cut after %d chars, not retried",
+                            section.path,
+                            len(text),
+                        )
+                        msg = (
+                            f"the reply was cut after {len(text)} characters, at the model's output limit: split "
+                            "this section into smaller ones (fewer items each) and generate them again"
+                        )
+                        raise ValueError(msg) from error
                     failure = error
                     messages += [
                         Message(role="assistant", content=text[-2000:]),
@@ -1093,6 +1107,9 @@ class GenerateServiceAction(RegistryAction, LiteralEscapes):
     ) -> tuple[dict[str, str], list[dict[str, Any]], list[dict[str, Any]]]:
         """Place every written section into ``content``, in order, and describe each in the map.
 
+        A section path indexing a list with "." (``items.0``) is read as ``items[0]``. A reply wrapping a
+        list section's items in an object named like the list (``{"items": [...]}`` for ``items``) is unwrapped.
+
         Args:
             content: A copy of the version current at save time; edited in place.
             structure: That version's map.
@@ -1105,29 +1122,30 @@ class GenerateServiceAction(RegistryAction, LiteralEscapes):
         failed: list[dict[str, Any]] = []
         # Per list path, the (at, item count) of each insertion so far: a later ``at`` counts them.
         inserted: dict[str, list[tuple[int, int]]] = {}
-        for index, (section, value) in enumerate(zip(self.sections, replies, strict=True)):
-            current = JsonStructure.resolve(content, [section.path]).get(section.path)
+        for index, (section, reply) in enumerate(zip(self.sections, replies, strict=True)):
+            path = JsonStructure.canonical(content, section.path)
+            current = JsonStructure.resolve(content, [path]).get(path)
             at = (
                 None
                 if section.at is None
-                else section.at + sum(count for start, count in inserted.get(section.path, []) if start <= section.at)
+                else section.at + sum(count for start, count in inserted.get(path, []) if start <= section.at)
             )
-            error = value if isinstance(value, BaseException) else None
-            if (
-                error is None
-                and not isinstance(current, list)
-                and any(item["path"] == section.path for item in written)
-            ):
+            error = reply if isinstance(reply, BaseException) else None
+            value, wrapped = reply, next(iter(reply.values())) if isinstance(reply, dict) and len(reply) == 1 else None
+            if isinstance(current, list) and isinstance(wrapped, list) and next(iter(reply)) == path.rsplit(".", 1)[-1]:
+                # TODO(validate): GENERATE-UNWRAP a list section answered as {"items": [...]} pushes the items
+                logger.info("[VALIDATE GENERATE-UNWRAP] generate: section %d at %s unwrapped from its key", index, path)
+                value = wrapped
+            if error is None and not isinstance(current, list) and any(item["path"] == path for item in written):
                 error = ValueError(
-                    f"another section of this call already wrote {section.path!r}; sections share a path only to "
-                    "fill a list"
+                    f"another section of this call already wrote {path!r}; sections share a path only to fill a list"
                 )
             if error is None:
                 try:
-                    SetupContentValidator.reject_unsafe_keys({section.path: value})
+                    SetupContentValidator.reject_unsafe_keys({path: value})
                     if not self.literal_escapes:
-                        SetupContentValidator.reject_escaped_text({section.path: value})
-                    replaced = JsonStructure.place(content, section.path, value, at)
+                        SetupContentValidator.reject_escaped_text({path: value})
+                    replaced = JsonStructure.place(content, path, value, at)
                 except ValueError as refused:
                     error = refused
             if error is not None:
@@ -1136,31 +1154,31 @@ class GenerateServiceAction(RegistryAction, LiteralEscapes):
                 logger.warning(
                     "generate: section %d at %s failed (%s), list slot %s, instructions of %d chars",
                     index,
-                    section.path,
+                    path,
                     reason,
                     slot,
                     len(section.instructions),
                 )
                 failed.append({
                     "section": index,
-                    "path": section.path,
+                    "path": path,
                     "instructions": section.instructions,
                     "reason": reason,
                     "at": slot,
                 })
                 continue
             if section.at is not None:
-                inserted.setdefault(section.path, []).append((section.at, len(value) if isinstance(value, list) else 1))
+                inserted.setdefault(path, []).append((section.at, len(value) if isinstance(value, list) else 1))
                 # TODO(validate): GENERATE-AT a redone list slice lands where it belonged
-                logger.info("[VALIDATE GENERATE-AT] generate: section %d inserted at %s[%d]", index, section.path, at)
+                logger.info("[VALIDATE GENERATE-AT] generate: section %d inserted at %s[%d]", index, path, at)
             if replaced:
-                structure = {**JsonStructure.prune(structure, section.path), section.path: section.summary}
+                structure = {**JsonStructure.prune(structure, path), path: section.summary}
             else:
                 # A section pushing one slice onto a described list keeps the list's description.
-                structure.setdefault(section.path, section.summary)
+                structure.setdefault(path, section.summary)
             written.append({
                 "section": index,
-                "path": section.path,
+                "path": path,
                 "chars": len(json.dumps(value, ensure_ascii=False)),
                 "items": len(value) if isinstance(value, list) else None,
             })
