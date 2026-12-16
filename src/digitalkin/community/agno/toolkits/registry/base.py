@@ -1,7 +1,7 @@
-"""Shared foundation for the Registry Toolkit managers (Tools / Services / Kins).
+"""Shared foundation for the Registry Toolkit managers (Tools / Skills / Kins).
 
 All three managers operate on **setups** of a given ``module_type`` (Tool =
-TOOL_MODULE, Service = SERVICE, Kin = ARCHETYPE). They share the same CRUD actions
+TOOL_MODULE, Skill = SERVICE, Kin = ARCHETYPE). They share the same CRUD actions
 and the same guard/invalidate/normalise plumbing, so this module holds:
 
 - :class:`RegistryActionCtx` — what an action needs to run (setup + registry services
@@ -91,7 +91,7 @@ class RegistryActionCtx(BaseActionCtx):
 
     Attributes:
         setup: The setup service strategy (CRUD writes + create).
-        registry: The registry service strategy (search + service load).
+        registry: The registry service strategy (search + skill load).
         module_type: The manager's object type, used to filter searches and tag creates.
         context: Module context; enables pre-write ``content`` validation against the module's
             config schema. ``None`` outside a running job — validation is then skipped.
@@ -185,7 +185,7 @@ class RegistryActionCtx(BaseActionCtx):
     async def validate_content(self, module_id: str, content: dict[str, Any]) -> None:
         """Validate ``content`` against the module's config schema before a write (best-effort).
 
-        No-op when no context is wired, for a service, or when the schema can't be fetched (the
+        No-op when no context is wired, for a skill, or when the schema can't be fetched (the
         module's own ``ConfigSetupModule`` stays the authoritative backstop). When the schema IS available and
         the content doesn't match, raises so the dispatcher returns a correctable fail envelope.
 
@@ -196,7 +196,7 @@ class RegistryActionCtx(BaseActionCtx):
         Raises:
             ValueError: The content is missing a required field or has a wrong-typed one.
         """
-        # A service's content is free-form JSON kept by the setup service: its backing module runs
+        # A skill's content is free-form JSON kept by the setup service: its backing module runs
         # no server, so asking it for a schema dials a registry address nothing listens on.
         if self.context is None or self.module_type == RegistryModuleType.SERVICE:
             return
@@ -212,7 +212,7 @@ class RegistryActionCtx(BaseActionCtx):
 
         The three managers share one ``SetupService`` backend, so an id resolves whatever
         its kind — a raw ``get``/``update``/``delete`` would let ``kins_manager`` read a
-        tool or ``tools_manager`` delete a service. The read is the one the action needs (``key``
+        tool or ``tools_manager`` delete a skill. The read is the one the action needs (``key``
         narrows it to one part, carrying the setup's ``module_id`` all the same) and refuses a
         deleted id; the module's type comes from :attr:`kinds` or the registry. A keyed read the
         setup service refuses is followed by the whole read, kind-checked: a foreign setup gets
@@ -308,7 +308,7 @@ class RegistryAction(BaseAction[RegistryActionCtx], ABC):
 
         ``name`` and ``documentation`` bypass the content validator, so without this a NUL byte
         or ANSI escape would reach persistence and be stripped there, altering the value without
-        telling the caller. Applies to any action declaring either (update, service create).
+        telling the caller. Applies to any action declaring either (update, skill create).
         ``None`` is the "leave unchanged" marker on update and has nothing to check.
 
         Returns:
@@ -327,7 +327,7 @@ class RegistryAction(BaseAction[RegistryActionCtx], ABC):
         The content validator checks values against the module's config schema, but object KEYS
         bypass it and reach storage verbatim, where a non-BMP (emoji) or control character is
         stripped — altering the written configuration with ``success:true`` and no diagnostic.
-        Runs on any action declaring ``content`` (service create, update), including create which
+        Runs on any action declaring ``content`` (skill create, update), including create which
         otherwise skips schema validation.
 
         Returns:
@@ -340,7 +340,7 @@ class RegistryAction(BaseAction[RegistryActionCtx], ABC):
 
 
 class RegistryObjectToolKit(DkToolkit):
-    """Base toolkit for one Registry object type (Tool / Service / Kin).
+    """Base toolkit for one Registry object type (Tool / Skill / Kin).
 
     Subclasses set :attr:`module_type` and pass their action union + a single ``manage_*``
     entrypoint. This base owns the action context, the fail-safe guard, the best-effort cache

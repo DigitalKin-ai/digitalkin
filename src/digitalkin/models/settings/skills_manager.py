@@ -1,4 +1,4 @@
-"""``services_manager`` toolkit limits."""
+"""``skills_manager`` toolkit limits."""
 
 from functools import lru_cache
 
@@ -6,10 +6,10 @@ from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
-class ServicesManagerSettings(BaseSettings):
-    """How much of a service the ``services_manager`` toolkit hands the model at once."""
+class SkillsManagerSettings(BaseSettings):
+    """How much of a skill the ``skills_manager`` toolkit hands the model at once."""
 
-    model_config = SettingsConfigDict(env_prefix="DIGITALKIN_SERVICES_MANAGER_", case_sensitive=False)
+    model_config = SettingsConfigDict(env_prefix="DIGITALKIN_SKILLS_MANAGER_", case_sensitive=False)
 
     structure_max_chars: int = Field(
         default=20000, gt=0, description="Largest structure map (JSON characters) returned whole, and its page budget."
@@ -28,10 +28,10 @@ class ServicesManagerSettings(BaseSettings):
 
 
 @lru_cache(maxsize=1)
-def get_services_manager_settings() -> ServicesManagerSettings:  # dk-allow-global (settings factory)
-    """Process-wide ``ServicesManagerSettings`` singleton.
+def get_skills_manager_settings() -> SkillsManagerSettings:  # dk-allow-global (settings factory)
+    """Process-wide ``SkillsManagerSettings`` singleton.
 
     Returns:
-        The shared ``ServicesManagerSettings`` instance.
+        The shared ``SkillsManagerSettings`` instance.
     """
-    return ServicesManagerSettings()
+    return SkillsManagerSettings()

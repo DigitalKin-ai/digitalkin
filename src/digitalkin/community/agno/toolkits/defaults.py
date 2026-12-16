@@ -11,7 +11,7 @@ from agno.team import Team
 from digitalkin.community.agno.toolkits.chat_history import ChatHistoryTools
 from digitalkin.community.agno.toolkits.registry.kins.kit import KinsManager
 from digitalkin.community.agno.toolkits.registry.loader.kit import LoadManager
-from digitalkin.community.agno.toolkits.registry.services.kit import ServicesManager
+from digitalkin.community.agno.toolkits.registry.skills.kit import SkillsManager
 from digitalkin.community.agno.toolkits.registry.tools.kit import ToolsManager
 from digitalkin.community.agno.toolkits.user_profile import UserProfileTools
 
@@ -45,7 +45,7 @@ class DefaultToolkits:
         """Build the default toolkits from a module context.
 
         ``UserProfileTools`` is added only when ``context.user_profile`` is wired, the three
-        registry managers (Tools / Services / Kins) only when ``context.setup`` is. LoadManager
+        registry managers (Tools / Skills / Kins) only when ``context.setup`` is. LoadManager
         is always added last and bound to the returned list so dynamically-loaded tools land in
         the exact list the agent's factory splats.
 
@@ -57,7 +57,7 @@ class DefaultToolkits:
                 no session of their own to read.
 
         Returns:
-            [*tools, ChatHistoryTools?, UserProfileTools?, (ToolsManager, ServicesManager,
+            [*tools, ChatHistoryTools?, UserProfileTools?, (ToolsManager, SkillsManager,
              KinsManager)?, LoadManager].
         """
         toolkits = [] if tools is None else tools
@@ -68,7 +68,7 @@ class DefaultToolkits:
         if context.setup is not None:
             toolkits.extend((
                 ToolsManager(context.setup, context.registry, context=context),
-                ServicesManager(context.setup, context.registry, context=context),
+                SkillsManager(context.setup, context.registry, context=context),
                 KinsManager(context.setup, context.registry, context=context),
             ))
         loader = LoadManager(context=context)
@@ -78,11 +78,11 @@ class DefaultToolkits:
 
     @staticmethod
     def bind_host(tools: list[Any] | Callable[..., list[Any]] | None, host: Any) -> None:
-        """Late-bind the constructed Agent/Team into ChatHistoryTools, the LoadManager and ServicesManager.
+        """Late-bind the constructed Agent/Team into ChatHistoryTools, the LoadManager and SkillsManager.
 
         The LoadManager is rebound to ``host.tools`` when the host holds a plain list (a
         sub-agent, which copies the list it is given); a tools factory keeps its binding.
-        ServicesManager gets the host's model as the writer of its ``generate`` sections.
+        SkillsManager gets the host's model as the writer of its ``generate`` sections.
 
         Args:
             tools: The tools list (or a make_tools_factory callable) containing the toolkits.
@@ -96,5 +96,5 @@ class DefaultToolkits:
         if not isinstance(model, Model):
             return
         for tool in tools(None) if callable(tools) and not isinstance(tools, list) else tools or []:
-            if isinstance(tool, ServicesManager):
+            if isinstance(tool, SkillsManager):
                 tool.bind_writer(model)

@@ -15,7 +15,7 @@ from digitalkin.community.agno.toolkits.media_viewer import MediaViewerTools
 from digitalkin.community.agno.toolkits.module_toolkits import ModuleToolkits
 from digitalkin.community.agno.toolkits.registry.kins.kit import KinsManager
 from digitalkin.community.agno.toolkits.registry.loader.kit import LoadManager
-from digitalkin.community.agno.toolkits.registry.services.kit import ServicesManager
+from digitalkin.community.agno.toolkits.registry.skills.kit import SkillsManager
 from digitalkin.community.agno.toolkits.registry.tools.kit import ToolsManager
 from digitalkin.community.agno.toolkits.user_profile import UserProfileTools
 
@@ -27,7 +27,7 @@ __all__ = [
     "LoadManager",
     "MediaViewerTools",
     "ModuleToolkits",
-    "ServicesManager",
+    "SkillsManager",
     "ToolsManager",
     "UserProfileTools",
 ]

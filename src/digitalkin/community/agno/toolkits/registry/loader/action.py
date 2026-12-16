@@ -5,7 +5,7 @@ performs the actual load against the agent's live tool list (via :class:`LoadAct
 returns a structured :class:`LoadOutcome` — the manager wraps it in the canonical response
 envelope, exactly like the CRUD managers. The runner (:meth:`LoadManager.run_paused`)
 validates a paused call into one of these and calls ``execute`` — so adding a new loader
-(service, kin) is just a new action class, no new plumbing. For now the only action is ``tool``.
+(skill, kin) is just a new action class, no new plumbing. For now the only action is ``tool``.
 """
 
 from __future__ import annotations
@@ -139,7 +139,7 @@ class LoadToolAction(LoadAction):
         """Resolve the setup into a ModuleToolkit and append it to the live tool list.
 
         Idempotent per ``setup_id``; never raises. The setup's family is read first so a
-        service/kin setup gets a distinct "not a tool" message instead of the generic resolution
+        skill/kin setup gets a distinct "not a tool" message instead of the generic resolution
         error shared with a never-existed id. Every failure returns a distinct message the model
         can tell apart (bad family, already loaded, not found, registry failure, …).
 
@@ -151,7 +151,7 @@ class LoadToolAction(LoadAction):
             return LoadOutcome(ok=False, message="could not load a tool: no setup id was provided")
 
         # Resolve the setup's family BEFORE resolve_tool. resolve_tool fetches the tool
-        # schema and *raises* for a non-tool family (service), which the generic handler below would
+        # schema and *raises* for a non-tool family (skill), which the generic handler below would
         # report as "resolution failed" — indistinguishable from an absent id. A cheap registry
         # lookup (the gate ensure_kind uses) discriminates the family and reserves "resolution
         # failed" for a genuine failure on a confirmed tool module.
@@ -237,5 +237,5 @@ class LoadToolAction(LoadAction):
 
 # Single load action for now; wrap in
 # ``Annotated[LoadToolAction | OtherLoadAction, Field(discriminator="action")]``
-# once a second loader (service/kin) exists.
+# once a second loader (skill/kin) exists.
 LoadActions = LoadToolAction

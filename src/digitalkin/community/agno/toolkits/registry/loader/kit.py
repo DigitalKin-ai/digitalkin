@@ -1,6 +1,6 @@
 """``load_manager`` — external-execution tool that loads discovered objects into the agent.
 
-Unlike the CRUD managers (``tools_manager``/``services_manager``/``kins_manager``, which run
+Unlike the CRUD managers (``tools_manager``/``skills_manager``/``kins_manager``, which run
 in-process), ``load_manager`` is an **external-execution** tool: Agno pauses when the model
 calls it, and the bound :class:`~digitalkin.community.agno.hitl.AgnoHitlRunner` runs the load
 (:meth:`LoadManager.run_paused`) and auto-continues — so the loaded object is callable in the
@@ -180,7 +180,7 @@ class LoadManager(DkToolkit):
                 action = TypeAdapter(LoadActions).validate_python(payload)
         except ValidationError:
             # Name the accepted action tags (like the CRUD managers do) so a caller that sent an
-            # out-of-union action — e.g. 'service' — can self-correct, instead of getting an opaque
+            # out-of-union action — e.g. 'skill' — can self-correct, instead of getting an opaque
             # "invalid" with no enumeration. ``LoadActions`` is a single action class today and a
             # discriminated union once a second loader exists; handle both.
             accepted = sorted(str(member.model_fields["action"].default) for member in self.action_members(LoadActions))

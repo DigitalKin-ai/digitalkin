@@ -1,9 +1,9 @@
-"""CRUD actions shared by the three Registry Toolkit managers (Tools / Services / Kins).
+"""CRUD actions shared by the three Registry Toolkit managers (Tools / Skills / Kins).
 
 ``SearchAction`` reads setups of the manager's ``module_type`` from the registry;
 ``UpdateAction`` / ``DeleteAction`` / ``ChangeVisibilityAction`` / ``SetVersionAction`` write
 through the setup service, and ``ListVersionsAction`` reads its version history. Each manager
-composes its own action union from these (plus type-specific actions such as service
+composes its own action union from these (plus type-specific actions such as skill
 create/load).
 """
 
@@ -22,7 +22,7 @@ from digitalkin.models.services.registry import (
     RegistrySortBy,
     RegistryVisibility,
 )
-from digitalkin.models.settings.services_manager import get_services_manager_settings
+from digitalkin.models.settings.skills_manager import get_skills_manager_settings
 
 if TYPE_CHECKING:
     from digitalkin.community.agno.toolkits.registry.base import RegistryActionCtx
@@ -40,7 +40,7 @@ class GetAction(RegistryAction):
         """Read the setup (always its current version), refusing a foreign object type.
 
         Returns:
-            The setup with its current version, status and visibility, and a service's key map.
+            The setup with its current version, status and visibility, and a skill's key map.
         """
         return await ctx.ensure_kind(self.setup_id)
 
@@ -162,7 +162,7 @@ class SearchAction(RegistryAction):
 
         Args:
             setup: The summary returned by the registry.
-            module_type: The manager's object type; only services render a structure map.
+            module_type: The manager's object type; only skills render a structure map.
 
         Returns:
             The rendered row.
@@ -179,21 +179,21 @@ class SearchAction(RegistryAction):
             "status": setup.status.value if setup.status else None,
             "documentation": setup.documentation or None,
         }
-        # Only service setups carry a map, so tools and kins rows never show one. A service row
+        # Only skill setups carry a map, so tools and kins rows never show one. A skill row
         # always does, {} included: a caller iterating rows must not meet a missing key.
         if module_type == RegistryModuleType.SERVICE:
             if not setup.structure:
                 logger.info(
-                    "service row rendered with an empty structure: setup_id=%s",
+                    "skill row rendered with an empty structure: setup_id=%s",
                     setup.setup_id,
                 )
             chars = len(json.dumps(setup.structure, ensure_ascii=False))
-            if chars <= get_services_manager_settings().structure_max_chars:
+            if chars <= get_skills_manager_settings().structure_max_chars:
                 row["structure"] = setup.structure
             else:
                 # A text, never an object, so it cannot be mistaken for a map entry (DEV-949).
                 logger.info(
-                    "service row map too large, replaced by a hint: setup_id=%s entries=%d chars=%d structure=%s",
+                    "skill row map too large, replaced by a hint: setup_id=%s entries=%d chars=%d structure=%s",
                     setup.setup_id,
                     len(setup.structure),
                     chars,
@@ -243,7 +243,7 @@ class UpdateAction(RegistryAction):
         """Fields this object type adds to the update.
 
         Returns:
-            Nothing by default; ``services_manager`` overrides it to refresh the structure map.
+            Nothing by default; ``skills_manager`` overrides it to refresh the structure map.
         """
         return {}
 
@@ -305,7 +305,7 @@ class DeleteAction(RegistryAction):
         Returns:
             ``True`` on success.
         """
-        # The service's lock: a delete never lands in the middle of a read-modify-write of this process.
+        # The skill's lock: a delete never lands in the middle of a read-modify-write of this process.
         async with ctx.lock(self.setup_id):
             await ctx.ensure_kind(self.setup_id, orphan_ok=True)
             return await ctx.setup.delete_setup({"setup_id": self.setup_id})
@@ -335,7 +335,7 @@ class ChangeVisibilityAction(RegistryAction):
         Returns:
             The setup with its updated visibility.
         """
-        # The service's lock: the change never lands in the middle of a read-modify-write of this process.
+        # The skill's lock: the change never lands in the middle of a read-modify-write of this process.
         async with ctx.lock(self.setup_id):
             await ctx.ensure_kind(self.setup_id)
             await ctx.setup.change_visibility({"setup_id": self.setup_id, "visibility": self.visibility})

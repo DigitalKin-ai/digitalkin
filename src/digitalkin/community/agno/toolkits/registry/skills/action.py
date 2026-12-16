@@ -1,10 +1,10 @@
-"""Actions for the ``services_manager`` dispatcher.
+"""Actions for the ``skills_manager`` dispatcher.
 
-Adds the service-specific actions to the shared CRUD + search set:
+Adds the skill-specific actions to the shared CRUD + search set:
 
-- ``create`` — create a shareable service from a name + configuration JSON;
-- ``structure`` — show a service's key paths and what lives at each, without its content;
-- ``load`` — return the service's stored JSON configuration content, whole or one key of
+- ``create`` — create a shareable skill from a name + configuration JSON;
+- ``structure`` — show a skill's key paths and what lives at each, without its content;
+- ``load`` — return the skill's stored JSON configuration content, whole or one key of
   it (distinct from Tool.load, which loads a live tool into the agent);
 - ``patch`` / ``append`` / ``remove`` — change one existing element, add one (or several list
   items, or text at the end of a text), or take one out, without resending the whole
@@ -12,12 +12,12 @@ Adds the service-specific actions to the shared CRUD + search set:
 - ``generate`` — write a large configuration part by part, each part by its own model call,
   and save it as one version.
 
-``get`` answers a service without its configuration, and ``load`` pages a large list or text.
-Every read-modify-write and ``set_version`` runs under a per-service lock, so parallel writes within one process
+``get`` answers a skill without its configuration, and ``load`` pages a large list or text.
+Every read-modify-write and ``set_version`` runs under a per-skill lock, so parallel writes within one process
 never overwrite each other.
 
 Every write (``create``, ``update``, ``patch``, ``append``, ``remove``, ``generate``) answers a
-:class:`ServiceReceipt`, never the configuration: echoing a large service after each write of
+:class:`SkillReceipt`, never the configuration: echoing a large skill after each write of
 an edit loop would fill the model's context.
 """
 
@@ -48,7 +48,7 @@ from digitalkin.community.agno.toolkits.registry.action import (
 )
 from digitalkin.community.agno.toolkits.registry.base import RegistryAction
 from digitalkin.logger import logger
-from digitalkin.models.settings.services_manager import get_services_manager_settings
+from digitalkin.models.settings.skills_manager import get_skills_manager_settings
 from digitalkin.utils.json_structure import JsonStructure
 from digitalkin.utils.setup_content_validator import SetupContentValidator
 
@@ -59,12 +59,12 @@ if TYPE_CHECKING:
     from digitalkin.services.setup.setup_strategy import SetupData, SetupVersionData
 
 
-class ServiceReceipt(BaseModel):
-    """What a service write answers instead of the service: where it wrote, not what.
+class SkillReceipt(BaseModel):
+    """What a skill write answers instead of the skill: where it wrote, not what.
 
     Attributes:
-        setup_id: The written service.
-        setup_version_id: The version the write cut: the one the service serves, or the staged one.
+        setup_id: The written skill.
+        setup_version_id: The version the write cut: the one the skill serves, or the staged one.
         version: That version's label.
         path: The written element's key path (``products[3]`` for an item pushed onto
             ``products``); empty for a write of the whole configuration.
@@ -78,7 +78,7 @@ class ServiceReceipt(BaseModel):
     content_chars: int
 
     @classmethod
-    def of(cls, setup: SetupData, path: str, version: SetupVersionData | None = None) -> ServiceReceipt:
+    def of(cls, setup: SetupData, path: str, version: SetupVersionData | None = None) -> SkillReceipt:
         """Describe a saved write.
 
         ``content_chars`` counts the version as the setup service answers it, as ``get`` does: a number sent as
@@ -159,8 +159,8 @@ class DescribedContent(BaseModel):
         return self
 
 
-class GetServiceAction(GetAction):
-    """Fetch one service by id, with its current version, status and visibility, without its configuration."""
+class GetSkillAction(GetAction):
+    """Fetch one skill by id, with its current version, status and visibility, without its configuration."""
 
     structure: bool = Field(
         default=True,
@@ -169,9 +169,9 @@ class GetServiceAction(GetAction):
     )
 
     async def execute(self, ctx: RegistryActionCtx) -> Any:
-        """Read the service and replace its configuration by its size, and its map by its count on request.
+        """Read the skill and replace its configuration by its size, and its map by its count on request.
 
-        A large service's configuration would fill the model's context; ``load`` reads it, by key or by page.
+        A large skill's configuration would fill the model's context; ``load`` reads it, by key or by page.
 
         Returns:
             The setup as ``get`` answers it, its ``current_setup_version`` carrying ``content_chars``
@@ -186,7 +186,7 @@ class GetServiceAction(GetAction):
         stored = version.structure or {}
         if self.structure:
             chars = len(json.dumps(stored, ensure_ascii=False))
-            budget = get_services_manager_settings().structure_max_chars
+            budget = get_skills_manager_settings().structure_max_chars
             if chars > budget:
                 msg = (
                     f"The structure has {len(stored)} entries, {chars} characters, too large to return with get "
@@ -202,35 +202,35 @@ class GetServiceAction(GetAction):
         return data
 
 
-class CreateServiceAction(RegistryAction, LiteralEscapes, DescribedContent):
-    """Create a shareable service other kins can discover.
+class CreateSkillAction(RegistryAction, LiteralEscapes, DescribedContent):
+    """Create a shareable skill other kins can discover.
 
     Only a name and the configuration JSON are needed — owner, organisation and kind
     are derived server-side. Once created it is discoverable via ``search`` and
     readable via ``load``.
-    The service is always created *private* (owner only): visibility is not a creation
+    The skill is always created *private* (owner only): visibility is not a creation
     parameter. Widening it to ``internal`` (whole organisation) or ``public`` (everyone)
     requires a separate ``change_visibility`` call.
 
-    Scope: creates a new service: its name, its documentation, its whole configuration and its structure map, as
+    Scope: creates a new skill: its name, its documentation, its whole configuration and its structure map, as
     its first version.
     """
 
     display_name = "Create"
     action: Literal["create"] = "create"
     writes: ClassVar[bool] = True
-    name: str = Field(..., description="Human-readable service name.")
+    name: str = Field(..., description="Human-readable skill name.")
     content: dict[str, Any] = Field(
         ...,
         min_length=1,
-        description="The service configuration (a non-empty JSON object). "
+        description="The skill configuration (a non-empty JSON object). "
         "Note: JSON numbers round-trip as floats over the wire.",
     )
     documentation: str = Field(
         default="",
         max_length=300,
-        description="Free text describing what this service is for and when to use it, at most "
-        "300 characters. It is what ``search`` matches on and returns, so a service created "
+        description="Free text describing what this skill is for and when to use it, at most "
+        "300 characters. It is what ``search`` matches on and returns, so a skill created "
         "without it is findable only by name.",
     )
     structure: dict[str, str] = Field(
@@ -246,10 +246,10 @@ class CreateServiceAction(RegistryAction, LiteralEscapes, DescribedContent):
     )
 
     async def execute(self, ctx: RegistryActionCtx) -> Any:
-        """Create the service setup from its name, content, documentation and authored key map.
+        """Create the skill setup from its name, content, documentation and authored key map.
 
         Returns:
-            The receipt of the created service.
+            The receipt of the created skill.
         """
         setup = await ctx.setup.create_service_setup(
             self.name,
@@ -257,11 +257,11 @@ class CreateServiceAction(RegistryAction, LiteralEscapes, DescribedContent):
             documentation=self.documentation,
             structure=self.structure,
         )
-        return ServiceReceipt.of(setup, "")
+        return SkillReceipt.of(setup, "")
 
 
-class StructureServiceAction(RegistryAction):
-    """Show a service's shape — key paths and what lives at each — without its content.
+class StructureSkillAction(RegistryAction):
+    """Show a skill's shape — key paths and what lives at each — without its content.
 
     Use it on a setup id you already hold; ``search`` already returns the same map on
     every row, so there is no need to call this straight after a search. Feed a key from
@@ -271,7 +271,7 @@ class StructureServiceAction(RegistryAction):
 
     display_name = "Structure"
     action: Literal["structure"] = "structure"
-    setup_id: str = Field(..., description="The service setup id whose shape to show.")
+    setup_id: str = Field(..., description="The skill setup id whose shape to show.")
     prefix: str | None = Field(
         default=None,
         min_length=1,
@@ -296,7 +296,7 @@ class StructureServiceAction(RegistryAction):
         stored before the map existed has an empty one.
 
         Returns:
-            The map (or its branch) when it fits ``structure_max_chars`` of ``ServicesManagerSettings``,
+            The map (or its branch) when it fits ``structure_max_chars`` of ``SkillsManagerSettings``,
             else with ``offset`` / ``limit`` a ``{entries, offset, total, next_offset}`` page sorted by path.
 
         Raises:
@@ -315,7 +315,7 @@ class StructureServiceAction(RegistryAction):
             for path, text in (version.structure or {}).items()
             if branch is None or path == branch or path.startswith((f"{branch}.", f"{branch}["))
         }
-        budget = get_services_manager_settings().structure_max_chars
+        budget = get_skills_manager_settings().structure_max_chars
         if self.offset is None and self.limit is None:
             chars = len(json.dumps(entries, ensure_ascii=False))
             if chars <= budget:
@@ -333,12 +333,12 @@ class StructureServiceAction(RegistryAction):
         return {"entries": page, "offset": offset, "total": len(entries), "next_offset": next_offset}
 
 
-class SearchStructureServiceAction(RegistryAction):
-    """Find the entries of a service's structure map by the words of their key path or description."""
+class SearchStructureSkillAction(RegistryAction):
+    """Find the entries of a skill's structure map by the words of their key path or description."""
 
     display_name = "Search structure"
     action: Literal["search_structure"] = "search_structure"
-    setup_id: str = Field(..., description="The service setup id whose structure to search.")
+    setup_id: str = Field(..., description="The skill setup id whose structure to search.")
     query: str = Field(
         ...,
         pattern=r"\S",
@@ -363,20 +363,20 @@ class SearchStructureServiceAction(RegistryAction):
             for path, text in (setup.current_setup_version.structure or {}).items()
             if all(word in f"{path} {text}".lower() for word in words)
         }
-        budget = get_services_manager_settings().structure_max_chars
+        budget = get_skills_manager_settings().structure_max_chars
         page, next_offset = JsonStructure.page(matches, self.offset, self.limit, budget, paths=True)
         return {"entries": page, "offset": self.offset, "total": len(matches), "next_offset": next_offset}
 
 
-class LoadServiceAction(RegistryAction):
-    """Load a service's configuration — one key from its structure, or the whole document — or a page of it."""
+class LoadSkillAction(RegistryAction):
+    """Load a skill's configuration — one key from its structure, or the whole document — or a page of it."""
 
     display_name = "Load"
     action: Literal["load"] = "load"
-    setup_id: str = Field(..., description="The service setup id to load (from a search result).")
+    setup_id: str = Field(..., description="The skill setup id to load (from a search result).")
     key: str | None = Field(
         default=None,
-        description="One key path copied verbatim from the service's structure map, to read just "
+        description="One key path copied verbatim from the skill's structure map, to read just "
         "that part of the configuration. Copy it, do not compose it: a key the configuration "
         "does not have fails with not found. Omit the key to load everything deliberately, "
         "when the configuration is small or genuinely needed in full.",
@@ -395,7 +395,7 @@ class LoadServiceAction(RegistryAction):
     )
 
     async def execute(self, ctx: RegistryActionCtx) -> Any:  # ruff: ignore[too-many-locals] - one paging path per kind
-        """Return the service's configuration, the part ``key`` names, or a page of it.
+        """Return the skill's configuration, the part ``key`` names, or a page of it.
 
         Guards the object type on the read itself: without it ``load`` would happily return a
         tool's internal configuration — the most dangerous type-confusion, since the response
@@ -403,7 +403,7 @@ class LoadServiceAction(RegistryAction):
         passes ``key`` to the setup service, so the narrowing happens where the document lives; a
         key the configuration does not have is refused as not found,
         which is what the wire does. A part larger than one page (``load_page_chars`` of
-        ``ServicesManagerSettings``) is refused unless the call pages it. A text page ends at
+        ``SkillsManagerSettings``) is refused unless the call pages it. A text page ends at
         the most natural boundary that fits (paragraph, sentence, word) and shares its end with
         the start of the next page (``text_overlap_chars``).
 
@@ -421,7 +421,7 @@ class LoadServiceAction(RegistryAction):
         content = (await ctx.ensure_kind(self.setup_id, key=self.key)).current_setup_version.content
         # The setup service answers a keyed read as ``{key: part}``, whatever the key's depth.
         part = content.get(self.key) if self.key else content
-        page_chars, offset = get_services_manager_settings().load_page_chars, self.offset or 0
+        page_chars, offset = get_skills_manager_settings().load_page_chars, self.offset or 0
         if self.offset is None and self.limit is None:
             chars = len(json.dumps(content, ensure_ascii=False))
             if chars <= page_chars:
@@ -443,7 +443,7 @@ class LoadServiceAction(RegistryAction):
             raise ValueError(msg)
         if isinstance(part, str):
             capacity = min(page_chars, (self.limit or page_chars) + 2)
-            lead = min(get_services_manager_settings().text_overlap_chars, capacity // 4) if offset < len(part) else 0
+            lead = min(get_skills_manager_settings().text_overlap_chars, capacity // 4) if offset < len(part) else 0
             # The page opens on the end of the previous one: at most ``lead`` characters that weigh at most a
             # quarter page as JSON (escapes count), from the first word inside them.
             low = offset - JsonStructure.fit(part[max(0, offset - lead) : offset], capacity // 4 + 2, tail=True)
@@ -514,8 +514,8 @@ class LoadServiceAction(RegistryAction):
         raise ValueError(msg)
 
 
-class UpdateServiceAction(UpdateAction, LiteralEscapes, DescribedContent):
-    """Update a service, refreshing the key map alongside the configuration.
+class UpdateSkillAction(UpdateAction, LiteralEscapes, DescribedContent):
+    """Update a skill, refreshing the key map alongside the configuration.
 
     The map belongs to the content it describes, and an update rewrites all of it, so the call
     carries a new map, as create does; the stored one is replaced by it.
@@ -541,7 +541,7 @@ class UpdateServiceAction(UpdateAction, LiteralEscapes, DescribedContent):
         return {"structure": self.structure}
 
     async def execute(self, ctx: RegistryActionCtx) -> Any:
-        """Cut the new version under the service's lock (held within one process), then describe it.
+        """Cut the new version under the skill's lock (held within one process), then describe it.
 
         Returns:
             The receipt of the new version.
@@ -549,11 +549,11 @@ class UpdateServiceAction(UpdateAction, LiteralEscapes, DescribedContent):
         async with ctx.lock(self.setup_id):
             saved = await super().execute(ctx)
             version = await ctx.written_version(saved, self.content, current=self.set_as_current)
-        return ServiceReceipt.of(saved, "", version)
+        return SkillReceipt.of(saved, "", version)
 
 
-class ServiceRevisionAction(RegistryAction):
-    """Base of every partial service write: change part of a version and cut a new version from it.
+class SkillRevisionAction(RegistryAction):
+    """Base of every partial skill write: change part of a version and cut a new version from it.
 
     The new version inherits everything the call does not change — the rest of the content,
     the name, the documentation and the key map entries the call does not touch — so the caller
@@ -561,11 +561,11 @@ class ServiceRevisionAction(RegistryAction):
     """
 
     writes: ClassVar[bool] = True
-    setup_id: str = Field(..., description="The service setup id to edit.")
+    setup_id: str = Field(..., description="The skill setup id to edit.")
     setup_version_id: str | None = Field(
         default=None,
         description="The version to edit, from a ``list_versions`` ``setup_version_id``. Omit to edit "
-        "the version the service currently serves.",
+        "the version the skill currently serves.",
     )
     set_as_current: bool = Field(
         default=True,
@@ -596,7 +596,7 @@ class ServiceRevisionAction(RegistryAction):
     async def execute(self, ctx: RegistryActionCtx) -> Any:
         """Edit the base version and cut a new version from it.
 
-        The read and the write run under the service's lock, so a parallel edit of this process starts from this
+        The read and the write run under the skill's lock, so a parallel edit of this process starts from this
         one's result.
 
         Returns:
@@ -626,10 +626,10 @@ class ServiceRevisionAction(RegistryAction):
                 "structure": structure,
             })
             version = await ctx.written_version(saved, content, current=self.set_as_current)
-        return ServiceReceipt.of(saved, path, version)
+        return SkillReceipt.of(saved, path, version)
 
 
-class ServiceEditAction(ServiceRevisionAction):
+class SkillEditAction(SkillRevisionAction):
     """Base of ``patch``, ``append`` and ``remove``: edit the one element at ``path``."""
 
     path: str = Field(
@@ -649,7 +649,7 @@ class ServiceEditAction(ServiceRevisionAction):
         self.path = JsonStructure.canonical(content, self.path)
 
 
-class ServiceWriteAction(ServiceEditAction, LiteralEscapes):
+class SkillWriteAction(SkillEditAction, LiteralEscapes):
     """Base of ``patch`` and ``append``: write ``value`` at ``path``, with the map entries describing it.
 
     Abstract: each subclass decides how ``value`` lands in the content.
@@ -729,8 +729,8 @@ class ServiceWriteAction(ServiceEditAction, LiteralEscapes):
         return written, {**JsonStructure.prune(structure, written), **self.structure}
 
 
-class PatchServiceAction(ServiceWriteAction):
-    """Change one existing element of a service's configuration, without resending the rest.
+class PatchSkillAction(SkillWriteAction):
+    """Change one existing element of a skill's configuration, without resending the rest.
 
     ``path`` must already exist — a key, a whole section or a list item; it is replaced by
     ``value``. To add something new use ``append``; to rewrite the whole configuration use
@@ -754,8 +754,8 @@ class PatchServiceAction(ServiceWriteAction):
         return self.path
 
 
-class AppendServiceAction(ServiceWriteAction):
-    """Add to a service's configuration, without resending the rest.
+class AppendSkillAction(SkillWriteAction):
+    """Add to a skill's configuration, without resending the rest.
 
     A ``path`` naming a list adds ``value`` at its end, or each of ``items`` in order. A text
     ``value`` on a ``path`` holding a text is added at its end. Otherwise ``path`` must not exist
@@ -783,7 +783,7 @@ class AppendServiceAction(ServiceWriteAction):
     )
 
     @model_validator(mode="after")
-    def check_one_payload(self) -> AppendServiceAction:
+    def check_one_payload(self) -> AppendSkillAction:
         """Require exactly one of ``value`` and ``items``.
 
         Returns:
@@ -840,11 +840,11 @@ class AppendServiceAction(ServiceWriteAction):
         return written, {**structure, **self.structure}
 
 
-class RemoveServiceAction(ServiceEditAction):
-    """Remove one element of a service's configuration — a key or a list item — without resending the rest.
+class RemoveSkillAction(SkillEditAction):
+    """Remove one element of a skill's configuration — a key or a list item — without resending the rest.
 
     ``path`` must exist. Its structure map entries go with it; removing a list item moves the
-    later items down one index, and their entries follow. To remove the whole service use
+    later items down one index, and their entries follow. To remove the whole skill use
     ``delete``.
 
     Scope: the configuration at ``path`` only (the key or list item is removed) and its structure map entries;
@@ -869,8 +869,8 @@ class RemoveServiceAction(ServiceEditAction):
         return self.path, JsonStructure.forget(structure, self.path)
 
 
-class UpdateStructureServiceAction(ServiceRevisionAction):
-    """Complete or correct a service's structure map without touching its configuration.
+class UpdateStructureSkillAction(SkillRevisionAction):
+    """Complete or correct a skill's structure map without touching its configuration.
 
     The entries are merged into the stored map: a key already described gets the new
     description, the others are kept, and an empty description removes the entry. Every
@@ -930,7 +930,7 @@ class UpdateStructureServiceAction(ServiceRevisionAction):
         return "", JsonStructure.clip(merged)
 
 
-class ServiceSection(BaseModel):
+class SkillSection(BaseModel):
     """One part of a configuration that ``generate`` has written by its own model call."""
 
     path: str = Field(
@@ -960,7 +960,7 @@ class ServiceSection(BaseModel):
     )
 
 
-class GenerateReceipt(ServiceReceipt):
+class GenerateReceipt(SkillReceipt):
     """What ``generate`` answers: the receipt of the saved version, each written part, and each failed one.
 
     Attributes:
@@ -968,7 +968,7 @@ class GenerateReceipt(ServiceReceipt):
             reply's length).
         failed: Per failed part, its ``section`` index, ``path``, ``instructions``, ``reason`` and ``at`` (where
             a list slice belonged, ``None`` for any other part), so the parts to redo are known without reading
-            the service back.
+            the skill back.
         hint: What to do about the failed parts; ``None`` when none failed.
     """
 
@@ -977,10 +977,10 @@ class GenerateReceipt(ServiceReceipt):
     hint: str | None = None
 
 
-class GenerateServiceAction(RegistryAction, LiteralEscapes):
+class GenerateSkillAction(RegistryAction, LiteralEscapes):
     """Write a large configuration part by part, each by its own model call, and save it as one version.
 
-    For a service too large for one call: describe it once in ``brief`` and split it into
+    For a skill too large for one call: describe it once in ``brief`` and split it into
     ``sections``. Each section is written by a separate model call that sees only the brief, the
     outline of all sections and its own instructions, so every call stays small; the parts are
     merged into the current version and saved once.
@@ -993,14 +993,14 @@ class GenerateServiceAction(RegistryAction, LiteralEscapes):
     display_name = "Generate"
     action: Literal["generate"] = "generate"
     writes: ClassVar[bool] = True
-    setup_id: str = Field(..., description="The service to write into; create a small skeleton first.")
+    setup_id: str = Field(..., description="The skill to write into; create a small skeleton first.")
     brief: str = Field(
         ...,
         min_length=1,
         description="What the whole configuration is for and the conventions every part shares (ids, units, "
         "language, field names). Every writer reads it.",
     )
-    sections: list[ServiceSection] = Field(
+    sections: list[SkillSection] = Field(
         ...,
         min_length=1,
         description="The parts to write, in order. No part may lie inside another one; several parts may share "
@@ -1011,7 +1011,7 @@ class GenerateServiceAction(RegistryAction, LiteralEscapes):
     )
 
     @model_validator(mode="after")
-    def _sections_do_not_nest(self) -> GenerateServiceAction:
+    def _sections_do_not_nest(self) -> GenerateSkillAction:
         """Refuse a section inside another one: the outer write would replace the inner one.
 
         Returns:
@@ -1029,7 +1029,7 @@ class GenerateServiceAction(RegistryAction, LiteralEscapes):
             raise ValueError(msg)
         return self
 
-    async def _write(self, writer: Model, gate: asyncio.Semaphore, outline: str, section: ServiceSection) -> Any:
+    async def _write(self, writer: Model, gate: asyncio.Semaphore, outline: str, section: SkillSection) -> Any:
         """Have ``writer`` produce one section's JSON value, retrying once on a reply that is not JSON.
 
         The reply is streamed: the proxy cuts a call that sends nothing for 120 s, and a section written as
@@ -1187,8 +1187,8 @@ class GenerateServiceAction(RegistryAction, LiteralEscapes):
     async def execute(self, ctx: RegistryActionCtx) -> Any:
         """Write every section concurrently, then merge them into the current version and save it once.
 
-        Sections are written at most ``DIGITALKIN_SERVICES_MANAGER_WRITER_CONCURRENCY`` at a time. The merge
-        runs under the service's lock (held within one process) on the version current at save time, so an edit made
+        Sections are written at most ``DIGITALKIN_SKILLS_MANAGER_WRITER_CONCURRENCY`` at a time. The merge
+        runs under the skill's lock (held within one process) on the version current at save time, so an edit made
         meanwhile is kept. A failed
         section is reported and logged, never dropped in silence; a cancelled mission saves nothing.
 
@@ -1205,7 +1205,7 @@ class GenerateServiceAction(RegistryAction, LiteralEscapes):
         loop = asyncio.get_running_loop()
         gate = self.gates.get(loop)
         if gate is None:
-            gate = self.gates[loop] = asyncio.Semaphore(get_services_manager_settings().writer_concurrency)
+            gate = self.gates[loop] = asyncio.Semaphore(get_skills_manager_settings().writer_concurrency)
         outline = "\n".join(f"- {section.path}: {section.summary}" for section in self.sections)
         replies = await asyncio.gather(
             *(self._write(ctx.writer, gate, outline, section) for section in self.sections), return_exceptions=True
@@ -1233,19 +1233,19 @@ class GenerateServiceAction(RegistryAction, LiteralEscapes):
                 "structure": JsonStructure.clip(structure),
             })
         return GenerateReceipt(
-            **ServiceReceipt.of(saved, "").model_dump(),
+            **SkillReceipt.of(saved, "").model_dump(),
             sections=written,
             failed=failed,
             hint="The configuration was saved without the failed sections. Call generate again with only those, "
             "reusing their instructions and passing each one's `at` (split a large one in two); no need to load "
-            "the service to find them."
+            "the skill to find them."
             if failed
             else None,
         )
 
 
-class SetServiceVersionAction(SetVersionAction):
-    """Activate one of a service's existing versions — the way to undo a bad write.
+class SetSkillVersionAction(SetVersionAction):
+    """Activate one of a skill's existing versions — the way to undo a bad write.
 
     Takes a ``setup_version_id`` from ``list_versions``; it creates nothing, so rolling forward again is just
     another ``set_version`` on the newer id. Nothing is lost either way.
@@ -1256,7 +1256,7 @@ class SetServiceVersionAction(SetVersionAction):
     async def execute(self, ctx: RegistryActionCtx) -> Any:
         """Make an existing version the current one, then describe it instead of echoing its configuration.
 
-        Runs under the service's lock (held within one process), so it never lands inside another write.
+        Runs under the skill's lock (held within one process), so it never lands inside another write.
 
         Returns:
             The receipt of the activated version.
@@ -1268,25 +1268,25 @@ class SetServiceVersionAction(SetVersionAction):
         logger.info(
             "[VALIDATE SET-VERSION-RECEIPT] set_version: %s now serves %s", self.setup_id, self.setup_version_id
         )
-        return ServiceReceipt.of(saved, "")
+        return SkillReceipt.of(saved, "")
 
 
-ServiceActions = Annotated[
-    GetServiceAction
-    | CreateServiceAction
+SkillActions = Annotated[
+    GetSkillAction
+    | CreateSkillAction
     | SearchAction
-    | StructureServiceAction
-    | SearchStructureServiceAction
-    | LoadServiceAction
-    | UpdateServiceAction
-    | PatchServiceAction
-    | AppendServiceAction
-    | RemoveServiceAction
-    | UpdateStructureServiceAction
-    | GenerateServiceAction
+    | StructureSkillAction
+    | SearchStructureSkillAction
+    | LoadSkillAction
+    | UpdateSkillAction
+    | PatchSkillAction
+    | AppendSkillAction
+    | RemoveSkillAction
+    | UpdateStructureSkillAction
+    | GenerateSkillAction
     | DeleteAction
     | ChangeVisibilityAction
     | ListVersionsAction
-    | SetServiceVersionAction,
+    | SetSkillVersionAction,
     Field(discriminator="action"),
 ]

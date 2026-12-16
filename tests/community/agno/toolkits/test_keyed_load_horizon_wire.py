@@ -1,4 +1,4 @@
-"""``services_manager`` against Horizon's setup service: a load by a key of the structure map, a refusal.
+"""``skills_manager`` against Horizon's setup service: a load by a key of the structure map, a refusal.
 
 The setup client is the production ``GrpcSetup`` on a real channel; the backend double resolves
 ``structure_key`` as Horizon's ``structure-key.ts`` does (an exact top-level key, else ``[n]`` read as
@@ -15,12 +15,12 @@ from typing import TYPE_CHECKING, Any
 import grpc
 import pytest
 
-from digitalkin.community.agno.toolkits import ServicesManager
+from digitalkin.community.agno.toolkits import SkillsManager
 from digitalkin.community.agno.toolkits.registry.action import ChangeVisibilityAction
-from digitalkin.community.agno.toolkits.registry.services.action import (
-    CreateServiceAction,
-    LoadServiceAction,
-    StructureServiceAction,
+from digitalkin.community.agno.toolkits.registry.skills.action import (
+    CreateSkillAction,
+    LoadSkillAction,
+    StructureSkillAction,
 )
 from digitalkin.grpc_servers.utils.circuit_breaker import CircuitBreaker
 from digitalkin.models.services.registry import ModuleInfo, RegistryModuleType
@@ -46,20 +46,20 @@ STRUCTURE = {
 
 
 class Stage:
-    """A services manager over ``GrpcSetup`` dialled to the Horizon-shaped double, and the registry of kinds."""
+    """A skills manager over ``GrpcSetup`` dialled to the Horizon-shaped double, and the registry of kinds."""
 
     def __init__(self, wire: SetupWire) -> None:
         self.wire = wire
         self.registry = DefaultRegistry("", "", "")
         self.registry.add_module(ModuleInfo(module_id="modules:ctx", module_type=RegistryModuleType.SERVICE))
         self.registry.add_module(ModuleInfo(module_id="modules:tool", module_type=RegistryModuleType.TOOL_MODULE))
-        self.manager = ServicesManager(wire.client, self.registry)
+        self.manager = SkillsManager(wire.client, self.registry)
 
     async def call(self, action: Any) -> dict[str, Any]:
-        return json.loads(await self.manager.services_manager(action))
+        return json.loads(await self.manager.skills_manager(action))
 
     async def service(self) -> str:
-        created = await self.call(CreateServiceAction(name="files", content=CONTENT, structure=STRUCTURE))
+        created = await self.call(CreateSkillAction(name="files", content=CONTENT, structure=STRUCTURE))
         return created["output"]["setup_id"]
 
 
@@ -76,10 +76,10 @@ async def stage(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[Stage]:
 class TestLoadByAMapKey:
     async def test_every_key_the_map_advertises_loads(self, stage: Stage) -> None:
         setup_id = await stage.service()
-        advertised = (await stage.call(StructureServiceAction(setup_id=setup_id)))["output"]
+        advertised = (await stage.call(StructureSkillAction(setup_id=setup_id)))["output"]
 
         loaded = {
-            key: (await stage.call(LoadServiceAction(setup_id=setup_id, key=key)))["output"] for key in advertised
+            key: (await stage.call(LoadSkillAction(setup_id=setup_id, key=key)))["output"] for key in advertised
         }
 
         assert loaded == {
@@ -108,7 +108,7 @@ class TestLoadByAMapKey:
     async def test_a_key_the_service_lacks_answers_not_found(self, stage: Stage, key: str, refusal: str) -> None:
         setup_id = await stage.service()
 
-        refused = await stage.call(LoadServiceAction(setup_id=setup_id, key=key))
+        refused = await stage.call(LoadSkillAction(setup_id=setup_id, key=key))
 
         assert refused["error"] == refusal.format(setup_id)
 
@@ -116,7 +116,7 @@ class TestLoadByAMapKey:
     async def test_a_dotted_list_index_loads(self, stage: Stage) -> None:
         setup_id = await stage.service()
 
-        loaded = await stage.call(LoadServiceAction(setup_id=setup_id, key="items.1.title"))
+        loaded = await stage.call(LoadSkillAction(setup_id=setup_id, key="items.1.title"))
 
         assert list(loaded["output"].values()) == ["t1"]
 
@@ -124,8 +124,8 @@ class TestLoadByAMapKey:
         stage.wire.backend.module_id = "modules:tool"
         tool = await stage.wire.client.create_setup({"name": "a tool", "content": {"token": "TOOL-SECRET"}})
 
-        missing = await stage.call(LoadServiceAction(setup_id=tool.id, key="nope"))
-        present = await stage.call(LoadServiceAction(setup_id=tool.id, key="token"))
+        missing = await stage.call(LoadSkillAction(setup_id=tool.id, key="nope"))
+        present = await stage.call(LoadSkillAction(setup_id=tool.id, key="token"))
 
         refusal = f"{tool.id} is not a service setup (kind mismatch); refused"
         assert (missing["error"], present["error"]) == (refusal, refusal)

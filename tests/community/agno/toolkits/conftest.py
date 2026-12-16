@@ -13,7 +13,7 @@ from typing import Any
 
 import pytest
 
-from digitalkin.models.settings.services_manager import get_services_manager_settings
+from digitalkin.models.settings.skills_manager import get_skills_manager_settings
 
 
 class _FakeToolkit:
@@ -71,15 +71,15 @@ def _fresh_module_kinds() -> Any:
 
 
 @pytest.fixture(autouse=True)
-def _fresh_services_manager_settings() -> Any:
-    """Drop the cached ``services_manager`` limits around each test, so an env change never leaks.
+def _fresh_skills_manager_settings() -> Any:
+    """Drop the cached ``skills_manager`` limits around each test, so an env change never leaks.
 
     Yields:
         None. The cache is cleared again at teardown.
     """
-    get_services_manager_settings.cache_clear()
+    get_skills_manager_settings.cache_clear()
     yield
-    get_services_manager_settings.cache_clear()
+    get_skills_manager_settings.cache_clear()
 
 
 @pytest.fixture(scope="session", autouse=True)

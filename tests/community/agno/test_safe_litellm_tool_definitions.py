@@ -15,7 +15,7 @@ from agno.tools.function import Function
 from pydantic import BaseModel, Field, TypeAdapter
 
 from digitalkin.community.agno.safe_litellm import SafeLiteLLM
-from digitalkin.community.agno.toolkits import ServicesManager
+from digitalkin.community.agno.toolkits import SkillsManager
 from digitalkin.services.registry import DefaultRegistry
 from digitalkin.services.setup.default_setup import DefaultSetup
 
@@ -267,8 +267,8 @@ class TestToolDefinitionsElsewhere:
     def test_no_tools_sends_no_tools(self) -> None:
         assert "tools" not in SafeLiteLLM(id="mistral-large-4").get_request_params()
 
-    def test_services_manager_reaches_the_request_with_every_action(self) -> None:
-        function = ServicesManager(DefaultSetup(), DefaultRegistry("", "", "")).async_functions["services_manager"]
+    def test_skills_manager_reaches_the_request_with_every_action(self) -> None:
+        function = SkillsManager(DefaultSetup(), DefaultRegistry("", "", "")).async_functions["skills_manager"]
         original = function.to_dict()["parameters"]["properties"]["action"]
 
         (sent,) = _sent_tools(function)

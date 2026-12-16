@@ -102,11 +102,11 @@ produced it, in its `metadata` beside `digitalkin`; the client merges it onto th
 
 AG-UI's `TOOL_CALL_RESULT` has no error flag, so read the state for the outcome rather than parsing `content`.
 
-`toolCallName` stays the technical function name the LLM called (`services_manager`, `rag__search`, `ask_form`): the front dispatches frontend tools on it and the AG-UI client writes it into the message history. Show the labels instead; they ride in the event's `metadata`, beside `digitalkin`, and an absent label is not sent:
+`toolCallName` stays the technical function name the LLM called (`skills_manager`, `rag__search`, `ask_form`): the front dispatches frontend tools on it and the AG-UI client writes it into the message history. Show the labels instead; they ride in the event's `metadata`, beside `digitalkin`, and an absent label is not sent:
 
 | Field | Content | Example |
 |---|---|---|
-| `toolDisplayName` | The tool: a module tool's registry setup name, a manager's or SDK toolkit's label, else the humanized function name | `Document search`, `Services Manager`, `Ask form` |
+| `toolDisplayName` | The tool: a module tool's registry setup name, a manager's or SDK toolkit's label, else the humanized function name | `Document search`, `Skills Manager`, `Ask form` |
 | `functionDisplayName` | The called function: the trigger's `display_name` (always set for a module tool, even with a single trigger), a manager action's label, a humanized name for a multi-function SDK toolkit. Absent for a single-function SDK toolkit, a frontend tool, a team member's tool, or when the run has no toolkit map (`AgnoStreamAdapter()` built without `toolkits`) | `Search documents`, `Create` |
 
 Both are also in the state entry `tools.<id>`, where an absent label is `null`.
