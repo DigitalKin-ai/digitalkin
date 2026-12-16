@@ -16,16 +16,17 @@ Each manager is then a thin subclass declaring its ``module_type`` and a single
 from __future__ import annotations
 
 import asyncio
+import datetime as dt
 import json
 import time
 import weakref
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, ClassVar, Generic, TypeVar
+from typing import TYPE_CHECKING, Any, ClassVar, Generic, Literal, TypeVar
 
 from agno.tools.function import Function
 from google.protobuf.message import Message as ProtoMessage
-from pydantic import BaseModel, TypeAdapter, ValidationError, create_model, field_validator
+from pydantic import BaseModel, PrivateAttr, TypeAdapter, ValidationError, create_model, field_validator
 
 from digitalkin.community.agno.toolkits.base import DkToolkit
 from digitalkin.grpc_servers.exceptions import PermissionDeniedError, ServerError
@@ -85,6 +86,23 @@ class BaseAction(BaseModel, ABC, Generic[CtxT]):
         """
 
 
+class DraftTarget(BaseModel):
+    """Which version of a setup an action read or wrote, reported in the envelope's ``target``.
+
+    Attributes:
+        target: ``draft`` when the action worked on this mission's draft, ``published`` otherwise.
+        draft_id: The draft's version id, when ``target`` is ``draft``.
+        draft_expires_at: When this mission's draft expires (another mission may then replace it), or when
+            another mission's draft, which blocks writes, expires.
+        held_by_other_mission: Another mission holds the setup's draft; the action saw the published version.
+    """
+
+    target: Literal["draft", "published"]
+    draft_id: str | None = None
+    draft_expires_at: dt.datetime | None = None
+    held_by_other_mission: bool = False
+
+
 @dataclass(frozen=True, slots=True)
 class RegistryActionCtx(BaseActionCtx):
     """What a registry action needs to run.
@@ -129,58 +147,54 @@ class RegistryActionCtx(BaseActionCtx):
             logger.info("[VALIDATE SERVICE-WRITE-LOCK] Write on %s waits for another", setup_id)
         return lock
 
-    async def written_version(self, saved: SetupData, content: dict[str, Any], *, current: bool) -> SetupVersionData:
-        """Return the version a revision cut: the one ``saved`` serves, or, staged, the newest one holding ``content``.
-
-        The lock holds within one process only: another gateway may stage a version of the same setup in between, so
-        a staged version is found by its content, never as the newest one.
-
-        Args:
-            saved: The setup ``update_setup`` returned.
-            content: The content the revision wrote.
-            current: Whether the revision was activated (``set_as_current``).
+    def mission_id(self) -> str:
+        """Return the mission this module runs for.
 
         Returns:
-            The version the revision cut.
-
-        Raises:
-            SetupServiceError: A staged revision that the recent version history does not show; the write itself is
-                saved.
+            The mission id, empty without a module context.
         """
-        if current:
-            return saved.current_setup_version
-        serving = saved.current_setup_version.id
-        versions = (await self.setup.list_setup_versions({"setup_id": saved.id})).setup_versions
-        # The wire holds every number as a double, so an int above 2**53 reads back rounded: the content is matched
-        # as sent (a backend answering the stored objects) or with its numbers as doubles (the wire).
-        doubles = json.loads(json.dumps(content), parse_int=float)
-        written = next((v for v in versions if v.id != serving and v.content in (content, doubles)), None)
-        if written is None:
-            logger.error(
-                "Staged revision of %s not found among its %d newest versions (serving: %s): %s",
-                saved.id,
-                len(versions),
-                serving,
-                [v.id for v in versions],
+        return "" if self.context is None else self.context.session.current_ids()["mission_id"]
+
+    async def base(self, setup: SetupData) -> tuple[SetupVersionData, DraftTarget]:
+        """Resolve the version an action reads and edits: this mission's draft, else the published one.
+
+        Args:
+            setup: The setup as ``get_setup`` returned it, carrying its draft fields.
+
+        Returns:
+            The base version and the target to report in the envelope. Another mission's draft is
+            never read: the published version is returned, flagged as held with its expiry while the
+            draft still locks the setup. This mission's own draft is read whatever its expiry.
+        """
+        if not setup.draft_setup_version_id:
+            return setup.current_setup_version, DraftTarget(target="published")
+        ids = None if self.context is None else self.context.session.current_ids()
+        mission = "" if ids is None else ids["mission_id"]
+        if setup.draft_mission_id == mission and mission:
+            version = await self.setup.get_setup_version({"setup_version_id": setup.draft_setup_version_id})
+            target = DraftTarget(target="draft", draft_id=version.id, draft_expires_at=setup.draft_expires_at)
+        else:
+            version = setup.current_setup_version
+            expires = setup.draft_expires_at
+            # An expired draft no longer locks the setup against another mission (its next write replaces it).
+            held = expires is None or expires.replace(tzinfo=expires.tzinfo or dt.timezone.utc) > dt.datetime.now(
+                dt.timezone.utc
             )
-            msg = f"the staged version of {saved.id} was saved but could not be identified: find it with list_versions"
-            raise SetupServiceError(msg)
-        if written.content != content:
-            # TODO(validate): STAGED-RECEIPT-DOUBLE a staged write of an int above 2**53 answers the version it cut
-            logger.info(
-                "[VALIDATE STAGED-RECEIPT-DOUBLE] Staged %s of %s found with its numbers read as doubles",
-                written.id,
-                saved.id,
+            target = DraftTarget(
+                target="published",
+                draft_expires_at=setup.draft_expires_at if held else None,
+                held_by_other_mission=held,
             )
-        # TODO(validate): STAGED-RECEIPT a staged write answers the version it cut, even with another gateway staging
+        # TODO(validate): DRAFT-BASE the base of an action is this mission's draft, never another mission's
         logger.info(
-            "[VALIDATE STAGED-RECEIPT] Staged %s of %s (serving %s, %d newer versions skipped)",
-            written.id,
-            saved.id,
-            serving,
-            versions.index(written),
+            "[VALIDATE DRAFT-BASE] %s reads %s (draft %s, held_by_other_mission %s)",
+            setup.id,
+            target.target,
+            target.draft_id,
+            target.held_by_other_mission,
+            extra=ids,
         )
-        return written
+        return version, target
 
     async def validate_content(self, module_id: str, content: dict[str, Any]) -> None:
         """Validate ``content`` against the module's config schema before a write (best-effort).
@@ -300,6 +314,12 @@ class RegistryAction(BaseAction[RegistryActionCtx], ABC):
     """
 
     writes: ClassVar[bool] = False
+    _target: DraftTarget | None = PrivateAttr(default=None)
+
+    @property
+    def target(self) -> DraftTarget | None:
+        """The version this action worked on, set by actions that resolve a draft; ``None`` otherwise."""
+        return self._target
 
     @field_validator("name", "documentation", check_fields=False)
     @classmethod
@@ -558,7 +578,15 @@ class RegistryObjectToolKit(DkToolkit):
                 return result
             if action.writes:
                 await self._invalidate()
-            return self._ok(self._jsonable(result), tool=action.action)
+            return self._ok(
+                self._jsonable(result),
+                tool=action.action,
+                **(
+                    {}
+                    if action.target is None
+                    else {"target": action.target.model_dump(mode="json", exclude_none=True)}
+                ),
+            )
         except Exception as error:
             logger.exception("%s: action dispatch failed unexpectedly", type(self).__name__)
             return self._fail(f"action failed: {type(error).__name__}: {error}", tool="dispatch")

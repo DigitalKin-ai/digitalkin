@@ -15,7 +15,7 @@ from hypothesis import strategies as st
 from digitalkin.community.agno.toolkits import SkillsManager
 from digitalkin.community.agno.toolkits.registry.base import RegistryActionCtx
 from digitalkin.services.setup.default_setup import DefaultSetup
-from digitalkin.services.setup.setup_strategy import SetupData
+from digitalkin.services.setup.setup_strategy import SetupWrite
 from tests.community.agno.toolkits.registry_wire_setup import RegistryWorld, WireSetup
 
 pytestmark = [pytest.mark.comp_community]
@@ -100,7 +100,11 @@ class TestStagedReceiptOverTheWire:
 
         env = await _call(world, action=action, setup_id=setup_id, set_as_current=False, **write)
 
-        assert env["metadata"] == {"success": True, "tool": action}
+        assert env["metadata"] == {
+            "success": True,
+            "tool": action,
+            "target": {"target": "published", "held_by_other_mission": False},
+        }
         assert env["output"]["setup_version_id"] == world.setup.versions[setup_id][-1].id
 
     @pytest.mark.parametrize("number", [2**53 + 1, 12345678901234567891])
@@ -125,10 +129,10 @@ class TestStagedReceiptOverTheWire:
     @staticmethod
     def _second_gateway(world: RegistryWorld, setup_id: str, count: int, content: dict[str, Any]) -> None:
         """Make another gateway stage ``count`` versions right after each write of this one."""
-        save = world.setup.update_setup
+        save = world.setup.write_revision
 
-        async def save_then_other_gateway(data: dict[str, Any]) -> SetupData:
-            saved = await save(data)
+        async def save_then_other_gateway(data: dict[str, Any]) -> SetupWrite:
+            written = await save(data)
             for index in range(count):
                 await save({
                     "setup_id": setup_id,
@@ -136,9 +140,9 @@ class TestStagedReceiptOverTheWire:
                     "content": {**content, "theirs": index},
                     "set_as_current": False,
                 })
-            return saved
+            return written
 
-        world.setup.update_setup = save_then_other_gateway  # type: ignore[method-assign]
+        world.setup.write_revision = save_then_other_gateway  # type: ignore[method-assign]
 
     @pytest.mark.parametrize("theirs", [1, 5, 19])
     async def test_another_gateway_staging_right_after_is_not_answered_as_this_write(self, theirs: int) -> None:
@@ -154,30 +158,11 @@ class TestStagedReceiptOverTheWire:
         mine = world.setup.versions[setup_id][1]
         assert mine.content == {"n": 2}
         assert env["output"]["setup_version_id"] == mine.id
-        assert env["output"]["version"] == mine.version
+        # No label check: WireSetup's write_revision is DefaultSetup's, which labels a staged write, while
+        # production gRPC answers "" for a version the write did not make current (GrpcSetup reads the label
+        # off the setup's current version). The id is what identifies the staged version.
         assert env["output"]["content_chars"] == len('{"n": 2}')
         assert len(world.setup.versions[setup_id]) == 2 + theirs
-
-    async def test_a_staged_version_pushed_out_of_the_recent_history_is_reported_not_guessed(
-        self, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        """The write is saved; the answer says so and never names another gateway's version."""
-        world = RegistryWorld()
-        setup_id = await _created(world, {"n": 1})
-        self._second_gateway(world, setup_id, 20, {"n": 2})
-
-        with caplog.at_level("ERROR"):
-            env = await _call(
-                world, action="patch", setup_id=setup_id, path="n", value=2, structure={}, set_as_current=False
-            )
-
-        assert env == {
-            "error": f"the staged version of {setup_id} was saved but could not be identified: "
-            "find it with list_versions",
-            "metadata": {"success": False, "tool": "patch"},
-        }
-        assert world.setup.versions[setup_id][1].content == {"n": 2}, "the write itself is saved"
-        assert f"Staged revision of {setup_id} not found among its 20 newest versions" in caplog.text
 
     @pytest.mark.parametrize("action", ["patch", "update"])
     async def test_the_same_content_staged_twice_answers_each_write_its_own_version(self, action: str) -> None:
@@ -195,7 +180,8 @@ class TestStagedReceiptOverTheWire:
         history = world.setup.versions[setup_id]
         assert [version.content for version in history] == [{"n": 1}, {"n": 2}, {"n": 2}]
         assert first["output"]["setup_version_id"] == history[1].id
-        assert (retry["output"]["setup_version_id"], retry["output"]["version"]) == (history[2].id, history[2].version)
+        # The id only: production gRPC answers a staged write's label as "" (see above).
+        assert retry["output"]["setup_version_id"] == history[2].id
 
     async def test_a_staged_write_equal_to_the_served_content_is_not_answered_as_the_served_version(self) -> None:
         """An update_structure stages the very content the service serves: only the version id tells them apart."""
@@ -211,43 +197,6 @@ class TestStagedReceiptOverTheWire:
         assert env["output"]["setup_version_id"] == staged.id != serving
         assert staged.structure == {"n": "old", "m": "new"}
         assert world.setup.setups[setup_id].current_setup_version.structure == {"n": "old"}
-
-    async def test_a_direct_lookup_skips_the_served_version_and_newer_foreign_ones(self) -> None:
-        world = RegistryWorld()
-        setup_id = await _created(world, {"n": 1})
-        for content in ({"n": 2}, {"n": 1}, {"n": 3}):
-            await world.setup.update_setup({
-                "setup_id": setup_id,
-                "name": "Made",
-                "content": content,
-                "set_as_current": False,
-            })
-        saved = await world.setup.get_setup({"setup_id": setup_id})
-        ctx = RegistryActionCtx(setup=world.setup, registry=world.registry, module_type=SkillsManager.module_type)
-
-        same_as_served = await ctx.written_version(saved, {"n": 1}, current=False)
-        older = await ctx.written_version(saved, {"n": 2}, current=False)
-        activated = await ctx.written_version(saved, {"n": 3}, current=True)
-
-        history = world.setup.versions[setup_id]
-        assert same_as_served.id == history[2].id, "the staged copy, never the served version holding the same content"
-        assert older.id == history[1].id
-        assert activated.id == history[0].id == saved.current_setup_version.id
-
-    async def test_a_newer_served_version_holding_the_same_content_is_not_the_staged_write(self) -> None:
-        """Another gateway cut and activated the same content after this write: the staged one is still this write's."""
-        world = RegistryWorld()
-        setup_id = await _created(world, {"n": 1})
-        revision = {"setup_id": setup_id, "name": "Made", "content": {"n": 2}}
-        await world.setup.update_setup({**revision, "set_as_current": False})
-        saved = await world.setup.update_setup({**revision, "set_as_current": True})
-        ctx = RegistryActionCtx(setup=world.setup, registry=world.registry, module_type=SkillsManager.module_type)
-
-        staged = await ctx.written_version(saved, {"n": 2}, current=False)
-
-        mine, theirs = world.setup.versions[setup_id][1:]
-        assert saved.current_setup_version.id == theirs.id
-        assert staged.id == mine.id
 
 
 _JSON_NUMBERS = st.one_of(
@@ -287,7 +236,11 @@ class TestStagedReceiptForAnyJson:
         )
 
         staged = world.setup.versions[setup_id][-1]
-        assert env["metadata"] == {"success": True, "tool": "patch"}, env
+        assert env["metadata"] == {
+            "success": True,
+            "tool": "patch",
+            "target": {"target": "published", "held_by_other_mission": False},
+        }, env
         assert env["output"]["setup_version_id"] == staged.id
         assert staged.content == {"keep": "é", "slot": value}
 

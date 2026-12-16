@@ -47,6 +47,7 @@ class WireSetup(DefaultSetup):
             documentation=version.documentation,
             content=version.content,
             structure=version.structure,
+            draft=version.draft,
         )
         message.created_at.FromDatetime(version.creation_date)
         return message
@@ -83,7 +84,11 @@ class WireSetup(DefaultSetup):
             status=setup.status.name,
             visibility=setup.visibility.name,
             current_setup_version=cls.version_message(setup.current_setup_version),
+            draft_setup_version_id=setup.draft_setup_version_id,
+            draft_mission_id=setup.draft_mission_id,
         )
+        if setup.draft_expires_at is not None:
+            message.draft_expires_at.FromDatetime(setup.draft_expires_at)
         received = setup_messages_pb2.Setup.FromString(message.SerializeToString())
         return SetupData(**ProtoUtils.proto_to_dict(received, with_defaults=True))
 

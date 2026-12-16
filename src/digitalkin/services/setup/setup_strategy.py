@@ -13,6 +13,7 @@ from pydantic import (
     ValidationInfo,
     ValidatorFunctionWrapHandler,
     field_validator,
+    model_validator,
 )
 
 from digitalkin.logger import logger
@@ -34,6 +35,9 @@ class SetupVersionData(BaseModel):
 
     ``creation_date`` also validates from the wire name ``created_at``.
 
+    A draft is an unversioned working copy a mission edits in place: ``draft`` is True and
+    ``version`` is empty until it is published as one numbered version.
+
     A validation error never repeats its input: the content may hold a secret, and the error is logged.
     """
 
@@ -41,7 +45,8 @@ class SetupVersionData(BaseModel):
 
     id: str
     setup_id: str
-    version: str
+    version: str = ""
+    draft: bool = False
     documentation: str = ""
     content: dict[str, Any]
     structure: dict[str, str] | None = None
@@ -72,6 +77,27 @@ class SetupVersionData(BaseModel):
         logger.debug("[VALIDATE SETUP-INT-ROUNDTRIP] setup content read with whole numbers as int")
         return content
 
+    @model_validator(mode="after")
+    def _published_has_a_label(self) -> "SetupVersionData":
+        """Refuse a published version without a label: only a draft has none.
+
+        Returns:
+            The version unchanged.
+
+        Raises:
+            ValueError: ``draft`` is False and ``version`` is empty.
+        """
+        if not self.draft and not self.version:
+            # TODO(validate): SETUP-VERSION-LABEL-REQUIRED no published version is ever read without its label
+            logger.warning(
+                "[VALIDATE SETUP-VERSION-LABEL-REQUIRED] version %s of %s refused: published without a label",
+                self.id,
+                self.setup_id,
+            )
+            msg = "a published version carries a label; only a draft has none"
+            raise ValueError(msg)
+        return self
+
 
 class SetupVersionPage(BaseModel):
     """A page of a setup's versions, most recent first."""
@@ -93,6 +119,10 @@ class SetupData(BaseModel):
 
     ``organisation_id`` also validates from the wire name ``organization_id``.
 
+    The ``draft_*`` fields name the setup's open draft (its version id, the mission holding it and
+    when it expires); they are ``None`` when there is none. An expired draft that no other write
+    replaced stays reported, its ``draft_expires_at`` in the past: its mission can still publish it.
+
     A validation error never repeats its input: the content of its version may hold a secret.
     """
 
@@ -106,6 +136,9 @@ class SetupData(BaseModel):
     current_setup_version: SetupVersionData
     status: RegistrySetupStatus = RegistrySetupStatus.UNSPECIFIED
     visibility: Visibility = Visibility.UNSPECIFIED
+    draft_setup_version_id: str | None = None
+    draft_mission_id: str | None = None
+    draft_expires_at: dt.datetime | None = None
 
     @field_validator("visibility", mode="wrap")
     @classmethod
@@ -127,6 +160,19 @@ class SetupData(BaseModel):
                 extra={"setup_id": info.data.get("id")},
             )
             return Visibility.UNSPECIFIED
+
+
+class SetupWrite(BaseModel):
+    """What a revision write answers: where it landed, never its content.
+
+    ``version`` is the label of a published version; it is empty for a draft, or when the
+    response does not show it.
+    """
+
+    setup_id: str
+    setup_version_id: str
+    version: str
+    draft: bool
 
 
 class SetupPage(BaseModel):
@@ -258,6 +304,21 @@ class SetupStrategy(ABC):
         """
 
     @abstractmethod
+    async def write_revision(self, setup_dict: dict[str, Any]) -> SetupWrite:
+        """Write a revision of a setup: a draft, or a published version, without returning its content.
+
+        Args:
+            setup_dict: Dictionary with 'setup_id', 'name', 'content', optional 'documentation' and
+                'structure' (as ``update_setup``), 'set_as_current' (bool), 'draft' (bool: write the
+                setup's draft instead of a version), 'setup_version_id' (the draft being written or
+                published, absent to open one) and 'mission_id' (the mission holding the draft). A draft
+                write never renames the setup: 'name' is applied when a non-draft write lands.
+
+        Returns:
+            Where the write landed: the setup, the version id, its label and whether it is a draft.
+        """
+
+    @abstractmethod
     async def delete_setup(self, setup_dict: dict[str, Any]) -> bool:
         """Delete a setup by its unique identifier: the backend archives it, and an archived setup reads as not found.
 
@@ -323,10 +384,15 @@ class SetupStrategy(ABC):
         """Delete a setup version by its unique identifier.
 
         Args:
-            setup_dict: Dictionary with the 'setup_version_id'.
+            setup_dict: Dictionary with the 'setup_version_id' and optional 'raise_refusal' (bool): raise
+                the setup service's refusal instead of answering False.
 
         Returns:
             bool: True once deleted, False when the version could not be deleted.
+
+        Raises:
+            SetupServiceError: With 'raise_refusal', the version could not be deleted; the message is
+                the setup service's reason (``SetupNotFoundError`` for a missing version).
         """
 
     @abstractmethod

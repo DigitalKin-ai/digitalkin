@@ -46,9 +46,11 @@ from digitalkin.community.agno.toolkits.registry.action import (
     SetVersionAction,
     UpdateAction,
 )
-from digitalkin.community.agno.toolkits.registry.base import RegistryAction
+from digitalkin.community.agno.toolkits.registry.base import DraftTarget, RegistryAction
 from digitalkin.logger import logger
 from digitalkin.models.settings.skills_manager import get_skills_manager_settings
+from digitalkin.services.setup.exceptions import SetupNotFoundError
+from digitalkin.services.setup.setup_strategy import SetupWrite
 from digitalkin.utils.json_structure import JsonStructure
 from digitalkin.utils.setup_content_validator import SetupContentValidator
 
@@ -64,8 +66,8 @@ class SkillReceipt(BaseModel):
 
     Attributes:
         setup_id: The written skill.
-        setup_version_id: The version the write cut: the one the skill serves, or the staged one.
-        version: That version's label.
+        setup_version_id: The version the write cut: the published one, a staged one, or the open draft.
+        version: That version's label; empty for a draft, and for a staged write the setup service does not label.
         path: The written element's key path (``products[3]`` for an item pushed onto
             ``products``); empty for a write of the whole configuration.
         content_chars: Size of the saved configuration, in JSON characters.
@@ -78,26 +80,23 @@ class SkillReceipt(BaseModel):
     content_chars: int
 
     @classmethod
-    def of(cls, setup: SetupData, path: str, version: SetupVersionData | None = None) -> SkillReceipt:
-        """Describe a saved write.
-
-        ``content_chars`` counts the version as the setup service answers it, as ``get`` does: a number sent as
-        ``1.0`` is saved and read back as ``1``.
+    def of(cls, write: SetupWrite, path: str, content: dict[str, Any]) -> SkillReceipt:
+        """Describe a write the setup service answered with its location only.
 
         Args:
-            setup: The setup the write returned.
+            write: Where the write landed.
             path: The written element's key path; empty for the whole configuration.
-            version: The version the write cut, when it is not the one the setup serves (a staged write).
+            content: The configuration the write sent.
 
         Returns:
             The receipt.
         """
-        version = version or setup.current_setup_version
-        chars = len(json.dumps(version.content, ensure_ascii=False))
-        # TODO(validate): RECEIPT-SAVED-CHARS a write receipt's content_chars equals get's for the same version
-        logger.info("[VALIDATE RECEIPT-SAVED-CHARS] receipt of %s: %s holds %d characters", setup.id, version.id, chars)
         return cls(
-            setup_id=setup.id, setup_version_id=version.id, version=version.version, path=path, content_chars=chars
+            setup_id=write.setup_id,
+            setup_version_id=write.setup_version_id,
+            version=write.version,
+            path=path,
+            content_chars=len(json.dumps(content, ensure_ascii=False)),
         )
 
 
@@ -160,7 +159,11 @@ class DescribedContent(BaseModel):
 
 
 class GetSkillAction(GetAction):
-    """Fetch one skill by id, with its current version, status and visibility, without its configuration."""
+    """Fetch one skill by id, with the version you read, status and visibility, without its configuration.
+
+    The version you read is the one your mission's open draft holds, else the published current one: the
+    answer's ``target`` says which.
+    """
 
     structure: bool = Field(
         default=True,
@@ -174,15 +177,16 @@ class GetSkillAction(GetAction):
         A large skill's configuration would fill the model's context; ``load`` reads it, by key or by page.
 
         Returns:
-            The setup as ``get`` answers it, its ``current_setup_version`` carrying ``content_chars``
-            instead of ``content``, and ``structure_entries`` instead of ``structure`` when ``structure``
-            is false.
+            The setup as ``get`` answers it, its ``current_setup_version`` (the mission's draft when one is
+            open, else the published current version) carrying ``content_chars`` instead of ``content``,
+            and ``structure_entries`` instead of ``structure`` when ``structure`` is false.
 
         Raises:
             ValueError: ``structure`` is true and the map is larger than ``structure_max_chars``.
         """
         setup = await ctx.ensure_kind(self.setup_id)
-        version = setup.current_setup_version
+        version, self._target = await ctx.base(setup)
+        setup = setup.model_copy(update={"current_setup_version": version})
         stored = version.structure or {}
         if self.structure:
             chars = len(json.dumps(stored, ensure_ascii=False))
@@ -194,9 +198,19 @@ class GetSkillAction(GetAction):
                     "limit (or search_structure)."
                 )
                 raise ValueError(msg)
-            data = setup.model_dump(mode="json", exclude={"current_setup_version": {"content"}})
-        else:
-            data = setup.model_dump(mode="json", exclude={"current_setup_version": {"content", "structure"}})
+        # The draft fields name whichever mission holds the draft: ``target`` carries what this mission may see.
+        data = setup.model_dump(
+            mode="json",
+            exclude={
+                "current_setup_version": {"content"} if self.structure else {"content", "structure"},
+                "draft_setup_version_id": True,
+                "draft_mission_id": True,
+                "draft_expires_at": True,
+            },
+        )
+        # TODO(validate): DRAFT-GET-HIDES-HOLDER get never shows a draft's id or mission, only target does
+        logger.debug("[VALIDATE DRAFT-GET-HIDES-HOLDER] get %s answered without the draft fields", self.setup_id)
+        if not self.structure:
             data["current_setup_version"]["structure_entries"] = len(stored)
         data["current_setup_version"]["content_chars"] = len(json.dumps(version.content, ensure_ascii=False))
         return data
@@ -257,7 +271,13 @@ class CreateSkillAction(RegistryAction, LiteralEscapes, DescribedContent):
             documentation=self.documentation,
             structure=self.structure,
         )
-        return SkillReceipt.of(setup, "")
+        self._target = DraftTarget(target="published")
+        version = setup.current_setup_version
+        return SkillReceipt.of(
+            SetupWrite(setup_id=setup.id, setup_version_id=version.id, version=version.version, draft=False),
+            "",
+            version.content,
+        )
 
 
 class StructureSkillAction(RegistryAction):
@@ -291,8 +311,9 @@ class StructureSkillAction(RegistryAction):
     async def execute(self, ctx: RegistryActionCtx) -> Any:
         """Return the stored ``{key path: summary}`` map, one branch of it, or a page of it.
 
-        The map is the one written by whoever created or updated the setup, read from the
-        current version rather than from the search index, which may lag a write. A setup
+        The map is the one written by whoever created or updated the setup, read from the version this
+        mission reads (its open draft, else the published current one) rather than from the search index,
+        which may lag a write. A setup
         stored before the map existed has an empty one.
 
         Returns:
@@ -302,7 +323,7 @@ class StructureSkillAction(RegistryAction):
         Raises:
             ValueError: An unpaged map (or branch) larger than one page.
         """
-        version = (await ctx.ensure_kind(self.setup_id)).current_setup_version
+        version, self._target = await ctx.base(await ctx.ensure_kind(self.setup_id))
         # The map keys a list index in the bracket form: a dotted one (items.1) names that branch too.
         branch = self.prefix and JsonStructure.canonical(version.content, self.prefix)
         if branch != self.prefix:
@@ -353,14 +374,16 @@ class SearchStructureSkillAction(RegistryAction):
     async def execute(self, ctx: RegistryActionCtx) -> Any:
         """Return one page of the map entries matching every word of ``query``.
 
+        Searches the map of the version this mission reads (its open draft, else the published current one).
+
         Returns:
             ``{entries, offset, total, next_offset}``, entries sorted by path, ``total`` the number of matches.
         """
-        setup = await ctx.ensure_kind(self.setup_id)
+        version, self._target = await ctx.base(await ctx.ensure_kind(self.setup_id))
         words = self.query.lower().split()
         matches = {
             path: text
-            for path, text in (setup.current_setup_version.structure or {}).items()
+            for path, text in (version.structure or {}).items()
             if all(word in f"{path} {text}".lower() for word in words)
         }
         budget = get_skills_manager_settings().structure_max_chars
@@ -418,7 +441,7 @@ class LoadSkillAction(RegistryAction):
         """
         # TODO(validate): LOAD-ONE-READ a load reads only its part: one GetSetup, the kind check on its module_id
         logger.debug("[VALIDATE LOAD-ONE-READ] load %s key=%r", self.setup_id, self.key)
-        content = (await ctx.ensure_kind(self.setup_id, key=self.key)).current_setup_version.content
+        content = await self._read(ctx)
         # The setup service answers a keyed read as ``{key: part}``, whatever the key's depth.
         part = content.get(self.key) if self.key else content
         page_chars, offset = get_skills_manager_settings().load_page_chars, self.offset or 0
@@ -513,6 +536,41 @@ class LoadSkillAction(RegistryAction):
         msg = "offset and limit page a list, a text or an object; load a key holding one"
         raise ValueError(msg)
 
+    async def _read(self, ctx: RegistryActionCtx) -> dict[str, Any]:
+        """Read the configuration, or the part ``key`` names, from the version this mission reads.
+
+        A published read passes ``key`` to the setup service. With the mission's draft open the key is resolved on
+        the whole draft, which may hold a key the published version lacks.
+
+        Args:
+            ctx: The action context.
+
+        Returns:
+            The configuration, or ``{key: part}``.
+
+        Raises:
+            SetupNotFoundError: ``key`` names nothing in the version read.
+        """
+        missing: SetupNotFoundError | None = None
+        try:
+            setup = await ctx.ensure_kind(self.setup_id, key=self.key)
+        except SetupNotFoundError as error:
+            missing = error
+            setup = await ctx.ensure_kind(self.setup_id)
+        version, self._target = await ctx.base(setup)
+        if self.key and self._target.target == "draft":
+            path = JsonStructure.canonical(version.content, self.key)
+            found = JsonStructure.resolve(version.content, [path])
+            # TODO(validate): DRAFT-READ a keyed load on a draft resolves its key on the whole draft, or "no path"
+            logger.info("[VALIDATE DRAFT-READ] keyed read of draft %s: %s as %s", self.setup_id, self.key, path)
+            if not found:
+                msg = f"setup_id = {self.setup_id}: no path {self.key} in the configuration"
+                raise SetupNotFoundError(msg) from missing
+            return {self.key: found[path]}
+        if missing is not None:
+            raise missing
+        return version.content
+
 
 class UpdateSkillAction(UpdateAction, LiteralEscapes, DescribedContent):
     """Update a skill, refreshing the key map alongside the configuration.
@@ -521,7 +579,8 @@ class UpdateSkillAction(UpdateAction, LiteralEscapes, DescribedContent):
     carries a new map, as create does; the stored one is replaced by it.
 
     Scope: rewrites the whole configuration and the whole structure map, and sets the name (required: send the
-    current one to keep it); the documentation changes only when given. Cuts a new version; visibility and
+    current one to keep it; while a draft is open only the current one is accepted, rename after
+    ``publish_draft``); the documentation changes only when given. Cuts a new version; visibility and
     history are kept.
     """
 
@@ -532,24 +591,48 @@ class UpdateSkillAction(UpdateAction, LiteralEscapes, DescribedContent):
         "replaces the stored map, so resupply every entry still worth finding.",
     )
 
-    def _type_payload(self) -> dict[str, Any]:
-        """Carry the refreshed map onto the new revision.
-
-        Returns:
-            The ``structure`` entry for the update payload, list indices in the bracket form.
-        """
-        return {"structure": self.structure}
-
     async def execute(self, ctx: RegistryActionCtx) -> Any:
-        """Cut the new version under the skill's lock (held within one process), then describe it.
+        """Write the new configuration and map into the mission's draft, else as a new published version.
+
+        Runs under the skill's lock (held within one process). The documentation not given is the base version's.
 
         Returns:
-            The receipt of the new version.
+            The receipt of the written version.
+
+        Raises:
+            ValueError: The name differs from the skill's while this mission's draft is open.
         """
         async with ctx.lock(self.setup_id):
-            saved = await super().execute(ctx)
-            version = await ctx.written_version(saved, self.content, current=self.set_as_current)
-        return SkillReceipt.of(saved, "", version)
+            setup = await ctx.ensure_kind(self.setup_id)
+            await ctx.validate_content(setup.module_id, self.content)
+            base, self._target = await ctx.base(setup)
+            draft = self._target.target == "draft"
+            if draft and self.name != setup.name:
+                # TODO(validate): DRAFT-NO-RENAME an update renaming a skill while its draft is open is refused
+                logger.info(
+                    "[VALIDATE DRAFT-NO-RENAME] %s: rename refused while draft %s is open",
+                    self.setup_id,
+                    self._target.draft_id,
+                )
+                msg = (
+                    f"a draft is open on {self.setup_id}: send its current name {setup.name!r}, "
+                    "and rename the skill after publish_draft"
+                )
+                raise ValueError(msg)
+            # TODO(validate): DRAFT-WRITE with a draft open every write lands in it (draft, never current, its id)
+            logger.info("[VALIDATE DRAFT-WRITE] %s: write targets %s", self.setup_id, self._target.target)
+            write = await ctx.setup.write_revision({
+                "setup_id": self.setup_id,
+                "name": self.name,
+                "content": self.content,
+                "set_as_current": self.set_as_current and not draft,
+                "documentation": base.documentation if self.documentation is None else self.documentation,
+                "structure": self.structure,
+                "draft": draft,
+                "setup_version_id": self._target.draft_id,
+                "mission_id": ctx.mission_id() if draft else "",
+            })
+        return SkillReceipt.of(write, "", self.content)
 
 
 class SkillRevisionAction(RegistryAction):
@@ -565,12 +648,13 @@ class SkillRevisionAction(RegistryAction):
     setup_version_id: str | None = Field(
         default=None,
         description="The version to edit, from a ``list_versions`` ``setup_version_id``. Omit to edit "
-        "the version the skill currently serves.",
+        "the version the skill currently serves. Refused while a draft is open (the draft is edited), and for a "
+        "draft's id.",
     )
     set_as_current: bool = Field(
         default=True,
         description="Activate the new version immediately (the default). Pass false to stage it, then "
-        "activate it later with ``set_version``.",
+        "activate it later with ``set_version``. Ignored while a draft is open: a draft is never current.",
     )
 
     @abstractmethod
@@ -603,30 +687,45 @@ class SkillRevisionAction(RegistryAction):
             The receipt of the new version.
 
         Raises:
-            ValueError: ``setup_version_id`` belongs to another setup, or the edit is refused.
+            ValueError: ``setup_version_id`` belongs to another setup or names a draft, or the edit is refused.
         """
         async with ctx.lock(self.setup_id):
             setup = await ctx.ensure_kind(self.setup_id)
-            base = setup.current_setup_version
+            base, self._target = await ctx.base(setup)
+            draft = self._target.target == "draft"
             if self.setup_version_id:
+                if draft:
+                    msg = f"a draft is open on {self.setup_id}: edit the draft or publish/discard it first"
+                    raise ValueError(msg)
                 base = await ctx.setup.get_setup_version({"setup_version_id": self.setup_version_id})
                 if base.setup_id != self.setup_id:
                     msg = f"{self.setup_version_id} is not a version of {self.setup_id}; refused"
+                    raise ValueError(msg)
+                if base.draft:
+                    # TODO(validate): DRAFT-VERSION-ID-REFUSED an edit never starts from a draft's setup_version_id
+                    logger.info(
+                        "[VALIDATE DRAFT-VERSION-ID-REFUSED] %s: edit from draft %s refused", self.setup_id, base.id
+                    )
+                    msg = f"{self.setup_version_id} is a draft, not a version to edit; refused"
                     raise ValueError(msg)
             content = copy.deepcopy(base.content)
             self._bracket(content)
             path, structure = self._edit(content, base.structure or {})
             content = SetupContentValidator.reject_unsafe_keys(content)
-            saved = await ctx.setup.update_setup({
+            # TODO(validate): DRAFT-WRITE with a draft open every write lands in it (draft, never current, its id)
+            logger.info("[VALIDATE DRAFT-WRITE] %s: write targets %s", self.setup_id, self._target.target)
+            write = await ctx.setup.write_revision({
                 "setup_id": self.setup_id,
                 "name": setup.name,
                 "content": content,
-                "set_as_current": self.set_as_current,
+                "set_as_current": self.set_as_current and not draft,
                 "documentation": base.documentation,
                 "structure": structure,
+                "draft": draft,
+                "setup_version_id": self._target.draft_id,
+                "mission_id": ctx.mission_id() if draft else "",
             })
-            version = await ctx.written_version(saved, content, current=self.set_as_current)
-        return SkillReceipt.of(saved, path, version)
+        return SkillReceipt.of(write, path, content)
 
 
 class SkillEditAction(SkillRevisionAction):
@@ -1196,9 +1295,16 @@ class GenerateSkillAction(RegistryAction, LiteralEscapes):
             The receipt of the new version, each written section and each failed one.
 
         Raises:
-            ValueError: No writer model is bound, or every section failed.
+            ValueError: No writer model is bound, every section failed, or this mission's draft was published or
+                discarded while the sections were written.
         """
-        await ctx.ensure_kind(self.setup_id)
+        setup = await ctx.ensure_kind(self.setup_id)
+        # The draft this call writes into, seen before the sections: the save must land in that same draft.
+        seen = (
+            setup.draft_setup_version_id
+            if setup.draft_mission_id and setup.draft_mission_id == ctx.mission_id()
+            else None
+        )
         if ctx.writer is None:
             msg = "generate needs a model to write the sections and none is bound; write the parts with append"
             raise ValueError(msg)
@@ -1217,23 +1323,34 @@ class GenerateSkillAction(RegistryAction, LiteralEscapes):
             raise cancelled
         async with ctx.lock(self.setup_id):
             setup = await ctx.ensure_kind(self.setup_id)
-            base = setup.current_setup_version
+            base, self._target = await ctx.base(setup)
+            if seen is not None and self._target.draft_id != seen:
+                # TODO(validate): GENERATE-DRAFT-GONE a draft closed while generate writes: nothing saved or published
+                logger.info("[VALIDATE GENERATE-DRAFT-GONE] %s: draft %s closed during generate", self.setup_id, seen)
+                msg = "the draft was published or discarded during generate; nothing saved"
+                raise ValueError(msg)
+            draft = self._target.target == "draft"
             content = copy.deepcopy(base.content)
             structure = dict(base.structure or {})
             structure, written, failed = self._merge(content, structure, replies)
             if not written:
                 msg = f"every section failed, nothing was saved: {failed}"
                 raise ValueError(msg)
-            saved = await ctx.setup.update_setup({
+            # TODO(validate): DRAFT-WRITE with a draft open every write lands in it (draft, never current, its id)
+            logger.info("[VALIDATE DRAFT-WRITE] %s: write targets %s", self.setup_id, self._target.target)
+            write = await ctx.setup.write_revision({
                 "setup_id": self.setup_id,
                 "name": setup.name,
                 "content": content,
-                "set_as_current": True,
+                "set_as_current": not draft,
                 "documentation": base.documentation,
                 "structure": JsonStructure.clip(structure),
+                "draft": draft,
+                "setup_version_id": self._target.draft_id,
+                "mission_id": ctx.mission_id() if draft else "",
             })
         return GenerateReceipt(
-            **SkillReceipt.of(saved, "").model_dump(),
+            **SkillReceipt.of(write, "", content).model_dump(),
             sections=written,
             failed=failed,
             hint="The configuration was saved without the failed sections. Call generate again with only those, "
@@ -1264,11 +1381,161 @@ class SetSkillVersionAction(SetVersionAction):
         # TODO(validate): SET-VERSION-LOCK a set_version during a write waits for it ([VALIDATE SERVICE-WRITE-LOCK])
         async with ctx.lock(self.setup_id):
             saved = await super().execute(ctx)
+        self._target = DraftTarget(target="published")
         # TODO(validate): SET-VERSION-RECEIPT a service set_version answers a receipt, not the version's content
         logger.info(
             "[VALIDATE SET-VERSION-RECEIPT] set_version: %s now serves %s", self.setup_id, self.setup_version_id
         )
-        return SkillReceipt.of(saved, "")
+        version = saved.current_setup_version
+        return SkillReceipt.of(
+            SetupWrite(setup_id=saved.id, setup_version_id=version.id, version=version.version, draft=False),
+            "",
+            version.content,
+        )
+
+
+class OpenDraftSkillAction(RegistryAction):
+    """Open a draft of a skill: a working copy only this mission sees, edited by every other action.
+
+    Until ``publish_draft`` the published skill is untouched. Opening again resumes the open draft.
+
+    Scope: opens the draft; edits nothing.
+    """
+
+    display_name = "Open draft"
+    action: Literal["open_draft"] = "open_draft"
+    writes: ClassVar[bool] = True
+    setup_id: str = Field(..., description="The skill setup id to open a draft of.")
+
+    async def execute(self, ctx: RegistryActionCtx) -> Any:
+        """Open this mission's draft, or resume it, from the version the mission reads.
+
+        Returns:
+            The draft's id and when it expires.
+        """
+        async with ctx.lock(self.setup_id):
+            setup = await ctx.ensure_kind(self.setup_id)
+            base, _ = await ctx.base(setup)
+            write = await ctx.setup.write_revision({
+                "setup_id": self.setup_id,
+                "name": setup.name,
+                "content": base.content,
+                "documentation": base.documentation,
+                "structure": base.structure,
+                "draft": True,
+                "mission_id": ctx.mission_id(),
+            })
+            saved = await ctx.setup.get_setup({"setup_id": self.setup_id})
+        self._target = DraftTarget(target="draft", draft_id=write.setup_version_id)
+        # TODO(validate): DRAFT-OPEN open_draft opens one draft per skill and resumes it when called again
+        logger.info("[VALIDATE DRAFT-OPEN] %s: draft %s open", self.setup_id, write.setup_version_id)
+        return {
+            "setup_id": self.setup_id,
+            "draft_id": write.setup_version_id,
+            "expires_at": saved.draft_expires_at.isoformat() if saved.draft_expires_at else None,
+        }
+
+
+class SkillDraftAction(RegistryAction):
+    """Base of the actions that close this mission's open draft.
+
+    Abstract: each subclass publishes or discards it.
+    """
+
+    writes: ClassVar[bool] = True
+    setup_id: str = Field(..., description="The skill setup whose open draft to close.")
+
+    async def _held(self, ctx: RegistryActionCtx, setup: SetupData) -> SetupVersionData:
+        """Return this mission's draft.
+
+        Args:
+            ctx: The action context.
+            setup: The setup as ``get_setup`` returned it.
+
+        Returns:
+            The draft version.
+
+        Raises:
+            ValueError: This mission holds no draft of the setup.
+        """
+        version, target = await ctx.base(setup)
+        if target.target != "draft":
+            msg = f"no draft of this mission is open on {self.setup_id}; open_draft first"
+            raise ValueError(msg)
+        return version
+
+
+class PublishDraftSkillAction(SkillDraftAction):
+    """Publish this mission's draft as one new version of the skill.
+
+    A refused publish leaves the draft open: fix it and publish again.
+
+    Scope: publishes the open draft; edits nothing.
+    """
+
+    display_name = "Publish draft"
+    action: Literal["publish_draft"] = "publish_draft"
+    set_as_current: bool = Field(
+        default=True,
+        description="Activate the published version immediately (the default). Pass false to stage it, then "
+        "activate it later with ``set_version``.",
+    )
+
+    async def execute(self, ctx: RegistryActionCtx) -> Any:
+        """Cut the draft's content as a published version.
+
+        Returns:
+            The receipt of the published version.
+        """
+        async with ctx.lock(self.setup_id):
+            setup = await ctx.ensure_kind(self.setup_id)
+            draft = await self._held(ctx, setup)
+            write = await ctx.setup.write_revision({
+                "setup_id": self.setup_id,
+                "name": setup.name,
+                "content": draft.content,
+                "documentation": draft.documentation,
+                "structure": draft.structure,
+                "set_as_current": self.set_as_current,
+                "draft": False,
+                "setup_version_id": draft.id,
+                "mission_id": ctx.mission_id(),
+            })
+        self._target = DraftTarget(target="published")
+        # TODO(validate): DRAFT-PUBLISH publish_draft cuts exactly one version from the draft and closes it
+        logger.info("[VALIDATE DRAFT-PUBLISH] %s: draft %s published as %s", self.setup_id, draft.id, write.version)
+        return SkillReceipt.of(write, "", draft.content)
+
+
+class DiscardDraftSkillAction(SkillDraftAction):
+    """Throw away this mission's draft: the skill stays as published.
+
+    Scope: deletes the open draft; nothing published changes.
+    """
+
+    display_name = "Discard draft"
+    action: Literal["discard_draft"] = "discard_draft"
+
+    async def execute(self, ctx: RegistryActionCtx) -> Any:
+        """Delete the draft.
+
+        Returns:
+            The skill id and the discarded draft's id.
+
+        Raises:
+            ValueError: The setup service did not delete the draft and gave no reason; its refusal, when it
+                gives one, is raised as it is.
+        """
+        async with ctx.lock(self.setup_id):
+            setup = await ctx.ensure_kind(self.setup_id)
+            draft = await self._held(ctx, setup)
+            if not await ctx.setup.delete_setup_version({"setup_version_id": draft.id, "raise_refusal": True}):
+                msg = f"draft {draft.id} of {self.setup_id} was not deleted"
+                raise ValueError(msg)
+        self._target = DraftTarget(target="published")
+        # TODO(validate): DRAFT-DISCARD discard_draft removes the draft; the skill reads as published again
+        logger.info("[VALIDATE DRAFT-DISCARD] %s: draft %s discarded", self.setup_id, draft.id)
+        return {"setup_id": self.setup_id, "discarded": draft.id}
 
 
 SkillActions = Annotated[
@@ -1287,6 +1554,9 @@ SkillActions = Annotated[
     | DeleteAction
     | ChangeVisibilityAction
     | ListVersionsAction
-    | SetSkillVersionAction,
+    | SetSkillVersionAction
+    | OpenDraftSkillAction
+    | PublishDraftSkillAction
+    | DiscardDraftSkillAction,
     Field(discriminator="action"),
 ]

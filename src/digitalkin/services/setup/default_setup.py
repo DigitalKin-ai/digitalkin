@@ -3,6 +3,7 @@
 import datetime as dt
 import secrets
 import string
+import time
 from typing import Any
 
 from google.protobuf import json_format, struct_pb2
@@ -18,6 +19,7 @@ from digitalkin.services.setup.setup_strategy import (
     SetupStrategy,
     SetupVersionData,
     SetupVersionPage,
+    SetupWrite,
 )
 from digitalkin.utils.json_structure import JsonStructure
 from digitalkin.utils.proto_utils import ProtoUtils
@@ -37,12 +39,16 @@ class DefaultSetup(SetupStrategy):
     # Every version ever cut, oldest first, keyed by setup id — the local stand-in for
     # the service's version table that ListSetupVersions pages over.
     versions: dict[str, list[SetupVersionData]]
+    # The open draft of a setup, if any: (the draft, the mission holding it, last write as epoch
+    # seconds). It lives beside ``versions``, never in it, so no listing or activation sees it.
+    drafts: dict[str, tuple[SetupVersionData, str, float]]
 
     def __init__(self) -> None:
         """Initialize the default setup strategy."""
         super().__init__()
         self.setups = {}
         self.versions = {}
+        self.drafts = {}
 
     @staticmethod
     def _new_id() -> str:
@@ -107,7 +113,7 @@ class DefaultSetup(SetupStrategy):
 
         Args:
             setup_id: The setup the version belongs to.
-            label: The version label.
+            label: The version label; empty cuts a draft.
             setup_dict: The write's payload: 'content', optional 'documentation' and 'structure'.
 
         Returns:
@@ -122,6 +128,7 @@ class DefaultSetup(SetupStrategy):
             id=self._new_id(),
             setup_id=setup_id,
             version=label,
+            draft=not label,
             # A revision carries only what its call supplied; an old text or map is not inherited.
             documentation=setup_dict.get("documentation") or "",
             content=self._carried(setup_dict.get("content")),
@@ -172,9 +179,57 @@ class DefaultSetup(SetupStrategy):
             None,
         )
         if found is None:
+            found = next(
+                (
+                    (self.setups[setup_id], held[0])
+                    for setup_id, held in self.drafts.items()
+                    if held[0].id == setup_version_id and self.setups[setup_id].status != RegistrySetupStatus.ARCHIVED
+                ),
+                None,
+            )
+        if found is None:
             msg = f"setup_version_id = {setup_version_id}: DOESN'T EXIST"
             raise SetupNotFoundError(msg)
         return found
+
+    @staticmethod
+    def _in_progress(held: tuple[SetupVersionData, str, float]) -> SetupServiceError:
+        """Build the refusal a live draft gives every write that does not hold it.
+
+        Args:
+            held: The setup's open draft: (the draft, its mission, last write as epoch seconds).
+
+        Returns:
+            The error to raise, worded as the backend words it.
+        """
+        # TODO(validate): SETUP-LOCAL-DRAFT local drafts follow the backend's rules: one per setup, per mission, 1 h
+        logger.info("[VALIDATE SETUP-LOCAL-DRAFT] write refused by live draft %s", held[0].id)
+        msg = (
+            f"another version of this setup is already being edited (draft {held[0].id}, expires "
+            f"{dt.datetime.fromtimestamp(held[2] + 3600, dt.timezone.utc).isoformat()}); no other "
+            "version can be written until it is published, deleted or expired. Do not retry: ask "
+            "the user whether to delete this draft"
+        )
+        return SetupServiceError(msg)
+
+    def _reject_live_draft(self, setup_id: str) -> None:
+        """Refuse a write that carries no draft id while the setup has a live draft; drop an expired one.
+
+        Args:
+            setup_id: The setup being written.
+
+        Raises:
+            SetupServiceError: The setup has a live draft.
+        """
+        held = self.drafts.get(setup_id)
+        if held is None:
+            return
+        if time.time() - held[2] >= 3600:  # ruff: ignore[magic-value-comparison]
+            del self.drafts[setup_id]
+            # TODO(validate): SETUP-LOCAL-DRAFT local drafts follow the backend's rules: one per setup, per mission, 1 h
+            logger.info("[VALIDATE SETUP-LOCAL-DRAFT] expired draft %s dropped", held[0].id)
+            return
+        raise self._in_progress(held)
 
     async def get_setup(self, setup_dict: dict[str, Any]) -> SetupData:
         """Retrieve a setup by its unique identifier.
@@ -216,7 +271,17 @@ class DefaultSetup(SetupStrategy):
             version = version.model_copy(update={"content": content})
         # TODO(validate): SETUP-LOCAL-COPIES a local answer is a copy: changing it leaves the store as is
         logger.debug("[VALIDATE SETUP-LOCAL-COPIES] setup %s served as a copy", setup.id)
-        return setup.model_copy(update={"current_setup_version": version.model_copy(deep=True)})
+        held = self.drafts.get(setup.id)
+        draft = (
+            {
+                "draft_setup_version_id": held[0].id,
+                "draft_mission_id": held[1],
+                "draft_expires_at": dt.datetime.fromtimestamp(held[2] + 3600, dt.timezone.utc),
+            }
+            if held is not None
+            else {}
+        )
+        return setup.model_copy(update={"current_setup_version": version.model_copy(deep=True), **draft})
 
     async def list_setups(self, setup_dict: dict[str, Any]) -> SetupPage:
         """List setups, optionally filtered.
@@ -317,7 +382,7 @@ class DefaultSetup(SetupStrategy):
             The updated setup with its current version.
 
         Raises:
-            SetupServiceError: setup_id does not exist.
+            SetupServiceError: setup_id does not exist, or a live draft is being edited.
             ValueError: If the update payload is invalid, the name is over 255 characters, or
                 documentation is over 300 characters.
         """
@@ -330,6 +395,7 @@ class DefaultSetup(SetupStrategy):
         self._reject_over("name", name, 255)
         SetupContentValidator.reject_oversized_output_format_spec(content)
         SetupContentValidator.reject_oversized_documentation(setup_dict.get("documentation") or "")
+        self._reject_live_draft(setup.id)
         # A new revision rather than an in-place edit, matching UpdateSetup on the wire. It is
         # built before the rename, so a refused revision leaves the setup as it was.
         history = self.versions.setdefault(setup.id, [setup.current_setup_version])
@@ -343,6 +409,93 @@ class DefaultSetup(SetupStrategy):
         if setup_dict.get("set_as_current", True):
             setup.current_setup_version = version
         return setup.model_copy(deep=True)
+
+    async def write_revision(self, setup_dict: dict[str, Any]) -> SetupWrite:
+        """Write a draft or a published version of a setup, the way the backend's UpdateSetup does.
+
+        A setup has at most one draft, held by the mission that opened it and expiring an hour
+        after its last write. Without a 'setup_version_id': a draft write opens the draft, or
+        resumes the one its own mission holds; any other write, or a draft write by another
+        mission, is refused while a live draft exists; an expired draft stays usable by its holder
+        until published or discarded, and is replaced by another mission's write. With one:
+        it must name the draft, which a draft write edits in place and any other write
+        publishes (next label, current when 'set_as_current'). Only a non-draft write renames the setup.
+
+        Args:
+            setup_dict: Dictionary with 'setup_id', 'name', 'content', optional 'documentation',
+                'structure', 'set_as_current' (defaults to True), 'draft' (defaults to False),
+                'setup_version_id' and 'mission_id'.
+
+        Returns:
+            Where the write landed; the label is empty for a draft. Never the content.
+
+        Raises:
+            SetupNotFoundError: setup_id does not exist, or 'setup_version_id' is not the open draft.
+            SetupServiceError: Another mission's live draft, or any live draft for a non-draft write
+                without 'setup_version_id', blocks the write.
+            ValueError: If the payload is invalid, the name is over 255 characters,
+                documentation is over 300 characters, or a draft write has no 'mission_id'.
+        """
+        setup = self._get_or_raise(setup_dict.get("setup_id", ""), archived=True)
+        name = setup_dict.get("name", "")
+        content = setup_dict.get("content")
+        if not name or not isinstance(content, dict):
+            msg = "setup_id, name and content (object) are required"
+            raise ValueError(msg)
+        self._reject_over("name", name, 255)
+        SetupContentValidator.reject_oversized_output_format_spec(content)
+        SetupContentValidator.reject_oversized_documentation(setup_dict.get("documentation") or "")
+        draft = bool(setup_dict.get("draft"))
+        mission_id = setup_dict.get("mission_id") or ""
+        asked_id = setup_dict.get("setup_version_id") or None
+        if (draft or asked_id is not None) and not mission_id:
+            msg = "mission_id is required to write a draft"
+            raise ValueError(msg)
+        held = self.drafts.get(setup.id)
+        # Expiry only lifts the lock for the other missions: the holder keeps its draft until it is published,
+        # discarded or replaced, and the first other write replaces it.
+        if (
+            held is not None
+            and time.time() - held[2] >= 3600  # ruff: ignore[magic-value-comparison]
+            and held[1] != mission_id
+        ):
+            # TODO(validate): SETUP-LOCAL-DRAFT local drafts follow the backend's rules: one per setup, per mission, 1 h
+            logger.info("[VALIDATE SETUP-LOCAL-DRAFT] expired draft %s replaced", held[0].id)
+            del self.drafts[setup.id]
+            held = None
+        if asked_id is not None and (held is None or held[0].id != asked_id):
+            msg = (
+                f"setup_version_id = {asked_id}: this draft no longer exists (published, deleted or replaced "
+                "after it expired); write again without setup_version_id"
+            )
+            raise SetupNotFoundError(msg)
+        if asked_id is None and held is not None and (not draft or held[1] != mission_id):
+            raise self._in_progress(held)
+        # The draft being written in place: the one asked for, or the one this mission resumes.
+        slot_id = asked_id or (held[0].id if held is not None else None)
+        history = self.versions.setdefault(setup.id, [setup.current_setup_version])
+        # Built whole before anything changes, so a refused revision leaves the setup as it was.
+        version = self._cut(setup.id, "" if draft else f"1.0.{len(history)}", setup_dict)
+        if slot_id:
+            version = version.model_copy(update={"id": slot_id})
+        if draft:
+            owner = held[1] if held is not None and slot_id is not None else mission_id
+            self.drafts[setup.id] = (version, owner, time.time())
+            # TODO(validate): SETUP-LOCAL-DRAFT local drafts follow the backend's rules: one per setup, per mission, 1 h
+            logger.info(
+                "[VALIDATE SETUP-LOCAL-DRAFT] draft %s %s", version.id, "written in place" if slot_id else "opened"
+            )
+            return SetupWrite(setup_id=setup.id, setup_version_id=version.id, version="", draft=True)
+        # A draft write never renames: the name lands with the version that publishes it.
+        setup.name = name
+        self.drafts.pop(setup.id, None)
+        history.append(version)
+        if setup_dict.get("set_as_current", True):
+            setup.current_setup_version = version
+        if slot_id:
+            # TODO(validate): SETUP-LOCAL-DRAFT local drafts follow the backend's rules: one per setup, per mission, 1 h
+            logger.info("[VALIDATE SETUP-LOCAL-DRAFT] draft %s published as %s", version.id, version.version)
+        return SetupWrite(setup_id=setup.id, setup_version_id=version.id, version=version.version, draft=False)
 
     async def delete_setup(self, setup_dict: dict[str, Any]) -> bool:
         """Archive a setup, as the backend's soft delete does.
@@ -401,7 +554,7 @@ class DefaultSetup(SetupStrategy):
         Raises:
             ValueError: If setup_id, version or content is missing, the version label is over 128
                 characters, or output_format_spec or documentation is oversized.
-            SetupServiceError: setup_id does not exist.
+            SetupServiceError: setup_id does not exist, or a live draft is being edited.
         """
         content = setup_dict.get("content")
         if not setup_dict.get("setup_id") or not setup_dict.get("version") or not isinstance(content, dict):
@@ -411,6 +564,7 @@ class DefaultSetup(SetupStrategy):
         SetupContentValidator.reject_oversized_output_format_spec(content)
         SetupContentValidator.reject_oversized_documentation(setup_dict.get("documentation") or "")
         setup = self._get_or_raise(setup_dict["setup_id"])
+        self._reject_live_draft(setup.id)
         version = self._cut(setup.id, setup_dict["version"], setup_dict)
         self.versions.setdefault(setup.id, [setup.current_setup_version]).append(version)
         if setup_dict.get("set_as_current"):
@@ -462,6 +616,9 @@ class DefaultSetup(SetupStrategy):
         SetupContentValidator.reject_oversized_output_format_spec(content or {})
         SetupContentValidator.reject_oversized_documentation(documentation or "")
         setup, version = self._find_version_or_raise(setup_dict.get("setup_version_id", ""))
+        if version.draft:
+            msg = f"setup_version_id = {version.id}: a draft is written through write_revision"
+            raise SetupServiceError(msg)
         changes = {
             "version": label,
             "content": self._carried(content),
@@ -485,22 +642,33 @@ class DefaultSetup(SetupStrategy):
         """Delete a setup version by its unique identifier.
 
         Args:
-            setup_dict: Dictionary with the 'setup_version_id'.
+            setup_dict: Dictionary with the 'setup_version_id' and optional 'raise_refusal' (bool).
 
         Returns:
-            bool: True once deleted, False when the version does not exist or is the one its
-                setup currently serves (activate another version first).
+            bool: True once a draft is deleted (its setup then has none); False when the version does
+                not exist or is published, which the backend refuses to delete.
+
+        Raises:
+            SetupNotFoundError: With 'raise_refusal', the version does not exist.
+            SetupServiceError: With 'raise_refusal', the version is published.
         """
         setup_version_id = setup_dict.get("setup_version_id", "")
         try:
             setup, version = self._find_version_or_raise(setup_version_id)
         except SetupServiceError:
             logger.debug("DELETE setup_version_id = %s: DOESN'T EXIST", setup_version_id)
+            if setup_dict.get("raise_refusal"):
+                raise
             return False
-        if version.id == setup.current_setup_version.id:
-            logger.warning("Setup version '%s' is current on setup '%s'; deletion refused", version.id, setup.id)
+        if not version.draft:
+            logger.warning("Setup version '%s' of setup '%s' is published; deletion refused", version.id, setup.id)
+            if setup_dict.get("raise_refusal"):
+                msg = f"setup version '{version.id}' is published; deletion refused"
+                raise SetupServiceError(msg)
             return False
-        self.versions[setup.id].remove(version)
+        del self.drafts[setup.id]
+        # TODO(validate): SETUP-LOCAL-DRAFT local drafts follow the backend's rules: one per setup, per mission, 1 h
+        logger.info("[VALIDATE SETUP-LOCAL-DRAFT] draft %s discarded", version.id)
         return True
 
     async def list_setup_versions(self, setup_dict: dict[str, Any]) -> SetupVersionPage:
@@ -542,9 +710,14 @@ class DefaultSetup(SetupStrategy):
 
         Raises:
             SetupNotFoundError: setup_id does not exist, or the version does not belong to it.
+            SetupServiceError: The version is the setup's draft; only publishing it makes it current.
         """
         setup = self._get_or_raise(setup_dict.get("setup_id", ""))
         setup_version_id = setup_dict.get("setup_version_id", "")
+        held = self.drafts.get(setup.id)
+        if held is not None and held[0].id == setup_version_id:
+            msg = f"setup version '{setup_version_id}' is a draft; only publishing it makes it current"
+            raise SetupServiceError(msg)
         history = self.versions.get(setup.id, [setup.current_setup_version])
         version = next((v for v in history if v.id == setup_version_id), None)
         if version is None:

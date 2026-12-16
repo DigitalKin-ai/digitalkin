@@ -239,14 +239,6 @@ class UpdateAction(RegistryAction):
         "replace it, or an empty string to clear it.",
     )
 
-    def _type_payload(self) -> dict[str, Any]:  # ruff: ignore[no-self-use]
-        """Fields this object type adds to the update.
-
-        Returns:
-            Nothing by default; ``skills_manager`` overrides it to refresh the structure map.
-        """
-        return {}
-
     async def execute(self, ctx: RegistryActionCtx) -> Any:
         """Cut a new version of the setup's content and rename it.
 
@@ -267,7 +259,6 @@ class UpdateAction(RegistryAction):
             "documentation": (
                 setup.current_setup_version.documentation if self.documentation is None else self.documentation
             ),
-            **self._type_payload(),
         })
 
 

@@ -81,7 +81,14 @@ class SkillsManager(RegistryObjectToolKit):
                 "version and map without the configuration; it refuses a map too large to return, then "
                 "call it with structure=false. Every action that writes content (create, "
                 "update, patch, append) requires that map: you write it yourself, describing what "
-                "each key is for — it is how other agents find their way around the configuration."
+                "each key is for — it is how other agents find their way around the configuration. "
+                "DRAFTS: for a large or exploratory edit, 'open_draft' a working copy; every action on that skill "
+                "then reads and writes the draft, and the published skill stays untouched until 'publish_draft' "
+                "cuts it as one version ('discard_draft' drops it); rename the skill after publish_draft. The "
+                "metadata of every action on a skill's content carries 'target': draft or published. "
+                "After 1 h without a write, another mission can replace the draft: after a long pause, call 'get' "
+                "first: 'target: published' means your draft is gone. If another mission holds one, wait "
+                "or ask the user: do not retry."
             ),
             entrypoint=self.skills_manager,
             display_name="Skills Manager",

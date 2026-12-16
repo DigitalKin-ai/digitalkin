@@ -13,12 +13,18 @@ setup and its versions are then answered NOT_FOUND by the read and version route
 
 Owner, organization and module are "derived from the request context": the three attributes of
 the same names stand for the caller's context, and a test changes them to act as another caller.
+
+A setup holds at most one draft (back design 2026-11-17, §6 and §8): an ``UpdateSetup`` with ``draft``
+opens or edits it in place, held by the mission of the ``x-mission-id`` header and expiring an hour
+after its last write. It sits beside ``versions``, so no listing or activation reaches it, and every
+other write is refused with ``FAILED_PRECONDITION`` while it is live.
 """
 
 from __future__ import annotations
 
 import datetime as dt
 import re
+import time
 from typing import TYPE_CHECKING, Any
 
 import grpc
@@ -53,6 +59,9 @@ class MockSetupServicer(
         self.owner_id = "users:ctx"
         self.module_id = "modules:ctx"
         self._serial = 0
+        # The open draft of a setup, if any: (the draft, the mission holding it, last write in epoch seconds).
+        self.drafts: dict[str, tuple[setup_messages_pb2.SetupVersion, str, float]] = {}
+        self.clock = time.time
 
     def _next_id(self, prefix: str) -> str:
         self._serial += 1
@@ -101,7 +110,7 @@ class MockSetupServicer(
     def _find_version(
         self, setup_version_id: str
     ) -> tuple[setup_messages_pb2.Setup, list[setup_messages_pb2.SetupVersion], setup_messages_pb2.SetupVersion] | None:
-        return next(
+        found = next(
             (
                 (self.setups[setup_id], history, version)
                 for setup_id, history in self.versions.items()
@@ -111,22 +120,68 @@ class MockSetupServicer(
             ),
             None,
         )
+        return found or next(
+            (
+                (self.setups[setup_id], [], held[0])
+                for setup_id, held in self.drafts.items()
+                if self._live(setup_id) is not None and held[0].id == setup_version_id
+            ),
+            None,
+        )
+
+    def _served(self, setup: setup_messages_pb2.Setup) -> setup_messages_pb2.Setup:
+        """A copy of the stored setup, its live draft (if any) pointed at."""
+        served = setup_messages_pb2.Setup()
+        served.CopyFrom(setup)
+        held = self.drafts.get(setup.id)
+        if held is not None:
+            served.draft_setup_version_id = held[0].id
+            served.draft_mission_id = held[1]
+            served.draft_expires_at.FromSeconds(int(held[2]) + 3600)
+        return served
+
+    def _draft_blocks(self, setup_id: str, holder: str = "") -> str:
+        """The §8 message when a draft blocks a write that does not hold it, else ``""``.
+
+        An expired draft is replaced by any other mission's write, and stays its ``holder``'s.
+        """
+        held = self.drafts.get(setup_id)
+        if held is not None and self.clock() - held[2] >= 3600 and held[1] != holder:
+            del self.drafts[setup_id]
+            held = None
+        if held is None:
+            return ""
+        return (
+            f"another version of this setup is already being edited (draft {held[0].id}, expires "
+            f"{dt.datetime.fromtimestamp(held[2] + 3600, dt.timezone.utc).isoformat()}); no other "
+            "version can be written until it is published, deleted or expired. Do not retry: ask "
+            "the user whether to delete this draft"
+        )
 
     def _cut(
-        self, setup_id: str, revision: setup_messages_pb2.SetupRevision, label: str = ""
+        self,
+        setup_id: str,
+        revision: setup_messages_pb2.SetupRevision,
+        label: str = "",
+        *,
+        draft: bool = False,
+        version_id: str = "",
     ) -> setup_messages_pb2.SetupVersion:
+        """Cut a version; a draft has no label and stays out of the history, ``version_id`` reuses a draft's id."""
         history = self.versions.setdefault(setup_id, [])
         version = setup_messages_pb2.SetupVersion(
-            id=self._next_id("setup_versions:"),
+            id=version_id or self._next_id("setup_versions:"),
             setup_id=setup_id,
-            version=label or f"1.0.{len(history)}",
+            draft=draft,
+            version="" if draft else label or f"1.0.{len(history)}",
             documentation=revision.documentation,
             content=revision.content,
             created_at=dt.datetime(2026, 1, 1, tzinfo=dt.timezone.utc) + dt.timedelta(seconds=self._serial),
         )
         if revision.HasField("structure"):
             version.structure.CopyFrom(revision.structure)
-        history.append(version)
+        if not draft:
+            history.append(version)
         return version
 
     @staticmethod
@@ -185,8 +240,7 @@ class MockSetupServicer(
             return self._not_found(
                 context, setup_dto_pb2.GetSetupResponse, f"Setup not found with id {request.setup_id}"
             )
-        served = setup_messages_pb2.Setup()
-        served.CopyFrom(stored)
+        served = self._served(stored)
         if request.HasField("version"):
             # A label pins the read to the version carrying it, whichever one is current.
             pinned = next((v for v in reversed(self.versions[stored.id]) if v.version == request.version), None)
@@ -222,17 +276,49 @@ class MockSetupServicer(
             return self._not_found(
                 context, setup_dto_pb2.UpdateSetupResponse, f"Setup not found with id {request.setup_id}"
             )
-        if request.HasField("name"):
+        written_id = ""
+        if request.HasField("revision"):
+            mission = next((value for key, value in context.invocation_metadata() if key == "x-mission-id"), "")
+            blocked = self._draft_blocks(setup.id, mission)
+            held = self.drafts.get(setup.id)
+            asked = request.setup_version_id if request.HasField("setup_version_id") else ""
+            if asked and (held is None or held[0].id != asked):
+                return self._not_found(
+                    context,
+                    setup_dto_pb2.UpdateSetupResponse,
+                    "this draft no longer exists (published, deleted or replaced after it expired); "
+                    "write again without setup_version_id",
+                )
+            if not asked and blocked and (not request.draft or held[1] != mission):  # type: ignore[index]
+                context.set_code(grpc.StatusCode.FAILED_PRECONDITION)
+                context.set_details(blocked)
+                return setup_dto_pb2.UpdateSetupResponse()
+            # The draft written in place: the one asked for, or the one this mission resumes.
+            slot = asked or (held[0].id if held is not None else "")
+            if request.draft:
+                owner = held[1] if held is not None and slot else mission
+                version = self._cut(setup.id, request.revision, draft=True, version_id=slot)
+                self.drafts[setup.id] = (version, owner, self.clock())
+            else:
+                version = self._cut(setup.id, request.revision, version_id=slot)
+                self.drafts.pop(setup.id, None)
+                if request.set_as_current:
+                    setup.current_setup_version.CopyFrom(version)
+            written_id = version.id
+        # A draft write never renames: the name lands with the version that publishes it.
+        if request.HasField("name") and not request.draft:
             setup.name = request.name
         if request.HasField("status"):
             setup.status = request.status
-        if request.HasField("revision"):
-            # A revision cuts a new version; the setup keeps serving the old one unless told otherwise.
-            version = self._cut(setup.id, request.revision)
-            if request.set_as_current:
-                setup.current_setup_version.CopyFrom(version)
+        served = self._served(setup)
+        # Unset keeps the answer carrying the content, as before the field existed.
+        if request.HasField("return_content") and not request.return_content:
+            served.current_setup_version.ClearField("content")
         return self._conforming(
-            setup_dto_pb2.UpdateSetupResponse(result=setup_messages_pb2.SetupResult(identifier=setup.id, setup=setup))
+            setup_dto_pb2.UpdateSetupResponse(
+                result=setup_messages_pb2.SetupResult(identifier=setup.id, setup=served),
+                setup_version_id=written_id or None,
+            )
         )
 
     def DeleteSetup(
@@ -302,6 +388,11 @@ class MockSetupServicer(
             return self._not_found(
                 context, setup_version_dto_pb2.CreateSetupVersionResponse, f"Setup not found with id {request.setup_id}"
             )
+        blocked = self._draft_blocks(setup.id)
+        if blocked:
+            context.set_code(grpc.StatusCode.FAILED_PRECONDITION)
+            context.set_details(blocked)
+            return setup_version_dto_pb2.CreateSetupVersionResponse()
         version = self._cut(setup.id, request.revision, request.version)
         if request.set_as_current:
             setup.current_setup_version.CopyFrom(version)
@@ -342,6 +433,12 @@ class MockSetupServicer(
                 f"Setup version not found with id {request.setup_version_id}",
             )
         setup, _, version = found
+        if version.draft:
+            return self._conforming(
+                setup_version_dto_pb2.UpdateSetupVersionResponse(
+                    result=self._error(version.id, "FAILED_PRECONDITION", "a draft is written through UpdateSetup")
+                )
+            )
         if request.HasField("version"):
             version.version = request.version
         if request.HasField("content"):
@@ -371,17 +468,18 @@ class MockSetupServicer(
                 setup_version_dto_pb2.DeleteSetupVersionResponse,
                 f"Setup version not found with id {request.setup_version_id}",
             )
-        setup, history, version = found
-        if setup.current_setup_version.id == version.id:
+        # The backend deletes drafts only: a draft goes with its pointer, a published version is refused.
+        setup, _, version = found
+        if version.draft:
+            del self.drafts[setup.id]
             return self._conforming(
                 setup_version_dto_pb2.DeleteSetupVersionResponse(
-                    result=self._error(version.id, "FAILED_PRECONDITION", "the version is the one its setup serves")
+                    result=setup_messages_pb2.SetupResult(identifier=version.id, version=version)
                 )
             )
-        history.remove(version)
         return self._conforming(
             setup_version_dto_pb2.DeleteSetupVersionResponse(
-                result=setup_messages_pb2.SetupResult(identifier=version.id, version=version)
+                result=self._error(version.id, "FAILED_PRECONDITION", "a published version cannot be deleted")
             )
         )
 
@@ -419,6 +517,13 @@ class MockSetupServicer(
                 context,
                 setup_version_dto_pb2.SetCurrentSetupVersionResponse,
                 f"Setup not found with id {request.setup_id}",
+            )
+        held = self.drafts.get(setup.id)
+        if held is not None and held[0].id == request.setup_version_id:
+            return self._conforming(
+                setup_version_dto_pb2.SetCurrentSetupVersionResponse(
+                    result=self._error(held[0].id, "FAILED_PRECONDITION", "a draft becomes current only by publishing")
+                )
             )
         version = next((v for v in self.versions[request.setup_id] if v.id == request.setup_version_id), None)
         if version is None:
