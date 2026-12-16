@@ -22,7 +22,7 @@ from digitalkin.community.agno.toolkits import (
     DefaultToolkits,
     KinsManager,
     LoadManager,
-    ServicesManager,
+    SkillsManager,
     ToolsManager,
     UserProfileTools,
 )
@@ -60,13 +60,13 @@ class Mission:
         return context
 
     @staticmethod
-    def services_manager(tools: list[Any]) -> ServicesManager:
-        """The ServicesManager of a built tool list.
+    def skills_manager(tools: list[Any]) -> SkillsManager:
+        """The SkillsManager of a built tool list.
 
         Returns:
             The manager.
         """
-        return next(tool for tool in tools if isinstance(tool, ServicesManager))
+        return next(tool for tool in tools if isinstance(tool, SkillsManager))
 
 
 @pytest.mark.contract
@@ -81,10 +81,10 @@ class TestBuild:
                 True,
                 True,
                 True,
-                [ChatHistoryTools, UserProfileTools, ToolsManager, ServicesManager, KinsManager, LoadManager],
+                [ChatHistoryTools, UserProfileTools, ToolsManager, SkillsManager, KinsManager, LoadManager],
             ),
-            (True, False, True, [ChatHistoryTools, ToolsManager, ServicesManager, KinsManager, LoadManager]),
-            (True, True, False, [UserProfileTools, ToolsManager, ServicesManager, KinsManager, LoadManager]),
+            (True, False, True, [ChatHistoryTools, ToolsManager, SkillsManager, KinsManager, LoadManager]),
+            (True, True, False, [UserProfileTools, ToolsManager, SkillsManager, KinsManager, LoadManager]),
             (False, False, True, [ChatHistoryTools, LoadManager]),
             (False, False, False, [LoadManager]),
         ],
@@ -229,12 +229,12 @@ class TestBindHost:
 
         assert tools[0].host is host
         assert tools[-1]._base_tools is tools
-        assert Mission.services_manager(tools)._ctx_data.writer is None
+        assert Mission.skills_manager(tools)._ctx_data.writer is None
 
 
 @pytest.mark.contract
 class TestServicesWriter:
-    """``bind_host`` hands the host's model to ``services_manager`` as the ``generate`` writer (DEV-938)."""
+    """``bind_host`` hands the host's model to ``skills_manager`` as the ``generate`` writer (DEV-938)."""
 
     @pytest.mark.parametrize("through_factory", [False, True], ids=["list", "factory"])
     def test_the_agent_model_becomes_a_separate_writer_that_never_compacts(self, through_factory: bool) -> None:
@@ -244,7 +244,7 @@ class TestServicesWriter:
 
         DefaultToolkits.bind_host(given, Agent(model=model, tools=given, cache_callables=False, telemetry=False))
 
-        writer = Mission.services_manager(tools)._ctx_data.writer
+        writer = Mission.skills_manager(tools)._ctx_data.writer
         assert isinstance(writer, SafeLiteLLM)
         assert writer.id == "agent-model"
         assert writer is not model
@@ -257,7 +257,7 @@ class TestServicesWriter:
 
         DefaultToolkits.bind_host(tools, Team(members=[member], model=SafeLiteLLM(id="team-model"), telemetry=False))
 
-        writer = Mission.services_manager(tools)._ctx_data.writer
+        writer = Mission.skills_manager(tools)._ctx_data.writer
         assert writer is not None
         assert writer.id == "team-model"
 
@@ -268,9 +268,9 @@ class TestServicesWriter:
 
         DefaultToolkits.bind_host(tools, host)
 
-        assert Mission.services_manager(tools)._ctx_data.writer is None
+        assert Mission.skills_manager(tools)._ctx_data.writer is None
 
-    def test_without_a_services_manager_binding_a_model_is_a_no_op(self) -> None:
+    def test_without_a_skills_manager_binding_a_model_is_a_no_op(self) -> None:
         tools = DefaultToolkits.build(Mission.context(setup=False))
 
         DefaultToolkits.bind_host(tools, Agent(model=SafeLiteLLM(id="agent-model"), tools=tools, telemetry=False))

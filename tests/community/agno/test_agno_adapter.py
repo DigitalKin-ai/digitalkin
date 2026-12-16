@@ -39,7 +39,7 @@ from hypothesis import strategies as st
 
 from digitalkin.community.agno.agno_adapter import AgnoStreamAdapter
 from digitalkin.community.agno.safe_litellm import ContentFilteredError, ModelCallError
-from digitalkin.community.agno.toolkits import LoadManager, ServicesManager
+from digitalkin.community.agno.toolkits import LoadManager, SkillsManager
 from digitalkin.models.events import (
     ModelInfo,
     ReasoningCompletedEvent,
@@ -1529,7 +1529,7 @@ class TestToolCalls:
         Returns:
             Two real manager toolkits, keyed by their function name.
         """
-        return {"services_manager": ServicesManager(Mock(), Mock()), "load_manager": LoadManager()}
+        return {"skills_manager": SkillsManager(Mock(), Mock()), "load_manager": LoadManager()}
 
     def test_a_call_closes_the_callers_own_sequences_and_carries_its_arguments_then_its_result(self) -> None:
         lead = Speaker("r1", name="Ada", ident="ada")
@@ -1645,12 +1645,12 @@ class TestToolCalls:
         ("name", "args", "labels"),
         [
             (
-                "services_manager",
+                "skills_manager",
                 {"action": {"action": "create", "name": "x", "content": {"a": 1}}},
-                ("Services Manager", "Create"),
+                ("Skills Manager", "Create"),
             ),
-            ("services_manager", {"action": '{"action": "search", "query": "zzz"}'}, ("Services Manager", "Search")),
-            ("services_manager", None, ("Services Manager", None)),
+            ("skills_manager", {"action": '{"action": "search", "query": "zzz"}'}, ("Skills Manager", "Search")),
+            ("skills_manager", None, ("Skills Manager", None)),
             ("load_manager", {"action": {"action": "tool", "setup_id": "s1"}}, ("Load Manager", "Load tool")),
             ("ask_form", {}, ("Ask form", None)),
             ("delegate_task_to_member", {"member_id": "analyst"}, ("Delegate task to member", None)),

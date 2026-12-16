@@ -19,10 +19,10 @@ import pytest
 from agno.models.message import Message
 from agno.models.response import ModelResponse
 
-from digitalkin.community.agno.toolkits import KinsManager, ServicesManager, ToolsManager
+from digitalkin.community.agno.toolkits import KinsManager, SkillsManager, ToolsManager
 from digitalkin.community.agno.toolkits.registry.base import RegistryActionCtx, RegistryObjectToolKit
 from digitalkin.community.agno.toolkits.registry.kins.action import KinActions
-from digitalkin.community.agno.toolkits.registry.services.action import ServiceActions
+from digitalkin.community.agno.toolkits.registry.skills.action import SkillActions
 from digitalkin.community.agno.toolkits.registry.tools.action import ToolActions
 from digitalkin.grpc_servers.exceptions import PermissionDeniedError, ServerError
 from digitalkin.models.services.registry import (
@@ -43,7 +43,7 @@ pytestmark = [pytest.mark.comp_community]
 
 _MANAGERS: dict[str, tuple[type[RegistryObjectToolKit], str]] = {
     "tool": (ToolsManager, "tools_manager"),
-    "service": (ServicesManager, "services_manager"),
+    "service": (SkillsManager, "skills_manager"),
     "kin": (KinsManager, "kins_manager"),
 }
 
@@ -936,7 +936,7 @@ class TestSizeBudgets:
         world = RegistryWorld()
         setup_id = await _service(world, {"é": 1, "items": [], "marker": 2}, self._MAP)
         assert self._chars(self._MAP) < len(json.dumps(self._MAP)), "the map must tell characters from escapes"
-        monkeypatch.setenv("DIGITALKIN_SERVICES_MANAGER_STRUCTURE_MAX_CHARS", str(self._chars(self._MAP) + slack))
+        monkeypatch.setenv("DIGITALKIN_SKILLS_MANAGER_STRUCTURE_MAX_CHARS", str(self._chars(self._MAP) + slack))
 
         shape, _ = await _call(world, "service", action="structure", setup_id=setup_id)
         got, _ = await _call(world, "service", action="get", setup_id=setup_id)
@@ -959,13 +959,13 @@ class TestSizeBudgets:
     async def test_a_search_row_shows_the_map_up_to_the_budget(
         self, monkeypatch: pytest.MonkeyPatch, slack: int, whole: bool
     ) -> None:
-        monkeypatch.setenv("DIGITALKIN_SERVICES_MANAGER_STRUCTURE_MAX_CHARS", str(self._chars(self._MAP) + slack))
+        monkeypatch.setenv("DIGITALKIN_SKILLS_MANAGER_STRUCTURE_MAX_CHARS", str(self._chars(self._MAP) + slack))
         registry = _SearchRegistry([
             SetupSummary(setup_id="setups:small", name="Small", setup_version="1.0.0", structure={"a": "b"}),
             SetupSummary(setup_id="setups:edge", name="Edge", setup_version="1.0.0", structure=self._MAP),
         ])
 
-        raw = await ServicesManager(DefaultSetup(), registry).services_manager({"action": "search"})
+        raw = await SkillsManager(DefaultSetup(), registry).skills_manager({"action": "search"})
 
         small, edge = json.loads(raw)["output"]["setups"]
         assert small["structure"] == {"a": "b"}
@@ -985,7 +985,7 @@ class TestSizeBudgets:
         world = RegistryWorld()
         setup_id = await _service(world, content)
         answer = {key: content[key]} if key else content
-        monkeypatch.setenv("DIGITALKIN_SERVICES_MANAGER_LOAD_PAGE_CHARS", str(self._chars(answer) + slack))
+        monkeypatch.setenv("DIGITALKIN_SKILLS_MANAGER_LOAD_PAGE_CHARS", str(self._chars(answer) + slack))
         fields = {"key": key} if key else {}
 
         env, raw = await _call(world, "service", action="load", setup_id=setup_id, **fields)
@@ -1013,7 +1013,7 @@ class TestSizeBudgets:
         rows = ["é" * (2 + 13 * (index * index % 7)) for index in range(40)]
         world = RegistryWorld()
         setup_id = await _service(world, {"rows": rows, "other": "untouched"})
-        monkeypatch.setenv("DIGITALKIN_SERVICES_MANAGER_LOAD_PAGE_CHARS", "200")
+        monkeypatch.setenv("DIGITALKIN_SKILLS_MANAGER_LOAD_PAGE_CHARS", "200")
         read: list[str] = []
         offset: int | None = 0
         sizes = []
@@ -1312,9 +1312,9 @@ class TestGenerateMerge:
     async def _generate(
         world: RegistryWorld, setup_id: str, writer: _Writer, sections: list[dict[str, Any]]
     ) -> dict[str, Any]:
-        manager = ServicesManager(world.setup, world.registry)
+        manager = SkillsManager(world.setup, world.registry)
         manager.bind_writer(writer)  # type: ignore[arg-type]
-        raw = await manager.services_manager({
+        raw = await manager.skills_manager({
             "action": "generate",
             "setup_id": setup_id,
             "brief": "b",
@@ -1492,7 +1492,7 @@ class TestGenerateMerge:
         writer = _Writer({"x": ['"y"']})
 
         missing = await self._generate(world, "setups:nowhere", writer, [{"path": "a", "instructions": "x"}])
-        raw = await ServicesManager(world.setup, world.registry).services_manager({
+        raw = await SkillsManager(world.setup, world.registry).skills_manager({
             "action": "generate",
             "setup_id": "setups:service-b",
             "brief": "b",
@@ -1508,7 +1508,7 @@ class TestGenerateMerge:
 class TestActionLabels:
     """Every action a manager dispatches carries a user-facing label, and no label leaks an identifier."""
 
-    @pytest.mark.parametrize("union", [ToolActions, KinActions, ServiceActions], ids=["tools", "kins", "services"])
+    @pytest.mark.parametrize("union", [ToolActions, KinActions, SkillActions], ids=["tools", "kins", "services"])
     def test_every_member_of_the_union_is_labelled(self, union: Any) -> None:
         members = get_args(get_args(union)[0])
 
@@ -1517,12 +1517,12 @@ class TestActionLabels:
         assert [member.__name__ for member in members if "_" in (member.display_name or "")] == []
 
     def test_the_label_of_a_call_is_the_one_of_the_action_it_selects(self) -> None:
-        manager = ServicesManager(WireSetup(), DefaultRegistry("", "", ""))
-        members = get_args(get_args(ServiceActions)[0])
+        manager = SkillsManager(WireSetup(), DefaultRegistry("", "", ""))
+        members = get_args(get_args(SkillActions)[0])
 
         labels = {
             member.model_fields["action"].default: manager.display_labels(
-                "services_manager", {"action": member.model_fields["action"].default}
+                "skills_manager", {"action": member.model_fields["action"].default}
             )[1]
             for member in members
         }
@@ -1534,7 +1534,7 @@ class TestActionLabels:
 
     def test_writes_are_exactly_the_actions_that_change_a_setup(self) -> None:
         """``writes`` drives the cache invalidation: a write missing it leaves running jobs on the old version."""
-        members = get_args(get_args(ServiceActions)[0])
+        members = get_args(get_args(SkillActions)[0])
 
         assert {member.model_fields["action"].default for member in members if member.writes} == {
             "create",

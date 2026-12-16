@@ -1,4 +1,4 @@
-"""``services_manager`` over a setup backend that answers through the protobuf wire.
+"""``skills_manager`` over a setup backend that answers through the protobuf wire.
 
 ``DefaultSetup`` returns the objects it stores, so a number never changes type and a receipt can be matched
 to a stored version by plain equality. Production reads a ``Struct``: every number is a double. These tests
@@ -12,7 +12,7 @@ import pytest
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 
-from digitalkin.community.agno.toolkits import ServicesManager
+from digitalkin.community.agno.toolkits import SkillsManager
 from digitalkin.community.agno.toolkits.registry.base import RegistryActionCtx
 from digitalkin.services.setup.default_setup import DefaultSetup
 from digitalkin.services.setup.setup_strategy import SetupData
@@ -22,12 +22,12 @@ pytestmark = [pytest.mark.comp_community]
 
 
 async def _call(world: RegistryWorld, **action: Any) -> dict[str, Any]:
-    """Send one raw action to ``services_manager``.
+    """Send one raw action to ``skills_manager``.
 
     Returns:
         The parsed envelope.
     """
-    return json.loads(await ServicesManager(world.setup, world.registry).services_manager(action))
+    return json.loads(await SkillsManager(world.setup, world.registry).skills_manager(action))
 
 
 async def _created(world: RegistryWorld, content: dict[str, Any], structure: dict[str, str] | None = None) -> str:
@@ -223,7 +223,7 @@ class TestStagedReceiptOverTheWire:
                 "set_as_current": False,
             })
         saved = await world.setup.get_setup({"setup_id": setup_id})
-        ctx = RegistryActionCtx(setup=world.setup, registry=world.registry, module_type=ServicesManager.module_type)
+        ctx = RegistryActionCtx(setup=world.setup, registry=world.registry, module_type=SkillsManager.module_type)
 
         same_as_served = await ctx.written_version(saved, {"n": 1}, current=False)
         older = await ctx.written_version(saved, {"n": 2}, current=False)
@@ -241,7 +241,7 @@ class TestStagedReceiptOverTheWire:
         revision = {"setup_id": setup_id, "name": "Made", "content": {"n": 2}}
         await world.setup.update_setup({**revision, "set_as_current": False})
         saved = await world.setup.update_setup({**revision, "set_as_current": True})
-        ctx = RegistryActionCtx(setup=world.setup, registry=world.registry, module_type=ServicesManager.module_type)
+        ctx = RegistryActionCtx(setup=world.setup, registry=world.registry, module_type=SkillsManager.module_type)
 
         staged = await ctx.written_version(saved, {"n": 2}, current=False)
 

@@ -1,4 +1,4 @@
-"""``services_manager`` — one agent-facing tool grouping Service CRUD + create + load."""
+"""``skills_manager`` — one agent-facing tool grouping Skill CRUD + create + load."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ from digitalkin.community.agno.toolkits.registry.base import RegistryObjectToolK
 
 # Runtime import (not TYPE_CHECKING): the union is passed to the base as ``actions=`` to build the
 # LLM schema and validate calls, so it must exist at runtime.
-from digitalkin.community.agno.toolkits.registry.services.action import ServiceActions
+from digitalkin.community.agno.toolkits.registry.skills.action import SkillActions
 from digitalkin.models.services.registry import RegistryModuleType
 
 if TYPE_CHECKING:
@@ -22,8 +22,8 @@ if TYPE_CHECKING:
     from digitalkin.services.setup.setup_strategy import SetupStrategy
 
 
-class ServicesManager(RegistryObjectToolKit):
-    """Manage Service setups (SERVICE): CRUD, structure reads, load, edits, update_structure, generate."""
+class SkillsManager(RegistryObjectToolKit):
+    """Manage Skill setups (SERVICE): CRUD, structure reads, load, edits, update_structure, generate."""
 
     module_type: ClassVar[RegistryModuleType] = RegistryModuleType.SERVICE
 
@@ -39,16 +39,16 @@ class ServicesManager(RegistryObjectToolKit):
             setup,
             registry,
             context,
-            name="services_manager",
-            actions=ServiceActions,
+            name="skills_manager",
+            actions=SkillActions,
             description=(
-                "Manage Service SETUPS: create, search, get, structure, search_structure, load, update, patch, "
+                "Manage Skill SETUPS: create, search, get, structure, search_structure, load, update, patch, "
                 "append, remove, update_structure, generate, delete, change_visibility, plus list_versions / "
                 "set_version to inspect the configuration history and undo a bad update. The action discriminator "
                 "selects the operation. To change one element use 'patch' (the path must exist), to "
                 "add use 'append' (a new key, one more item of a list, several items at once with "
                 "'items', or a text added at the end of an existing text), and to take one out use "
-                "'remove' (a key or a list item; 'delete' removes the whole service). patch and "
+                "'remove' (a key or a list item; 'delete' removes the whole skill). patch and "
                 "append take a key path, a value (or items) and the structure entries describing "
                 "what they write; remove takes only the path and updates the map itself. All three "
                 "keep the rest of the configuration, its documentation and the map entries outside "
@@ -65,7 +65,7 @@ class ServicesManager(RegistryObjectToolKit):
                 "items): the tool writes every section itself, in parallel, and saves them as one "
                 "version. It can take several minutes. Its receipt lists each written section and "
                 "each failed one with its index and instructions: call generate again with only the "
-                "failed ones, without loading the service to find them. "
+                "failed ones, without loading the skill to find them. "
                 "Configurations can be large, so read them in two steps: 'search' returns each "
                 "result with a 'structure' map of key path -> what lives there ('structure' fetches "
                 "the same map for an id you already hold), then 'load' with a key copied verbatim "
@@ -83,15 +83,15 @@ class ServicesManager(RegistryObjectToolKit):
                 "update, patch, append) requires that map: you write it yourself, describing what "
                 "each key is for — it is how other agents find their way around the configuration."
             ),
-            entrypoint=self.services_manager,
-            display_name="Services Manager",
+            entrypoint=self.skills_manager,
+            display_name="Skills Manager",
         )
 
-    async def services_manager(self, action: ServiceActions | None = None, **fields: Any) -> str:
-        """Dispatch a Service operation (create, search, structure, search_structure, load, update, patch, append, ...).
+    async def skills_manager(self, action: SkillActions | None = None, **fields: Any) -> str:
+        """Dispatch a Skill operation (create, search, structure, search_structure, load, update, patch, append, ...).
 
         Args:
-            action: A discriminated Service action; its type selects the operation.
+            action: A discriminated Skill action; its type selects the operation.
             fields: Absorbs a flattened call — some models send the action's own fields as
                 siblings of ``action`` rather than inside it. :meth:`_run` re-nests them.
 

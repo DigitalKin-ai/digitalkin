@@ -16,7 +16,7 @@ from agno.models.response import ModelResponse
 from pydantic import ValidationError
 
 from digitalkin.community.agno.safe_litellm import SafeLiteLLM
-from digitalkin.community.agno.toolkits import KinsManager, ServicesManager, ToolsManager
+from digitalkin.community.agno.toolkits import KinsManager, SkillsManager, ToolsManager
 from digitalkin.community.agno.toolkits.registry.action import (
     ChangeVisibilityAction,
     DeleteAction,
@@ -27,20 +27,20 @@ from digitalkin.community.agno.toolkits.registry.action import (
     UpdateAction,
 )
 from digitalkin.community.agno.toolkits.registry.base import RegistryActionCtx
-from digitalkin.community.agno.toolkits.registry.services.action import (
-    AppendServiceAction,
-    CreateServiceAction,
-    GenerateServiceAction,
-    GetServiceAction,
-    LoadServiceAction,
-    PatchServiceAction,
-    RemoveServiceAction,
-    SearchStructureServiceAction,
-    ServiceSection,
-    SetServiceVersionAction,
-    StructureServiceAction,
-    UpdateServiceAction,
-    UpdateStructureServiceAction,
+from digitalkin.community.agno.toolkits.registry.skills.action import (
+    AppendSkillAction,
+    CreateSkillAction,
+    GenerateSkillAction,
+    GetSkillAction,
+    LoadSkillAction,
+    PatchSkillAction,
+    RemoveSkillAction,
+    SearchStructureSkillAction,
+    SkillSection,
+    SetSkillVersionAction,
+    StructureSkillAction,
+    UpdateSkillAction,
+    UpdateStructureSkillAction,
 )
 from digitalkin.grpc_servers.exceptions import PermissionDeniedError
 from digitalkin.models.services.registry import (
@@ -84,7 +84,7 @@ def _stores() -> tuple[DefaultSetup, DefaultRegistry]:
     The two stores are kept consistent: every id readable via ``get_setup`` has its
     backing module registered, so a manager's type gate can resolve each id's kind.
     ``local`` (the id ``DefaultSetup`` mints on create) is registered as a SERVICE, since
-    ``create`` only exists on ``services_manager``.
+    ``create`` only exists on ``skills_manager``.
     """
     setup, registry = DefaultSetup(), DefaultRegistry("", "", "")
     now = dt.datetime.now(dt.timezone.utc)
@@ -135,54 +135,54 @@ class TestExposedSurface:
         # Each manager registers exactly one agno Function (async entrypoint → async_functions).
         setup, reg = _stores()
         assert set(ToolsManager(setup, reg).async_functions) == {"tools_manager"}
-        assert set(ServicesManager(setup, reg).async_functions) == {"services_manager"}
+        assert set(SkillsManager(setup, reg).async_functions) == {"skills_manager"}
         assert set(KinsManager(setup, reg).async_functions) == {"kins_manager"}
 
     def test_services_schema_exposes_the_large_service_fields(self) -> None:
         """DEV-938: generate, append items, paged load; the model reads these from the schema."""
-        schema = json.dumps(ServicesManager(*_stores()).async_functions["services_manager"].parameters)
+        schema = json.dumps(SkillsManager(*_stores()).async_functions["skills_manager"].parameters)
         defs = json.loads(schema)["$defs"]
 
-        assert "GenerateServiceAction" in defs
-        assert defs["AppendServiceAction"]["properties"]["items"]["anyOf"][0]["type"] == "array"
-        assert {"offset", "limit"} <= set(defs["LoadServiceAction"]["properties"])
-        assert "generate" in ServicesManager(*_stores()).async_functions["services_manager"].description  # type: ignore[operator]
+        assert "GenerateSkillAction" in defs
+        assert defs["AppendSkillAction"]["properties"]["items"]["anyOf"][0]["type"] == "array"
+        assert {"offset", "limit"} <= set(defs["LoadSkillAction"]["properties"])
+        assert "generate" in SkillsManager(*_stores()).async_functions["skills_manager"].description  # type: ignore[operator]
 
     def test_services_schema_exposes_the_size_aware_reads(self) -> None:
         """DEV-949: get's structure flag, structure paging and search_structure reach the model."""
-        function = ServicesManager(*_stores()).async_functions["services_manager"]
+        function = SkillsManager(*_stores()).async_functions["skills_manager"]
         defs = json.loads(json.dumps(function.parameters))["$defs"]
 
-        assert "SearchStructureServiceAction" in defs
-        assert {"prefix", "offset", "limit"} <= set(defs["StructureServiceAction"]["properties"])
-        assert "structure" in defs["GetServiceAction"]["properties"]
+        assert "SearchStructureSkillAction" in defs
+        assert {"prefix", "offset", "limit"} <= set(defs["StructureSkillAction"]["properties"])
+        assert "structure" in defs["GetSkillAction"]["properties"]
         assert "search_structure" in function.description
 
     def test_every_write_states_its_scope(self) -> None:
         """The model reads, for each write, which part of the service it changes and which it keeps."""
-        defs = json.loads(json.dumps(ServicesManager(*_stores()).async_functions["services_manager"].parameters))[
+        defs = json.loads(json.dumps(SkillsManager(*_stores()).async_functions["skills_manager"].parameters))[
             "$defs"
         ]
         writes = [
-            "CreateServiceAction",
-            "UpdateServiceAction",
-            "PatchServiceAction",
-            "AppendServiceAction",
-            "RemoveServiceAction",
-            "UpdateStructureServiceAction",
-            "GenerateServiceAction",
+            "CreateSkillAction",
+            "UpdateSkillAction",
+            "PatchSkillAction",
+            "AppendSkillAction",
+            "RemoveSkillAction",
+            "UpdateStructureSkillAction",
+            "GenerateSkillAction",
             "DeleteAction",
             "ChangeVisibilityAction",
-            "SetServiceVersionAction",
+            "SetSkillVersionAction",
         ]
 
         assert [name for name in writes if "Scope:" not in defs[name]["description"]] == []
-        assert "only the structure map" in defs["UpdateStructureServiceAction"]["description"]
+        assert "only the structure map" in defs["UpdateStructureSkillAction"]["description"]
 
     def test_tool_schema_exposes_the_action_union_without_validate_call(self) -> None:
         # The explicit schema keeps the discriminated union for the LLM; skip_entrypoint_processing
         # means Agno does NOT wrap validate_call — we validate in _run instead.
-        fn = ServicesManager(*_stores()).async_functions["services_manager"]
+        fn = SkillsManager(*_stores()).async_functions["skills_manager"]
         assert fn.skip_entrypoint_processing is True
         assert "action" in (fn.parameters or {}).get("properties", {})
 
@@ -243,15 +243,15 @@ class TestSearchStatusFilter:
 @pytest.mark.smoke
 class TestServiceCreateAndLoad:
     async def test_create_then_load_round_trips(self) -> None:
-        svc = ServicesManager(*_stores())
+        svc = SkillsManager(*_stores())
         created = _env(
-            await svc.services_manager(
-                CreateServiceAction(
+            await svc.skills_manager(
+                CreateSkillAction(
                     name="Nikita", content={"branding": True}, structure={"branding": "house branding toggle"}
                 )
             )
         )
-        env = _env(await svc.services_manager(LoadServiceAction(setup_id=created["output"]["setup_id"])))
+        env = _env(await svc.skills_manager(LoadSkillAction(setup_id=created["output"]["setup_id"])))
         assert env["output"] == {"branding": True}
 
 
@@ -260,39 +260,39 @@ class TestCrudRoundTrip:
     """update / change_visibility / delete route through the setup service on the same type."""
 
     async def test_update_visibility_delete(self) -> None:
-        svc = ServicesManager(*_stores())
+        svc = SkillsManager(*_stores())
         created = _env(
-            await svc.services_manager(CreateServiceAction(name="X", content={"a": 1}, structure={"a": "the a knob"}))
+            await svc.skills_manager(CreateSkillAction(name="X", content={"a": 1}, structure={"a": "the a knob"}))
         )
         setup_id = created["output"]["setup_id"]
 
         updated = _env(
-            await svc.services_manager(
-                UpdateServiceAction(setup_id=setup_id, name="renamed", content={"a": 2}, structure={})
+            await svc.skills_manager(
+                UpdateSkillAction(setup_id=setup_id, name="renamed", content={"a": 2}, structure={})
             )
         )
         assert updated["metadata"] == {"success": True, "tool": "update"}
         assert updated["output"]["setup_version_id"] != created["output"]["setup_version_id"]
-        got = _env(await svc.services_manager(GetServiceAction(setup_id=setup_id)))["output"]
+        got = _env(await svc.skills_manager(GetSkillAction(setup_id=setup_id)))["output"]
         assert (got["name"], got["visibility"]) == ("renamed", "private"), "a service is created private"
         assert got["current_setup_version"]["id"] == updated["output"]["setup_version_id"]
-        assert _env(await svc.services_manager(LoadServiceAction(setup_id=setup_id)))["output"] == {"a": 2}
+        assert _env(await svc.skills_manager(LoadSkillAction(setup_id=setup_id)))["output"] == {"a": 2}
 
-        shared = _env(await svc.services_manager(ChangeVisibilityAction(setup_id=setup_id, visibility="internal")))
+        shared = _env(await svc.skills_manager(ChangeVisibilityAction(setup_id=setup_id, visibility="internal")))
         assert shared["output"]["visibility"] == "internal"
         assert shared["output"]["current_setup_version"]["id"] == updated["output"]["setup_version_id"], (
             "a visibility change cuts no version"
         )
 
-        deleted = _env(await svc.services_manager(DeleteAction(setup_id=setup_id)))
+        deleted = _env(await svc.skills_manager(DeleteAction(setup_id=setup_id)))
         assert deleted == {"output": True, "metadata": {"success": True, "tool": "delete"}}
         for action in (
-            GetServiceAction(setup_id=setup_id),
-            LoadServiceAction(setup_id=setup_id),
+            GetSkillAction(setup_id=setup_id),
+            LoadSkillAction(setup_id=setup_id),
             ListVersionsAction(setup_id=setup_id),
             DeleteAction(setup_id=setup_id),
         ):
-            gone = _env(await svc.services_manager(action))
+            gone = _env(await svc.skills_manager(action))
             assert gone["metadata"]["success"] is False, action.action
             assert "DOESN'T EXIST" in gone["error"]
 
@@ -556,14 +556,14 @@ class TestActionNameHardening:
 
     async def test_service_create_name_with_ansi_escape_is_refused(self) -> None:
         env = _env(
-            await ServicesManager(*_stores()).services_manager({
+            await SkillsManager(*_stores()).skills_manager({
                 "action": "create",
                 "name": "svc\x1b[31m",
                 "content": {"a": 1},
                 "structure": {},
             })
         )
-        assert env["metadata"] == {"success": False, "tool": "services_manager"}
+        assert env["metadata"] == {"success": False, "tool": "skills_manager"}
         assert env["error"].startswith("refused: name: ")
 
     async def test_update_clean_name_still_passes(self) -> None:
@@ -585,21 +585,21 @@ class TestDeletedResourceIsFrozen:
     @pytest.mark.parametrize(
         "write",
         [
-            UpdateServiceAction(setup_id="setups:nikita", name="zombie", content={"k": "v"}, structure={}),
-            PatchServiceAction(setup_id="setups:nikita", path="branding", value=False, structure={}),
+            UpdateSkillAction(setup_id="setups:nikita", name="zombie", content={"k": "v"}, structure={}),
+            PatchSkillAction(setup_id="setups:nikita", path="branding", value=False, structure={}),
             ChangeVisibilityAction(setup_id="setups:nikita", visibility="public"),
-            SetServiceVersionAction(setup_id="setups:nikita", setup_version_id="setups:nikita:v"),
+            SetSkillVersionAction(setup_id="setups:nikita", setup_version_id="setups:nikita:v"),
         ],
         ids=lambda action: action.action,
     )
     async def test_a_write_after_delete_is_refused_and_resurrects_nothing(self, write: Any) -> None:
         setup, registry = _stores()
-        svc = ServicesManager(setup, registry)
-        assert _env(await svc.services_manager(DeleteAction(setup_id="setups:nikita")))["output"] is True
+        svc = SkillsManager(setup, registry)
+        assert _env(await svc.skills_manager(DeleteAction(setup_id="setups:nikita")))["output"] is True
         archived = setup.setups["setups:nikita"].model_copy(deep=True)
         history = [version.model_copy(deep=True) for version in setup.versions.get("setups:nikita", [])]
 
-        env = _env(await svc.services_manager(write))
+        env = _env(await svc.skills_manager(write))
 
         assert env == {
             "error": "setup_id = setups:nikita: DOESN'T EXIST",
@@ -616,7 +616,7 @@ class TestVisibilityVocabulary:
 
     async def test_change_visibility_echoes_input_form(self) -> None:
         env = _env(
-            await ServicesManager(*_stores()).services_manager(
+            await SkillsManager(*_stores()).skills_manager(
                 ChangeVisibilityAction(setup_id="setups:nikita", visibility="internal")
             )
         )
@@ -635,7 +635,7 @@ class TestVisibilityVocabulary:
         setup.get_setup = AsyncMock(return_value=fresh)  # type: ignore[method-assign]
 
         env = _env(
-            await ServicesManager(setup, reg).services_manager(
+            await SkillsManager(setup, reg).skills_manager(
                 ChangeVisibilityAction(setup_id="setups:nikita", visibility="internal")
             )
         )
@@ -657,7 +657,7 @@ class TestDegradation:
 
 @pytest.mark.validation
 class TestQaContractFixes:
-    """Client-side contract fixes from the services_manager campaign."""
+    """Client-side contract fixes from the skills_manager campaign."""
 
     def test_visibility_rejects_unspecified(self) -> None:
         """The exposed visibility no longer offers 'unspecified' (rejected by the backend)."""
@@ -667,7 +667,7 @@ class TestQaContractFixes:
     def test_create_rejects_empty_content(self) -> None:
         """An empty content is rejected client-side (schema declares minProperties: 1)."""
         with pytest.raises(ValidationError):
-            CreateServiceAction(name="x", content={}, structure={})
+            CreateSkillAction(name="x", content={}, structure={})
 
     def test_update_rejects_empty_content(self) -> None:
         """Same non-empty content contract on update."""
@@ -894,7 +894,7 @@ class TestVersionActionsRespectTheTypeBoundary:
         setup, registry = _stores()
         for manager, tool in (
             (ToolsManager(setup, registry), "tools_manager"),
-            (ServicesManager(setup, registry), "services_manager"),
+            (SkillsManager(setup, registry), "skills_manager"),
             (KinsManager(setup, registry), "kins_manager"),
         ):
             schema = json.dumps(manager.async_functions[tool].parameters)
@@ -950,7 +950,7 @@ class TestFlattenedCalls:
         setup, registry = _stores()
         for manager, call in (
             (ToolsManager(setup, registry), "tools_manager"),
-            (ServicesManager(setup, registry), "services_manager"),
+            (SkillsManager(setup, registry), "skills_manager"),
             (KinsManager(setup, registry), "kins_manager"),
         ):
             env = _env(await getattr(manager, call)(action="search", query=""))
@@ -995,16 +995,16 @@ class TestOrphanedSetups:
     async def test_delete_removes_an_orphan(self) -> None:
         """Otherwise the record is unremovable by anyone, forever."""
         setup, registry, setup_id = await self._orphan()
-        env = _env(await ServicesManager(setup, registry).services_manager(DeleteAction(setup_id=setup_id)))
+        env = _env(await SkillsManager(setup, registry).skills_manager(DeleteAction(setup_id=setup_id)))
         assert env["metadata"]["success"] is True
         assert setup.setups[setup_id].status is RegistrySetupStatus.ARCHIVED
 
     async def test_reads_still_refuse_an_orphan(self) -> None:
         """Only delete is widened: an unknowable kind must not become a cross-type read."""
         setup, registry, setup_id = await self._orphan()
-        manager = ServicesManager(setup, registry)
+        manager = SkillsManager(setup, registry)
         for action in (GetAction(setup_id=setup_id), ListVersionsAction(setup_id=setup_id)):
-            env = _env(await manager.services_manager(action))
+            env = _env(await manager.skills_manager(action))
             assert env["metadata"]["success"] is False
 
     async def test_a_registry_outage_does_not_authorise_a_delete(self) -> None:
@@ -1021,7 +1021,7 @@ class TestOrphanedSetups:
                 raise RegistryServiceError(msg)
 
         env = _env(
-            await ServicesManager(setup, _Unreachable("", "", "")).services_manager(DeleteAction(setup_id=setup_id))
+            await SkillsManager(setup, _Unreachable("", "", "")).skills_manager(DeleteAction(setup_id=setup_id))
         )
         assert env["metadata"]["success"] is False
         assert setup_id in setup.setups
@@ -1033,12 +1033,12 @@ class TestAuthoredStructure:
 
     async def test_create_stores_the_authored_summaries(self) -> None:
         setup, registry = _stores()
-        svc = ServicesManager(setup, registry)
+        svc = SkillsManager(setup, registry)
         authored = {"llm.provider": "which backend routes the call", "region": "where it runs"}
 
         env = _env(
-            await svc.services_manager(
-                CreateServiceAction(
+            await svc.skills_manager(
+                CreateSkillAction(
                     name="N",
                     content={"llm": {"provider": "litellm"}, "region": "eu-west"},
                     structure=authored,
@@ -1058,7 +1058,7 @@ class TestAuthoredStructure:
             return resolve(content, paths)
 
         monkeypatch.setattr(JsonStructure, "resolve", counting)
-        CreateServiceAction(
+        CreateSkillAction(
             name="N", content={f"k{i}": {"v": i} for i in range(3000)}, structure={f"k{i}.v": "x" for i in range(3000)}
         )
         assert calls == [3000]
@@ -1066,7 +1066,7 @@ class TestAuthoredStructure:
     async def test_a_map_entry_naming_nothing_is_refused(self) -> None:
         """An entry naming a key the content lacks would point search at nothing: create refuses it, as edits do."""
         with pytest.raises(ValidationError, match=r"structure keys are not in the configuration: \['llm.provider'\]"):
-            CreateServiceAction(
+            CreateSkillAction(
                 name="N",
                 content={"region": "eu-west"},
                 structure={"region": "where it runs", "llm.provider": "not in this document"},
@@ -1074,24 +1074,24 @@ class TestAuthoredStructure:
 
     async def test_update_refuses_a_map_entry_naming_nothing(self) -> None:
         with pytest.raises(ValidationError, match=r"structure keys are not in the configuration: \['ghost'\]"):
-            UpdateServiceAction(setup_id="setups:1", name="N", content={"x": 1}, structure={"ghost": "nope"})
+            UpdateSkillAction(setup_id="setups:1", name="N", content={"x": 1}, structure={"ghost": "nope"})
 
     async def test_a_dotted_list_index_in_the_map_is_stored_in_the_bracket_form(self) -> None:
-        action = CreateServiceAction(name="N", content={"items": [{"title": "a"}]}, structure={"items.0.title": "t"})
+        action = CreateSkillAction(name="N", content={"items": [{"title": "a"}]}, structure={"items.0.title": "t"})
         assert action.structure == {"items[0].title": "t"}
 
     async def test_update_replaces_the_map_with_the_one_supplied(self) -> None:
         setup, registry = _stores()
-        svc = ServicesManager(setup, registry)
+        svc = SkillsManager(setup, registry)
         created = _env(
-            await svc.services_manager(
-                CreateServiceAction(name="N", content={"a": "one"}, structure={"a": "the a knob"})
+            await svc.skills_manager(
+                CreateSkillAction(name="N", content={"a": "one"}, structure={"a": "the a knob"})
             )
         )
 
         setup_id = created["output"]["setup_id"]
-        await svc.services_manager(
-            UpdateServiceAction(
+        await svc.skills_manager(
+            UpdateSkillAction(
                 setup_id=setup_id,
                 name="N",
                 content={"a": "two", "b": "new"},
@@ -1107,11 +1107,11 @@ class TestAuthoredStructure:
     def test_update_requires_a_structure(self) -> None:
         """Like create: an update rewrites the whole content, so it must describe it."""
         with pytest.raises(ValidationError, match="structure"):
-            UpdateServiceAction(setup_id="setups:x", name="N", content={"a": "two"})  # type: ignore[call-arg]
+            UpdateSkillAction(setup_id="setups:x", name="N", content={"a": "two"})  # type: ignore[call-arg]
 
     async def test_a_raw_update_without_a_structure_fails_cleanly(self) -> None:
         env = _env(
-            await ServicesManager(*_stores()).services_manager({
+            await SkillsManager(*_stores()).skills_manager({
                 "action": "update",
                 "setup_id": "setups:nikita",
                 "name": "N",
@@ -1124,11 +1124,11 @@ class TestAuthoredStructure:
 
     def test_create_requires_a_structure(self) -> None:
         with pytest.raises(ValidationError):
-            CreateServiceAction(name="x", content={"a": 1})  # type: ignore[call-arg]
+            CreateSkillAction(name="x", content={"a": 1})  # type: ignore[call-arg]
 
     def test_structure_is_a_services_only_field(self) -> None:
         """It describes a service's configuration; kins and tools never see it."""
-        assert "structure" in UpdateServiceAction.model_fields
+        assert "structure" in UpdateSkillAction.model_fields
         assert "structure" not in UpdateAction.model_fields
 
 
@@ -1137,12 +1137,12 @@ class TestScopedRead:
     """search shows the shape, load reads one key of it — the two-step read."""
 
     @staticmethod
-    async def _service() -> tuple[ServicesManager, str]:
-        """A services manager over one setup with a nested configuration and an authored map."""
-        svc = ServicesManager(*_stores())
+    async def _service() -> tuple[SkillsManager, str]:
+        """A skills manager over one setup with a nested configuration and an authored map."""
+        svc = SkillsManager(*_stores())
         created = _env(
-            await svc.services_manager(
-                CreateServiceAction(
+            await svc.skills_manager(
+                CreateSkillAction(
                     name="N",
                     content={"llm": {"provider": "litellm", "model": "gpt-4o"}, "region": "eu-west"},
                     structure={"llm.model": "which model answers", "region": "where it runs"},
@@ -1155,7 +1155,7 @@ class TestScopedRead:
         """The read is narrowed at the setup service, so the response carries just the key."""
         svc, setup_id = await self._service()
 
-        env = _env(await svc.services_manager(LoadServiceAction(setup_id=setup_id, key="llm.model")))
+        env = _env(await svc.skills_manager(LoadSkillAction(setup_id=setup_id, key="llm.model")))
 
         assert env["output"] == {"llm.model": "gpt-4o"}
         assert "litellm" not in json.dumps(env["output"])
@@ -1163,7 +1163,7 @@ class TestScopedRead:
     async def test_load_without_a_key_returns_the_whole_document(self) -> None:
         svc, setup_id = await self._service()
 
-        env = _env(await svc.services_manager(LoadServiceAction(setup_id=setup_id)))
+        env = _env(await svc.skills_manager(LoadSkillAction(setup_id=setup_id)))
 
         assert env["output"] == {"llm": {"provider": "litellm", "model": "gpt-4o"}, "region": "eu-west"}
 
@@ -1175,20 +1175,20 @@ class TestScopedRead:
         """
         svc, setup_id = await self._service()
 
-        envelope = json.loads(await svc.services_manager(LoadServiceAction(setup_id=setup_id, key="llm.nope")))
+        envelope = json.loads(await svc.skills_manager(LoadSkillAction(setup_id=setup_id, key="llm.nope")))
 
         assert envelope["metadata"]["success"] is False
         assert "no path llm.nope" in envelope["error"]
         assert "output" not in envelope
 
     @staticmethod
-    async def _counted() -> tuple[ServicesManager, str, list[dict[str, Any]], AsyncMock]:
+    async def _counted() -> tuple[SkillsManager, str, list[dict[str, Any]], AsyncMock]:
         """A service whose setup reads are recorded and whose registry lookups are counted."""
         setup, registry = _stores()
-        svc = ServicesManager(setup, registry)
+        svc = SkillsManager(setup, registry)
         created = _env(
-            await svc.services_manager(
-                CreateServiceAction(name="N", content={"a": {"b": 1}, "c": 2}, structure={"a.b": "b", "c": "c"})
+            await svc.skills_manager(
+                CreateSkillAction(name="N", content={"a": {"b": 1}, "c": 2}, structure={"a.b": "b", "c": "c"})
             )
         )
         reads: list[dict[str, Any]] = []
@@ -1206,7 +1206,7 @@ class TestScopedRead:
         """The kind check rides on the read the load needs: no whole-configuration download per page."""
         svc, setup_id, reads, _ = await self._counted()
 
-        env = _env(await svc.services_manager(LoadServiceAction(setup_id=setup_id, key="a.b")))
+        env = _env(await svc.skills_manager(LoadSkillAction(setup_id=setup_id, key="a.b")))
 
         assert env["output"] == {"a.b": 1}
         assert [read.get("structure_key") for read in reads] == ["a.b"]
@@ -1216,33 +1216,33 @@ class TestScopedRead:
         discover.reset_mock()
 
         for key in ("a.b", "c", "a.b"):
-            await svc.services_manager(LoadServiceAction(setup_id=setup_id, key=key))
+            await svc.skills_manager(LoadSkillAction(setup_id=setup_id, key=key))
 
         assert discover.await_count == 1, "three pages, one registry lookup"
 
     async def test_a_cached_module_type_ages_out(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """A removed module is not trusted for ever: the entry is read again after 10 minutes."""
         svc, setup_id, _, discover = await self._counted()
-        await svc.services_manager(LoadServiceAction(setup_id=setup_id, key="c"))
+        await svc.skills_manager(LoadSkillAction(setup_id=setup_id, key="c"))
         discover.reset_mock()
         later = time.monotonic() + 601
         monkeypatch.setattr(time, "monotonic", lambda: later)
 
-        await svc.services_manager(LoadServiceAction(setup_id=setup_id, key="c"))
+        await svc.skills_manager(LoadSkillAction(setup_id=setup_id, key="c"))
 
         assert discover.await_count == 1
 
     @pytest.mark.regression
     def test_the_declaration_matches_the_not_found(self) -> None:
         """Regression (QA D6): the load contract promised the whole document on a bad key."""
-        schema = json.dumps(LoadServiceAction.model_json_schema())
+        schema = json.dumps(LoadSkillAction.model_json_schema())
 
         assert "not found" in schema
         assert "returns the whole document" not in schema
 
     @staticmethod
-    async def _service_indexed(structure: dict[str, str]) -> tuple[ServicesManager, str]:
-        """A services manager whose one setup carries ``structure``, indexed by the registry search too."""
+    async def _service_indexed(structure: dict[str, str]) -> tuple[SkillsManager, str]:
+        """A skills manager whose one setup carries ``structure``, indexed by the registry search too."""
         setup, registry = _stores()
         created = await setup.create_setup({
             "name": "N",
@@ -1260,15 +1260,15 @@ class TestScopedRead:
 
         indexed = _WithMap("", "", "")
         indexed._modules = registry._modules
-        return ServicesManager(setup, indexed), created.id
+        return SkillsManager(setup, indexed), created.id
 
     @pytest.mark.regression
     async def test_get_serves_the_structure_the_structure_action_serves(self) -> None:
         """Regression (QA D1): ``get`` showed ``{}`` over a 7-key map; the setup version now carries it."""
         svc, setup_id = await self._service_indexed({"llm.model": "which model answers"})
 
-        got = _env(await svc.services_manager(GetServiceAction(setup_id=setup_id)))
-        shape = _env(await svc.services_manager(StructureServiceAction(setup_id=setup_id)))
+        got = _env(await svc.skills_manager(GetSkillAction(setup_id=setup_id)))
+        shape = _env(await svc.skills_manager(StructureSkillAction(setup_id=setup_id)))
 
         assert got["output"]["current_setup_version"]["structure"] == {"llm.model": "which model answers"}
         assert got["output"]["current_setup_version"]["structure"] == shape["output"]
@@ -1278,7 +1278,7 @@ class TestScopedRead:
         """Regression (QA D1 replay): omitting the key moved D7's KeyError from search to get."""
         svc, setup_id = await self._service_indexed({})
 
-        env = _env(await svc.services_manager(GetServiceAction(setup_id=setup_id)))
+        env = _env(await svc.skills_manager(GetSkillAction(setup_id=setup_id)))
 
         assert env["output"]["current_setup_version"]["structure"] == {}
 
@@ -1286,19 +1286,19 @@ class TestScopedRead:
     async def test_set_version_serves_the_structure(self) -> None:
         """Regression (QA D1): the version a set_version activates serves its map too."""
         svc, setup_id = await self._service_indexed({"llm.model": "which model answers"})
-        versions = _env(await svc.services_manager(ListVersionsAction(setup_id=setup_id)))["output"]["versions"]
+        versions = _env(await svc.skills_manager(ListVersionsAction(setup_id=setup_id)))["output"]["versions"]
 
-        await svc.services_manager(
-            SetServiceVersionAction(setup_id=setup_id, setup_version_id=versions[0]["setup_version_id"])
+        await svc.skills_manager(
+            SetSkillVersionAction(setup_id=setup_id, setup_version_id=versions[0]["setup_version_id"])
         )
 
-        env = _env(await svc.services_manager(StructureServiceAction(setup_id=setup_id)))
+        env = _env(await svc.skills_manager(StructureSkillAction(setup_id=setup_id)))
         assert env["output"] == {"llm.model": "which model answers"}
 
     async def test_change_visibility_serves_the_structure(self) -> None:
         svc, setup_id = await self._service_indexed({"llm.model": "which model answers"})
 
-        env = _env(await svc.services_manager(ChangeVisibilityAction(setup_id=setup_id, visibility="internal")))
+        env = _env(await svc.skills_manager(ChangeVisibilityAction(setup_id=setup_id, visibility="internal")))
 
         assert env["output"]["current_setup_version"]["structure"] == {"llm.model": "which model answers"}
 
@@ -1333,8 +1333,8 @@ class TestScopedRead:
 
         registry_with_map = _WithMap("", "", "")
         registry_with_map._modules = registry._modules
-        raw = await ServicesManager(setup, registry_with_map).services_manager(
-            StructureServiceAction(setup_id=created.id)
+        raw = await SkillsManager(setup, registry_with_map).skills_manager(
+            StructureSkillAction(setup_id=created.id)
         )
 
         assert _env(raw)["output"] == {"llm.model": "which model answers"}
@@ -1347,14 +1347,14 @@ class TestScopedRead:
         """
         svc, setup_id = await self._service()
 
-        assert _env(await svc.services_manager(StructureServiceAction(setup_id=setup_id)))["output"] == {
+        assert _env(await svc.skills_manager(StructureSkillAction(setup_id=setup_id)))["output"] == {
             "llm.model": "which model answers",
             "region": "where it runs",
         }
 
     async def test_structure_refuses_another_object_type(self) -> None:
         """The type gate applies to the shape read as much as to the content read."""
-        raw = await ServicesManager(*_stores()).services_manager(StructureServiceAction(setup_id="setups:duda"))
+        raw = await SkillsManager(*_stores()).skills_manager(StructureSkillAction(setup_id="setups:duda"))
 
         assert json.loads(raw)["metadata"]["success"] is False
         assert "not a service setup" in json.loads(raw)["error"]
@@ -1365,21 +1365,21 @@ class TestStructurePaging:
     """``structure`` pages a large map, narrows it to a branch, and refuses it whole over the limit (DEV-949)."""
 
     @staticmethod
-    async def _service(structure: dict[str, str] | None) -> tuple[ServicesManager, str]:
+    async def _service(structure: dict[str, str] | None) -> tuple[SkillsManager, str]:
         setup, registry = _stores()
         created = await setup.create_setup({"name": "N", "content": {"a": 1}, "structure": structure})
-        return ServicesManager(setup, registry), created.id
+        return SkillsManager(setup, registry), created.id
 
     @staticmethod
-    async def _structure(manager: ServicesManager, setup_id: str, **fields: Any) -> dict[str, Any]:
-        return _env(await manager.services_manager(StructureServiceAction(setup_id=setup_id, **fields)))
+    async def _structure(manager: SkillsManager, setup_id: str, **fields: Any) -> dict[str, Any]:
+        return _env(await manager.skills_manager(StructureSkillAction(setup_id=setup_id, **fields)))
 
     @staticmethod
     def _big_map() -> dict[str, str]:
         return {f"items[{index}].name": "x" * 40 for index in reversed(range(100))}
 
     async def test_a_large_map_without_paging_is_refused(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setenv("DIGITALKIN_SERVICES_MANAGER_STRUCTURE_MAX_CHARS", "1000")
+        monkeypatch.setenv("DIGITALKIN_SKILLS_MANAGER_STRUCTURE_MAX_CHARS", "1000")
         manager, setup_id = await self._service(self._big_map())
 
         env = await self._structure(manager, setup_id)
@@ -1390,7 +1390,7 @@ class TestStructurePaging:
         assert "search_structure" in env["error"]
 
     async def test_pages_entries_sorted_by_path(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setenv("DIGITALKIN_SERVICES_MANAGER_STRUCTURE_MAX_CHARS", "1000")
+        monkeypatch.setenv("DIGITALKIN_SKILLS_MANAGER_STRUCTURE_MAX_CHARS", "1000")
         manager, setup_id = await self._service({"b": "second", "a": "first", "c": "third"})
 
         output = (await self._structure(manager, setup_id, offset=0, limit=2))["output"]
@@ -1399,7 +1399,7 @@ class TestStructurePaging:
         assert list(output["entries"]) == ["a", "b"]
 
     async def test_a_page_stays_within_the_limit(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setenv("DIGITALKIN_SERVICES_MANAGER_STRUCTURE_MAX_CHARS", "1000")
+        monkeypatch.setenv("DIGITALKIN_SKILLS_MANAGER_STRUCTURE_MAX_CHARS", "1000")
         manager, setup_id = await self._service(self._big_map())
 
         output = (await self._structure(manager, setup_id, offset=0))["output"]
@@ -1460,9 +1460,9 @@ class TestSearchStructure:
     async def _search(query: str, **fields: Any) -> dict[str, Any]:
         setup, registry = _stores()
         created = await setup.create_setup({"name": "N", "content": {"a": 1}, "structure": TestSearchStructure._MAP})
-        manager = ServicesManager(setup, registry)
+        manager = SkillsManager(setup, registry)
         return _env(
-            await manager.services_manager(SearchStructureServiceAction(setup_id=created.id, query=query, **fields))
+            await manager.skills_manager(SearchStructureSkillAction(setup_id=created.id, query=query, **fields))
         )
 
     async def test_finds_an_entry_by_a_word_of_its_path(self) -> None:
@@ -1504,7 +1504,7 @@ class TestSearchStructure:
 
     async def test_a_query_without_a_word_is_refused(self) -> None:
         """A blank query would match every entry; the model sends JSON, so it is refused as an invalid action."""
-        raw = await ServicesManager(*_stores()).services_manager(
+        raw = await SkillsManager(*_stores()).skills_manager(
             action={"action": "search_structure", "setup_id": "setups:x", "query": "   "}  # type: ignore[arg-type]
         )
 
@@ -1512,8 +1512,8 @@ class TestSearchStructure:
         assert "query" in json.loads(raw)["error"]
 
     async def test_refuses_a_tool_setup(self) -> None:
-        raw = await ServicesManager(*_stores()).services_manager(
-            SearchStructureServiceAction(setup_id="setups:duda", query="x")
+        raw = await SkillsManager(*_stores()).skills_manager(
+            SearchStructureSkillAction(setup_id="setups:duda", query="x")
         )
 
         assert json.loads(raw)["metadata"]["success"] is False
@@ -1528,8 +1528,8 @@ class TestGetStructure:
     async def _get(stored: dict[str, str] | None, **fields: Any) -> dict[str, Any]:
         setup, registry = _stores()
         created = await setup.create_setup({"name": "N", "content": {"a": 1}, "structure": stored})
-        manager = ServicesManager(setup, registry)
-        return _env(await manager.services_manager(GetServiceAction(setup_id=created.id, **fields)))
+        manager = SkillsManager(setup, registry)
+        return _env(await manager.skills_manager(GetSkillAction(setup_id=created.id, **fields)))
 
     @staticmethod
     def _big_map() -> dict[str, str]:
@@ -1542,7 +1542,7 @@ class TestGetStructure:
         assert "structure_entries" not in version
 
     async def test_a_large_map_is_refused(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setenv("DIGITALKIN_SERVICES_MANAGER_STRUCTURE_MAX_CHARS", "1000")
+        monkeypatch.setenv("DIGITALKIN_SKILLS_MANAGER_STRUCTURE_MAX_CHARS", "1000")
 
         env = await self._get(self._big_map())
 
@@ -1558,7 +1558,7 @@ class TestGetStructure:
         assert version["structure_entries"] == 1
 
     async def test_structure_false_on_a_large_map_succeeds(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setenv("DIGITALKIN_SERVICES_MANAGER_STRUCTURE_MAX_CHARS", "1000")
+        monkeypatch.setenv("DIGITALKIN_SKILLS_MANAGER_STRUCTURE_MAX_CHARS", "1000")
 
         env = await self._get(self._big_map(), structure=False)
 
@@ -1593,14 +1593,14 @@ class TestSearchRowStructure:
 
         indexed = _WithMap("", "", "")
         indexed._modules = registry._modules
-        env = _env(await ServicesManager(setup, indexed).services_manager(SearchAction(query="big")))
+        env = _env(await SkillsManager(setup, indexed).skills_manager(SearchAction(query="big")))
         return env["output"]["setups"]
 
     async def test_a_small_map_is_shown(self) -> None:
         assert (await self._rows({"a": "what a is"}))[0]["structure"] == {"a": "what a is"}
 
     async def test_a_large_map_is_replaced_by_a_text(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setenv("DIGITALKIN_SERVICES_MANAGER_STRUCTURE_MAX_CHARS", "1000")
+        monkeypatch.setenv("DIGITALKIN_SKILLS_MANAGER_STRUCTURE_MAX_CHARS", "1000")
 
         row = (await self._rows({f"items[{index}].name": "x" * 40 for index in range(100)}))[0]
 
@@ -1636,7 +1636,7 @@ class TestSearchRowsCarryTheStructure:
         setup, _ = _stores()
         registry = self._registry_returning({"llm.model": "which model answers"})
 
-        env = _env(await ServicesManager(setup, registry).services_manager(SearchAction(query="")))
+        env = _env(await SkillsManager(setup, registry).skills_manager(SearchAction(query="")))
 
         assert env["output"]["setups"][0]["structure"] == {"llm.model": "which model answers"}
 
@@ -1645,7 +1645,7 @@ class TestSearchRowsCarryTheStructure:
         """Regression (QA D7): every service row carries the key, so iterating rows cannot KeyError."""
         setup, _ = _stores()
 
-        env = _env(await ServicesManager(setup, self._registry_returning({})).services_manager(SearchAction(query="")))
+        env = _env(await SkillsManager(setup, self._registry_returning({})).skills_manager(SearchAction(query="")))
 
         assert env["output"]["setups"][0]["structure"] == {}
 
@@ -1669,14 +1669,14 @@ class TestStructureFieldValidation:
 
     def test_create_rejects_a_non_string_summary(self) -> None:
         with pytest.raises(ValidationError):
-            CreateServiceAction(name="n", content={"a": 1}, structure={"a": {"nested": "object"}})  # type: ignore[dict-item]
+            CreateSkillAction(name="n", content={"a": 1}, structure={"a": {"nested": "object"}})  # type: ignore[dict-item]
 
     def test_load_rejects_a_non_string_key(self) -> None:
         with pytest.raises(ValidationError):
-            LoadServiceAction(setup_id="s", key=["llm.model"])  # type: ignore[arg-type]
+            LoadSkillAction(setup_id="s", key=["llm.model"])  # type: ignore[arg-type]
 
     def test_structure_action_takes_a_setup_id_and_paging(self) -> None:
-        assert set(StructureServiceAction.model_fields) - {"action"} == {"setup_id", "prefix", "offset", "limit"}
+        assert set(StructureSkillAction.model_fields) - {"action"} == {"setup_id", "prefix", "offset", "limit"}
 
 
 @pytest.mark.validation
@@ -1685,7 +1685,7 @@ class TestDocumentationCap:
 
     def test_create_rejects_documentation_over_the_cap(self) -> None:
         with pytest.raises(ValidationError, match="at most 300 characters"):
-            CreateServiceAction(name="n", content={"a": 1}, structure={}, documentation="x" * 301)
+            CreateSkillAction(name="n", content={"a": 1}, structure={}, documentation="x" * 301)
 
     def test_update_rejects_documentation_over_the_cap(self) -> None:
         with pytest.raises(ValidationError, match="at most 300 characters"):
@@ -1693,15 +1693,15 @@ class TestDocumentationCap:
 
     def test_documentation_at_the_cap_is_accepted(self) -> None:
         assert (
-            len(CreateServiceAction(name="n", content={"a": 1}, structure={}, documentation="x" * 300).documentation)
+            len(CreateSkillAction(name="n", content={"a": 1}, structure={}, documentation="x" * 300).documentation)
             == 300
         )
 
     def test_the_cap_is_declared_in_the_schema(self) -> None:
-        assert CreateServiceAction.model_json_schema()["properties"]["documentation"]["maxLength"] == 300
+        assert CreateSkillAction.model_json_schema()["properties"]["documentation"]["maxLength"] == 300
 
     async def test_a_raw_call_over_the_cap_fails_cleanly(self) -> None:
-        raw = await ServicesManager(*_stores()).services_manager({
+        raw = await SkillsManager(*_stores()).skills_manager({
             "action": "create",
             "name": "n",
             "content": {"a": 1},
@@ -1719,17 +1719,17 @@ class TestScopedReadBoundaries:
     """Boundaries of the two-step read that the happy path does not reach."""
 
     @staticmethod
-    async def _service(content: dict[str, Any], structure: dict[str, str]) -> tuple[ServicesManager, str]:
-        """A services manager over one setup with the given content and authored map."""
-        svc = ServicesManager(*_stores())
-        created = _env(await svc.services_manager(CreateServiceAction(name="N", content=content, structure=structure)))
+    async def _service(content: dict[str, Any], structure: dict[str, str]) -> tuple[SkillsManager, str]:
+        """A skills manager over one setup with the given content and authored map."""
+        svc = SkillsManager(*_stores())
+        created = _env(await svc.skills_manager(CreateSkillAction(name="N", content=content, structure=structure)))
         return svc, created["output"]["setup_id"]
 
     async def test_a_key_naming_a_section_returns_the_whole_section(self) -> None:
         """Containers stay fetchable, so an author may scope at section level."""
         svc, setup_id = await self._service({"llm": {"model": "gpt-4o", "temp": 0.2}}, {"llm": "model routing"})
 
-        env = _env(await svc.services_manager(LoadServiceAction(setup_id=setup_id, key="llm")))
+        env = _env(await svc.skills_manager(LoadSkillAction(setup_id=setup_id, key="llm")))
 
         assert env["output"] == {"llm": {"model": "gpt-4o", "temp": 0.2}}
 
@@ -1737,7 +1737,7 @@ class TestScopedReadBoundaries:
         """The one real interop risk: a dotted key must not be split naively."""
         svc, setup_id = await self._service({"limits": {"max.tokens": 8000}}, {'limits["max.tokens"]': "ceiling"})
 
-        env = _env(await svc.services_manager(LoadServiceAction(setup_id=setup_id, key='limits["max.tokens"]')))
+        env = _env(await svc.skills_manager(LoadSkillAction(setup_id=setup_id, key='limits["max.tokens"]')))
 
         assert env["output"] == {'limits["max.tokens"]': 8000}
 
@@ -1749,7 +1749,7 @@ class TestScopedReadBoundaries:
         """
         svc, setup_id = await self._service({"a": 1}, {"a": "the a knob"})
 
-        envelope = json.loads(await svc.services_manager(LoadServiceAction(setup_id=setup_id, key='a["')))
+        envelope = json.loads(await svc.skills_manager(LoadSkillAction(setup_id=setup_id, key='a["')))
 
         assert envelope["metadata"]["success"] is False
         assert "malformed path" in envelope["error"]
@@ -1761,7 +1761,7 @@ class TestScopedReadBoundaries:
         """A stored null is a real value; only an absent path is an error."""
         svc, setup_id = await self._service({"proxy": None}, {"proxy": "upstream proxy, unset by default"})
 
-        env = _env(await svc.services_manager(LoadServiceAction(setup_id=setup_id, key="proxy")))
+        env = _env(await svc.skills_manager(LoadSkillAction(setup_id=setup_id, key="proxy")))
 
         assert env["metadata"]["success"] is True
         assert env["output"] == {"proxy": None}
@@ -1773,9 +1773,9 @@ class TestScopedReadBoundaries:
         the map (GetSetupResponse has no structure field, and both strategies mirror that).
         """
         setup, registry = _stores()
-        svc = ServicesManager(setup, registry)
+        svc = SkillsManager(setup, registry)
 
-        created = _env(await svc.services_manager(CreateServiceAction(name="N", content={"a": "one"}, structure={})))
+        created = _env(await svc.skills_manager(CreateSkillAction(name="N", content={"a": "one"}, structure={})))
 
         assert setup.setups[created["output"]["setup_id"]].current_setup_version.structure == {}
 
@@ -1792,17 +1792,17 @@ class TestConfigurationIsNotRewritten:
     """
 
     @staticmethod
-    async def _service_with(content: dict[str, Any], structure: dict[str, str]) -> tuple[ServicesManager, str]:
-        """A services manager over one setup carrying the given configuration."""
-        svc = ServicesManager(*_stores())
-        created = _env(await svc.services_manager(CreateServiceAction(name="N", content=content, structure=structure)))
+    async def _service_with(content: dict[str, Any], structure: dict[str, str]) -> tuple[SkillsManager, str]:
+        """A skills manager over one setup carrying the given configuration."""
+        svc = SkillsManager(*_stores())
+        created = _env(await svc.skills_manager(CreateSkillAction(name="N", content=content, structure=structure)))
         return svc, created["output"]["setup_id"]
 
     async def test_load_returns_a_visibility_key_verbatim(self) -> None:
         content = {"visibility": "VISIBILITY_PRIVATE", "region": "eu"}
         svc, setup_id = await self._service_with(content, {"visibility": "who may call the upstream"})
 
-        env = _env(await svc.services_manager(LoadServiceAction(setup_id=setup_id)))
+        env = _env(await svc.skills_manager(LoadSkillAction(setup_id=setup_id)))
 
         assert env["output"]["visibility"] == "VISIBILITY_PRIVATE"
 
@@ -1810,16 +1810,16 @@ class TestConfigurationIsNotRewritten:
         content = {"visibility": "VISIBILITY_INTERNAL"}
         svc, setup_id = await self._service_with(content, {"visibility": "who may call the upstream"})
 
-        env = _env(await svc.services_manager(LoadServiceAction(setup_id=setup_id, key="visibility")))
+        env = _env(await svc.skills_manager(LoadSkillAction(setup_id=setup_id, key="visibility")))
 
         assert env["output"] == {"visibility": "VISIBILITY_INTERNAL"}
 
     async def test_a_setup_visibility_is_still_normalised(self) -> None:
         """The rewrite the configuration must escape is the one a setup still needs."""
         svc, setup_id = await self._service_with({"a": 1}, {"a": "knob"})
-        await svc.services_manager(ChangeVisibilityAction(setup_id=setup_id, visibility="internal"))
+        await svc.skills_manager(ChangeVisibilityAction(setup_id=setup_id, visibility="internal"))
 
-        env = _env(await svc.services_manager(GetServiceAction(setup_id=setup_id)))
+        env = _env(await svc.skills_manager(GetSkillAction(setup_id=setup_id)))
 
         assert env["output"]["visibility"] == "internal"
 
@@ -1831,12 +1831,12 @@ class TestPatchAndAppend:
     _BASE_MAP: ClassVar[dict[str, str]] = {"llm.model": "which model answers", "tools": "what it may call"}
 
     @classmethod
-    async def _service(cls) -> tuple[ServicesManager, str]:
-        """A services manager over one service with a key map and documentation."""
-        manager = ServicesManager(*_stores())
+    async def _service(cls) -> tuple[SkillsManager, str]:
+        """A skills manager over one service with a key map and documentation."""
+        manager = SkillsManager(*_stores())
         created = _env(
-            await manager.services_manager(
-                CreateServiceAction(
+            await manager.skills_manager(
+                CreateSkillAction(
                     name="Brand",
                     content={"llm": {"model": "small"}, "tools": ["search"]},
                     documentation="the house voice",
@@ -1847,22 +1847,22 @@ class TestPatchAndAppend:
         return manager, created["output"]["setup_id"]
 
     @staticmethod
-    async def _current(manager: ServicesManager, setup_id: str) -> dict[str, Any]:
-        version = _env(await manager.services_manager(GetServiceAction(setup_id=setup_id)))["output"]
+    async def _current(manager: SkillsManager, setup_id: str) -> dict[str, Any]:
+        version = _env(await manager.skills_manager(GetSkillAction(setup_id=setup_id)))["output"]
         version = version["current_setup_version"]
-        version["content"] = _env(await manager.services_manager(LoadServiceAction(setup_id=setup_id)))["output"]
+        version["content"] = _env(await manager.skills_manager(LoadSkillAction(setup_id=setup_id)))["output"]
         return version
 
     @staticmethod
-    async def _version_count(manager: ServicesManager, setup_id: str) -> int:
-        return _env(await manager.services_manager(ListVersionsAction(setup_id=setup_id)))["output"]["total_count"]
+    async def _version_count(manager: SkillsManager, setup_id: str) -> int:
+        return _env(await manager.skills_manager(ListVersionsAction(setup_id=setup_id)))["output"]["total_count"]
 
     async def test_patch_changes_one_key_and_keeps_the_rest(self) -> None:
         manager, setup_id = await self._service()
 
         env = _env(
-            await manager.services_manager(
-                PatchServiceAction(
+            await manager.skills_manager(
+                PatchSkillAction(
                     setup_id=setup_id, path="llm.model", value="large", structure={"llm.model": "which model answers"}
                 )
             )
@@ -1877,8 +1877,8 @@ class TestPatchAndAppend:
         manager, setup_id = await self._service()
 
         env = _env(
-            await manager.services_manager(
-                PatchServiceAction(setup_id=setup_id, path="llm.modle", value="x", structure={})
+            await manager.skills_manager(
+                PatchSkillAction(setup_id=setup_id, path="llm.modle", value="x", structure={})
             )
         )
 
@@ -1889,8 +1889,8 @@ class TestPatchAndAppend:
     async def test_append_adds_a_new_key_and_its_entry(self) -> None:
         manager, setup_id = await self._service()
 
-        await manager.services_manager(
-            AppendServiceAction(
+        await manager.skills_manager(
+            AppendSkillAction(
                 setup_id=setup_id, path="llm.temperature", value=0.2, structure={"llm.temperature": "how creative"}
             )
         )
@@ -1902,8 +1902,8 @@ class TestPatchAndAppend:
     async def test_append_pushes_onto_a_list_and_describes_the_new_item(self) -> None:
         manager, setup_id = await self._service()
 
-        await manager.services_manager(
-            AppendServiceAction(
+        await manager.skills_manager(
+            AppendSkillAction(
                 setup_id=setup_id, path="tools", value="fetch", structure={"tools[1]": "the page fetcher"}
             )
         )
@@ -1916,7 +1916,7 @@ class TestPatchAndAppend:
         manager, setup_id = await self._service()
 
         env = _env(
-            await manager.services_manager(AppendServiceAction(setup_id=setup_id, path="llm", value="x", structure={}))
+            await manager.skills_manager(AppendSkillAction(setup_id=setup_id, path="llm", value="x", structure={}))
         )
 
         assert env["metadata"]["success"] is False
@@ -1927,8 +1927,8 @@ class TestPatchAndAppend:
         """Replacing a section removes its keys, so their entries go and the call's own come in."""
         manager, setup_id = await self._service()
 
-        await manager.services_manager(
-            PatchServiceAction(
+        await manager.skills_manager(
+            PatchSkillAction(
                 setup_id=setup_id,
                 path="llm",
                 value={"name": "large", "temperature": 0.2},
@@ -1946,8 +1946,8 @@ class TestPatchAndAppend:
         """The call describes what it writes, as on create: an empty map means no entry for it."""
         manager, setup_id = await self._service()
 
-        await manager.services_manager(
-            PatchServiceAction(setup_id=setup_id, path="llm.model", value="large", structure={})
+        await manager.skills_manager(
+            PatchSkillAction(setup_id=setup_id, path="llm.model", value="large", structure={})
         )
 
         assert (await self._current(manager, setup_id))["structure"] == {"tools": "what it may call"}
@@ -1955,8 +1955,8 @@ class TestPatchAndAppend:
     async def test_entries_outside_the_edited_element_are_kept(self) -> None:
         manager, setup_id = await self._service()
 
-        await manager.services_manager(
-            AppendServiceAction(setup_id=setup_id, path="region", value="eu", structure={"region": "where it runs"})
+        await manager.skills_manager(
+            AppendSkillAction(setup_id=setup_id, path="region", value="eu", structure={"region": "where it runs"})
         )
 
         assert (await self._current(manager, setup_id))["structure"] == {**self._BASE_MAP, "region": "where it runs"}
@@ -1966,8 +1966,8 @@ class TestPatchAndAppend:
         manager, setup_id = await self._service()
 
         env = _env(
-            await manager.services_manager(
-                AppendServiceAction(
+            await manager.skills_manager(
+                AppendSkillAction(
                     setup_id=setup_id, path="tools", value="fetch", structure={"tools[0]": "the page fetcher"}
                 )
             )
@@ -1981,8 +1981,8 @@ class TestPatchAndAppend:
         manager, setup_id = await self._service()
 
         env = _env(
-            await manager.services_manager(
-                PatchServiceAction(
+            await manager.skills_manager(
+                PatchSkillAction(
                     setup_id=setup_id, path="llm", value={"name": "large"}, structure={"llm.model": "stale"}
                 )
             )
@@ -1992,8 +1992,8 @@ class TestPatchAndAppend:
         assert "llm.model" in env["error"]
         assert await self._version_count(manager, setup_id) == 1
 
-    @pytest.mark.parametrize("action_class", [PatchServiceAction, AppendServiceAction])
-    def test_a_structure_is_required(self, action_class: type[PatchServiceAction]) -> None:
+    @pytest.mark.parametrize("action_class", [PatchSkillAction, AppendSkillAction])
+    def test_a_structure_is_required(self, action_class: type[PatchSkillAction]) -> None:
         """Like create: an action that can add or remove keys must say what it writes."""
         with pytest.raises(ValidationError, match="structure"):
             action_class(setup_id="setups:x", path="a", value=1)  # type: ignore[call-arg]
@@ -2003,7 +2003,7 @@ class TestPatchAndAppend:
         manager, setup_id = await self._service()
 
         env = _env(
-            await manager.services_manager({"action": action, "setup_id": setup_id, "path": "region", "value": "eu"})
+            await manager.skills_manager({"action": action, "setup_id": setup_id, "path": "region", "value": "eu"})
         )
 
         assert env["metadata"]["success"] is False
@@ -2012,31 +2012,31 @@ class TestPatchAndAppend:
     @pytest.mark.parametrize(
         "action",
         [
-            PatchServiceAction(setup_id="", path="llm.model", value="large", structure={}),
-            AppendServiceAction(setup_id="", path="region", value="eu", structure={}),
+            PatchSkillAction(setup_id="", path="llm.model", value="large", structure={}),
+            AppendSkillAction(setup_id="", path="region", value="eu", structure={}),
         ],
     )
-    async def test_the_name_and_documentation_carry_over(self, action: PatchServiceAction) -> None:
+    async def test_the_name_and_documentation_carry_over(self, action: PatchSkillAction) -> None:
         """Unlike update, the configuration and its documentation never have to be resent."""
         manager, setup_id = await self._service()
 
-        await manager.services_manager(action.model_copy(update={"setup_id": setup_id}))
+        await manager.skills_manager(action.model_copy(update={"setup_id": setup_id}))
 
-        env = _env(await manager.services_manager(GetServiceAction(setup_id=setup_id)))
+        env = _env(await manager.skills_manager(GetSkillAction(setup_id=setup_id)))
         assert env["output"]["name"] == "Brand"
         assert env["output"]["current_setup_version"]["documentation"] == "the house voice"
 
     async def test_an_edit_can_start_from_an_older_version(self) -> None:
         manager, setup_id = await self._service()
         first = (await self._current(manager, setup_id))["id"]
-        await manager.services_manager(
-            UpdateServiceAction(
+        await manager.skills_manager(
+            UpdateSkillAction(
                 setup_id=setup_id, name="Brand", content={"llm": {"model": "BROKEN"}}, structure={"llm": "broken"}
             )
         )
 
-        await manager.services_manager(
-            AppendServiceAction(
+        await manager.skills_manager(
+            AppendSkillAction(
                 setup_id=setup_id,
                 setup_version_id=first,
                 path="region",
@@ -2053,15 +2053,15 @@ class TestPatchAndAppend:
     async def test_a_version_of_another_setup_is_refused(self) -> None:
         manager, setup_id = await self._service()
         other = _env(
-            await manager.services_manager(
-                CreateServiceAction(name="Other", content={"llm": {"model": "x"}}, structure={})
+            await manager.skills_manager(
+                CreateSkillAction(name="Other", content={"llm": {"model": "x"}}, structure={})
             )
         )
         foreign = other["output"]["setup_version_id"]
 
         env = _env(
-            await manager.services_manager(
-                PatchServiceAction(
+            await manager.skills_manager(
+                PatchSkillAction(
                     setup_id=setup_id, setup_version_id=foreign, path="llm.model", value="x", structure={}
                 )
             )
@@ -2074,8 +2074,8 @@ class TestPatchAndAppend:
     async def test_an_edit_can_be_staged_without_activating(self) -> None:
         manager, setup_id = await self._service()
 
-        await manager.services_manager(
-            PatchServiceAction(setup_id=setup_id, path="llm.model", value="large", structure={}, set_as_current=False)
+        await manager.skills_manager(
+            PatchSkillAction(setup_id=setup_id, path="llm.model", value="large", structure={}, set_as_current=False)
         )
 
         assert (await self._current(manager, setup_id))["content"]["llm"]["model"] == "small"
@@ -2083,8 +2083,8 @@ class TestPatchAndAppend:
 
     async def test_a_tool_setup_is_refused(self) -> None:
         env = _env(
-            await ServicesManager(*_stores()).services_manager(
-                PatchServiceAction(setup_id="setups:duda", path="secret", value="x", structure={})
+            await SkillsManager(*_stores()).skills_manager(
+                PatchSkillAction(setup_id="setups:duda", path="secret", value="x", structure={})
             )
         )
 
@@ -2095,8 +2095,8 @@ class TestPatchAndAppend:
         manager, setup_id = await self._service()
 
         env = _env(
-            await manager.services_manager(
-                AppendServiceAction(setup_id=setup_id, path="mood\U0001f525", value=1, structure={})
+            await manager.skills_manager(
+                AppendSkillAction(setup_id=setup_id, path="mood\U0001f525", value=1, structure={})
             )
         )
 
@@ -2108,7 +2108,7 @@ class TestPatchAndAppend:
         manager, setup_id = await self._service()
 
         env = _env(
-            await manager.services_manager(
+            await manager.skills_manager(
                 "patch", setup_id=setup_id, path="llm.model", value="large", structure={"llm.model": "the model"}
             )
         )
@@ -2119,7 +2119,7 @@ class TestPatchAndAppend:
     async def test_a_null_value_is_written_not_dropped(self) -> None:
         manager, setup_id = await self._service()
 
-        await manager.services_manager({
+        await manager.skills_manager({
             "action": "patch",
             "setup_id": setup_id,
             "path": "llm.model",
@@ -2160,11 +2160,11 @@ class TestRemoveAction:
     }
 
     @classmethod
-    async def _service(cls) -> tuple[ServicesManager, str]:
-        manager = ServicesManager(*_stores())
+    async def _service(cls) -> tuple[SkillsManager, str]:
+        manager = SkillsManager(*_stores())
         created = _env(
-            await manager.services_manager(
-                CreateServiceAction(
+            await manager.skills_manager(
+                CreateSkillAction(
                     name="Brand",
                     content={"llm": {"model": "small"}, "tools": ["search", "fetch", "browse"]},
                     documentation="the house voice",
@@ -2175,20 +2175,20 @@ class TestRemoveAction:
         return manager, created["output"]["setup_id"]
 
     @staticmethod
-    async def _current(manager: ServicesManager, setup_id: str) -> dict[str, Any]:
-        version = _env(await manager.services_manager(GetServiceAction(setup_id=setup_id)))["output"]
+    async def _current(manager: SkillsManager, setup_id: str) -> dict[str, Any]:
+        version = _env(await manager.skills_manager(GetSkillAction(setup_id=setup_id)))["output"]
         version = version["current_setup_version"]
-        version["content"] = _env(await manager.services_manager(LoadServiceAction(setup_id=setup_id)))["output"]
+        version["content"] = _env(await manager.skills_manager(LoadSkillAction(setup_id=setup_id)))["output"]
         return version
 
     @staticmethod
-    async def _version_count(manager: ServicesManager, setup_id: str) -> int:
-        return _env(await manager.services_manager(ListVersionsAction(setup_id=setup_id)))["output"]["total_count"]
+    async def _version_count(manager: SkillsManager, setup_id: str) -> int:
+        return _env(await manager.skills_manager(ListVersionsAction(setup_id=setup_id)))["output"]["total_count"]
 
     async def test_removes_a_key_and_its_entry(self) -> None:
         manager, setup_id = await self._service()
 
-        env = _env(await manager.services_manager(RemoveServiceAction(setup_id=setup_id, path="llm.model")))
+        env = _env(await manager.skills_manager(RemoveSkillAction(setup_id=setup_id, path="llm.model")))
 
         assert env["metadata"]["success"] is True
         current = await self._current(manager, setup_id)
@@ -2200,7 +2200,7 @@ class TestRemoveAction:
         """The browser moved from tools[2] to tools[1]; its entry must follow it, not vanish or lie."""
         manager, setup_id = await self._service()
 
-        await manager.services_manager(RemoveServiceAction(setup_id=setup_id, path="tools[1]"))
+        await manager.skills_manager(RemoveSkillAction(setup_id=setup_id, path="tools[1]"))
 
         current = await self._current(manager, setup_id)
         assert current["content"]["tools"] == ["search", "browse"]
@@ -2209,7 +2209,7 @@ class TestRemoveAction:
     async def test_an_absent_path_is_refused_and_cuts_nothing(self) -> None:
         manager, setup_id = await self._service()
 
-        env = _env(await manager.services_manager(RemoveServiceAction(setup_id=setup_id, path="llm.modle")))
+        env = _env(await manager.skills_manager(RemoveSkillAction(setup_id=setup_id, path="llm.modle")))
 
         assert env["metadata"]["success"] is False
         assert "not found" in env["error"]
@@ -2218,7 +2218,7 @@ class TestRemoveAction:
     async def test_an_empty_path_fails_cleanly(self) -> None:
         manager, setup_id = await self._service()
 
-        env = _env(await manager.services_manager({"action": "remove", "setup_id": setup_id, "path": ""}))
+        env = _env(await manager.skills_manager({"action": "remove", "setup_id": setup_id, "path": ""}))
 
         assert env["metadata"]["success"] is False
         assert "path" in env["error"]
@@ -2226,20 +2226,20 @@ class TestRemoveAction:
     async def test_the_name_and_documentation_carry_over(self) -> None:
         manager, setup_id = await self._service()
 
-        await manager.services_manager(RemoveServiceAction(setup_id=setup_id, path="tools[0]"))
+        await manager.skills_manager(RemoveSkillAction(setup_id=setup_id, path="tools[0]"))
 
-        env = _env(await manager.services_manager(GetServiceAction(setup_id=setup_id)))
+        env = _env(await manager.skills_manager(GetSkillAction(setup_id=setup_id)))
         assert env["output"]["name"] == "Brand"
         assert env["output"]["current_setup_version"]["documentation"] == "the house voice"
 
     async def test_a_removal_can_start_from_an_older_version(self) -> None:
         manager, setup_id = await self._service()
         first = (await self._current(manager, setup_id))["id"]
-        await manager.services_manager(
-            UpdateServiceAction(setup_id=setup_id, name="Brand", content={"llm": {"model": "BROKEN"}}, structure={})
+        await manager.skills_manager(
+            UpdateSkillAction(setup_id=setup_id, name="Brand", content={"llm": {"model": "BROKEN"}}, structure={})
         )
 
-        await manager.services_manager(RemoveServiceAction(setup_id=setup_id, setup_version_id=first, path="tools[0]"))
+        await manager.skills_manager(RemoveSkillAction(setup_id=setup_id, setup_version_id=first, path="tools[0]"))
 
         current = await self._current(manager, setup_id)
         assert current["content"] == {"llm": {"model": "small"}, "tools": ["fetch", "browse"]}
@@ -2252,15 +2252,15 @@ class TestRemoveAction:
     async def test_a_removal_can_be_staged_without_activating(self) -> None:
         manager, setup_id = await self._service()
 
-        await manager.services_manager(RemoveServiceAction(setup_id=setup_id, path="llm", set_as_current=False))
+        await manager.skills_manager(RemoveSkillAction(setup_id=setup_id, path="llm", set_as_current=False))
 
         assert "llm" in (await self._current(manager, setup_id))["content"]
         assert await self._version_count(manager, setup_id) == 2
 
     async def test_a_tool_setup_is_refused(self) -> None:
         env = _env(
-            await ServicesManager(*_stores()).services_manager(
-                RemoveServiceAction(setup_id="setups:duda", path="secret")
+            await SkillsManager(*_stores()).skills_manager(
+                RemoveSkillAction(setup_id="setups:duda", path="secret")
             )
         )
 
@@ -2270,15 +2270,15 @@ class TestRemoveAction:
     async def test_a_raw_flattened_call_dispatches(self) -> None:
         manager, setup_id = await self._service()
 
-        env = _env(await manager.services_manager("remove", setup_id=setup_id, path="llm.model"))
+        env = _env(await manager.skills_manager("remove", setup_id=setup_id, path="llm.model"))
 
         assert env["metadata"]["success"] is True
         assert (await self._current(manager, setup_id))["content"]["llm"] == {}
 
     def test_it_takes_no_value_and_no_map(self) -> None:
         """Nothing is written, so there is nothing to describe: the map is updated from the removal."""
-        assert "value" not in RemoveServiceAction.model_fields
-        assert "structure" not in RemoveServiceAction.model_fields
+        assert "value" not in RemoveSkillAction.model_fields
+        assert "structure" not in RemoveSkillAction.model_fields
 
     async def test_it_is_services_only(self) -> None:
         env = _env(
@@ -2303,17 +2303,17 @@ class TestDottedListIndex:
     _CONTENT: ClassVar[dict[str, Any]] = {"items": [{"title": "a"}, {"title": "b"}]}
 
     @classmethod
-    async def _service(cls, structure: dict[str, str]) -> tuple[ServicesManager, str]:
-        manager = ServicesManager(*_stores())
-        created = await manager.services_manager(
-            CreateServiceAction(name="Catalog", content=cls._CONTENT, structure=structure)
+    async def _service(cls, structure: dict[str, str]) -> tuple[SkillsManager, str]:
+        manager = SkillsManager(*_stores())
+        created = await manager.skills_manager(
+            CreateSkillAction(name="Catalog", content=cls._CONTENT, structure=structure)
         )
         return manager, _env(created)["output"]["setup_id"]
 
     @staticmethod
-    async def _read(manager: ServicesManager, setup_id: str) -> tuple[dict[str, Any], dict[str, str]]:
-        content = _env(await manager.services_manager(LoadServiceAction(setup_id=setup_id)))["output"]
-        structure = _env(await manager.services_manager(StructureServiceAction(setup_id=setup_id)))["output"]
+    async def _read(manager: SkillsManager, setup_id: str) -> tuple[dict[str, Any], dict[str, str]]:
+        content = _env(await manager.skills_manager(LoadSkillAction(setup_id=setup_id)))["output"]
+        structure = _env(await manager.skills_manager(StructureSkillAction(setup_id=setup_id)))["output"]
         return content, structure
 
     @pytest.mark.regression
@@ -2326,8 +2326,8 @@ class TestDottedListIndex:
     async def test_update_stores_the_bracket_form(self) -> None:
         manager, setup_id = await self._service({})
 
-        await manager.services_manager(
-            UpdateServiceAction(
+        await manager.skills_manager(
+            UpdateSkillAction(
                 setup_id=setup_id, name="Catalog", content=self._CONTENT, structure={"items.1.title": "second"}
             )
         )
@@ -2339,8 +2339,8 @@ class TestDottedListIndex:
         manager, setup_id = await self._service({})
 
         env = _env(
-            await manager.services_manager(
-                PatchServiceAction(
+            await manager.skills_manager(
+                PatchSkillAction(
                     setup_id=setup_id, path="items.1.title", value="B", structure={"items.1.title": "second title"}
                 )
             )
@@ -2355,8 +2355,8 @@ class TestDottedListIndex:
         manager, setup_id = await self._service({})
 
         env = _env(
-            await manager.services_manager(
-                AppendServiceAction(
+            await manager.skills_manager(
+                AppendSkillAction(
                     setup_id=setup_id, path="items", value={"title": "c"}, structure={"items.2": "third item"}
                 )
             )
@@ -2369,7 +2369,7 @@ class TestDottedListIndex:
     async def test_remove_takes_a_dotted_index(self) -> None:
         manager, setup_id = await self._service({})
 
-        env = _env(await manager.services_manager(RemoveServiceAction(setup_id=setup_id, path="items.0")))
+        env = _env(await manager.skills_manager(RemoveSkillAction(setup_id=setup_id, path="items.0")))
 
         assert env["output"]["path"] == "items[0]"
         assert (await self._read(manager, setup_id))[0]["items"] == [{"title": "b"}]
@@ -2377,8 +2377,8 @@ class TestDottedListIndex:
     async def test_update_structure_takes_a_dotted_index(self) -> None:
         manager, setup_id = await self._service({})
 
-        await manager.services_manager(
-            UpdateStructureServiceAction(setup_id=setup_id, entries={"items.0.title": "first title"})
+        await manager.skills_manager(
+            UpdateStructureSkillAction(setup_id=setup_id, entries={"items.0.title": "first title"})
         )
 
         assert (await self._read(manager, setup_id))[1] == {"items[0].title": "first title"}
@@ -2394,27 +2394,27 @@ class TestWriteReceipts:
     _BIG = "x" * 5000
 
     @staticmethod
-    async def _service() -> tuple[ServicesManager, str]:
-        manager = ServicesManager(*_stores())
+    async def _service() -> tuple[SkillsManager, str]:
+        manager = SkillsManager(*_stores())
         created = _env(
-            await manager.services_manager(
-                CreateServiceAction(name="Catalog", content={"products": ["first"]}, structure={})
+            await manager.skills_manager(
+                CreateSkillAction(name="Catalog", content={"products": ["first"]}, structure={})
             )
         )
         return manager, created["output"]["setup_id"]
 
     @staticmethod
-    async def _current(manager: ServicesManager, setup_id: str) -> dict[str, Any]:
-        version = _env(await manager.services_manager(GetServiceAction(setup_id=setup_id)))["output"]
+    async def _current(manager: SkillsManager, setup_id: str) -> dict[str, Any]:
+        version = _env(await manager.skills_manager(GetSkillAction(setup_id=setup_id)))["output"]
         version = version["current_setup_version"]
-        version["content"] = _env(await manager.services_manager(LoadServiceAction(setup_id=setup_id)))["output"]
+        version["content"] = _env(await manager.skills_manager(LoadSkillAction(setup_id=setup_id)))["output"]
         return version
 
     async def test_create_answers_a_receipt(self) -> None:
-        manager = ServicesManager(*_stores())
+        manager = SkillsManager(*_stores())
         content = {"products": [self._BIG]}
 
-        raw = await manager.services_manager(CreateServiceAction(name="Catalog", content=content, structure={}))
+        raw = await manager.skills_manager(CreateSkillAction(name="Catalog", content=content, structure={}))
 
         output = _env(raw)["output"]
         current = await self._current(manager, output["setup_id"])
@@ -2430,16 +2430,16 @@ class TestWriteReceipts:
     @pytest.mark.parametrize(
         ("action", "path"),
         [
-            (PatchServiceAction(setup_id="", path="products[0]", value=_BIG, structure={}), "products[0]"),
-            (AppendServiceAction(setup_id="", path="products", value=_BIG, structure={}), "products[1]"),
-            (AppendServiceAction(setup_id="", path="notes", value=_BIG, structure={}), "notes"),
+            (PatchSkillAction(setup_id="", path="products[0]", value=_BIG, structure={}), "products[0]"),
+            (AppendSkillAction(setup_id="", path="products", value=_BIG, structure={}), "products[1]"),
+            (AppendSkillAction(setup_id="", path="notes", value=_BIG, structure={}), "notes"),
         ],
     )
-    async def test_an_edit_answers_the_path_it_wrote(self, action: PatchServiceAction, path: str) -> None:
+    async def test_an_edit_answers_the_path_it_wrote(self, action: PatchSkillAction, path: str) -> None:
         """An item pushed onto a list is named by the index it landed at, for the next edit to use."""
         manager, setup_id = await self._service()
 
-        raw = await manager.services_manager(action.model_copy(update={"setup_id": setup_id}))
+        raw = await manager.skills_manager(action.model_copy(update={"setup_id": setup_id}))
 
         output = _env(raw)["output"]
         current = await self._current(manager, setup_id)
@@ -2455,7 +2455,7 @@ class TestWriteReceipts:
     async def test_remove_answers_a_receipt(self) -> None:
         manager, setup_id = await self._service()
 
-        output = _env(await manager.services_manager(RemoveServiceAction(setup_id=setup_id, path="products[0]")))[
+        output = _env(await manager.skills_manager(RemoveSkillAction(setup_id=setup_id, path="products[0]")))[
             "output"
         ]
 
@@ -2466,8 +2466,8 @@ class TestWriteReceipts:
         manager, setup_id = await self._service()
         content = {"products": [self._BIG, self._BIG]}
 
-        raw = await manager.services_manager(
-            UpdateServiceAction(setup_id=setup_id, name="Catalog", content=content, structure={})
+        raw = await manager.skills_manager(
+            UpdateSkillAction(setup_id=setup_id, name="Catalog", content=content, structure={})
         )
 
         output = _env(raw)["output"]
@@ -2480,11 +2480,11 @@ class TestWriteReceipts:
         """set_version echoed the whole configuration of the version it activated (campaign r1, D-SETVERSION-FULL)."""
         manager, setup_id = await self._service()
         first = await self._current(manager, setup_id)
-        await manager.services_manager(
-            UpdateServiceAction(setup_id=setup_id, name="Catalog", content={"products": [self._BIG]}, structure={})
+        await manager.skills_manager(
+            UpdateSkillAction(setup_id=setup_id, name="Catalog", content={"products": [self._BIG]}, structure={})
         )
 
-        raw = await manager.services_manager({
+        raw = await manager.skills_manager({
             "action": "set_version",
             "setup_id": setup_id,
             "setup_version_id": first["id"],
@@ -2503,10 +2503,10 @@ class TestWriteReceipts:
     @pytest.mark.parametrize(
         "action",
         [
-            PatchServiceAction(setup_id="", path="products[0]", value="staged", structure={}, set_as_current=False),
-            AppendServiceAction(setup_id="", path="products", value="staged", structure={}, set_as_current=False),
-            RemoveServiceAction(setup_id="", path="products[0]", set_as_current=False),
-            UpdateServiceAction(
+            PatchSkillAction(setup_id="", path="products[0]", value="staged", structure={}, set_as_current=False),
+            AppendSkillAction(setup_id="", path="products", value="staged", structure={}, set_as_current=False),
+            RemoveSkillAction(setup_id="", path="products[0]", set_as_current=False),
+            UpdateSkillAction(
                 setup_id="", name="Catalog", content={"products": ["staged"]}, structure={}, set_as_current=False
             ),
         ],
@@ -2516,11 +2516,11 @@ class TestWriteReceipts:
         manager, setup_id = await self._service()
         live = await self._current(manager, setup_id)
 
-        output = _env(await manager.services_manager(action.model_copy(update={"setup_id": setup_id})))["output"]
+        output = _env(await manager.skills_manager(action.model_copy(update={"setup_id": setup_id})))["output"]
 
         assert output["setup_version_id"] != live["id"]
         assert (await self._current(manager, setup_id))["id"] == live["id"]
-        await manager.services_manager({
+        await manager.skills_manager({
             "action": "set_version",
             "setup_id": setup_id,
             "setup_version_id": output["setup_version_id"],
@@ -2559,11 +2559,11 @@ class TestServiceWriteLock:
     """
 
     @staticmethod
-    async def _yielding_service(content: dict[str, Any]) -> tuple[ServicesManager, DefaultSetup, str]:
+    async def _yielding_service(content: dict[str, Any]) -> tuple[SkillsManager, DefaultSetup, str]:
         setup, registry = _stores()
-        manager = ServicesManager(setup, registry)
+        manager = SkillsManager(setup, registry)
         created = _env(
-            await manager.services_manager(CreateServiceAction(name="Catalog", content=content, structure={}))
+            await manager.skills_manager(CreateSkillAction(name="Catalog", content=content, structure={}))
         )
         write = setup.update_setup
 
@@ -2579,8 +2579,8 @@ class TestServiceWriteLock:
 
         envelopes = await asyncio.gather(
             *(
-                manager.services_manager(
-                    AppendServiceAction(setup_id=setup_id, path="products", value={"id": index}, structure={})
+                manager.skills_manager(
+                    AppendSkillAction(setup_id=setup_id, path="products", value={"id": index}, structure={})
                 )
                 for index in range(5)
             )
@@ -2594,8 +2594,8 @@ class TestServiceWriteLock:
         manager, setup, setup_id = await self._yielding_service({"a": 1, "b": 2})
 
         await asyncio.gather(
-            manager.services_manager(PatchServiceAction(setup_id=setup_id, path="a", value=10, structure={})),
-            manager.services_manager(RemoveServiceAction(setup_id=setup_id, path="b")),
+            manager.skills_manager(PatchSkillAction(setup_id=setup_id, path="a", value=10, structure={})),
+            manager.skills_manager(RemoveSkillAction(setup_id=setup_id, path="b")),
         )
 
         assert setup.setups[setup_id].current_setup_version.content == {"a": 10}
@@ -2606,8 +2606,8 @@ class TestServiceWriteLock:
         with caplog.at_level("INFO"):
             await asyncio.gather(
                 *(
-                    manager.services_manager(
-                        AppendServiceAction(setup_id=setup_id, path="products", value=index, structure={})
+                    manager.skills_manager(
+                        AppendSkillAction(setup_id=setup_id, path="products", value=index, structure={})
                     )
                     for index in range(2)
                 )
@@ -2641,8 +2641,8 @@ class TestSetVersionLock:
         setup.set_current_setup_version = traced_activate  # type: ignore[method-assign]
 
         await asyncio.gather(
-            manager.services_manager(PatchServiceAction(setup_id=setup_id, path="a", value=2, structure={})),
-            manager.services_manager(SetServiceVersionAction(setup_id=setup_id, setup_version_id=version_id)),
+            manager.skills_manager(PatchSkillAction(setup_id=setup_id, path="a", value=2, structure={})),
+            manager.skills_manager(SetSkillVersionAction(setup_id=setup_id, setup_version_id=version_id)),
         )
 
         assert steps in (["write-start", "write-end", "activate"], ["activate", "write-start", "write-end"])
@@ -2655,7 +2655,7 @@ class TestRefusalWording:
     async def test_a_model_validator_refusal_is_clean(self, caplog: pytest.LogCaptureFixture) -> None:
         with caplog.at_level("INFO"):
             env = _env(
-                await ServicesManager(*_stores()).services_manager(
+                await SkillsManager(*_stores()).skills_manager(
                     {"action": "create", "name": "Catalog", "content": {"a": 1}, "structure": {"nope": "x"}}  # type: ignore[arg-type]
                 )
             )
@@ -2688,11 +2688,11 @@ class TestBatchAndTextAppend:
     """``append`` pushes several list items in one call, and adds text at the end of a text (DEV-938)."""
 
     @staticmethod
-    async def _service(content: dict[str, Any], structure: dict[str, str]) -> tuple[ServicesManager, DefaultSetup, str]:
+    async def _service(content: dict[str, Any], structure: dict[str, str]) -> tuple[SkillsManager, DefaultSetup, str]:
         setup, registry = _stores()
-        manager = ServicesManager(setup, registry)
+        manager = SkillsManager(setup, registry)
         created = _env(
-            await manager.services_manager(CreateServiceAction(name="Catalog", content=content, structure=structure))
+            await manager.skills_manager(CreateSkillAction(name="Catalog", content=content, structure=structure))
         )
         return manager, setup, created["output"]["setup_id"]
 
@@ -2700,8 +2700,8 @@ class TestBatchAndTextAppend:
         manager, setup, setup_id = await self._service({"products": [0, 1, 2]}, {})
 
         env = _env(
-            await manager.services_manager(
-                AppendServiceAction(setup_id=setup_id, path="products", items=list(range(3, 23)), structure={})
+            await manager.skills_manager(
+                AppendSkillAction(setup_id=setup_id, path="products", items=list(range(3, 23)), structure={})
             )
         )
 
@@ -2712,8 +2712,8 @@ class TestBatchAndTextAppend:
         manager, setup, setup_id = await self._service({"title": "x"}, {})
 
         env = _env(
-            await manager.services_manager(
-                AppendServiceAction(
+            await manager.skills_manager(
+                AppendSkillAction(
                     setup_id=setup_id, path="catalog.products", items=[{"id": 1}, {"id": 2}, {"id": 3}], structure={}
                 )
             )
@@ -2728,8 +2728,8 @@ class TestBatchAndTextAppend:
     async def test_items_map_entry_names_the_list_and_keeps_the_others(self) -> None:
         manager, setup, setup_id = await self._service({"products": [{"id": 0}]}, {"products[0]": "the first one"})
 
-        await manager.services_manager(
-            AppendServiceAction(
+        await manager.skills_manager(
+            AppendSkillAction(
                 setup_id=setup_id,
                 path="products",
                 items=[{"id": 1}],
@@ -2747,8 +2747,8 @@ class TestBatchAndTextAppend:
         manager, setup, setup_id = await self._service({"products": [], "other": 1}, {})
 
         env = _env(
-            await manager.services_manager(
-                AppendServiceAction(setup_id=setup_id, path="products", items=[1], structure={"other": "elsewhere"})
+            await manager.skills_manager(
+                AppendSkillAction(setup_id=setup_id, path="products", items=[1], structure={"other": "elsewhere"})
             )
         )
 
@@ -2759,8 +2759,8 @@ class TestBatchAndTextAppend:
         manager, _, setup_id = await self._service({"title": "x"}, {})
 
         env = _env(
-            await manager.services_manager(
-                AppendServiceAction(setup_id=setup_id, path="title", items=[1], structure={})
+            await manager.skills_manager(
+                AppendSkillAction(setup_id=setup_id, path="title", items=[1], structure={})
             )
         )
 
@@ -2776,7 +2776,7 @@ class TestBatchAndTextAppend:
         manager, setup, setup_id = await self._service({"products": []}, {})
 
         env = _env(
-            await manager.services_manager({
+            await manager.skills_manager({
                 "action": "append",
                 "setup_id": setup_id,
                 "path": "products",
@@ -2792,7 +2792,7 @@ class TestBatchAndTextAppend:
     async def test_a_null_value_is_still_one_value(self) -> None:
         manager, setup, setup_id = await self._service({"products": []}, {})
 
-        await manager.services_manager({
+        await manager.skills_manager({
             "action": "append",
             "setup_id": setup_id,
             "path": "products",
@@ -2806,8 +2806,8 @@ class TestBatchAndTextAppend:
         manager, setup, setup_id = await self._service({"notes": "abc"}, {"notes": "free notes"})
 
         env = _env(
-            await manager.services_manager(
-                AppendServiceAction(setup_id=setup_id, path="notes", value="def", structure={})
+            await manager.skills_manager(
+                AppendSkillAction(setup_id=setup_id, path="notes", value="def", structure={})
             )
         )
 
@@ -2820,7 +2820,7 @@ class TestBatchAndTextAppend:
         manager, _, setup_id = await self._service({"notes": "abc"}, {})
 
         env = _env(
-            await manager.services_manager(AppendServiceAction(setup_id=setup_id, path="notes", value=1, structure={}))
+            await manager.skills_manager(AppendSkillAction(setup_id=setup_id, path="notes", value=1, structure={}))
         )
 
         assert env["metadata"]["success"] is False
@@ -2832,14 +2832,14 @@ class TestPagedLoad:
     """``load`` reads a large list, text or object page by page, and refuses a huge part unpaged (DEV-938, DEV-949)."""
 
     @staticmethod
-    async def _service(content: dict[str, Any]) -> tuple[ServicesManager, str]:
-        manager = ServicesManager(*_stores())
-        created = _env(await manager.services_manager(CreateServiceAction(name="Big", content=content, structure={})))
+    async def _service(content: dict[str, Any]) -> tuple[SkillsManager, str]:
+        manager = SkillsManager(*_stores())
+        created = _env(await manager.skills_manager(CreateSkillAction(name="Big", content=content, structure={})))
         return manager, created["output"]["setup_id"]
 
     @staticmethod
-    async def _load(manager: ServicesManager, setup_id: str, **fields: Any) -> dict[str, Any]:
-        return _env(await manager.services_manager(LoadServiceAction(setup_id=setup_id, **fields)))
+    async def _load(manager: SkillsManager, setup_id: str, **fields: Any) -> dict[str, Any]:
+        return _env(await manager.skills_manager(LoadSkillAction(setup_id=setup_id, **fields)))
 
     async def test_a_list_page(self) -> None:
         manager, setup_id = await self._service({"products": list(range(50))})
@@ -2888,7 +2888,7 @@ class TestPagedLoad:
         assert env["output"] == {"page": {"b": 1}, "offset": 1, "total": 3, "next_offset": 2}
 
     async def test_the_whole_configuration_pages_by_its_keys(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setenv("DIGITALKIN_SERVICES_MANAGER_LOAD_PAGE_CHARS", "1000")
+        monkeypatch.setenv("DIGITALKIN_SKILLS_MANAGER_LOAD_PAGE_CHARS", "1000")
         manager, setup_id = await self._service({f"sku{index:04d}": "w" * 50 for index in range(200)})
 
         output = (await self._load(manager, setup_id, offset=0))["output"]
@@ -2900,7 +2900,7 @@ class TestPagedLoad:
         assert output["next_offset"] == len(output["page"])
 
     async def test_a_large_list_without_paging_is_refused(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setenv("DIGITALKIN_SERVICES_MANAGER_LOAD_PAGE_CHARS", "1000")
+        monkeypatch.setenv("DIGITALKIN_SKILLS_MANAGER_LOAD_PAGE_CHARS", "1000")
         manager, setup_id = await self._service({"products": ["x" * 98] * 30})
 
         env = await self._load(manager, setup_id, key="products")
@@ -2911,7 +2911,7 @@ class TestPagedLoad:
         assert "x" * 98 not in json.dumps(env)
 
     async def test_a_large_text_without_paging_is_refused(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setenv("DIGITALKIN_SERVICES_MANAGER_LOAD_PAGE_CHARS", "1000")
+        monkeypatch.setenv("DIGITALKIN_SKILLS_MANAGER_LOAD_PAGE_CHARS", "1000")
         manager, setup_id = await self._service({"notes": "y" * 5000})
 
         env = await self._load(manager, setup_id, key="notes")
@@ -2920,7 +2920,7 @@ class TestPagedLoad:
         assert "notes is a text of 5000 characters" in env["error"]
 
     async def test_a_large_configuration_without_paging_is_refused(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setenv("DIGITALKIN_SERVICES_MANAGER_LOAD_PAGE_CHARS", "1000")
+        monkeypatch.setenv("DIGITALKIN_SKILLS_MANAGER_LOAD_PAGE_CHARS", "1000")
         manager, setup_id = await self._service({"products": ["z" * 100] * 20, "title": "Shop", "meta": {"a": 1}})
 
         env = await self._load(manager, setup_id)
@@ -2930,7 +2930,7 @@ class TestPagedLoad:
         assert "narrower key" in env["error"]
 
     async def test_a_large_nested_object_without_paging_is_refused(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setenv("DIGITALKIN_SERVICES_MANAGER_LOAD_PAGE_CHARS", "1000")
+        monkeypatch.setenv("DIGITALKIN_SKILLS_MANAGER_LOAD_PAGE_CHARS", "1000")
         manager, setup_id = await self._service({"shop": {"products": ["z" * 100] * 20, "title": "Shop"}})
 
         env = await self._load(manager, setup_id, key="shop")
@@ -2940,7 +2940,7 @@ class TestPagedLoad:
 
     async def test_a_page_of_one_oversized_value_names_its_key(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Paging an object never hands back one value larger than a page: it names the key to load (review #1)."""
-        monkeypatch.setenv("DIGITALKIN_SERVICES_MANAGER_LOAD_PAGE_CHARS", "1000")
+        monkeypatch.setenv("DIGITALKIN_SKILLS_MANAGER_LOAD_PAGE_CHARS", "1000")
         manager, setup_id = await self._service({"catalog": {"products": ["x" * 98] * 30}, "meta": 1})
 
         env = await self._load(manager, setup_id, offset=0)
@@ -2951,7 +2951,7 @@ class TestPagedLoad:
         assert "x" * 98 not in json.dumps(env)
 
     async def test_a_page_of_one_oversized_item_names_its_index(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setenv("DIGITALKIN_SERVICES_MANAGER_LOAD_PAGE_CHARS", "1000")
+        monkeypatch.setenv("DIGITALKIN_SKILLS_MANAGER_LOAD_PAGE_CHARS", "1000")
         manager, setup_id = await self._service({"products": [{"a": "x" * 2000}, 1]})
 
         env = await self._load(manager, setup_id, key="products", offset=0)
@@ -2968,7 +2968,7 @@ class TestPagedLoad:
         assert env["output"] == {"page": [10, 11, 12, 13, 14], "offset": 10, "total": 50, "next_offset": 15}
 
     async def test_a_bracket_quoted_text_is_paged(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setenv("DIGITALKIN_SERVICES_MANAGER_TEXT_OVERLAP_CHARS", "0")
+        monkeypatch.setenv("DIGITALKIN_SKILLS_MANAGER_TEXT_OVERLAP_CHARS", "0")
         manager, setup_id = await self._service({"limits": {"max.tokens": "abcdef"}})
 
         output = (await self._load(manager, setup_id, key='limits["max.tokens"]', offset=2))["output"]
@@ -2976,7 +2976,7 @@ class TestPagedLoad:
         assert (output["page"], output["offset"], output["total"], output["next_offset"]) == ("cdef", 2, 6, None)
 
     async def test_a_limit_never_exceeds_one_page(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setenv("DIGITALKIN_SERVICES_MANAGER_LOAD_PAGE_CHARS", "1000")
+        monkeypatch.setenv("DIGITALKIN_SKILLS_MANAGER_LOAD_PAGE_CHARS", "1000")
         manager, setup_id = await self._service({"products": ["x" * 98] * 30, "notes": "y" * 5000})
 
         listed = (await self._load(manager, setup_id, key="products", offset=0, limit=30))["output"]
@@ -2995,7 +2995,7 @@ class TestPagedLoad:
     async def test_service_get_has_no_content(self) -> None:
         manager, setup_id = await self._service({"products": ["secret-item"] * 3})
 
-        raw = await manager.services_manager(GetServiceAction(setup_id=setup_id))
+        raw = await manager.skills_manager(GetSkillAction(setup_id=setup_id))
 
         version = _env(raw)["output"]["current_setup_version"]
         assert "content" not in version
@@ -3020,12 +3020,12 @@ class TestTextPages:
 
     @staticmethod
     async def _read(monkeypatch: pytest.MonkeyPatch, text: str, offset: int, overlap: str = "100") -> dict[str, Any]:
-        monkeypatch.setenv("DIGITALKIN_SERVICES_MANAGER_LOAD_PAGE_CHARS", "1000")
-        monkeypatch.setenv("DIGITALKIN_SERVICES_MANAGER_TEXT_OVERLAP_CHARS", overlap)
+        monkeypatch.setenv("DIGITALKIN_SKILLS_MANAGER_LOAD_PAGE_CHARS", "1000")
+        monkeypatch.setenv("DIGITALKIN_SKILLS_MANAGER_TEXT_OVERLAP_CHARS", overlap)
         setup, registry = _stores()
         created = await setup.create_setup({"name": "N", "content": {"notes": text}, "structure": {}})
-        manager = ServicesManager(setup, registry)
-        env = await manager.services_manager(LoadServiceAction(setup_id=created.id, key="notes", offset=offset))
+        manager = SkillsManager(setup, registry)
+        env = await manager.skills_manager(LoadSkillAction(setup_id=created.id, key="notes", offset=offset))
         return _env(env)["output"]
 
     async def _page(self, monkeypatch: pytest.MonkeyPatch, offset: int, overlap: str = "100") -> dict[str, Any]:
@@ -3096,17 +3096,17 @@ class TestTextPages:
         self, monkeypatch: pytest.MonkeyPatch, text: str, page_chars: int, limit: int | None, overlap: str
     ) -> None:
         """A page reached 95 012 JSON characters for a 20 000 budget, and an escaped overlap moved backward (B5, B6)."""
-        monkeypatch.setenv("DIGITALKIN_SERVICES_MANAGER_LOAD_PAGE_CHARS", str(page_chars))
-        monkeypatch.setenv("DIGITALKIN_SERVICES_MANAGER_TEXT_OVERLAP_CHARS", overlap)
+        monkeypatch.setenv("DIGITALKIN_SKILLS_MANAGER_LOAD_PAGE_CHARS", str(page_chars))
+        monkeypatch.setenv("DIGITALKIN_SKILLS_MANAGER_TEXT_OVERLAP_CHARS", overlap)
         setup, registry = _stores()
         created = await setup.create_setup({"name": "N", "content": {"notes": text}, "structure": {}})
-        manager = ServicesManager(setup, registry)
+        manager = SkillsManager(setup, registry)
         capacity = min(page_chars, (limit or page_chars) + 2)
         read, offset, previous_start, pages = "", 0, -1, 0
         while offset is not None:
             output = _env(
-                await manager.services_manager(
-                    LoadServiceAction(setup_id=created.id, key="notes", offset=offset, limit=limit or 1_000_000)
+                await manager.skills_manager(
+                    LoadSkillAction(setup_id=created.id, key="notes", offset=offset, limit=limit or 1_000_000)
                 )
             )["output"]
             page = output["page"]
@@ -3161,16 +3161,16 @@ class TestTextPages:
     ) -> None:
         """The repeated lead starts on a word and weighs at most a quarter page, so the estimate stays positive."""
         text = self._TEXT[:8000]
-        monkeypatch.setenv("DIGITALKIN_SERVICES_MANAGER_LOAD_PAGE_CHARS", "1000")
-        monkeypatch.setenv("DIGITALKIN_SERVICES_MANAGER_TEXT_OVERLAP_CHARS", overlap)
+        monkeypatch.setenv("DIGITALKIN_SKILLS_MANAGER_LOAD_PAGE_CHARS", "1000")
+        monkeypatch.setenv("DIGITALKIN_SKILLS_MANAGER_TEXT_OVERLAP_CHARS", overlap)
         setup, registry = _stores()
         created = await setup.create_setup({"name": "N", "content": {"notes": text}, "structure": {}})
-        manager = ServicesManager(setup, registry)
+        manager = SkillsManager(setup, registry)
         pages: list[tuple[int, dict[str, Any]]] = []
         offset: int | None = 0
         while offset is not None:
-            action = LoadServiceAction(setup_id=created.id, key="notes", offset=offset, limit=limit)
-            pages.append((offset, _env(await manager.services_manager(action))["output"]))
+            action = LoadSkillAction(setup_id=created.id, key="notes", offset=offset, limit=limit)
+            pages.append((offset, _env(await manager.skills_manager(action))["output"]))
             offset = pages[-1][1]["next_offset"]
 
         repeated = [output for asked, output in pages if output["offset"] < asked]
@@ -3206,15 +3206,15 @@ class TestTextPages:
         Returns:
             Every page answer, in order.
         """
-        monkeypatch.setenv("DIGITALKIN_SERVICES_MANAGER_TEXT_OVERLAP_CHARS", "0")
+        monkeypatch.setenv("DIGITALKIN_SKILLS_MANAGER_TEXT_OVERLAP_CHARS", "0")
         setup, registry = _stores()
         created = await setup.create_setup({"name": "N", "content": {"notes": text}, "structure": {}})
-        manager = ServicesManager(setup, registry)
+        manager = SkillsManager(setup, registry)
         pages: list[dict[str, Any]] = []
         offset: int | None = 0
         while offset is not None:
-            action = LoadServiceAction(setup_id=created.id, key="notes", offset=offset, limit=limit)
-            pages.append(_env(await manager.services_manager(action))["output"])
+            action = LoadSkillAction(setup_id=created.id, key="notes", offset=offset, limit=limit)
+            pages.append(_env(await manager.skills_manager(action))["output"])
             assert pages[-1]["next_offset"] is None or pages[-1]["next_offset"] > offset, pages[-1]
             offset = pages[-1]["next_offset"]
         return pages
@@ -3302,14 +3302,14 @@ class TestGenerate:
     @staticmethod
     async def _service(
         writer: _Writer | None, content: dict[str, Any] | None = None
-    ) -> tuple[ServicesManager, DefaultSetup, str]:
+    ) -> tuple[SkillsManager, DefaultSetup, str]:
         setup, registry = _stores()
-        manager = ServicesManager(setup, registry)
+        manager = SkillsManager(setup, registry)
         if writer is not None:
             manager.bind_writer(writer)  # type: ignore[arg-type]
         created = _env(
-            await manager.services_manager(
-                CreateServiceAction(
+            await manager.skills_manager(
+                CreateSkillAction(
                     name="Shop",
                     content=content or {"title": "x"},
                     structure={"title": "the name"} if "title" in (content or {"title": "x"}) else {},
@@ -3319,8 +3319,8 @@ class TestGenerate:
         return manager, setup, created["output"]["setup_id"]
 
     @staticmethod
-    def _section(path: str, key: str, summary: str = "") -> ServiceSection:
-        return ServiceSection(path=path, instructions=f"write {key}", summary=summary or f"about {path}")
+    def _section(path: str, key: str, summary: str = "") -> SkillSection:
+        return SkillSection(path=path, instructions=f"write {key}", summary=summary or f"about {path}")
 
     @staticmethod
     def _products(start: int, count: int) -> str:
@@ -3335,8 +3335,8 @@ class TestGenerate:
         manager, setup, setup_id = await self._service(writer, {"title": "x", "products": []})
 
         env = _env(
-            await manager.services_manager(
-                GenerateServiceAction(
+            await manager.skills_manager(
+                GenerateSkillAction(
                     setup_id=setup_id,
                     brief="a shop",
                     sections=[
@@ -3352,7 +3352,7 @@ class TestGenerate:
         assert sorted(item["id"] for item in version.content["products"]) == list(range(24))
         assert version.content["intro"] == "Welcome"
         assert version.structure == {"title": "the name", "products": "catalog, each {id}", "intro": "the welcome text"}
-        assert _env(await manager.services_manager(ListVersionsAction(setup_id=setup_id)))["output"]["total_count"] == 2
+        assert _env(await manager.skills_manager(ListVersionsAction(setup_id=setup_id)))["output"]["total_count"] == 2
         output = env["output"]
         assert output["setup_version_id"] == version.id
         assert output["sections"][0] == {
@@ -3368,16 +3368,16 @@ class TestGenerate:
         """A retry pushing one slice onto a list must not replace the whole list's description by the slice's."""
         writer = _Writer({"slice": [self._products(0, 2)]})
         setup, registry = _stores()
-        manager = ServicesManager(setup, registry)
+        manager = SkillsManager(setup, registry)
         manager.bind_writer(writer)  # type: ignore[arg-type]
         setup_id = _env(
-            await manager.services_manager(
-                CreateServiceAction(name="Shop", content={"products": []}, structure={"products": "the catalog"})
+            await manager.skills_manager(
+                CreateSkillAction(name="Shop", content={"products": []}, structure={"products": "the catalog"})
             )
         )["output"]["setup_id"]
 
-        await manager.services_manager(
-            GenerateServiceAction(
+        await manager.skills_manager(
+            GenerateSkillAction(
                 setup_id=setup_id, brief="b", sections=[self._section("products", "slice", "products P441 to P450")]
             )
         )
@@ -3388,8 +3388,8 @@ class TestGenerate:
         writer = _Writer({f"part{index:02d}": [self._products(index * 12, 12)] for index in range(42)})
         manager, setup, setup_id = await self._service(writer, {"products": []})
 
-        await manager.services_manager(
-            GenerateServiceAction(
+        await manager.skills_manager(
+            GenerateSkillAction(
                 setup_id=setup_id,
                 brief="a shop",
                 sections=[self._section("products", f"part{index:02d}") for index in range(42)],
@@ -3402,8 +3402,8 @@ class TestGenerate:
         writer = _Writer({"title": ['"Better title"']})
         manager, setup, setup_id = await self._service(writer)
 
-        await manager.services_manager(
-            GenerateServiceAction(setup_id=setup_id, brief="b", sections=[self._section("title", "title")])
+        await manager.skills_manager(
+            GenerateSkillAction(setup_id=setup_id, brief="b", sections=[self._section("title", "title")])
         )
 
         assert setup.setups[setup_id].current_setup_version.content == {"title": "Better title"}
@@ -3412,8 +3412,8 @@ class TestGenerate:
         writer = _Writer({"items": [self._products(0, 3)]})
         manager, setup, setup_id = await self._service(writer)
 
-        await manager.services_manager(
-            GenerateServiceAction(setup_id=setup_id, brief="b", sections=[self._section("catalog.products", "items")])
+        await manager.skills_manager(
+            GenerateSkillAction(setup_id=setup_id, brief="b", sections=[self._section("catalog.products", "items")])
         )
 
         assert setup.setups[setup_id].current_setup_version.content["catalog"] == {
@@ -3424,8 +3424,8 @@ class TestGenerate:
         writer = _Writer({"intro": ["Sure! here it is", '"Welcome"']})
         manager, setup, setup_id = await self._service(writer)
 
-        await manager.services_manager(
-            GenerateServiceAction(setup_id=setup_id, brief="b", sections=[self._section("intro", "intro")])
+        await manager.skills_manager(
+            GenerateSkillAction(setup_id=setup_id, brief="b", sections=[self._section("intro", "intro")])
         )
 
         assert setup.setups[setup_id].current_setup_version.content["intro"] == "Welcome"
@@ -3436,8 +3436,8 @@ class TestGenerate:
         writer = _Writer({"intro": ['```json\n{"a": 1}\n```']})
         manager, setup, setup_id = await self._service(writer)
 
-        await manager.services_manager(
-            GenerateServiceAction(setup_id=setup_id, brief="b", sections=[self._section("intro", "intro")])
+        await manager.skills_manager(
+            GenerateSkillAction(setup_id=setup_id, brief="b", sections=[self._section("intro", "intro")])
         )
 
         assert setup.setups[setup_id].current_setup_version.content["intro"] == {"a": 1}
@@ -3452,8 +3452,8 @@ class TestGenerate:
 
         with caplog.at_level("WARNING"):
             output = _env(
-                await manager.services_manager(
-                    GenerateServiceAction(
+                await manager.skills_manager(
+                    GenerateSkillAction(
                         setup_id=setup_id,
                         brief="b",
                         sections=[
@@ -3485,8 +3485,8 @@ class TestGenerate:
         manager, _, setup_id = await self._service(writer, {"products": []})
 
         output = _env(
-            await manager.services_manager(
-                GenerateServiceAction(
+            await manager.skills_manager(
+                GenerateSkillAction(
                     setup_id=setup_id,
                     brief="b",
                     sections=[self._section("products", key) for key in ("p1", "p2", "p3")],
@@ -3510,22 +3510,22 @@ class TestGenerate:
         manager, _setup, setup_id = await self._service(writer)
 
         env = _env(
-            await manager.services_manager(
-                GenerateServiceAction(setup_id=setup_id, brief="b", sections=[self._section("a", "slow")])
+            await manager.skills_manager(
+                GenerateSkillAction(setup_id=setup_id, brief="b", sections=[self._section("a", "slow")])
             )
         )
 
         assert env["metadata"]["success"] is False
         assert "cut" in env["error"]
-        assert _env(await manager.services_manager(ListVersionsAction(setup_id=setup_id)))["output"]["total_count"] == 1
+        assert _env(await manager.skills_manager(ListVersionsAction(setup_id=setup_id)))["output"]["total_count"] == 1
 
     async def test_concurrency_is_bounded(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setenv("DIGITALKIN_SERVICES_MANAGER_WRITER_CONCURRENCY", "2")
+        monkeypatch.setenv("DIGITALKIN_SKILLS_MANAGER_WRITER_CONCURRENCY", "2")
         writer = _Writer({f"part{index}": ["1"] for index in range(6)}, delay=0.01)
         manager, _, setup_id = await self._service(writer, {"numbers": []})
 
-        await manager.services_manager(
-            GenerateServiceAction(
+        await manager.skills_manager(
+            GenerateSkillAction(
                 setup_id=setup_id, brief="b", sections=[self._section("numbers", f"part{index}") for index in range(6)]
             )
         )
@@ -3537,8 +3537,8 @@ class TestGenerate:
         manager, _, setup_id = await self._service(None)
 
         env = _env(
-            await manager.services_manager(
-                GenerateServiceAction(setup_id=setup_id, brief="b", sections=[self._section("a", "a")])
+            await manager.skills_manager(
+                GenerateSkillAction(setup_id=setup_id, brief="b", sections=[self._section("a", "a")])
             )
         )
 
@@ -3551,8 +3551,8 @@ class TestGenerate:
         before = setup.setups[setup_id].current_setup_version.id
 
         task = asyncio.ensure_future(
-            manager.services_manager(
-                GenerateServiceAction(
+            manager.skills_manager(
+                GenerateSkillAction(
                     setup_id=setup_id,
                     brief="b",
                     sections=[self._section(f"k{index}", f"part{index}") for index in range(3)],
@@ -3577,8 +3577,8 @@ class TestGenerate:
         before = setup.setups[setup_id].current_setup_version.id
 
         env = _env(
-            await manager.services_manager(
-                GenerateServiceAction(
+            await manager.skills_manager(
+                GenerateSkillAction(
                     setup_id=setup_id, brief="b", sections=[self._section("intro", "intro"), self._section("x", "late")]
                 )
             )
@@ -3592,13 +3592,13 @@ class TestGenerate:
         manager, setup, setup_id = await self._service(writer, {"products": []})
 
         generating = asyncio.ensure_future(
-            manager.services_manager(
-                GenerateServiceAction(setup_id=setup_id, brief="b", sections=[self._section("products", "items")])
+            manager.skills_manager(
+                GenerateSkillAction(setup_id=setup_id, brief="b", sections=[self._section("products", "items")])
             )
         )
         await asyncio.sleep(0)
-        await manager.services_manager(
-            AppendServiceAction(setup_id=setup_id, path="products", value={"id": 99}, structure={})
+        await manager.skills_manager(
+            AppendSkillAction(setup_id=setup_id, path="products", value={"id": 99}, structure={})
         )
         await generating
 
@@ -3612,8 +3612,8 @@ class TestGenerate:
         writer = _Writer({"intro": ['"Welcome"'], "rules": ['"Be nice"']})
         manager, _, setup_id = await self._service(writer)
 
-        await manager.services_manager(
-            GenerateServiceAction(
+        await manager.skills_manager(
+            GenerateSkillAction(
                 setup_id=setup_id,
                 brief="A shop for owls",
                 sections=[
@@ -3644,7 +3644,7 @@ class TestGenerateSectionLayout:
         manager, _, setup_id = await TestGenerate._service(writer)
 
         env = _env(
-            await manager.services_manager(
+            await manager.skills_manager(
                 action={  # type: ignore[arg-type]
                     "action": "generate",
                     "setup_id": setup_id,
@@ -3669,8 +3669,8 @@ class TestGenerateSectionLayout:
         manager, setup, setup_id = await TestGenerate._service(writer)
 
         output = _env(
-            await manager.services_manager(
-                GenerateServiceAction(
+            await manager.skills_manager(
+                GenerateSkillAction(
                     setup_id=setup_id,
                     brief="b",
                     sections=[TestGenerate._section("intro", "first"), TestGenerate._section("intro", "second")],
@@ -3700,8 +3700,8 @@ class TestGenerateSectionLayout:
         manager, setup, setup_id = await TestGenerate._service(writer, {"products": []})
 
         first = _env(
-            await manager.services_manager(
-                GenerateServiceAction(
+            await manager.skills_manager(
+                GenerateSkillAction(
                     setup_id=setup_id,
                     brief="b",
                     sections=[TestGenerate._section("products", f"s{index}") for index in range(4)],
@@ -3709,15 +3709,15 @@ class TestGenerateSectionLayout:
             )
         )["output"]
         assert [item["at"] for item in first["failed"]] == [2, 2]
-        await manager.services_manager(
-            GenerateServiceAction(
+        await manager.skills_manager(
+            GenerateSkillAction(
                 setup_id=setup_id,
                 brief="b",
                 sections=[
-                    ServiceSection(
+                    SkillSection(
                         path="products", instructions="write redo1", summary="s", at=first["failed"][0]["at"]
                     ),
-                    ServiceSection(
+                    SkillSection(
                         path="products", instructions="write redo2", summary="s", at=first["failed"][1]["at"]
                     ),
                 ],
@@ -3732,12 +3732,12 @@ class TestGenerateSectionLayout:
         manager, setup, setup_id = await TestGenerate._service(writer)
 
         output = _env(
-            await manager.services_manager(
-                GenerateServiceAction(
+            await manager.skills_manager(
+                GenerateSkillAction(
                     setup_id=setup_id,
                     brief="b",
                     sections=[
-                        ServiceSection(path="title", instructions="write title", summary="s", at=0),
+                        SkillSection(path="title", instructions="write title", summary="s", at=0),
                         TestGenerate._section("intro", "intro"),
                     ],
                 )
@@ -3751,14 +3751,14 @@ class TestGenerateSectionLayout:
     @pytest.mark.regression
     async def test_concurrency_is_bounded_across_parallel_generates(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """The writer limit was per call: two parallel generates ran twice the limit against the proxy (B9)."""
-        monkeypatch.setenv("DIGITALKIN_SERVICES_MANAGER_WRITER_CONCURRENCY", "2")
+        monkeypatch.setenv("DIGITALKIN_SKILLS_MANAGER_WRITER_CONCURRENCY", "2")
         writer = _Writer({f"part{index}": ["1"] for index in range(8)}, delay=0.01)
         manager, _, setup_id = await TestGenerate._service(writer, {"numbers": []})
 
         await asyncio.gather(
             *(
-                manager.services_manager(
-                    GenerateServiceAction(
+                manager.skills_manager(
+                    GenerateSkillAction(
                         setup_id=setup_id,
                         brief="b",
                         sections=[
@@ -3780,9 +3780,9 @@ class TestServiceWriteLockScope:
 
     async def test_two_services_never_wait_on_each_other(self) -> None:
         setup, registry = _stores()
-        manager = ServicesManager(setup, registry)
+        manager = SkillsManager(setup, registry)
         first, second = [
-            _env(await manager.services_manager(CreateServiceAction(name=name, content={"items": []}, structure={})))[
+            _env(await manager.skills_manager(CreateSkillAction(name=name, content={"items": []}, structure={})))[
                 "output"
             ]["setup_id"]
             for name in ("A", "B")
@@ -3796,12 +3796,12 @@ class TestServiceWriteLockScope:
 
         setup.update_setup = held_write  # type: ignore[method-assign]
         held = asyncio.ensure_future(
-            manager.services_manager(AppendServiceAction(setup_id=first, path="items", value=1, structure={}))
+            manager.skills_manager(AppendSkillAction(setup_id=first, path="items", value=1, structure={}))
         )
         await asyncio.sleep(0)
 
         other = await asyncio.wait_for(
-            manager.services_manager(AppendServiceAction(setup_id=second, path="items", value=2, structure={})), 1
+            manager.skills_manager(AppendSkillAction(setup_id=second, path="items", value=2, structure={})), 1
         )
 
         assert _env(other)["metadata"]["success"] is True, "service B wrote while service A held its lock"
@@ -3818,10 +3818,10 @@ class TestServiceWriteLockScope:
 
         setup.update_setup = held_write  # type: ignore[method-assign]
         holder = asyncio.ensure_future(
-            manager.services_manager(AppendServiceAction(setup_id=setup_id, path="items", value="kept", structure={}))
+            manager.skills_manager(AppendSkillAction(setup_id=setup_id, path="items", value="kept", structure={}))
         )
         waiter = asyncio.ensure_future(
-            manager.services_manager(AppendServiceAction(setup_id=setup_id, path="items", value="lost", structure={}))
+            manager.skills_manager(AppendSkillAction(setup_id=setup_id, path="items", value="lost", structure={}))
         )
         await asyncio.sleep(0.01)
         waiter.cancel()
@@ -3831,7 +3831,7 @@ class TestServiceWriteLockScope:
             await waiter
 
         after = await asyncio.wait_for(
-            manager.services_manager(AppendServiceAction(setup_id=setup_id, path="items", value="next", structure={})),
+            manager.skills_manager(AppendSkillAction(setup_id=setup_id, path="items", value="next", structure={})),
             1,
         )
 
@@ -3866,8 +3866,8 @@ class TestGenerateOrderAndMarkers:
         manager, setup, setup_id = await TestGenerate._service(writer, {"products": []})
 
         output = _env(
-            await manager.services_manager(
-                GenerateServiceAction(
+            await manager.skills_manager(
+                GenerateSkillAction(
                     setup_id=setup_id,
                     brief="b",
                     sections=[TestGenerate._section("products", f"s{index}") for index in range(4)],
@@ -3884,16 +3884,16 @@ class TestGenerateOrderAndMarkers:
         manager, _, setup_id = await TestGenerate._service(writer, {"products": []})
 
         with caplog.at_level("INFO"):
-            await manager.services_manager(
-                GenerateServiceAction(
+            await manager.skills_manager(
+                GenerateSkillAction(
                     setup_id=setup_id, brief="b", sections=[TestGenerate._section("products", "first")]
                 )
             )
-            await manager.services_manager(
-                GenerateServiceAction(
+            await manager.skills_manager(
+                GenerateSkillAction(
                     setup_id=setup_id,
                     brief="b",
-                    sections=[ServiceSection(path="products", instructions="write redo", summary="s", at=0)],
+                    sections=[SkillSection(path="products", instructions="write redo", summary="s", at=0)],
                 )
             )
 
@@ -3910,13 +3910,13 @@ class TestValidateMarkers:
 
         with caplog.at_level("INFO"):
             staged = _env(
-                await manager.services_manager(
-                    PatchServiceAction(
+                await manager.skills_manager(
+                    PatchSkillAction(
                         setup_id=setup_id, path="products[0]", value="x", structure={}, set_as_current=False
                     )
                 )
             )["output"]
-            await manager.services_manager({
+            await manager.skills_manager({
                 "action": "set_version",
                 "setup_id": setup_id,
                 "setup_version_id": staged["setup_version_id"],
@@ -3928,13 +3928,13 @@ class TestValidateMarkers:
     async def test_text_pages_log_their_estimate_and_fit(
         self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
     ) -> None:
-        monkeypatch.setenv("DIGITALKIN_SERVICES_MANAGER_LOAD_PAGE_CHARS", "300")
+        monkeypatch.setenv("DIGITALKIN_SKILLS_MANAGER_LOAD_PAGE_CHARS", "300")
         setup, registry = _stores()
         created = await setup.create_setup({"name": "N", "content": {"notes": '"' * 200}, "structure": {}})
-        manager = ServicesManager(setup, registry)
+        manager = SkillsManager(setup, registry)
 
         with caplog.at_level("INFO"):
-            await manager.services_manager(LoadServiceAction(setup_id=created.id, key="notes", offset=0))
+            await manager.skills_manager(LoadSkillAction(setup_id=created.id, key="notes", offset=0))
 
         assert "[VALIDATE PAGE-ESTIMATE]" in caplog.text
         assert "[VALIDATE TEXT-PAGE-FIT]" in caplog.text
@@ -3960,7 +3960,7 @@ class TestWriterModel:
 
     def test_the_writer_keeps_the_agent_request_settings(self) -> None:
         model = SafeLiteLLM(id="claude-sonnet-5", request_params={"num_retries": 0}, compactor=Mock())
-        manager = ServicesManager(Mock(), Mock())
+        manager = SkillsManager(Mock(), Mock())
 
         manager.bind_writer(model)
 
@@ -3976,15 +3976,15 @@ class TestEscapedTextIsRefused:
     r"""A text a model escaped twice (``\\n``, ``\\u00e9`` written out) is refused before any write."""
 
     @staticmethod
-    async def _call(manager: ServicesManager, action: dict[str, Any]) -> dict[str, Any]:
-        return _env(await manager.services_manager(action=action))  # type: ignore[arg-type]
+    async def _call(manager: SkillsManager, action: dict[str, Any]) -> dict[str, Any]:
+        return _env(await manager.skills_manager(action=action))  # type: ignore[arg-type]
 
     @staticmethod
-    async def _service() -> tuple[ServicesManager, str]:
-        manager = ServicesManager(*_stores())
+    async def _service() -> tuple[SkillsManager, str]:
+        manager = SkillsManager(*_stores())
         created = _env(
-            await manager.services_manager(
-                CreateServiceAction(name="N", content={"note": "x", "items": []}, structure={})
+            await manager.skills_manager(
+                CreateSkillAction(name="N", content={"note": "x", "items": []}, structure={})
             )
         )
         return manager, created["output"]["setup_id"]
@@ -4030,7 +4030,7 @@ class TestEscapedTextIsRefused:
 
     async def test_create_refuses_escaped_content(self) -> None:
         env = await self._call(
-            ServicesManager(*_stores()),
+            SkillsManager(*_stores()),
             {"action": "create", "name": "N", "content": {"notice": "c\\u00e2blage"}, "structure": {}},
         )
 
@@ -4052,8 +4052,8 @@ class TestEscapedTextIsRefused:
         manager, setup, setup_id = await TestGenerate._service(writer)
 
         output = _env(
-            await manager.services_manager(
-                GenerateServiceAction(
+            await manager.skills_manager(
+                GenerateSkillAction(
                     setup_id=setup_id,
                     brief="b",
                     sections=[TestGenerate._section("intro", "intro"), TestGenerate._section("title", "title")],
@@ -4080,12 +4080,12 @@ class TestEscapedTextIsRefused:
         assert refused["metadata"]["success"] is False
         assert "literal_escapes" in refused["error"]
         assert kept["metadata"]["success"] is True
-        loaded = _env(await manager.services_manager(LoadServiceAction(setup_id=setup_id, key="note")))["output"]
+        loaded = _env(await manager.skills_manager(LoadSkillAction(setup_id=setup_id, key="note")))["output"]
         assert loaded == {"note": text}
 
     async def test_create_keeps_flagged_code(self) -> None:
         env = await self._call(
-            ServicesManager(*_stores()),
+            SkillsManager(*_stores()),
             {
                 "action": "create",
                 "name": "N",
@@ -4109,14 +4109,14 @@ class TestEscapedTextIsRefused:
         assert env["metadata"]["success"] is True
 
     def test_only_service_writes_offer_the_flag(self) -> None:
-        for action in (CreateServiceAction, UpdateServiceAction, PatchServiceAction, AppendServiceAction):
+        for action in (CreateSkillAction, UpdateSkillAction, PatchSkillAction, AppendSkillAction):
             assert "literal_escapes" in action.model_json_schema()["properties"]
-        for action in (UpdateAction, LoadServiceAction, RemoveServiceAction, GetServiceAction):
+        for action in (UpdateAction, LoadSkillAction, RemoveSkillAction, GetSkillAction):
             assert "literal_escapes" not in action.model_json_schema()["properties"]
 
     def test_value_is_typed_in_the_schema(self) -> None:
         """An untyped ``value`` left the model free to send an escaped copy of a text."""
-        value = AppendServiceAction.model_json_schema()["properties"]["value"]
+        value = AppendSkillAction.model_json_schema()["properties"]["value"]
 
         assert {"string", "number", "boolean", "array", "object", "null"} <= {
             branch.get("type") for branch in value["anyOf"]
@@ -4128,7 +4128,7 @@ class TestUpdateStructure:
     """``update_structure`` merges map entries into a new version, leaving the content untouched."""
 
     @staticmethod
-    async def _service() -> tuple[ServicesManager, DefaultSetup, str]:
+    async def _service() -> tuple[SkillsManager, DefaultSetup, str]:
         setup, registry = _stores()
         created = await setup.create_setup({
             "name": "Shop",
@@ -4136,12 +4136,12 @@ class TestUpdateStructure:
             "structure": {"products": "Products P441 to P450", "products[1]": "old P2"},
             "documentation": "doc",
         })
-        return ServicesManager(setup, registry), setup, created.id
+        return SkillsManager(setup, registry), setup, created.id
 
     @staticmethod
-    async def _update(manager: ServicesManager, setup_id: str, entries: dict[str, str]) -> dict[str, Any]:
+    async def _update(manager: SkillsManager, setup_id: str, entries: dict[str, str]) -> dict[str, Any]:
         return _env(
-            await manager.services_manager(
+            await manager.skills_manager(
                 action={"action": "update_structure", "setup_id": setup_id, "entries": entries}
             )  # type: ignore[arg-type]
         )
@@ -4213,7 +4213,7 @@ class TestUpdateStructure:
         assert output["setup_id"] == setup_id
 
     async def test_a_tool_setup_is_refused(self) -> None:
-        env = await self._update(ServicesManager(*_stores()), "setups:duda", {"secret": "x"})
+        env = await self._update(SkillsManager(*_stores()), "setups:duda", {"secret": "x"})
 
         assert env["metadata"]["success"] is False
         assert "not a service setup" in env["error"]
@@ -4224,16 +4224,16 @@ class TestUpdateStructure:
         assert (await self._update(manager, setup_id, {}))["metadata"]["success"] is False
 
     def test_update_structure_reaches_the_model(self) -> None:
-        function = ServicesManager(*_stores()).async_functions["services_manager"]
+        function = SkillsManager(*_stores()).async_functions["skills_manager"]
 
-        assert "UpdateStructureServiceAction" in json.loads(json.dumps(function.parameters))["$defs"]
+        assert "UpdateStructureSkillAction" in json.loads(json.dumps(function.parameters))["$defs"]
         assert "'update_structure'" in function.description
 
     async def test_a_patch_refusal_points_at_update_structure(self) -> None:
         manager, _, setup_id = await self._service()
 
         env = _env(
-            await manager.services_manager(
+            await manager.skills_manager(
                 action={  # type: ignore[arg-type]
                     "action": "patch",
                     "setup_id": setup_id,
@@ -4260,18 +4260,18 @@ class TestDisplayLabels:
         ],
     )
     def test_manager_labels(self, args: dict[str, Any]) -> None:
-        assert ServicesManager(*_stores()).display_labels("services_manager", args) == ("Services Manager", "Create")
+        assert SkillsManager(*_stores()).display_labels("skills_manager", args) == ("Skills Manager", "Create")
 
     @pytest.mark.parametrize(
         "args",
         [None, {}, {"action": "not json"}, {"action": "{broken"}, {"action": {"action": "nope!"}}, {"action": 3}],
     )
     def test_manager_labels_fallback(self, args: dict[str, Any] | None) -> None:
-        assert ServicesManager(*_stores()).display_labels("services_manager", args) == ("Services Manager", None)
+        assert SkillsManager(*_stores()).display_labels("skills_manager", args) == ("Skills Manager", None)
 
     def test_unknown_identifier_action_is_humanized(self) -> None:
-        labels = ServicesManager(*_stores()).display_labels("services_manager", {"action": {"action": "do_thing"}})
-        assert labels == ("Services Manager", "Do thing")
+        labels = SkillsManager(*_stores()).display_labels("skills_manager", {"action": {"action": "do_thing"}})
+        assert labels == ("Skills Manager", "Do thing")
 
     def test_each_manager_has_its_label(self) -> None:
         setup, reg = _stores()
@@ -4281,9 +4281,9 @@ class TestDisplayLabels:
 
     def test_inherited_action_keeps_its_label(self) -> None:
         args = {"action": {"action": "update"}}
-        assert ServicesManager(*_stores()).display_labels("services_manager", args) == ("Services Manager", "Update")
+        assert SkillsManager(*_stores()).display_labels("skills_manager", args) == ("Skills Manager", "Update")
 
     def test_manager_llm_schema_has_no_display_name(self) -> None:
-        fn = ServicesManager(*_stores()).async_functions["services_manager"]
+        fn = SkillsManager(*_stores()).async_functions["skills_manager"]
         dumped = json.dumps(fn.to_dict(), ensure_ascii=False)
         assert "display_name" not in dumped

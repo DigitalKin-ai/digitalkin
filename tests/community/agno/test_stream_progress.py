@@ -80,7 +80,7 @@ class TestWhatArrived:
         progress.see(ModelResponse(content="Hello"))
         clock[0] = 150.0
         progress.see(
-            ModelResponse(tool_calls=[{"index": 0, "function": {"name": "services_manager", "arguments": '{"ac'}}])
+            ModelResponse(tool_calls=[{"index": 0, "function": {"name": "skills_manager", "arguments": '{"ac'}}])
         )
         clock[0] = 151.0
         progress.see(ModelResponse(tool_calls=[{"index": 0, "function": {"arguments": 'tion": 1}'}}]))
@@ -88,7 +88,7 @@ class TestWhatArrived:
 
         assert progress.summary() == (
             "60.0s, first chunk at 2.0s, longest silence 47.0s, 4 chunks, text 5 chars, reasoning 5 chars, "
-            "tool calls services_manager (13 chars of arguments)"
+            "tool calls skills_manager (13 chars of arguments)"
         )
 
     @pytest.mark.parametrize(

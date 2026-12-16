@@ -5,7 +5,7 @@ updates a service setup and stored by the backend alongside the content. The SDK
 build it and does not judge it: ``clip`` bounds each description's length and nothing else,
 and ``resolve`` reads the paths it names so ``DefaultSetup`` can project content the way the
 backend does for ``GetSetupRequest.structure_key``. ``patch``, ``append`` and ``remove`` edit one
-element in the same grammar, for the services manager actions of the same names; ``prune``,
+element in the same grammar, for the skills manager actions of the same names; ``prune``,
 ``misplaced`` and ``forget`` keep the map in step with those edits.
 
 The path grammar is the SDK's: the agent writes it and this reads it. Three rules, normative:

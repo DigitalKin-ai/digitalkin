@@ -90,7 +90,7 @@ generated from the classes below.
 | `LITELLM_`                                                     | `LiteLLMSettings`                                      | LiteLLM proxy URL and token (`litellm` extra)                                                   |
 | `LANGFUSE_`                                                    | `LangfuseSettings`                                     | Langfuse keys, URL, environment (`langfuse` extra)                                              |
 | `DIGITALKIN_COMPACTION_`                                       | `CompactionSettings`                                   | history compaction threshold and summary model (`agno` extra)                                   |
-| `DIGITALKIN_SERVICES_MANAGER_`                                 | `ServicesManagerSettings`                              | largest service map / part returned whole, page budgets, text page overlap, parallel `generate` |
+| `DIGITALKIN_SKILLS_MANAGER_`                                   | `SkillsManagerSettings`                                | largest skill map / part returned whole, page budgets, text page overlap, parallel `generate`   |
 | `DIGITALKIN_`                                                  | `ProfilingSettings`                                    | profiler, uvloop                                                                                |
 
 ## Adding variables to a module
