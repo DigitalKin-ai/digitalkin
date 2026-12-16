@@ -146,7 +146,8 @@ class TestUnaryRequests:
 
     async def test_violation_inside_a_nested_message_is_named_by_its_dotted_path(self) -> None:
         request = _Requests.valid_config()
-        request.setup_version.ClearField("content")
+        # setup_id stays required on SetupVersion; content became optional with the draft protos (AMP PR #45).
+        request.setup_version.setup_id = ""
         servicer, context = _Servicer(), _Context()
         wrapped = await _Servicer.wrap(grpc.unary_unary_rpc_method_handler(servicer.unary))
 
@@ -155,7 +156,7 @@ class TestUnaryRequests:
 
         assert context.aborted == (
             grpc.StatusCode.INVALID_ARGUMENT,
-            "invalid ConfigSetupModuleRequest: setup_version.content: value is required",
+            "invalid ConfigSetupModuleRequest: setup_version.setup_id: value is required",
         )
         assert servicer.received == []
 
