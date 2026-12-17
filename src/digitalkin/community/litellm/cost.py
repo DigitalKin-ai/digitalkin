@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Any, ClassVar
 import litellm
 from ag_ui.core.events import TokenUsage
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.types.utils import ModelResponseBase
 from pydantic import BaseModel
 
 from digitalkin.community.litellm.registry import LiteLLMRegistry
@@ -213,6 +214,20 @@ class CostTrackingLogger(CustomLogger):
                 mission_id,
             )
             return
+        # ``_hidden_params``, not the ``hidden_params`` property: litellm before 1.10x has no property.
+        hidden = response_obj._hidden_params if isinstance(response_obj, ModelResponseBase) else None  # ruff: ignore[private-member-access]
+        headers = hidden.get("additional_headers") if isinstance(hidden, dict) else None
+        headers = headers if isinstance(headers, dict) else {}
+        cache_key = headers.get("llm_provider-x-litellm-cache-key")
+        if cache_key:
+            # TODO(validate): COST-PROXY-CACHE-HIT an answer the proxy replays from its response cache is not billed
+            logger.info(
+                "[VALIDATE COST-PROXY-CACHE-HIT] Answer replayed from the LiteLLM cache (%s, model %s): not billed",
+                cache_key,
+                served or requested,
+                extra={"mission_id": mission_id},
+            )
+            return
         if spec is None:
             logger.warning(
                 "No pricing for model %s (served %s); cost not tracked",
@@ -221,7 +236,15 @@ class CostTrackingLogger(CustomLogger):
                 extra={"mission_id": mission_id},
             )
             return
-        await self._book(usage, spec, entry[0], entry[1], mission_id, deployment)
+        await self._book(
+            usage,
+            spec,
+            entry[0],
+            entry[1],
+            mission_id,
+            deployment,
+            headers.get("llm_provider-x-litellm-response-cost"),
+        )
 
     @classmethod
     def count_toward_run(cls, usage: Any, model: str | None, spec: ModelSpec | None, start_time: Any) -> None:
@@ -303,6 +326,7 @@ class CostTrackingLogger(CustomLogger):
         multiplier: Decimal,
         mission_id: str,
         deployment: str | None = None,
+        header_cost: str | None = None,
     ) -> None:
         """Split usage into cost categories and add each to the cost service.
 
@@ -318,6 +342,8 @@ class CostTrackingLogger(CustomLogger):
             multiplier: Price multiplier.
             mission_id: Mission id, for logging.
             deployment: Proxy deployment that answered (``x-litellm-model-id``), for logging.
+            header_cost: The proxy's price of a non-streamed call (``x-litellm-response-cost``); a stream
+                carries it in ``usage.cost``. Checked against the computed price, never booked.
         """
         prompt_details = CostTrackingLogger._as_dict(usage.prompt_tokens_details)
         completion_details = CostTrackingLogger._as_dict(usage.completion_tokens_details)
@@ -328,6 +354,8 @@ class CostTrackingLogger(CustomLogger):
         non_reasoning_output = max((usage.completion_tokens or 0) - reasoning, 0)
 
         costs = spec.costs
+        read_price = costs.cache_read_input_token_cost or costs.input_cost_per_token
+        write_price = costs.cache_creation_input_token_cost or costs.input_cost_per_token
         credit = CostTrackingLogger.token_to_dk_credit
         if non_cached_input:
             await cost.add(
@@ -347,7 +375,7 @@ class CostTrackingLogger(CustomLogger):
             await cost.add(
                 "llm_cached_tokens",
                 "chatbot_cached_input",
-                credit(cached_read, costs.cache_read_input_token_cost or costs.input_cost_per_token, multiplier),
+                credit(cached_read, read_price, multiplier),
             )
         if cache_creation:
             # TODO(validate): COST-CACHE-WRITE a cache write is billed once, at the cache-write price, and not
@@ -363,7 +391,7 @@ class CostTrackingLogger(CustomLogger):
             await cost.add(
                 "llm_cache_creation_tokens",
                 "chatbot_cache_creation_input",
-                credit(cache_creation, costs.cache_creation_input_token_cost or costs.input_cost_per_token, multiplier),
+                credit(cache_creation, write_price, multiplier),
             )
         logger.info(
             "LLM cost tracked: model=%s deployment=%s input=%d output=%d reasoning=%d cache_read=%d cache_write=%d "
@@ -378,3 +406,21 @@ class CostTrackingLogger(CustomLogger):
             multiplier,
             extra={"mission_id": mission_id},
         )
+        # The proxy prices the call too; a gap means a price this computation does not know (litellm
+        # deletes an unset ``usage.cost``, hence the dict).
+        proxy_cost = CostTrackingLogger._as_dict(usage).get("cost") or header_cost
+        computed = (
+            non_cached_input * costs.input_cost_per_token
+            + (non_reasoning_output + reasoning) * costs.output_cost_per_token
+            + cached_read * read_price
+            + cache_creation * write_price
+        ) / Decimal(1_000_000)
+        if proxy_cost is not None and abs(computed - Decimal(str(proxy_cost))) > Decimal(str(proxy_cost)) / 100:
+            logger.warning(
+                "LLM cost differs from the proxy's by more than 1%%: model=%s deployment=%s computed=$%s proxy=$%s",
+                spec.name,
+                deployment,
+                computed,
+                proxy_cost,
+                extra={"mission_id": mission_id},
+            )

@@ -75,8 +75,13 @@ class _ProxyChat:
         model: str = "claude-opus-4-5",
         headers: dict[str, str] | None = None,
         stream: bool = False,
+        served: dict[str, Any] | None = None,
     ) -> None:
-        """Make one proxied call carrying the metadata ``SafeLiteLLM.from_spec`` sets, then await its callbacks."""
+        """Make one proxied call carrying the metadata ``SafeLiteLLM.from_spec`` sets, then await its callbacks.
+
+        ``served`` is what the proxy's stream hook writes in the first delta's
+        ``provider_specific_fields["litellm_served_model"]``.
+        """
 
         def answer(_: httpx.Request) -> httpx.Response:
             base = {"id": "chatcmpl-1", "created": 0, "model": model}
@@ -93,11 +98,11 @@ class _ProxyChat:
                     },
                 )
             chunk = {**base, "object": "chat.completion.chunk"}
+            first = {"role": "assistant", "content": "Bon"}
+            if served is not None:
+                first["provider_specific_fields"] = {"litellm_served_model": served}
             frames = [
-                {
-                    **chunk,
-                    "choices": [{"index": 0, "delta": {"role": "assistant", "content": "Bon"}, "finish_reason": None}],
-                },
+                {**chunk, "choices": [{"index": 0, "delta": first, "finish_reason": None}]},
                 {
                     **chunk,
                     "choices": [{"index": 0, "delta": {"content": "jour"}, "finish_reason": "stop"}],
@@ -258,6 +263,18 @@ class TestBillingThroughLitellm:
 
         assert mission.calls == [("llm_input_tokens", "chatbot_input", 3.0)]
 
+    async def test_a_stream_without_headers_is_billed_at_the_group_its_body_names(
+        self, proxy: _ProxyChat, mission: Recorder
+    ) -> None:
+        """A first token after the proxy's SSE keepalive ping leaves no header; its stream hook names the deployment."""
+        await proxy.call(
+            {"prompt_tokens": 20_000, "completion_tokens": 0, "total_tokens": 20_000},
+            stream=True,
+            served={"model_group": None, "model_id": "dep-sonnet-us"},
+        )
+
+        assert mission.calls == [("llm_input_tokens", "chatbot_input", 3.0)]
+
     @pytest.mark.parametrize(
         "headers",
         [{"x-litellm-model-group": "claude-haiku-9"}, {"x-litellm-model-id": "dep-unlisted"}, None],
@@ -288,6 +305,44 @@ class TestBillingThroughLitellm:
             ("llm_cached_tokens", "chatbot_cached_input", _credit(300, "0.25")),
             ("llm_cache_creation_tokens", "chatbot_cache_creation_input", _credit(200, "0.25")),
         ]
+
+    @pytest.mark.parametrize("stream", [False, True], ids=["completion", "stream"])
+    async def test_an_answer_replayed_from_the_proxy_cache_is_free(
+        self, proxy: _ProxyChat, mission: Recorder, stream: bool
+    ) -> None:
+        """The proxy's response cache replays the first call's usage without calling the provider."""
+        await proxy.call(CLAUDE_TURN, headers={"x-litellm-cache-key": "litellm.cache:4f258be7"}, stream=stream)
+
+        assert mission.calls == []
+
+    @pytest.mark.parametrize(
+        ("proxy_cost", "warned"), [(0.1005, False), (0.11, True)], ids=["half-percent", "ten-percent"]
+    )
+    @pytest.mark.parametrize("stream", [False, True], ids=["completion", "stream"])
+    async def test_a_gap_above_one_percent_with_the_proxy_cost_is_logged(
+        self,
+        proxy: _ProxyChat,
+        mission: Recorder,
+        logged: list[logging.LogRecord],
+        stream: bool,
+        proxy_cost: float,
+        warned: bool,
+    ) -> None:
+        """$0.10 computed (20,000 tokens at $5/M); the proxy states its price in a stream's usage, else in a header."""
+        usage: dict[str, Any] = {"prompt_tokens": 20_000, "completion_tokens": 0, "total_tokens": 20_000}
+        if stream:
+            usage["cost"] = proxy_cost
+
+        await proxy.call(usage, stream=stream, headers=None if stream else {"x-litellm-response-cost": str(proxy_cost)})
+
+        assert mission.calls == [("llm_input_tokens", "chatbot_input", 5.0)], (
+            "the computed price is still the one booked"
+        )
+        gaps = [r.getMessage() for r in logged if "differs from the proxy" in r.getMessage()]
+        assert len(gaps) == int(warned)
+        if warned:
+            assert "model=claude-opus-4-5" in gaps[0]
+            assert gaps[0].endswith(f"proxy=${proxy_cost}")
 
     async def test_nothing_is_booked_for_an_unpriced_model(self, proxy: _ProxyChat, mission: Recorder) -> None:
         await proxy.call({"prompt_tokens": 20_000, "completion_tokens": 0, "total_tokens": 20_000}, model="unpriced")
