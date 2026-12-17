@@ -432,18 +432,20 @@ class SafeLiteLLM(LiteLLM):
         return model_response
 
     def _served_model(self, response: Any) -> ModelInfo | None:
-        """Read which model group of the LiteLLM proxy answered, from its response headers.
+        """Read which model group of the LiteLLM proxy answered, from its response headers or stream body.
 
         The proxy stamps ``x-litellm-model-group`` with the group that served the call (the
-        fallback group after a fallback), read by :meth:`LiteLLMRegistry.served_route`. The body's
-        ``model`` cannot be trusted: on a stream the proxy restamps every chunk with the requested
-        model, fallback or not. A fallback is a served group other than the requested one (``self.id``).
+        fallback group after a fallback), read by :meth:`LiteLLMRegistry.served_route`, which falls
+        back to the group the proxy's stream hook writes in the first delta when a keepalive ping
+        sent the headers first. The body's ``model`` cannot be trusted: on a stream the proxy
+        restamps every chunk with the requested model, fallback or not. A fallback is a served group
+        other than the requested one (``self.id``).
 
         Args:
             response: A litellm completion or streaming chunk.
 
         Returns:
-            The served model, or None when the response carries no proxy headers.
+            The served model, or None when the response names no served group.
         """
         group, _ = LiteLLMRegistry.shared().served_route(response)
         if not group:

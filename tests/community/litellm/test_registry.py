@@ -408,6 +408,61 @@ class TestServedRoute:
 
         assert routes == [(None, "dep-blank"), ("a", "dep-a")], "a row without a group never replaces a known one"
 
+    @pytest.mark.parametrize(
+        ("served", "route"),
+        [
+            ({"model_group": "b", "model_id": "dep-b1"}, ("b", "dep-b1")),
+            ({"model_group": None, "model_id": "dep-b2"}, ("b", "dep-b2")),
+            ({"model_group": "b", "model_id": None}, ("b", None)),
+            ({"model_group": None, "model_id": "dep-new"}, (None, "dep-new")),
+            ({}, (None, None)),
+            ("b", (None, None)),
+        ],
+        ids=["group-and-deployment", "listed-deployment", "group-only", "unlisted-deployment", "empty", "not-a-dict"],
+    )
+    async def test_without_headers_the_route_the_proxy_wrote_in_the_stream_body(
+        self, monkeypatch: pytest.MonkeyPatch, served: Any, route: tuple[str | None, str | None]
+    ) -> None:
+        from litellm.types.utils import Choices, Delta, Message, ModelResponse, ModelResponseStream, StreamingChoices
+
+        registry = ProxyCatalogue(
+            monkeypatch, [row("a", deployment="dep-a"), row("b", deployment="dep-b1"), row("b", deployment="dep-b2")]
+        ).registry()
+        await registry.initialize("a")
+        fields = {"thought_signature": "sig", "litellm_served_model": served}
+        assembled = ModelResponse(choices=[Choices(message=Message(content="hi", provider_specific_fields=fields))])
+        chunk = ModelResponseStream(
+            choices=[StreamingChoices(delta=Delta(content="hi", provider_specific_fields=fields))]
+        )
+        chunk._hidden_params = {"additional_headers": {}}
+
+        assert (registry.served_route(assembled), registry.served_route(chunk)) == (route, route)
+
+    async def test_the_headers_win_over_the_stream_body(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from litellm.types.utils import Delta, ModelResponseStream, StreamingChoices
+
+        registry = ProxyCatalogue(monkeypatch, [row("a", deployment="dep-a"), row("b", deployment="dep-b1")]).registry()
+        await registry.initialize("a")
+        served = {"litellm_served_model": {"model_group": "b", "model_id": "dep-b1"}}
+        chunk = ModelResponseStream(
+            choices=[StreamingChoices(delta=Delta(content="hi", provider_specific_fields=served))]
+        )
+        chunk._hidden_params = {"additional_headers": {"llm_provider-x-litellm-model-id": "dep-a"}}
+
+        assert registry.served_route(chunk) == ("a", "dep-a")
+
+    async def test_a_chunk_without_the_stamp_has_no_route(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from litellm.types.utils import Delta, ModelResponseStream, StreamingChoices
+
+        registry = ProxyCatalogue(monkeypatch, [row("a", deployment="dep-a")]).registry()
+        await registry.initialize("a")
+        chunks = [
+            ModelResponseStream(choices=[StreamingChoices(delta=Delta(content="hi"))]),
+            ModelResponseStream(choices=[]),
+        ]
+
+        assert [registry.served_route(chunk) for chunk in chunks] == [(None, None), (None, None)]
+
     @pytest.mark.parametrize("response", [None, {"_hidden_params": {}}, "chatcmpl"], ids=["none", "dict", "str"])
     def test_an_object_that_is_not_a_litellm_response_has_no_route(self, response: Any) -> None:
         assert ProxyCatalogue.registry().served_route(response) == (None, None)
@@ -425,11 +480,11 @@ class TestModelNames:
     @pytest.mark.parametrize(
         ("served", "default"),
         [
-            (["zzz", "gpt-5.4-mini", "claude-sonnet-5"], "claude-sonnet-5"),
-            (["zzz", "claude-sonnet-4-5", "gpt-5-mini", "claude-haiku-4.5"], "claude-haiku-4.5"),
+            (["zzz", "gpt-6.2-sol", "claude-sonnet-5", "claude-sonnet-5.5"], "claude-sonnet-5.5"),
+            (["zzz", "gemini-3.8-flash", "claude-haiku-5.5"], "claude-haiku-5.5"),
             (["alpha", "zeta", "gpt-5"], "gpt-5"),
             (["some-model", "another-model"], "another-model"),
-            (["claude-haiku-4.5", "gpt-5.4-mini"], "gpt-5.4-mini"),
+            (["claude-haiku-5.5", "gpt-6.2-sol"], "gpt-6.2-sol"),
         ],
         ids=[
             "first-candidate",
@@ -515,6 +570,47 @@ class TestModelPicker:
             "image": f"{logo}anthropic.png",
         }
 
+    async def test_each_model_lists_its_levels_in_order_after_its_unsuffixed_name(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        ProxyCatalogue(
+            monkeypatch,
+            [
+                *self._by("Google", "gemini-4-neon-high", "gemini-4-neon-eu-low", "gemini-4-neon-medium"),
+                *self._by("Google", "gemini-4-neon-eu", "gemini-4-neon-low", "gemini-4-neon"),
+                *self._by("Zhipu AI", "GLM-5.3-high", "GLM-5.3-low", "GLM-5.3-medium"),
+                *self._by("anthropic", "claude-opus-5-xhigh", "claude-opus-5-high", "claude-opus-5.5-low"),
+                *self._by("anthropic", "claude-opus-5-low", "claude-opus-5-medium"),
+            ],
+        )
+
+        groups = await ProxyCatalogue.registry().build_model_groups()
+
+        assert [(g["label"], [o["label"] for o in g["options"]]) for g in groups] == [
+            (
+                "Anthropic",
+                [
+                    "Claude Opus 5 Low",
+                    "Claude Opus 5 Medium",
+                    "Claude Opus 5 High",
+                    "Claude Opus 5 Xhigh",
+                    "Claude Opus 5.5 Low",
+                ],
+            ),
+            (
+                "Google",
+                [
+                    "Gemini 4 Neon",
+                    "Gemini 4 Neon Low",
+                    "Gemini 4 Neon Medium",
+                    "Gemini 4 Neon High",
+                    "Gemini 4 Neon EU",
+                    "Gemini 4 Neon EU Low",
+                ],
+            ),
+            ("Zhipu AI", ["GLM 5.3 Low", "GLM 5.3 Medium", "GLM 5.3 High"]),
+        ]
+
     async def test_a_creator_slug_has_no_edge_dash_and_an_empty_one_is_unknown(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -541,6 +637,10 @@ class TestModelPicker:
             ("mistral-medium-2505", "Mistral Medium 2505"),
             ("Llama-4-Maverick", "Llama 4 Maverick"),
             ("grok-4-fast", "Grok 4 Fast"),
+            ("GLM-5.3-low", "GLM 5.3 Low"),
+            ("gemini-4-neon-eu-high", "Gemini 4 Neon EU High"),
+            ("claude-opus-5.5-eu-xhigh", "Claude Opus 5.5 EU Xhigh"),
+            ("gpt-6.2-sol-medium", "GPT 6.2 Sol Medium"),
             (" o3 ", "o3"),
             ("", ""),
         ],

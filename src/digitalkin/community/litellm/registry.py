@@ -8,7 +8,7 @@ from decimal import ROUND_HALF_EVEN, Decimal, InvalidOperation
 from typing import Any, ClassVar
 
 import httpx
-from litellm.types.utils import ModelResponseBase
+from litellm.types.utils import Choices, ModelResponse, ModelResponseBase, ModelResponseStream, StreamingChoices
 from pydantic import BaseModel, Field
 
 from digitalkin.community.litellm.model_specs import (
@@ -307,15 +307,14 @@ class LiteLLMRegistry:
     # Preference order of the setup form's pre-selected model. Only a name the proxy currently serves
     # is emitted: a literal default rots the day the proxy drops that model.
     DEFAULT_MODEL_CANDIDATES: ClassVar[tuple[str, ...]] = (
-        "claude-sonnet-5",
-        "gpt-5.4-mini",
+        "claude-sonnet-5.5",
+        "gpt-6.2-sol",
         "claude-haiku-5.5",
-        "claude-haiku-4.5",
-        "gemini-3.7-flash",
-        "gpt-5-mini",
-        "claude-sonnet-4-5",
+        "gemini-3.8-flash",
     )
     FAST_TIMEOUT: ClassVar[int] = 5
+    # Reasoning levels a proxy group name may end with, in the picker's order.
+    MODEL_LEVELS: ClassVar[tuple[str, ...]] = ("none", "minimal", "low", "medium", "high", "xhigh")
 
     _shared: ClassVar["LiteLLMRegistry | None"] = None
 
@@ -485,10 +484,14 @@ class LiteLLMRegistry:
         return self._deployment_groups.get(deployment_id)
 
     def served_route(self, response: Any) -> tuple[str | None, str | None]:
-        """The proxy model group and deployment that answered a call, from its response headers.
+        """The proxy model group and deployment that answered a call, from its response headers or body.
 
         litellm keeps the proxy headers, ``llm_provider-`` prefixed, in ``_hidden_params``. A stream
         from a proxy before litellm 1.88 names only its deployment; the group is then resolved here.
+        A stream whose first token comes after the proxy's first SSE keepalive ping carries no
+        ``x-litellm-*`` header at all; the proxy's stream hook then writes the same two values in
+        ``provider_specific_fields["litellm_served_model"]`` of the first and finish deltas, which
+        litellm keeps on the assembled message.
 
         Args:
             response: A litellm completion or streaming chunk.
@@ -499,13 +502,35 @@ class LiteLLMRegistry:
         # ``_hidden_params``, not the ``hidden_params`` property: litellm before 1.10x has no property.
         hidden = response._hidden_params if isinstance(response, ModelResponseBase) else None  # ruff: ignore[private-member-access]
         headers = hidden.get("additional_headers") if isinstance(hidden, dict) else None
-        if not isinstance(headers, dict):
+        if isinstance(headers, dict):
+            deployment = headers.get("llm_provider-x-litellm-model-id") or None
+            group = headers.get("llm_provider-x-litellm-model-group") or None
+            if group or deployment:
+                return group or (self._deployment_groups.get(deployment) if deployment else None), deployment
+        if not isinstance(response, (ModelResponse, ModelResponseStream)):
             return None, None
-        deployment = headers.get("llm_provider-x-litellm-model-id") or None
-        group = headers.get("llm_provider-x-litellm-model-group") or (
-            self._deployment_groups.get(deployment) if deployment else None
-        )
-        return group, deployment
+        for choice in response.choices:
+            if isinstance(choice, Choices):
+                fields = choice.message.provider_specific_fields
+            elif isinstance(choice, StreamingChoices):
+                fields = choice.delta.provider_specific_fields
+            else:
+                continue
+            served = fields.get("litellm_served_model") if isinstance(fields, dict) else None
+            if not isinstance(served, dict):
+                continue
+            deployment = served.get("model_id") or None
+            group = served.get("model_group") or (self._deployment_groups.get(deployment) if deployment else None)
+            if group or deployment:
+                # TODO(validate): SERVED-ROUTE-FROM-BODY a stream with no proxy header (first token after
+                # the SSE keepalive ping) still bills and labels the served group, a fallback included
+                logger.info(
+                    "[VALIDATE SERVED-ROUTE-FROM-BODY] Served route read from the stream body: group=%s deployment=%s",
+                    group,
+                    deployment,
+                )
+                return group, deployment
+        return None, None
 
     def try_get(self, name: str) -> ModelSpec | None:
         """Return a loaded model, or None.
@@ -556,9 +581,11 @@ class LiteLLMRegistry:
         served = set(names)
         return next((c for c in self.DEFAULT_MODEL_CANDIDATES if c in served), names[0])
 
-    @staticmethod
-    def _format_model_label(model_name: str) -> str:
+    @classmethod
+    def _format_model_label(cls, model_name: str) -> str:
         """Build a display label from a model slug (``claude-opus-4-5`` -> ``Claude Opus 4.5``).
+
+        Short words are acronyms (``GLM``, ``EU``) except reasoning levels (``Low``).
 
         Args:
             model_name: Raw model name.
@@ -581,9 +608,14 @@ class LiteLLMRegistry:
                 *(p.upper() if p == "api" else (p.capitalize() if p.isalpha() else p) for p in parts[1:]),
             ])
         if head == "claude":
-            return " ".join(["Claude", *(p.capitalize() if p.isalpha() else p for p in parts[1:])])
+            return " ".join([
+                "Claude",
+                *((p.upper() if p.lower() == "eu" else p.capitalize()) if p.isalpha() else p for p in parts[1:]),
+            ])
         return " ".join(
-            (p.upper() if len(p) <= 3 else p.capitalize()) if p.isalpha() else p  # ruff: ignore[magic-value-comparison]
+            (p.upper() if len(p) <= 3 and p.lower() not in cls.MODEL_LEVELS else p.capitalize())  # ruff: ignore[magic-value-comparison]
+            if p.isalpha()
+            else p
             for p in parts
         )
 
@@ -609,7 +641,7 @@ class LiteLLMRegistry:
             "mistral": "Mistral",
             "xai": "xAI",
         }
-        variant_rank = {"none": 1, "low": 2, "medium": 3, "high": 4, "xhigh": 5}
+        level_rank = {level: rank for rank, level in enumerate(self.MODEL_LEVELS, start=1)}
         by_creator: dict[str, dict[str, str]] = defaultdict(dict)
         creator_slugs: dict[str, str] = {}
         for item in await self._client.fetch_raw_models(timeout=self.FAST_TIMEOUT) or []:
@@ -625,18 +657,17 @@ class LiteLLMRegistry:
         groups: list[dict[str, Any]] = []
         for creator_label in sorted(by_creator):
             labels = by_creator[creator_label]
-            # Base models before their variants; variants by level (None < Low < ... < Xhigh).
-            sort_keys: dict[str, tuple[str, int, int]] = {}
+            # A model's unsuffixed name first, then its levels in MODEL_LEVELS order
+            # (claude-opus-5, -low, -medium, -high, -xhigh). Former "-thinking-<level>" and
+            # "-reasoning-<level>" names sort with their model the same way.
+            sort_keys: dict[str, tuple[str, int]] = {}
             for model_name, label in labels.items():
                 words = label.split()
-                sort_keys[model_name] = next(
-                    (
-                        (" ".join(words[:i]), 1, variant_rank.get(words[i + 1].lower(), 99))
-                        for i, word in enumerate(words)
-                        if word.lower() in {"thinking", "reasoning"} and i + 1 < len(words)
-                    ),
-                    (label, 0, 0),
-                )
+                rank = level_rank.get(words[-1].lower(), 0) if len(words) > 1 else 0
+                family = words[:-1] if rank else words
+                if rank and len(family) > 1 and family[-1].lower() in {"thinking", "reasoning"}:
+                    family = family[:-1]
+                sort_keys[model_name] = (" ".join(family), rank)
             image = (
                 "https://dk-hub-shared.s3.eu-north-1.amazonaws.com/public/models_creators_logo/"
                 f"{creator_slugs[creator_label]}.png"

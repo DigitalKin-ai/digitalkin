@@ -1,10 +1,12 @@
 """SafeLiteLLM reports which proxy model group answered a call.
 
-The LiteLLM proxy may serve a call from a fallback group. It says so only in its response headers
+The LiteLLM proxy may serve a call from a fallback group. It says so in its response headers
 (``x-litellm-model-group``; ``x-litellm-model-id`` alone on a stream before litellm 1.88), which
 litellm keeps in ``_hidden_params["additional_headers"]`` with an ``llm_provider-`` prefix. On a
 stream the proxy restamps every chunk's ``model`` with the requested group, so the headers are the
-only signal. ``test_safe_litellm_wire.py`` reads the same headers off real HTTP answers.
+signal, or, when an SSE keepalive ping sent the headers before the router chose a deployment, the
+``provider_specific_fields["litellm_served_model"]`` its stream hook writes in the first delta.
+``test_safe_litellm_wire.py`` reads the same headers off real HTTP answers.
 """
 
 import asyncio
@@ -108,6 +110,22 @@ class TestServedModelHeaders:
         chunk._hidden_params = hidden
 
         assert SafeLiteLLM(id="claude-opus-4-5")._parse_provider_response_delta(chunk).provider_data is None
+
+    @pytest.mark.parametrize(
+        ("served", "expected"),
+        [
+            pytest.param({"model_group": None, "model_id": "dep-sonnet"}, FALLBACK, id="fallback-deployment"),
+            pytest.param({"model_group": "claude-opus-4-5", "model_id": "dep-opus"}, DIRECT, id="requested-group"),
+        ],
+    )
+    @pytest.mark.usefixtures("registry")
+    def test_a_chunk_sent_after_a_keepalive_ping_reports_the_group_its_body_names(
+        self, served: dict[str, Any], expected: dict
+    ) -> None:
+        chunk = _chunk({})
+        chunk.choices[0].delta.provider_specific_fields = {"litellm_served_model": served}
+
+        assert SafeLiteLLM(id="claude-opus-4-5")._parse_provider_response_delta(chunk).provider_data == expected
 
 
 @pytest.mark.lifecycle
