@@ -14034,7 +14034,7 @@ Methods:
 - **`initialize`** – Load one model, or the whole catalogue once.
 - **`initialize_many`** – Load several models in a single /model/info round trip.
 - **`model_picker`** – DynamicField of a setup field choosing a proxy model.
-- **`served_route`** – The proxy model group and deployment that answered a call, from its response headers.
+- **`served_route`** – The proxy model group and deployment that answered a call, from its response headers or body.
 - **`shared`** – Process-wide registry, built from the environment on first use.
 - **`try_get`** – Return a loaded model, or None.
 
@@ -14230,9 +14230,9 @@ Returns:
 served_route(response: Any) -> tuple[str | None, str | None]
 ```
 
-The proxy model group and deployment that answered a call, from its response headers.
+The proxy model group and deployment that answered a call, from its response headers or body.
 
-litellm keeps the proxy headers, `llm_provider-` prefixed, in `_hidden_params`. A stream from a proxy before litellm 1.88 names only its deployment; the group is then resolved here.
+litellm keeps the proxy headers, `llm_provider-` prefixed, in `_hidden_params`. A stream from a proxy before litellm 1.88 names only its deployment; the group is then resolved here. A stream whose first token comes after the proxy's first SSE keepalive ping carries no `x-litellm-*` header at all; the proxy's stream hook then writes the same two values in `provider_specific_fields["litellm_served_model"]` of the first and finish deltas, which litellm keeps on the assembled message.
 
 Parameters:
 
@@ -15133,7 +15133,7 @@ Methods:
 - **`initialize`** – Load one model, or the whole catalogue once.
 - **`initialize_many`** – Load several models in a single /model/info round trip.
 - **`model_picker`** – DynamicField of a setup field choosing a proxy model.
-- **`served_route`** – The proxy model group and deployment that answered a call, from its response headers.
+- **`served_route`** – The proxy model group and deployment that answered a call, from its response headers or body.
 - **`shared`** – Process-wide registry, built from the environment on first use.
 - **`try_get`** – Return a loaded model, or None.
 
@@ -15329,9 +15329,9 @@ Returns:
 served_route(response: Any) -> tuple[str | None, str | None]
 ```
 
-The proxy model group and deployment that answered a call, from its response headers.
+The proxy model group and deployment that answered a call, from its response headers or body.
 
-litellm keeps the proxy headers, `llm_provider-` prefixed, in `_hidden_params`. A stream from a proxy before litellm 1.88 names only its deployment; the group is then resolved here.
+litellm keeps the proxy headers, `llm_provider-` prefixed, in `_hidden_params`. A stream from a proxy before litellm 1.88 names only its deployment; the group is then resolved here. A stream whose first token comes after the proxy's first SSE keepalive ping carries no `x-litellm-*` header at all; the proxy's stream hook then writes the same two values in `provider_specific_fields["litellm_served_model"]` of the first and finish deltas, which litellm keeps on the assembled message.
 
 Parameters:
 
