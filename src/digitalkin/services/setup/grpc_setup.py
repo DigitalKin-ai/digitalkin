@@ -134,7 +134,7 @@ class GrpcSetup(SetupStrategy, GrpcClientWrapper):
                 details,
             )
             raise ServerError(msg) from e
-        except (asyncio.TimeoutError, ConnectionError, OSError) as e:
+        except (TimeoutError, ConnectionError, OSError) as e:
             error_type = type(e).__name__
             msg = f"{error_type} in {operation}: {e}"
             logger.error(
@@ -318,9 +318,9 @@ class GrpcSetup(SetupStrategy, GrpcClientWrapper):
             The created setup with its initial version and structure.
 
         Raises:
-            ValueError: If name or content is missing, content holds a NaN or infinite number, or
-                output_format_spec or documentation is oversized.
-            ServerError: If gRPC operation fails.
+            ValueError: If name or content is missing, content holds a NaN or infinite number, an
+                output_format_spec reaches 4096 characters, or documentation is over 300.
+            ServerError: If gRPC operation fails, or the service refuses a name over 255 characters.
             SetupServiceError: If the result holds an OperationError or an unexpected error occurs.
         """
         if not setup_dict.get("name") or not isinstance(setup_dict.get("content"), dict):
@@ -356,7 +356,7 @@ class GrpcSetup(SetupStrategy, GrpcClientWrapper):
 
         Raises:
             ValueError: If setup_id, name or content is missing, content holds a NaN or infinite
-                number, or output_format_spec or documentation is oversized.
+                number, an output_format_spec reaches 4096 characters, or documentation is over 300.
             ServerError: If gRPC operation fails.
             SetupServiceError: If the result holds an OperationError or an unexpected error occurs.
         """
@@ -460,7 +460,7 @@ class GrpcSetup(SetupStrategy, GrpcClientWrapper):
 
         Raises:
             ValueError: If setup_id, version or content is missing, content holds a NaN or infinite
-                number, or output_format_spec or documentation is oversized.
+                number, an output_format_spec reaches 4096 characters, or documentation is over 300.
             ServerError: If gRPC operation fails.
             SetupServiceError: If the result holds an OperationError or an unexpected error occurs.
         """
@@ -523,8 +523,8 @@ class GrpcSetup(SetupStrategy, GrpcClientWrapper):
 
         Raises:
             ValueError: If setup_version_id is missing, no field is supplied, content is not an
-                object or holds a NaN or infinite number, or output_format_spec or documentation is
-                oversized.
+                object or holds a NaN or infinite number, an output_format_spec reaches 4096 characters,
+                or documentation is over 300.
             ServerError: If gRPC operation fails.
             SetupServiceError: If the result holds an OperationError or an unexpected error occurs.
         """
@@ -630,7 +630,7 @@ class GrpcSetup(SetupStrategy, GrpcClientWrapper):
             for result in GrpcErrorHandlerMixin.successful_results("ListSetupVersions", response.results):
                 try:
                     versions.append(SetupVersionData(**ProtoUtils.proto_to_dict(result.version, with_defaults=True)))
-                except (ValueError, json_format.Error) as error:  # ruff: ignore[try-except-in-loop]
+                except (ValueError, json_format.Error) as error:
                     logger.warning(
                         "[VALIDATE SETUP-LIST-SKIP-UNREADABLE] ListSetupVersions dropped version %s (%d bytes): %s",
                         result.identifier,

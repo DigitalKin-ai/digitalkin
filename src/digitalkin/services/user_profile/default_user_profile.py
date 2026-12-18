@@ -2,12 +2,21 @@
 
 from typing import Any, Literal
 
+from typing_extensions import deprecated
+
 from digitalkin.logger import logger
 from digitalkin.services.user_profile.user_profile_strategy import UserProfileStrategy
 
 
+@deprecated(
+    "DefaultUserProfile is deprecated: the local strategies are no longer kept equal to the services; "
+    "use the remote strategy (GrpcUserProfile)"
+)
 class DefaultUserProfile(UserProfileStrategy):
-    """Default user profile strategy with in-memory storage."""
+    """Deprecated: no longer kept equal to the user profile service; use GrpcUserProfile.
+
+    Default user profile strategy with in-memory storage.
+    """
 
     def __init__(
         self,

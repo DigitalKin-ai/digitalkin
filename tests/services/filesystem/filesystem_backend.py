@@ -202,7 +202,7 @@ class FilesystemBackend(filesystem_service_pb2_grpc.FilesystemServiceServicer):
             protovalidate.validate(request)
         except protovalidate.ValidationError as e:
             details = "; ".join(
-                f"{'.'.join(el.field_name for el in v.proto.field.elements) or v.proto.rule_id}: {v.proto.message}"
+                f"{'.'.join(el.field_name for el in (v.proto.field.elements if v.proto.field else ())) or v.proto.rule_id}: {v.proto.message}"
                 for v in e.violations
             )
             self.refused.append((rpc, details))

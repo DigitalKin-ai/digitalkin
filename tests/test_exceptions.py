@@ -22,7 +22,7 @@ import pytest
 from pydantic import ValidationError
 
 import digitalkin
-from digitalkin.core.exceptions import BulkheadFullError, RedisUnreachableError
+from digitalkin.core.exceptions import RedisUnreachableError
 from digitalkin.core.task_manager.redis.redis_client import RedisClient
 from digitalkin.exceptions import DigitalKinError
 from digitalkin.grpc_servers import exceptions as grpc_exceptions
@@ -114,7 +114,6 @@ class TestCatchContract:
 
     def test_every_sdk_exception_is_a_digitalkin_error(self) -> None:
         sdk_exceptions = [
-            BulkheadFullError,
             RedisUnreachableError,
             grpc_exceptions.CircuitOpenError,
             grpc_exceptions.M2MAtCapacityError,

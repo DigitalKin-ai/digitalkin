@@ -1,17 +1,16 @@
-"""ModuleFactory and QueueFactory: the two creation points every job goes through.
+"""ModuleFactory: the creation point every job goes through.
 
 ``ModuleFactory`` is judged on a real ``BaseModule`` subclass: what reaches the module context, not what a
-mock constructor was called with. ``QueueFactory`` is judged on where its size comes from.
+mock constructor was called with.
 """
 
 from __future__ import annotations
 
-import asyncio
 from typing import ClassVar
 
 import pytest
 
-from digitalkin.core.common import ModuleFactory, QueueFactory
+from digitalkin.core.common import ModuleFactory
 from digitalkin.models.module.tool_cache import ToolCache
 from tests.core.task_manager_harness import ProbeModule
 
@@ -112,53 +111,3 @@ class TestModuleFactoryValidation:
             ModuleFactory.create_module_instance(CountingModule, "job", "missions:a", "", "sv:1")
 
         assert CountingModule.built == 1
-
-
-@pytest.mark.unit
-class TestQueueFactory:
-    """``create_bounded_queue``: ``None`` reads ``QueueSettings.max_size``, 0 is unlimited, below 0 is refused."""
-
-    @pytest.mark.parametrize(
-        ("env", "asked", "expected"),
-        [
-            (None, None, 1000),
-            ("7", None, 7),
-            ("0", None, 0),
-            ("7", 3, 3),
-            ("7", 0, 0),
-            (None, 500, 500),
-        ],
-    )
-    def test_an_explicit_size_wins_over_the_setting_and_zero_is_a_size(
-        self, monkeypatch: pytest.MonkeyPatch, env: str | None, asked: int | None, expected: int
-    ) -> None:
-        if env is not None:
-            monkeypatch.setenv("DIGITALKIN_QUEUE_MAX_SIZE", env)
-
-        queue = QueueFactory.create_bounded_queue() if asked is None else QueueFactory.create_bounded_queue(asked)
-
-        assert type(queue) is asyncio.Queue
-        assert queue.maxsize == expected
-        assert queue.empty()
-        assert queue is not QueueFactory.create_bounded_queue(asked)
-
-    @pytest.mark.parametrize(("env", "asked"), [(None, -1), ("7", -500), ("-1", None)])
-    def test_a_negative_size_is_refused_whether_asked_or_configured(
-        self, monkeypatch: pytest.MonkeyPatch, env: str | None, asked: int | None
-    ) -> None:
-        if env is not None:
-            monkeypatch.setenv("DIGITALKIN_QUEUE_MAX_SIZE", env)
-
-        with pytest.raises(ValueError, match=r"^maxsize must be >= 0$"):
-            QueueFactory.create_bounded_queue(asked)
-
-    async def test_the_bound_is_the_one_asked_for(self) -> None:
-        """The size is passed as ``maxsize``: the queue is full at exactly that many items."""
-        queue = QueueFactory.create_bounded_queue(maxsize=2)
-
-        queue.put_nowait("a")
-        assert not queue.full()
-        queue.put_nowait("b")
-        assert queue.full()
-        with pytest.raises(asyncio.QueueFull):
-            queue.put_nowait("c")

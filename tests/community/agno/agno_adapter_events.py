@@ -499,6 +499,7 @@ class Wire:
             communication=Mock(),
             cost=Mock(),
             filesystem=Mock(),
+            graph=Mock(),
             identity=Mock(),
             registry=Mock(),
             secret=Mock(),
