@@ -63,7 +63,13 @@ cases:
           - status: terminé
           - { path: "$.event_types[?(@=='RUN_STARTED')]", count: 1 }
           - { path: "$.event_types[?(@=='RUN_FINISHED')]", count: 1 }
-          - { path: "$.events[?(@.type=='RUN_FINISHED')].outcome.type", not_equals: cancelled }
+      - kind: db
+        name: run terminé, pas arrêté (un run annulé est gardé en « stopped »)
+        vars: { run: '{{ saved.run }}' }
+        query: SELECT status FROM messages WHERE run_id = $run;
+        expect:
+          - rows: 1
+          - { path: '$[0].status', equals: completed }
 
   - name: la tâche finie reste réservée → un départ tardif ne la rejoue pas
     steps:

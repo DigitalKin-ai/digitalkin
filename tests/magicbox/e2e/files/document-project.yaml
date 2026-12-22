@@ -3,7 +3,7 @@
 # SDK : GrpcFilesystem (lecture puis mise à jour du même fichier d'une tâche à l'autre). Un projet perdu entre deux
 #       messages, ou une section écrasée, ne se voit que sur un vrai service de fichiers.
 id: files.document-project
-title: Créer un projet, ajouter deux sections en deux messages, exporter en LaTeX
+title: Créer un projet, ajouter deux sections en deux messages, exporter en DOCX
 tags: [files, m2m, kin, db, slow]
 requires:
   identities: [member]
@@ -42,19 +42,19 @@ cases:
           args: '{"project_id": "{{ saved.project }}", "title": "{{ item.titre }}", "content": "{{ item.texte }}"}'
           says: '{{ item.titre }}'
 
-  - name: export LaTeX → les deux sections, dans l'ordre
+  - name: export DOCX → les deux sections, dans l'ordre
     steps:
       - use: call_tool
         with:
           kin: '{{ saved.kin }}'
           mission: '{{ saved.mission }}'
           tool: '{{ saved.tool }}__export_project'
-          args: '{"project_id": "{{ saved.project }}", "format": "latex", "filename": "e2e-{{ run.tag }}"}'
-          says: Successfully exported to LATEX.
+          args: '{"project_id": "{{ saved.project }}", "format": "docx", "filename": "e2e-{{ run.tag }}"}'
+          says: Successfully exported to DOCX.
       - kind: files
         as: member
         mission: '{{ saved.mission }}'
-        name: '*e2e-{{ run.tag }}.tex'
+        name: '*e2e-{{ run.tag }}.docx'
         content: text
         expect:
           - { path: '$.files', length: 1 }

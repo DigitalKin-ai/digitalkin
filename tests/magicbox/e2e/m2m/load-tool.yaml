@@ -15,13 +15,19 @@ setup:
 cases:
   - name: load_manager charge l'outil → rangé pour cette conversation
     steps:
-      - use: call_tool
-        with:
-          kin: '{{ saved.kin }}'
-          tool: load_manager
-          args: '{"action": {"action": "tool", "setup_id": "{{ saved.tool_id }}"}}'
-          says: '{{ saved.tool }}__write_json'
-        save: { mission: $.mission_id }
+      # Pas de `call_tool` : il exige un résultat d'outil dans la conversation, vérifié à part (dernier cas).
+      - kind: kin_chat
+        as: member
+        kin: '{{ saved.kin }}'
+        message: |
+          Appelle l'outil `load_manager` une seule fois, avec exactement ces arguments JSON :
+          {"action": {"action": "tool", "setup_id": "{{ saved.tool_id }}"}}
+          N'appelle aucun autre outil. S'il refuse, ne réessaie pas. Réponds ensuite « fait » ou « refusé ».
+        timeout_s: 240
+        save: { mission: '$.mission_id' }
+        expect:
+          - status: terminé
+          - { path: "$.events[?(@.type=='TOOL_CALL_START' && @.toolCallName=='load_manager')]", count: 1 }
       - kind: db
         vars: { mission: '{{ saved.mission }}', tool: '{{ saved.tool_id }}' }
         query: |
@@ -49,3 +55,16 @@ cases:
           SELECT current_setup_version_id.content.tools.available_tools AS tools FROM type::record($kin);
         expect:
           - { path: '$[0].tools', length: 0 }
+
+  # L'appel est exécuté côté module (AgnoHitlRunner._load_paused_tools) : comme tout autre outil, il doit rendre un
+  # TOOL_CALL_RESULT, sans quoi la conversation garde un appel sans réponse.
+  - name: le résultat du chargement est dans la conversation, comme celui de tout outil
+    steps:
+      - kind: db
+        vars: { mission: '{{ saved.mission }}', fn: '{{ saved.tool }}__write_json' }
+        query: |
+          SELECT created_at, array::len(events[WHERE role = 'tool' AND string::contains(content ?? '', $fn)]) AS answers
+            FROM messages WHERE mission_id = type::record($mission) ORDER BY created_at LIMIT 1;
+        expect:
+          - rows: 1
+          - { path: '$[0].answers', equals: 1 }

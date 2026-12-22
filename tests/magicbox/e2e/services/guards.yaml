@@ -62,14 +62,30 @@ cases:
           also: '{{ saved.rag }}'
   - name: load_manager sur un service → refusé avec son vrai type, rien de chargé dans la conversation
     steps:
-      - use: call_tool
-        with:
-          kin: '{{ saved.kin }}'
-          tool: load_manager
-          args: '{"action": {"action": "tool", "setup_id": "{{ saved.svc }}"}}'
-          says: could not load setup
-          also: only tool setups
-        save: { mission_load: $.mission_id }
+      # Pas de `call_tool` : le résultat de `load_manager` n'est pas dans la conversation (voir m2m/load-tool), on lit
+      # celui que le modèle a reçu dans la session de l'agent.
+      - kind: kin_chat
+        as: member
+        kin: '{{ saved.kin }}'
+        message: |
+          Appelle l'outil `load_manager` une seule fois, avec exactement ces arguments JSON :
+          {"action": {"action": "tool", "setup_id": "{{ saved.svc }}"}}
+          N'appelle aucun autre outil. S'il refuse, ne réessaie pas. Réponds ensuite « fait » ou « refusé ».
+        timeout_s: 240
+        save: { mission_load: '$.mission_id' }
+        expect:
+          - status: terminé
+          - { path: "$.events[?(@.type=='TOOL_CALL_START' && @.toolCallName=='load_manager')]", count: 1 }
+      - kind: db
+        name: le modèle a reçu la raison du refus
+        vars: { mission: '{{ saved.mission_load }}' }
+        query: |
+          SELECT VALUE string::contains(<string> data, 'could not load setup')
+              AND string::contains(<string> data, 'only tool setups')
+            FROM storage WHERE context = type::record($mission) AND collection = 'agno_sessions';
+        expect:
+          - rows: 1
+          - { path: '$[0]', equals: true }
       - kind: db
         vars: { mission: '{{ saved.mission_load }}' }
         query: SELECT id FROM storage WHERE context = type::record($mission) AND collection = 'loaded_tools';

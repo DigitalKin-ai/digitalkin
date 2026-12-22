@@ -2,8 +2,9 @@
 #
 # SDK  : community/agno/hitl.py — l'outil déclaré par le client met le run en pause (RUN_FINISHED `interrupt`), la pause
 #        est rangée dans la collection `paused_runs` ; la réponse (message `tool` portant le toolCallId) la reprend.
-# Back : POST /v2/chat/stream `{messages, tools, forwardedProps}` ; la réponse SSE est lue en entier par l'étape `http`,
-#        les événements sont vérifiés dans `messages.events`.
+# Back : POST /v2/chat/stream `{messages, tools, forwardedProps}` ; la réponse SSE est lue en entier par l'étape `http`.
+#        Un run fini n'est gardé qu'en messages agrégés (`messages.events` : rôle, contenu, appels), sans ses événements :
+#        la pause se lit dans l'appel resté sans réponse et dans `paused_runs`.
 # `kin_chat` n'envoie pas d'outils client : les deux messages passent par `http`.
 id: runs.human-in-the-loop
 title: Le kin attend la réponse de l'utilisateur, puis reprend dans un nouveau run
@@ -23,7 +24,7 @@ vars:
 setup:
   - { use: kin, save: { kin: $.kin_id } }
 cases:
-  - name: le kin appelle l'outil du front → run fini en « interrupt », pause enregistrée
+  - name: le kin appelle l'outil du front → run fini en attente, pause enregistrée
     steps:
       - kind: http
         name: message avec l'outil du front
@@ -57,14 +58,14 @@ cases:
             LET $row = (SELECT run_id, status, events FROM messages WHERE mission_id = $m)[0];
             RETURN {
               status: $row.status,
-              call: $row.events[WHERE type = 'TOOL_CALL_START' AND toolCallName = 'ask_color'][0].toolCallId,
-              outcome: $row.events[WHERE type = 'RUN_FINISHED'][0].outcome.type,
+              call: array::flatten($row.events[WHERE role = 'assistant'].toolCalls)[WHERE `function`.name = 'ask_color'][0].id,
+              answers: array::len($row.events[WHERE role = 'tool']),
               paused: array::len((SELECT VALUE id FROM storage WHERE context = $m AND collection = 'paused_runs'))
             };
           expect:
             - { path: '$[0].status', equals: completed }
             - { path: '$[0].call', type: string }
-            - { path: '$[0].outcome', equals: interrupt }
+            - { path: '$[0].answers', equals: 0 }
             - { path: '$[0].paused', equals: 1 }
         save: { call: '$[0].call' }
 
@@ -92,18 +93,18 @@ cases:
           vars: { mission: '{{ vars.mission }}' }
           query: |
             LET $m = type::record($mission);
-            LET $rows = (SELECT status, events, created_at FROM messages WHERE mission_id = $m ORDER BY created_at);
+            LET $rows = (SELECT status, error_code, events, created_at FROM messages WHERE mission_id = $m ORDER BY created_at);
             RETURN {
               runs: array::len($rows),
               status: $rows[1].status,
-              errors: array::len($rows[1].events[WHERE type = 'RUN_ERROR']),
-              text: array::join($rows[1].events[WHERE type = 'TEXT_MESSAGE_CONTENT'].delta, ''),
+              error: $rows[1].error_code ?? '',
+              text: array::join($rows[1].events[WHERE role = 'assistant'].content, ' '),
               paused: array::len((SELECT VALUE id FROM storage WHERE context = $m AND collection = 'paused_runs'))
             };
           expect:
             - { path: '$[0].runs', equals: 2 }
             - { path: '$[0].status', equals: completed }
-            - { path: '$[0].errors', equals: 0 }
+            - { path: '$[0].error', equals: '' }
             - { path: '$[0].text', contains: 'TURQUOISE{{ run.tag }}' }
             - { path: '$[0].paused', equals: 0 }
 teardown:

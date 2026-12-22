@@ -5,7 +5,8 @@
 # Back : le code du module arrive tel quel au front et en base (messages.error_code).
 #
 # La version est changée en base après la configuration : c'est l'état que laisse un modèle retiré du catalogue ou un
-# module dont le schéma a changé, que ni l'api ni ConfigSetupModule ne laisseraient écrire.
+# module dont le schéma a changé, que ni l'api ni ConfigSetupModule ne laisseraient écrire. Le module garde un setup 600 s
+# en cache : le signal `invalidate` (gateway/invalidate-setup) lui fait relire la version cassée.
 id: runs.setup-broken
 title: Un kin dont le setup n'est plus valide échoue avec un code clair, puis remarche une fois réparé
 tags: [runs, errors, kin, db]
@@ -34,6 +35,16 @@ cases:
         save: { version: '$[0].version', content: '$[0].content' }
         expect:
           - { path: '$[0].content.agent_setup.model_name', type: string }
+      - kind: grpc
+        name: le module oublie la version gardée en cache
+        target: module:repo:archetype-ada
+        service: agentic_mesh_protocol.gateway.v1.GatewayService
+        method: SendSignal
+        metadata: { x-setup-id: '{{ saved.kin }}' }
+        request: { invalidate: { scope: SETUP } }
+        expect:
+          - code: OK
+          - { path: '$.response.success', equals: true }
       - kind: kin_chat
         as: member
         kin: '{{ saved.kin }}'

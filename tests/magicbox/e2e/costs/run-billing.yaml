@@ -39,8 +39,8 @@ cases:
             LET $rows = (SELECT * FROM costs WHERE mission_id = $m);
             LET $v = type::record($kin).current_setup_version_id;
             RETURN {
-              output: array::len($rows[WHERE name = 'chatbot_output']),
-              input: array::len($rows[WHERE name = 'chatbot_input']),
+              output: array::len($rows[WHERE type = 'TOKEN_OUTPUT']),
+              input: array::len($rows[WHERE type = 'TOKEN_INPUT']),
               pending: array::len($rows[WHERE mission_total_applied_at = NONE]),
               wrong_version: array::len($rows[WHERE setup_version_id != $v]),
               priced: array::len($rows[WHERE math::abs(cost - rate * quantity) > 0.000001]),

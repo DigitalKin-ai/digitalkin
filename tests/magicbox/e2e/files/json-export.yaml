@@ -37,23 +37,30 @@ cases:
           - { path: '$.files[0].json.code', equals: '{{ run.tag }}' }
           - { path: '$.files[0].json.n', equals: 42 }
 
-  - name: derrière — objet S3 présent, historique de la mission à jour
+  - name: derrière — objet S3 présent
     steps:
       - kind: db
-        vars: { file: '{{ saved.file }}', mission: '{{ saved.mission }}' }
-        query: |
-          RETURN {
-            uri: type::record($file).storage_uri,
-            histories: (SELECT VALUE string::contains(<string> data, 'e2e_rapport.json') FROM storage
-              WHERE context = type::record($mission) AND collection = 'file_history')
-          };
-        save: { uri: '$[0].uri' }
+        vars: { file: '{{ saved.file }}' }
+        query: RETURN type::record($file).storage_uri;
+        save: { uri: '$[0]' }
         expect:
-          - { path: '$[0].histories', length: 1 }
-          - { path: '$[0].histories[0]', equals: true }
+          - { path: '$[0]', type: string }
       - kind: s3
         action: head
         uri: '{{ saved.uri }}'
         expect:
           - { path: '$.exists', equals: true }
           - { path: '$.size_bytes', gte: 1 }
+
+  # L'outil doit déclarer la collection `file_history` dans sa configuration de stockage : sinon l'écriture échoue
+  # (« No schema registered for collection 'file_history' ») et FileHistoryMixin ne laisse qu'un avertissement.
+  - name: derrière — l'historique de la mission cite le fichier
+    steps:
+      - kind: db
+        vars: { mission: '{{ saved.mission }}' }
+        query: |
+          SELECT VALUE string::contains(<string> data, 'e2e_rapport.json') FROM storage
+            WHERE context = type::record($mission) AND collection = 'file_history';
+        expect:
+          - rows: 1
+          - { path: '$[0]', equals: true }

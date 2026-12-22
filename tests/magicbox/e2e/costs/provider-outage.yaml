@@ -57,11 +57,11 @@ cases:
           kind: db
           vars: { mission: '{{ saved.mission }}' }
           query: |
-            LET $rows = (SELECT name, quantity, cost, mission_total_applied_at FROM costs
+            LET $rows = (SELECT name, type, quantity, cost, mission_total_applied_at FROM costs
               WHERE mission_id = type::record($mission));
             LET $keys = array::map($rows, |$r| string::concat($r.name, '|', <string> $r.quantity));
             RETURN {
-              output: array::len($rows[WHERE name = 'chatbot_output']),
+              output: array::len($rows[WHERE type = 'TOKEN_OUTPUT']),
               duplicates: array::len($keys) - array::len(array::distinct($keys)),
               pending: array::len($rows[WHERE mission_total_applied_at = NONE])
             };
