@@ -48,6 +48,7 @@ class HealthcheckServicesTrigger(TriggerHandler, BaseMixin):
             "graph": context.graph.port,
             "registry": context.registry,
             "identity": context.identity,
+            "knowledge": context.knowledge,
             "communication": context.communication,
             "user_profile": context.user_profile,
             "secret": context.secret,

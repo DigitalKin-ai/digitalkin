@@ -32,6 +32,10 @@ class AgUiRunInput(Protocol):
     def tools(self) -> list[AgUiTool] | None:
         """Frontend tools available to the agent."""
 
+    @property
+    def context(self) -> list[AgUiContext]:
+        """Context entries; the back's ``connection_tools`` among them."""
+
 
 class AgUiStreamInput(DataTrigger):
     """AG-UI 1.0 ``RunAgentInput`` as a module input trigger.

@@ -268,6 +268,7 @@ class World:
             filesystem=DefaultFilesystem(*ids),
             graph=DefaultGraph(*ids),
             identity=DefaultIdentity(*ids),
+            knowledge=None,  # type: ignore[arg-type]
             registry=self.registry,
             secret=DefaultSecret(*ids),
             storage=self.storage,

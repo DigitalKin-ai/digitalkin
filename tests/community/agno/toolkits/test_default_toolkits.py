@@ -22,11 +22,13 @@ from digitalkin.community.agno.toolkits import (
     DefaultToolkits,
     GraphTools,
     KinsManager,
+    KnowledgeTools,
     LoadManager,
     ServicesManager,
     ToolsManager,
     UserProfileTools,
 )
+from digitalkin.services.knowledge import DefaultKnowledge
 from digitalkin.services.setup.default_setup import DefaultSetup
 from tests.community.agno.toolkits.toolkit_world import LoadRig, World
 
@@ -43,12 +45,13 @@ class Mission:
     """A module context with or without the optional services ``build`` looks at."""
 
     @staticmethod
-    def context(*, setup: bool = False, user_profile: bool = True) -> Any:
+    def context(*, setup: bool = False, user_profile: bool = True, knowledge: bool = False) -> Any:
         """Build the context.
 
         Args:
             setup: Wire a setup service (borrowed from the servicer in production).
             user_profile: Keep the user-profile service wired.
+            knowledge: Wire a knowledge service.
 
         Returns:
             The ``ModuleContext``.
@@ -58,6 +61,9 @@ class Mission:
             context.setup = DefaultSetup()
         if not user_profile:
             context.user_profile = None  # type: ignore[assignment]
+        if knowledge:
+            session = context.session
+            context.knowledge = DefaultKnowledge(session.mission_id, session.setup_id, session.setup_version_id)
         return context
 
     @staticmethod
@@ -72,7 +78,7 @@ class Mission:
 
 @pytest.mark.contract
 class TestBuild:
-    """``build`` returns ``[*tools, ChatHistoryTools?, UserProfileTools?, (three managers)?, LoadManager]``."""
+    """``build`` returns ``[*tools, ChatHistoryTools?, UserProfileTools?, KnowledgeTools?, (three managers)?, LoadManager]``."""
 
     @pytest.mark.parametrize(
         ("setup", "user_profile", "chat_history", "expected"),
@@ -97,6 +103,30 @@ class TestBuild:
         context = Mission.context(setup=setup, user_profile=user_profile)
 
         tools = DefaultToolkits.build(context, session_id="s1", chat_history=chat_history)
+
+        assert [type(tool) for tool in tools] == expected
+
+    @pytest.mark.parametrize(
+        ("setup", "expected"),
+        [
+            (False, [ChatHistoryTools, UserProfileTools, KnowledgeTools, LoadManager]),
+            (
+                True,
+                [
+                    ChatHistoryTools,
+                    UserProfileTools,
+                    KnowledgeTools,
+                    ToolsManager,
+                    ServicesManager,
+                    KinsManager,
+                    LoadManager,
+                ],
+            ),
+        ],
+        ids=["no-setup", "everything"],
+    )
+    def test_a_wired_knowledge_service_adds_its_toolkit_after_the_profile(self, setup: bool, expected: list[type]) -> None:
+        tools = DefaultToolkits.build(Mission.context(setup=setup, knowledge=True), session_id="s1")
 
         assert [type(tool) for tool in tools] == expected
 

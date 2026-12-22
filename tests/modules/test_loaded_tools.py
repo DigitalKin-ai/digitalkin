@@ -113,7 +113,7 @@ class TestLoadedToolStorePersistence:
 
         assert logs.problems() == []
         assert logs.at(logging.INFO, "LoadedToolStore:") == [
-            *(f"LoadedToolStore: persisted loaded tool '{sid}'" for sid in (FILES, DOCS, FILES, FILES)),
+            *(f"LoadedToolStore: persisted '{sid}'" for sid in (FILES, DOCS, FILES, FILES)),
             f"LoadedToolStore: 2 loaded tool(s) to rehydrate: ['{FILES}', '{DOCS}']",
         ]
         assert [(r.context, r.collection, r.record_id, r.data) for r in storage.storage.values()] == [
@@ -175,7 +175,7 @@ class TestLoadedToolStoreFailSoft:
             (
                 "LoadedToolStore: collection 'loaded_tools' is not registered on this module "
                 "(add LOADED_TOOLS_STORAGE_CONFIG to services_config_params); "
-                f"tool '{DOCS}' will not survive the current turn"
+                f"'{DOCS}' will not survive the current turn"
             )
         ]
 
@@ -191,7 +191,7 @@ class TestLoadedToolStoreFailSoft:
 
         assert saved is False
         assert logs.problems() == [
-            f"LoadedToolStore: could not persist loaded tool '{DOCS}'; it will not survive this turn"
+            f"LoadedToolStore: could not persist '{DOCS}'; it will not survive this turn"
         ]
         assert logs.at(logging.INFO, "persisted") == []
         storage.down.clear()
@@ -424,3 +424,50 @@ class TestRehydrateLoadedTools:
         assert list(context.tool_cache.dynamic) == ([] if outage == "list" else [FILES])
         storage.down.clear()
         assert await LoadedToolStore(storage).list_setup_ids() == [REVOKED, FILES]
+
+
+@pytest.mark.lifecycle
+class TestLoadedConnections:
+    """A loaded connection shares the ``loaded_tools`` collection, so modules register nothing new."""
+
+    async def test_a_connection_round_trips_apart_from_the_tools(self, stage: Stage) -> None:
+        """Each list reads only its own ids, whatever else the collection holds."""
+        storage = CappedStorage(MISSION)
+        await LoadedToolStore(storage).save(DOCS)
+        context = stage.turn(storage)
+
+        assert await context.persist_loaded_connection("conn_1") is True
+        assert await context.loaded_connection_ids() == ["conn_1"]
+        assert await LoadedToolStore(storage).list_setup_ids() == [DOCS]
+        assert [(r.record_id, r.data) for r in storage.storage.values()] == [
+            (DOCS, LoadedToolRecord(setup_id=DOCS)),
+            ("conn_1", LoadedToolRecord(connection_id="conn_1")),
+        ]
+
+    async def test_a_forgotten_connection_leaves_the_mission(self, stage: Stage) -> None:
+        storage = CappedStorage(MISSION)
+        context = stage.turn(storage)
+        await context.persist_loaded_connection("conn_1")
+
+        await context.forget_loaded_connection("conn_1")
+
+        assert await stage.turn(CappedStorage(MISSION)).loaded_connection_ids() == []
+
+    async def test_without_the_collection_a_connection_lasts_the_turn(self, stage: Stage) -> None:
+        """A module that never registered the collection keeps the old behaviour, at no storage call."""
+        storage = CappedStorage(MISSION, registered=False)
+        context = stage.turn(storage)
+
+        assert await context.persist_loaded_connection("conn_1") is False
+        assert await context.loaded_connection_ids() == []
+        assert storage.backend_calls == []
+
+    async def test_rehydrating_tools_never_drops_a_connection(self, stage: Stage) -> None:
+        """A connection record is not a setup: the tool rehydration neither resolves nor forgets it."""
+        storage = CappedStorage(MISSION)
+        await LoadedToolStore(storage).save_connection("conn_1")
+
+        assert await stage.turn(storage).rehydrate_loaded_tools() == 0
+
+        assert stage.registry.calls == []
+        assert await LoadedToolStore(storage).list_connection_ids() == ["conn_1"]

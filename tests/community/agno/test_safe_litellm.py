@@ -236,6 +236,26 @@ def _cached_model() -> SafeLiteLLM:
 
 @pytest.mark.unit
 class TestPromptCaching:
+    @pytest.mark.parametrize(
+        ("model_id", "marked"),
+        [
+            ("claude-sonnet-5", True),
+            ("claude-haiku-4.5", True),
+            ("claude-opus-5.5-eu", True),
+            # LiteLLM turns the system prompt + tools markers into a Vertex cachedContent; the newest message's is ignored.
+            ("gemini-3.8-flash", True),
+            ("gemini-3.7-flash-reasoning-high", True),
+            ("gemini-3-1-pro", True),
+            # Vertex answers 400 "does not support explicit context caching".
+            ("gemini-4-argon", False),
+            ("gemini-4-neon-eu", False),
+            ("gemini-2.5-pro", False),
+            ("gpt-5", False),
+        ],
+    )
+    def test_model_family_detection(self, model_id: str, marked: bool) -> None:
+        assert SafeLiteLLM.uses_cache_markers(model_id) is marked
+
     def test_a_multi_turn_request_marks_the_first_system_prompt_and_the_newest_turn_only(self) -> None:
         """Anthropic takes four breakpoints: the tools, the system prompt and the newest turn use three."""
         messages = [

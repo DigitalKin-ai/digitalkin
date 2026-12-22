@@ -46,6 +46,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from digitalkin.community.agno.db import StorageDb
 from digitalkin.community.agno.models import AgUiRunInput, PauseInfo
+from digitalkin.community.agno.toolkits.connection import ConnectionCatalog
 from digitalkin.models.settings.agui import get_agui_settings
 
 if TYPE_CHECKING:
@@ -787,6 +788,11 @@ class AgnoHitlRunner:
             ``None`` on completion or no actionable input; a :class:`PauseInfo`
             on pause.
         """
+        # Before a resume too: the resumed run reads the same instructions and tools as the one it continues.
+        if self._tool_loader is not None:
+            entries = ConnectionCatalog.from_context(input_data.context)
+            self._tool_loader.offer_connections(entries)
+            await self._tool_loader.restore_connections(entries)
         resumed, pause_info = await self.try_resume(input_data=input_data, send=send)
         if resumed:
             if pause_info is not None and context is not None:

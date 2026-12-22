@@ -295,6 +295,7 @@ class Contexts:
             filesystem=None,  # type: ignore[arg-type]
             graph=None,  # type: ignore[arg-type]
             identity=None,  # type: ignore[arg-type]
+            knowledge=None,  # type: ignore[arg-type]
             registry=registry,
             secret=None,  # type: ignore[arg-type]
             storage=storage,

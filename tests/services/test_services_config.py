@@ -26,6 +26,7 @@ from digitalkin.services.cost import DefaultCost, GrpcCost
 from digitalkin.services.filesystem import DefaultFilesystem, GrpcFilesystem
 from digitalkin.services.graph import DefaultGraph, GrpcGraph
 from digitalkin.services.identity import DefaultIdentity
+from digitalkin.services.knowledge import DefaultKnowledge, GrpcKnowledge
 from digitalkin.services.registry import DefaultRegistry, GrpcRegistry
 from digitalkin.services.secret import DefaultSecret, GrpcSecret
 from digitalkin.services.services_config import ServicesConfig
@@ -54,6 +55,7 @@ class Wiring:
         ("graph", DefaultGraph, GrpcGraph),
         ("identity", DefaultIdentity, DefaultIdentity),
         ("communication", DefaultCommunication, GrpcCommunication),
+        ("knowledge", DefaultKnowledge, GrpcKnowledge),
         ("user_profile", DefaultUserProfile, GrpcUserProfile),
         ("secret", DefaultSecret, GrpcSecret),
     )
@@ -157,6 +159,7 @@ class TestStrategyTable:
             "graph": config.graph,
             "identity": config.identity,
             "communication": config.communication,
+            "knowledge": config.knowledge,
             "user_profile": config.user_profile,
             "secret": config.secret,
         }[name] is expected
@@ -164,7 +167,7 @@ class TestStrategyTable:
         assert (strategy.mission_id, strategy.setup_id, strategy.setup_version_id) == Wiring.IDS
         await strategy.close()
 
-    def test_the_valid_names_are_the_nine_documented_services(self) -> None:
+    def test_the_valid_names_are_the_ten_documented_services(self) -> None:
         assert ServicesConfig.valid_strategy_names() == {row[0] for row in Wiring.TABLE}
 
 
@@ -192,7 +195,7 @@ class TestOverridesAndRefusals:
             local.init_strategy("telemetry", *Wiring.IDS)
 
     @pytest.mark.parametrize("name", ["", "costs", "Cost", "task_manager", "setup"])
-    def test_a_name_outside_the_nine_services_is_refused(self, name: str) -> None:
+    def test_a_name_outside_the_ten_services_is_refused(self, name: str) -> None:
         """``task_manager`` and ``setup`` are context attributes but live outside ``ServicesConfig``."""
         config = ServicesConfig(services_config_params=Wiring.params())
 
@@ -246,7 +249,7 @@ class TestOverridesAndRefusals:
 
 @pytest.mark.unit
 class TestSingletonCache:
-    """``registry`` and ``communication`` carry no per-request id: one instance per config, a new one otherwise."""
+    """``registry``, ``communication`` and ``knowledge`` carry no per-request id: one instance per config, a new one otherwise."""
 
     @pytest.mark.parametrize(("name", "local", "_remote"), Wiring.TABLE, ids=[row[0] for row in Wiring.TABLE])
     def test_only_the_stateless_services_are_shared_between_two_tasks(
@@ -257,7 +260,7 @@ class TestSingletonCache:
         first = config.init_strategy(name, *Wiring.IDS)
         second = config.init_strategy(name, *Wiring.OTHER_IDS)
 
-        assert (first is second) is (name in {"registry", "communication"})
+        assert (first is second) is (name in {"registry", "communication", "knowledge"})
         assert type(second) is local
         if first is not second:
             assert (second.mission_id, second.setup_id, second.setup_version_id) == Wiring.OTHER_IDS
@@ -517,13 +520,14 @@ class TestClosing:
         assert sorted(ledger.closed) == ["cost", "filesystem", "graph", "identity", "secret", "storage", "user_profile"]
         assert second.registry is first.registry
         assert second.communication is first.communication
+        assert second.knowledge is first.knowledge
 
         await second.cleanup()
         await config.update_mode(ServicesMode.LOCAL)
 
         assert sorted(ledger.closed) == sorted(
             2 * ["cost", "filesystem", "graph", "identity", "secret", "storage", "user_profile"]
-            + ["communication", "registry"]
+            + ["communication", "knowledge", "registry"]
         )
 
     async def test_one_strategy_failing_to_close_does_not_leak_the_others(self) -> None:
