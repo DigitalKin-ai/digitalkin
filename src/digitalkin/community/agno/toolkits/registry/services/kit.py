@@ -81,7 +81,16 @@ class ServicesManager(RegistryObjectToolKit):
                 "version and map without the configuration; it refuses a map too large to return, then "
                 "call it with structure=false. Every action that writes content (create, "
                 "update, patch, append) requires that map: you write it yourself, describing what "
-                "each key is for — it is how other agents find their way around the configuration."
+                "each key is for — it is how other agents find their way around the configuration. "
+                "DRAFTS: for a large or exploratory edit, 'open_draft' a working copy; every action on that service "
+                "then reads and writes the draft, and the published service stays untouched until 'publish_draft' "
+                "cuts it as one version ('discard_draft' drops it); to rename the service, pass the new name to "
+                "publish_draft. 'get' and 'load' with published=true read the published version while your draft "
+                "is open. The metadata of every action on a service's content carries 'target': draft or "
+                "published, and 'draft_expires_in_minutes'. "
+                "After 1 h without a write, another mission can replace the draft; your next write is then "
+                "refused once: read the service with 'get' before writing again. If another mission holds a "
+                "draft, wait or ask the user: do not retry."
             ),
             entrypoint=self.services_manager,
             display_name="Services Manager",

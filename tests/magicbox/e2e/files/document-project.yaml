@@ -1,0 +1,71 @@
+# Un document construit en plusieurs messages : le projet vit dans un fichier que chaque appel relit et réécrit.
+#
+# SDK : GrpcFilesystem (lecture puis mise à jour du même fichier d'une tâche à l'autre). Un projet perdu entre deux
+#       messages, ou une section écrasée, ne se voit que sur un vrai service de fichiers.
+id: files.document-project
+title: Créer un projet, ajouter deux sections en deux messages, exporter en LaTeX
+tags: [files, m2m, kin, db, slow]
+requires:
+  identities: [member]
+  modules: ['repo:archetype-ada', 'repo:tool-rag-methods', 'repo:tool-document-manager']
+setup:
+  - { use: kin_documents, save: { kin: $.kin_id, tool: $.tool } }
+cases:
+  - name: create_project → projet rangé dans les fichiers de la mission
+    steps:
+      - use: call_tool
+        with:
+          kin: '{{ saved.kin }}'
+          tool: '{{ saved.tool }}__create_project'
+          args: '{"name": "e2e {{ run.tag }}", "title": "Rapport {{ run.tag }}"}'
+          says: "Successfully created document project 'e2e {{ run.tag }}'"
+        save: { mission: $.mission_id }
+      - kind: db
+        vars: { mission: '{{ saved.mission }}' }
+        query: |
+          SELECT VALUE string::split(name, '/')[1] FROM files
+            WHERE context = type::record($mission) AND string::ends_with(name, '/source.json');
+        save: { project: '$[0]' }
+        expect:
+          - rows: 1
+
+  - name: 'section « {{ item.titre }} » ajoutée dans un nouveau message'
+    each:
+      - { titre: Alpha, texte: 'Premier contenu.' }
+      - { titre: Beta, texte: 'Second contenu.' }
+    steps:
+      - use: call_tool
+        with:
+          kin: '{{ saved.kin }}'
+          mission: '{{ saved.mission }}'
+          tool: '{{ saved.tool }}__add_section'
+          args: '{"project_id": "{{ saved.project }}", "title": "{{ item.titre }}", "content": "{{ item.texte }}"}'
+          says: '{{ item.titre }}'
+
+  - name: export LaTeX → les deux sections, dans l'ordre
+    steps:
+      - use: call_tool
+        with:
+          kin: '{{ saved.kin }}'
+          mission: '{{ saved.mission }}'
+          tool: '{{ saved.tool }}__export_project'
+          args: '{"project_id": "{{ saved.project }}", "format": "latex", "filename": "e2e-{{ run.tag }}"}'
+          says: Successfully exported to LATEX.
+      - kind: files
+        as: member
+        mission: '{{ saved.mission }}'
+        name: '*e2e-{{ run.tag }}.tex'
+        content: text
+        expect:
+          - { path: '$.files', length: 1 }
+          - { path: '$.files[0].text', matches: '(?s)Premier contenu\..*Second contenu\.' }
+
+  - name: projet inconnu → l'outil le dit, le run se termine
+    steps:
+      - use: call_tool
+        with:
+          kin: '{{ saved.kin }}'
+          mission: '{{ saved.mission }}'
+          tool: '{{ saved.tool }}__add_section'
+          args: '{"project_id": "inconnu-{{ run.tag }}", "title": "X", "content": "x"}'
+          says: 'Project not found: inconnu-{{ run.tag }}'

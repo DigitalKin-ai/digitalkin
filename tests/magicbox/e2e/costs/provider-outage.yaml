@@ -1,0 +1,77 @@
+# Le service de facturation tombe pendant un run : les coûts attendent, puis partent une seule fois.
+#
+# SDK : GrpcCost — un refus passager met le coût de côté sous sa clé (`[VALIDATE COST-PARKED]`, `outbox:cost`) et le renvoie
+#       au prochain succès ou avant `stream.end`. Facturer deux fois ou jamais serait invisible pour l'utilisateur.
+# Coupure de 25 s pendant la réponse : le run peut finir normalement ou en erreur, les coûts doivent tomber juste.
+id: costs.provider-outage
+title: Panne du provider pendant un run — chaque coût est facturé une fois, aucun n'est perdu
+tags: [costs, resilience, redis, kin, db, slow]
+requires:
+  identities: [member]
+  modules: ['repo:archetype-ada', 'repo:tool-rag-methods']
+  disruptive: true
+setup:
+  - { use: kin, save: { kin: $.kin_id } }
+cases:
+  - name: provider arrêté 25 s pendant la réponse → coûts complets et sans doublon
+    steps:
+      - kind: kin_chat
+        as: member
+        kin: '{{ saved.kin }}'
+        message: 'e2e-{{ run.tag }} — Sans outil, écris un texte de 250 mots sur les ponts.'
+        until: started
+        timeout_s: 120
+        save: { mission: '$.mission_id', run: '$.run_id' }
+      - kind: wait
+        every_s: 1
+        timeout_s: 60
+        until:
+          kind: redis
+          command: XLEN
+          key: 'task:{{ saved.run }}:stream'
+          expect: [{ path: '$', gte: 8 }]
+      - { kind: service, service: node-service-provider, action: stop, for_s: 25 }
+      - kind: logs
+        name: la panne a bien touché la facturation (sinon le cas ne prouve rien)
+        services: ['repo:archetype-ada']
+        match: '\[VALIDATE COST-PARKED\]'
+        since: case
+        within_s: 60
+      # Pas de `kin_wait` : il refuse un run fini en erreur, permis ici.
+      - kind: wait
+        name: le run est fini, bien ou mal
+        every_s: 3
+        timeout_s: 180
+        until:
+          kind: db
+          vars: { run: '{{ saved.run }}' }
+          query: SELECT status FROM messages WHERE run_id = $run;
+          expect:
+            - rows: 1
+            - { path: '$[0].status', not_equals: streaming }
+      - kind: wait
+        name: un coût de sortie, aucun doublon
+        every_s: 3
+        timeout_s: 90
+        until:
+          kind: db
+          vars: { mission: '{{ saved.mission }}' }
+          query: |
+            LET $rows = (SELECT name, quantity, cost, mission_total_applied_at FROM costs
+              WHERE mission_id = type::record($mission));
+            LET $keys = array::map($rows, |$r| string::concat($r.name, '|', <string> $r.quantity));
+            RETURN {
+              output: array::len($rows[WHERE name = 'chatbot_output']),
+              duplicates: array::len($keys) - array::len(array::distinct($keys)),
+              pending: array::len($rows[WHERE mission_total_applied_at = NONE])
+            };
+          expect:
+            - { path: '$[0].output', gte: 1 }
+            - { path: '$[0].duplicates', equals: 0 }
+            - { path: '$[0].pending', equals: 0 }
+      - kind: logs
+        name: aucun coût perdu à la fermeture
+        services: ['repo:archetype-ada']
+        match: '\[VALIDATE COST-LOST\]'
+        since: case
+        absent: true

@@ -1,0 +1,51 @@
+# Signal `invalidate` : le module relit une configuration changée sans passer par lui.
+#
+# SDK : GatewayServicer.SendSignal → invalidate {scope} ; SETUP vise le setup de `x-setup-id`. Le cache dure 600 s :
+#       avant le signal, l'ancienne configuration répond encore, ce qui est attendu.
+# La règle est changée en base, comme le ferait une réparation à la main ; aucune route ne prévient alors le module.
+id: gateway.invalidate-setup
+title: Le signal invalidate SETUP fait relire la configuration au module
+tags: [gateway, setup, grpc, kin, db]
+requires:
+  identities: [member]
+  modules: ['repo:archetype-ada', 'repo:tool-rag-methods']
+setup:
+  - { use: kin, save: { kin: $.kin_id } }
+cases:
+  - name: configuration changée en base → suivie après le signal
+    steps:
+      - kind: kin_chat
+        name: premier message (la configuration entre en cache)
+        as: member
+        kin: '{{ saved.kin }}'
+        message: Réponds en une phrase, sans outil, à « bonjour ».
+        expect:
+          - status: terminé
+      - kind: db
+        vars: { kin: '{{ saved.kin }}', rule: 'Terminer chaque réponse par le mot SIGNAL{{ run.tag }}' }
+        query: |
+          LET $v = type::record($kin).current_setup_version_id;
+          UPDATE $v SET content.agent_setup.instructions.non_negotiable_rules.rules += $rule;
+          RETURN array::last($v.content.agent_setup.instructions.non_negotiable_rules.rules);
+        expect:
+          - { path: '$[0]', contains: 'SIGNAL{{ run.tag }}' }
+      - kind: grpc
+        target: module:repo:archetype-ada
+        service: agentic_mesh_protocol.gateway.v1.GatewayService
+        method: SendSignal
+        metadata: { x-setup-id: '{{ saved.kin }}' }
+        request: { invalidate: { scope: SETUP } }
+        expect:
+          - code: OK
+          - { path: '$.response.success', equals: true }
+      - kind: logs
+        services: ['repo:archetype-ada']
+        match: 'Cache invalidated: SETUP setup_id={{ saved.kin }}'
+        since: case
+      - kind: kin_chat
+        as: member
+        kin: '{{ saved.kin }}'
+        message: Réponds en une phrase, sans outil, à « bonsoir ».
+        expect:
+          - status: terminé
+          - { path: '$.text', contains: 'SIGNAL{{ run.tag }}' }

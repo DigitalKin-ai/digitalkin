@@ -1,0 +1,62 @@
+# Un run est facturé une fois, avant que le front ne le voie fini.
+#
+# SDK  : GrpcCost.add (une clé d'idempotence par coût), envoi avant `stream.end`, file `outbox:cost` vide quand tout passe.
+# Back : lignes `costs`, événement `cost.created`, total de la mission (l'exactly-once du back a sa propre suite :
+#        credits/costs-exactly-once).
+# Le nombre de lignes n'est pas fixé : le titre de la conversation est un appel au modèle de plus.
+id: costs.run-billing
+title: Les coûts d'un run sont enregistrés, publiés et additionnés une seule fois
+tags: [costs, bus, redis, kin, db]
+requires:
+  identities: [member]
+  modules: ['repo:archetype-ada', 'repo:tool-rag-methods']
+setup:
+  - { use: kin, save: { kin: $.kin_id } }
+cases:
+  - name: message simple → coûts en base à la bonne version, publiés sur le bus, total exact
+    steps:
+      - kind: kin_chat
+        as: member
+        kin: '{{ saved.kin }}'
+        message: Réponds en une phrase, sans outil.
+        save: { mission: '$.mission_id' }
+        expect:
+          - status: terminé
+      - kind: bus
+        event: cost.created
+        where: { '$.data.missionId': { equals: '{{ saved.mission }}' } }
+        count: { gte: 2 }
+        within_s: 30
+      - kind: wait
+        name: tous les coûts appliqués à la mission, total égal à leur somme
+        every_s: 2
+        timeout_s: 60
+        until:
+          kind: db
+          vars: { mission: '{{ saved.mission }}', kin: '{{ saved.kin }}' }
+          query: |
+            LET $m = type::record($mission);
+            LET $rows = (SELECT * FROM costs WHERE mission_id = $m);
+            LET $v = type::record($kin).current_setup_version_id;
+            RETURN {
+              output: array::len($rows[WHERE name = 'chatbot_output']),
+              input: array::len($rows[WHERE name = 'chatbot_input']),
+              pending: array::len($rows[WHERE mission_total_applied_at = NONE]),
+              wrong_version: array::len($rows[WHERE setup_version_id != $v]),
+              priced: array::len($rows[WHERE math::abs(cost - rate * quantity) > 0.000001]),
+              total_ok: math::abs(math::sum($rows.cost) - ($m.metadata.total_cost ?? 0)) < 0.000001
+            };
+          expect:
+            - { path: '$[0].output', gte: 1 }
+            - { path: '$[0].input', gte: 1 }
+            - { path: '$[0].pending', equals: 0 }
+            - { path: '$[0].wrong_version', equals: 0 }
+            - { path: '$[0].priced', equals: 0 }
+            - { path: '$[0].total_ok', equals: true }
+      - kind: logs
+        name: aucun coût mis de côté ni perdu
+        services: ['repo:archetype-ada']
+        # L'id de mission est sur une autre ligne du log JSON : un motif qui l'exige ne trouverait jamais rien.
+        match: '\[VALIDATE COST-(PARKED|LOST)\]'
+        since: case
+        absent: true

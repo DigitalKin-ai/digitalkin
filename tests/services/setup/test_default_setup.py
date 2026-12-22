@@ -10,6 +10,7 @@ from __future__ import annotations
 import contextlib
 import datetime as dt
 import operator
+import time
 from typing import Any
 
 import pytest
@@ -64,10 +65,14 @@ class TestCreateAndRead:
             "module_id": "local",
             "status": RegistrySetupStatus.READY,
             "visibility": Visibility.PRIVATE,
+            "draft_setup_version_id": None,
+            "draft_mission_id": None,
+            "draft_expires_at": None,
         }
         assert version.model_dump(exclude={"id", "creation_date"}) == {
             "setup_id": created.id,
             "version": "1.0.0",
+            "draft": False,
             "documentation": "the house voice",
             "content": {"llm": {"provider": "litellm"}, "tools": [{"name": "a"}]},
             "structure": {"llm.provider": "which backend routes the call", "absent.key": "kept unjudged"},
@@ -304,6 +309,7 @@ class TestVersionHistory:
         assert fetched.model_dump(exclude={"id", "creation_date"}) == {
             "setup_id": created.id,
             "version": "9.0.0",
+            "draft": False,
             "documentation": "ninth",
             "content": {"v": 9},
             "structure": {"v": "the v knob"},
@@ -427,7 +433,7 @@ class TestVersionHistory:
         # The serving version is neither the newest nor the first of the page.
         assert (page.total_count, page.current_setup_version_id) == (5, cut[1].id)
 
-    async def test_only_a_staged_version_can_be_deleted_and_only_that_one_goes(self, store: DefaultSetup) -> None:
+    async def test_a_published_version_cannot_be_deleted(self, store: DefaultSetup) -> None:
         created = await store.create_setup({"name": "n", "content": {"v": 0}})
         first = created.current_setup_version.id
         staged = [
@@ -435,22 +441,15 @@ class TestVersionHistory:
             for n in (1, 2)
         ]
 
+        # The backend deletes drafts only: serving, staged or former, a published version stays.
         assert await store.delete_setup_version({"setup_version_id": first}) is False
-        assert await store.delete_setup_version({"setup_version_id": staged[0].id}) is True
         assert await store.delete_setup_version({"setup_version_id": staged[0].id}) is False
         assert await store.delete_setup_version({"setup_version_id": "never-existed"}) is False
+        await store.set_current_setup_version({"setup_id": created.id, "setup_version_id": staged[1].id})
+        assert await store.delete_setup_version({"setup_version_id": first}) is False
 
         page = await store.list_setup_versions({"setup_id": created.id})
-        assert ([v.id for v in page.setup_versions], page.total_count) == ([staged[1].id, first], 2)
-        with pytest.raises(SetupServiceError, match=f"^setup_version_id = {staged[0].id}: DOESN'T EXIST$"):
-            await store.get_setup_version({"setup_version_id": staged[0].id})
-
-        # Once another version serves, the former serving one can go.
-        await store.set_current_setup_version({"setup_id": created.id, "setup_version_id": staged[1].id})
-        assert await store.delete_setup_version({"setup_version_id": first}) is True
-        assert [v.id for v in (await store.list_setup_versions({"setup_id": created.id})).setup_versions] == [
-            staged[1].id
-        ]
+        assert ([v.id for v in page.setup_versions], page.total_count) == ([staged[1].id, staged[0].id, first], 3)
 
     async def test_a_version_is_judged_against_its_own_setup_not_the_first_one_stored(
         self, store: DefaultSetup
@@ -466,12 +465,12 @@ class TestVersionHistory:
         staged = await store.create_setup_version({"setup_id": target.id, "version": "2", "content": {"t": 1}})
 
         assert await store.delete_setup_version({"setup_version_id": serving}) is False
-        assert await store.delete_setup_version({"setup_version_id": staged.id}) is True
+        assert await store.delete_setup_version({"setup_version_id": staged.id}) is False
 
         target_page = await store.list_setup_versions({"setup_id": target.id})
         bystander_page = await store.list_setup_versions({"setup_id": bystander.id})
         assert ([v.id for v in target_page.setup_versions], target_page.current_setup_version_id) == (
-            [serving],
+            [staged.id, serving],
             serving,
         )
         assert [v.id for v in bystander_page.setup_versions] == [
@@ -921,3 +920,254 @@ class TestAFailedWriteLeavesNoTrace:
                 await store.create_setup({"name": "refused", **broken})
 
         assert Stored.snapshot(store) == held
+
+
+@pytest.mark.unit
+class TestDrafts:
+    """A draft is the one unversioned working copy of a setup, edited in place and published as one version."""
+
+    @staticmethod
+    async def _open(store: DefaultSetup, setup_id: str, mission: str = "m1", **fields: Any) -> Any:
+        return await store.write_revision({
+            "setup_id": setup_id,
+            "name": "n",
+            "content": {"v": 0},
+            "draft": True,
+            "mission_id": mission,
+            **fields,
+        })
+
+    async def test_draft_written_n_times_leaves_one_published_version(self, store: DefaultSetup) -> None:
+        created = await store.create_setup({"name": "n", "content": {"v": 0}})
+        before = (await store.list_setup_versions({"setup_id": created.id})).total_count
+
+        opened = await self._open(store, created.id, content={"v": 1})
+        assert (opened.draft, opened.version) == (True, "")
+        for n in (2, 3, 4):
+            again = await self._open(store, created.id, setup_version_id=opened.setup_version_id, content={"v": n})
+            assert again.setup_version_id == opened.setup_version_id
+        published = await store.write_revision({
+            "setup_id": created.id,
+            "name": "n",
+            "content": {"v": 5},
+            "draft": False,
+            "set_as_current": True,
+            "setup_version_id": opened.setup_version_id,
+            "mission_id": "m1",
+        })
+
+        page = await store.list_setup_versions({"setup_id": created.id})
+        assert page.total_count == before + 1
+        assert (published.draft, published.version) == (False, f"1.0.{before}")
+        read = await store.get_setup({"setup_id": created.id})
+        assert read.current_setup_version.content == {"v": 5}
+        assert read.draft_setup_version_id is None
+
+    async def test_draft_does_not_change_current_before_publish(self, store: DefaultSetup) -> None:
+        created = await store.create_setup({"name": "n", "content": {"v": 0}})
+        opened = await self._open(store, created.id, content={"v": 1})
+
+        read = await store.get_setup({"setup_id": created.id})
+
+        assert read.current_setup_version.id == created.current_setup_version.id
+        assert read.current_setup_version.content == {"v": 0}
+        assert (read.draft_setup_version_id, read.draft_mission_id) == (opened.setup_version_id, "m1")
+        assert read.draft_expires_at is not None
+        draft = await store.get_setup_version({"setup_version_id": opened.setup_version_id})
+        assert (draft.draft, draft.version, draft.content) == (True, "", {"v": 1})
+
+    async def test_draft_resumed_by_same_mission(self, store: DefaultSetup) -> None:
+        created = await store.create_setup({"name": "n", "content": {"v": 0}})
+
+        first = await self._open(store, created.id)
+        second = await self._open(store, created.id, content={"v": 2})
+
+        assert second.setup_version_id == first.setup_version_id
+
+    async def test_draft_of_other_mission_refuses_writes(self, store: DefaultSetup) -> None:
+        created = await store.create_setup({"name": "n", "content": {"v": 0}})
+        opened = await self._open(store, created.id, mission="m1")
+
+        with pytest.raises(SetupServiceError, match=f"already being edited.*{opened.setup_version_id}"):
+            await self._open(store, created.id, mission="m2")
+        with pytest.raises(SetupServiceError, match=f"already being edited.*{opened.setup_version_id}"):
+            await store.write_revision({
+                "setup_id": created.id,
+                "name": "n",
+                "content": {"v": 9},
+                "draft": False,
+                "set_as_current": True,
+                "mission_id": "m2",
+            })
+
+    async def test_expired_draft_is_replaced(self, store: DefaultSetup, monkeypatch: pytest.MonkeyPatch) -> None:
+        created = await store.create_setup({"name": "n", "content": {"v": 0}})
+        opened = await self._open(store, created.id)
+        now = time.time()
+        monkeypatch.setattr("digitalkin.services.setup.default_setup.time.time", lambda: now + 3601)
+
+        read = await store.get_setup({"setup_id": created.id})
+        assert (read.draft_setup_version_id, read.draft_mission_id) == (opened.setup_version_id, "m1")
+        assert read.draft_expires_at is not None
+        assert read.draft_expires_at.timestamp() < now + 3601
+        replaced = await self._open(store, created.id, mission="m2")
+
+        assert replaced.setup_version_id != opened.setup_version_id
+        with pytest.raises(SetupNotFoundError):
+            await store.get_setup_version({"setup_version_id": opened.setup_version_id})
+
+    async def test_holder_keeps_writing_expired_draft(
+        self, store: DefaultSetup, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        created = await store.create_setup({"name": "n", "content": {"v": 0}})
+        opened = await self._open(store, created.id)
+        now = time.time()
+        monkeypatch.setattr("digitalkin.services.setup.default_setup.time.time", lambda: now + 3601)
+
+        resumed = await self._open(store, created.id, content={"v": 1})
+        in_place = await self._open(store, created.id, content={"v": 2}, setup_version_id=opened.setup_version_id)
+        published = await store.write_revision({
+            "setup_id": created.id,
+            "name": "n",
+            "content": {"v": 3},
+            "setup_version_id": opened.setup_version_id,
+            "mission_id": "m1",
+        })
+
+        assert resumed.setup_version_id == in_place.setup_version_id == opened.setup_version_id
+        read = await store.get_setup({"setup_id": created.id})
+        assert (published.draft, read.draft_setup_version_id) == (False, None)
+        assert read.current_setup_version.content == {"v": 3}
+
+    async def test_stale_draft_id_not_found(self, store: DefaultSetup) -> None:
+        created = await store.create_setup({"name": "n", "content": {"v": 0}})
+
+        with pytest.raises(SetupNotFoundError):
+            await self._open(store, created.id, setup_version_id="gone")
+        opened = await self._open(store, created.id)
+        with pytest.raises(SetupNotFoundError):
+            await store.write_revision({
+                "setup_id": created.id,
+                "name": "n",
+                "content": {"v": 1},
+                "draft": False,
+                "set_as_current": True,
+                "setup_version_id": "not-" + opened.setup_version_id,
+                "mission_id": "m1",
+            })
+
+    async def test_delete_setup_version_discards_draft_only(self, store: DefaultSetup) -> None:
+        created = await store.create_setup({"name": "n", "content": {"v": 0}})
+        opened = await self._open(store, created.id)
+
+        assert await store.delete_setup_version({"setup_version_id": created.current_setup_version.id}) is False
+        assert await store.delete_setup_version({"setup_version_id": opened.setup_version_id}) is True
+
+        assert (await store.get_setup({"setup_id": created.id})).draft_setup_version_id is None
+        assert await store.delete_setup_version({"setup_version_id": opened.setup_version_id}) is False
+        reopened = await self._open(store, created.id, mission="m2")
+        assert reopened.setup_version_id != opened.setup_version_id
+
+    async def test_a_refused_version_deletion_raises_its_text_only_on_request(self, store: DefaultSetup) -> None:
+        created = await store.create_setup({"name": "n", "content": {"v": 0}})
+        published = {"setup_version_id": created.current_setup_version.id}
+
+        with pytest.raises(SetupServiceError, match="is published; deletion refused"):
+            await store.delete_setup_version({**published, "raise_refusal": True})
+        with pytest.raises(SetupNotFoundError, match="DOESN'T EXIST"):
+            await store.delete_setup_version({"setup_version_id": "gone", "raise_refusal": True})
+        assert await store.delete_setup_version(published) is False
+
+    async def test_a_draft_write_keeps_the_name_and_a_publish_renames(self, store: DefaultSetup) -> None:
+        created = await store.create_setup({"name": "n", "content": {"v": 0}})
+        opened = await self._open(store, created.id, name="draft name")
+
+        assert (await store.get_setup({"setup_id": created.id})).name == "n"
+        await store.write_revision({
+            "setup_id": created.id,
+            "name": "published name",
+            "content": {"v": 1},
+            "setup_version_id": opened.setup_version_id,
+            "mission_id": "m1",
+        })
+        assert (await store.get_setup({"setup_id": created.id})).name == "published name"
+
+    async def test_set_current_refuses_draft(self, store: DefaultSetup) -> None:
+        created = await store.create_setup({"name": "n", "content": {"v": 0}})
+        opened = await self._open(store, created.id)
+
+        with pytest.raises(SetupServiceError, match="draft"):
+            await store.set_current_setup_version({
+                "setup_id": created.id,
+                "setup_version_id": opened.setup_version_id,
+            })
+
+        listed = await store.list_setup_versions({"setup_id": created.id})
+        assert [v.draft for v in listed.setup_versions] == [False]
+
+    async def test_a_live_draft_refuses_update_and_version_cut(self, store: DefaultSetup) -> None:
+        created = await store.create_setup({"name": "n", "content": {"v": 0}})
+        opened = await self._open(store, created.id)
+
+        with pytest.raises(SetupServiceError, match=f"already being edited.*{opened.setup_version_id}"):
+            await store.update_setup({"setup_id": created.id, "name": "n", "content": {"v": 1}})
+        with pytest.raises(SetupServiceError, match="already being edited"):
+            await store.create_setup_version({"setup_id": created.id, "version": "2.0.0", "content": {"v": 1}})
+
+        assert (await store.list_setup_versions({"setup_id": created.id})).total_count == 1
+
+    async def test_an_expired_draft_is_dropped_by_update_and_version_cut(
+        self, store: DefaultSetup, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        created = await store.create_setup({"name": "n", "content": {"v": 0}})
+        await self._open(store, created.id)
+        now = time.time()
+        monkeypatch.setattr("digitalkin.services.setup.default_setup.time.time", lambda: now + 3601)
+
+        await store.update_setup({"setup_id": created.id, "name": "n", "content": {"v": 1}})
+
+        assert store.drafts == {}
+        await self._open(store, created.id, mission="m2")
+        monkeypatch.setattr("digitalkin.services.setup.default_setup.time.time", lambda: now + 7300)
+        await store.create_setup_version({"setup_id": created.id, "version": "2.0.0", "content": {"v": 2}})
+        assert store.drafts == {}
+
+    @pytest.mark.parametrize("fields", [{}, {"draft": False, "setup_version_id": "x"}])
+    async def test_a_draft_write_without_a_mission_is_refused(
+        self, store: DefaultSetup, fields: dict[str, Any]
+    ) -> None:
+        created = await store.create_setup({"name": "n", "content": {"v": 0}})
+        payload = {"setup_id": created.id, "name": "n", "content": {"v": 1}, "draft": True, **fields}
+
+        with pytest.raises(ValueError, match="mission_id"):
+            await store.write_revision(payload)
+
+        assert store.drafts == {}
+
+    async def test_publish_without_set_as_current_keeps_the_serving_version(self, store: DefaultSetup) -> None:
+        created = await store.create_setup({"name": "n", "content": {"v": 0}})
+        opened = await self._open(store, created.id)
+
+        published = await store.write_revision({
+            "setup_id": created.id,
+            "name": "n",
+            "content": {"v": 1},
+            "set_as_current": False,
+            "setup_version_id": opened.setup_version_id,
+            "mission_id": "m1",
+        })
+
+        page = await store.list_setup_versions({"setup_id": created.id})
+        assert page.current_setup_version_id == created.current_setup_version.id
+        assert published.setup_version_id in [v.id for v in page.setup_versions]
+        assert page.total_count == 2
+
+    async def test_a_draft_cannot_be_edited_as_a_version(self, store: DefaultSetup) -> None:
+        created = await store.create_setup({"name": "n", "content": {"v": 0}})
+        opened = await self._open(store, created.id)
+
+        with pytest.raises(SetupServiceError, match="draft"):
+            await store.update_setup_version({"setup_version_id": opened.setup_version_id, "content": {"v": 9}})
+
+        draft = await store.get_setup_version({"setup_version_id": opened.setup_version_id})
+        assert draft.content == {"v": 0}

@@ -1,0 +1,51 @@
+# Outil chargé en cours de conversation : il n'est pas dans la configuration du kin, et il n'y entre pas.
+#
+# SDK      : LoadManager (toolkits/registry/loader) ; la collection `loaded_tools` de la mission le recharge aux messages
+#            suivants. Charger un service, qui n'est pas un outil : services/guards.
+# Stockage : contexte = la mission — une autre conversation du même kin n'a rien de chargé.
+id: m2m.load-tool
+title: Charger un outil par son id, l'utiliser au message suivant, sans l'offrir aux autres conversations
+tags: [m2m, storage, kin, db]
+requires:
+  identities: [member]
+  modules: ['repo:archetype-ada', 'repo:tool-rag-methods', 'repo:tool-storage']
+setup:
+  - { use: kin_storage, save: { tool_id: $.tool_id, tool: $.tool } }
+  - { use: kin, save: { kin: $.kin_id } }
+cases:
+  - name: load_manager charge l'outil → rangé pour cette conversation
+    steps:
+      - use: call_tool
+        with:
+          kin: '{{ saved.kin }}'
+          tool: load_manager
+          args: '{"action": {"action": "tool", "setup_id": "{{ saved.tool_id }}"}}'
+          says: '{{ saved.tool }}__write_json'
+        save: { mission: $.mission_id }
+      - kind: db
+        vars: { mission: '{{ saved.mission }}', tool: '{{ saved.tool_id }}' }
+        query: |
+          SELECT string::contains(<string> data, $tool) AS right_tool FROM storage
+            WHERE context = type::record($mission) AND collection = 'loaded_tools';
+        expect:
+          - rows: 1
+          - { path: '$[0].right_tool', equals: true }
+
+  - name: message suivant → la fonction chargée est toujours là et marche
+    steps:
+      - use: call_tool
+        with:
+          kin: '{{ saved.kin }}'
+          mission: '{{ saved.mission }}'
+          tool: '{{ saved.tool }}__write_json'
+          args: '{"collection": "e2e", "record_id": "charge", "content": {"n": 1}}'
+          says: 'Record written: e2e/charge'
+
+  - name: la configuration du kin n'a pas changé
+    steps:
+      - kind: db
+        vars: { kin: '{{ saved.kin }}' }
+        query: |
+          SELECT current_setup_version_id.content.tools.available_tools AS tools FROM type::record($kin);
+        expect:
+          - { path: '$[0].tools', length: 0 }

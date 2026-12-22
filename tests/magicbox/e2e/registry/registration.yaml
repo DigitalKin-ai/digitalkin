@@ -1,0 +1,32 @@
+# Un module démarré est joignable et décrit : c'est ce que lisent l'api (formulaires), le worker et les autres modules.
+#
+# SDK : ModuleServer._register_with_services → RegisterModule (adresse, port, version, schémas JSON, coûts).
+# Caché par les doubles : les schémas réellement stockés, lisibles, et l'adresse à laquelle le back ouvre le canal.
+id: registry.registration
+title: Chaque module démarré est au registre avec ses schémas, sa version et son adresse
+tags: [registry, grpc, db]
+requires:
+  modules: ['repo:archetype-ada', 'repo:tool-rag-methods']
+cases:
+  - name: '{{ item.repo }} → une seule ligne, complète'
+    each:
+      - { repo: 'repo:archetype-ada', type: ARCHETYPE }
+      - { repo: 'repo:tool-rag-methods', type: TOOL }
+    steps:
+      - kind: db
+        vars: { module: '{{ module(item.repo).module_id }}' }
+        query: |
+          SELECT module_type, status, version, address, port,
+              string::len(input_schema) > 2 AS input, string::len(output_schema) > 2 AS output,
+              string::len(setup_schema) > 2 AS setup, string::len(setup_config_schema) > 2 AS config
+            FROM modules WHERE id = type::record($module);
+        expect:
+          - rows: 1
+          - { path: '$[0].module_type', equals: '{{ item.type }}' }
+          - { path: '$[0].version', matches: '^\d+\.\d+' }
+          - { path: '$[0].address', type: string }
+          - { path: '$[0].port', gte: 1 }
+          - { path: '$[0].input', equals: true }
+          - { path: '$[0].output', equals: true }
+          - { path: '$[0].setup', equals: true }
+          - { path: '$[0].config', equals: true }

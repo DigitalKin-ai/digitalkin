@@ -1,0 +1,59 @@
+# Redéploiement pendant une réponse : l'utilisateur apprend que le run est coupé et peut réessayer, rien n'est oublié.
+#
+# SDK : arrêt du serveur (plus de RPC, job_manager.stop, passerelle, Redis, canaux) ; un run coupé par la plateforme finit en
+#       RUN_ERROR `RUN_INTERRUPTED` rejouable, pas en « cancelled » ; StorageDb.keep_request garde la demande.
+id: resilience.graceful-restart
+title: Redémarrer le kin pendant une réponse — run interrompu proprement, conversation reprise
+tags: [resilience, runs, kin, db]
+requires:
+  identities: [member]
+  modules: ['repo:archetype-ada', 'repo:tool-rag-methods']
+  disruptive: true
+setup:
+  - { use: kin, save: { kin: $.kin_id } }
+cases:
+  - name: redémarrage pendant le texte → RUN_INTERRUPTED, rejouable, un seul terminal
+    steps:
+      - kind: kin_chat
+        as: member
+        kin: '{{ saved.kin }}'
+        message: >-
+          Le mot de code de cette conversation est TIGRE{{ run.tag }}. Sans aucun outil, écris un texte d'environ
+          1500 mots sur l'histoire des phares.
+        until: started
+        timeout_s: 120
+        save: { mission: '$.mission_id', run: '$.run_id' }
+      - kind: wait
+        every_s: 1
+        timeout_s: 90
+        until:
+          kind: redis
+          command: XLEN
+          key: 'task:{{ saved.run }}:stream'
+          expect: [{ path: '$', gte: 15 }]
+      - { kind: service, service: 'repo:archetype-ada', action: restart }
+      - kind: kin_wait
+        run: '{{ saved.run }}'
+        timeout_s: 120
+        expect:
+          - { path: '$.status', equals: erreur }
+          - { path: "$.event_types[?(@=='RUN_ERROR')]", count: 1 }
+          - { path: "$.event_types[?(@=='RUN_FINISHED')]", count: 0 }
+          - { path: "$.events[?(@.type=='RUN_ERROR')].code", equals: RUN_INTERRUPTED }
+      - kind: db
+        vars: { run: '{{ saved.run }}' }
+        query: SELECT status, error_code FROM messages WHERE run_id = $run;
+        expect:
+          - { path: '$[0].status', equals: error }
+          - { path: '$[0].error_code', equals: RUN_INTERRUPTED }
+
+  - name: message suivant → le kin répond et connaît la demande coupée
+    steps:
+      - kind: kin_chat
+        as: member
+        kin: '{{ saved.kin }}'
+        mission: '{{ saved.mission }}'
+        message: Sans outil, redonne uniquement le mot de code que je t'ai donné au début de cette conversation.
+        expect:
+          - status: terminé
+          - { path: '$.text', contains: 'TIGRE{{ run.tag }}' }

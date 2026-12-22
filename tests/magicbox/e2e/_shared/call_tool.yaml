@@ -1,0 +1,52 @@
+# Le modèle est réel : le message dicte l'appel, et les vérifications ne portent que sur l'appel, son résultat tel que
+# le back l'a gardé (`messages.events`) et la fin du run. `says` / `also` : deux morceaux du même résultat d'outil.
+description: Fait faire un appel d'outil à un kin, vérifie qu'il a eu lieu et ce que l'outil a répondu
+params:
+  as: { default: member }
+  kin: {}
+  mission: { default: null, description: mission à poursuivre ; neuve par défaut }
+  tool: { description: nom de fonction vu par le modèle }
+  args: { description: 'arguments JSON, en texte' }
+  says: { description: texte que le résultat de l'outil contient }
+  also: { default: '', description: second texte dans le même résultat }
+outputs: [mission_id, run_id]
+steps:
+  - kind: kin_chat
+    name: appel de l'outil demandé au kin
+    as: '{{ params.as }}'
+    kin: '{{ params.kin }}'
+    mission: '{{ params.mission }}'
+    message: |
+      Appelle l'outil `{{ params.tool }}` une seule fois, avec exactement ces arguments JSON :
+      {{ params.args }}
+      N'appelle aucun autre outil. S'il refuse, ne réessaie pas. Réponds ensuite « fait » ou « refusé ».
+    timeout_s: 240
+    save: { mission_id: '$.mission_id' }
+    expect:
+      - status: terminé
+      - { path: "$.events[?(@.type=='TOOL_CALL_START' && @.toolCallName=='{{ params.tool }}')]", count: { gte: 1 } }
+      - { path: "$.event_types[?(@=='RUN_ERROR')]", count: 0 }
+  - kind: db
+    name: id du run
+    vars: { mission: '{{ saved.mission_id }}' }
+    query: |
+      SELECT run_id, created_at FROM messages WHERE mission_id = type::record($mission)
+        ORDER BY created_at DESC LIMIT 1;
+    save: { run_id: '$[0].run_id' }
+    expect:
+      - rows: 1
+  - kind: wait
+    name: le résultat gardé en base contient la réponse attendue de l'outil
+    every_s: 2
+    timeout_s: 30
+    until:
+      kind: db
+      vars: { run: '{{ saved.run_id }}', says: '{{ params.says }}', also: '{{ params.also }}' }
+      query: |
+        SELECT status, array::len(events[WHERE (type = 'TOOL_CALL_RESULT' OR role = 'tool')
+            AND string::contains(content ?? '', $says) AND string::contains(content ?? '', $also)]) AS answers
+          FROM messages WHERE run_id = $run;
+      expect:
+        - rows: 1
+        - { path: '$[0].status', equals: completed }
+        - { path: '$[0].answers', gte: 1 }

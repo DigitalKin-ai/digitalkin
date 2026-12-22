@@ -1,0 +1,80 @@
+# Brouillon perdu : supprimé par une autre mission, le kin l'apprend une fois, puis peut réécrire.
+#
+# SDK  : l'écriture suivante vise la version publiée (plus de brouillon) ; le refus unique du back doit arriver au modèle
+#        tel quel, sinon ses modifications disparaissent sans un mot.
+# Back : setups.draft_lost_mission_ids, un seul FAILED_PRECONDITION par mission perdue.
+#
+# Brouillon expiré puis remplacé par une autre mission : services/draft-expired.
+id: services.draft-lost
+title: Un brouillon supprimé par une autre mission est signalé une fois au kin qui l'éditait
+tags: [services, drafts, kin, grpc, db]
+requires:
+  identities: [member]
+  modules: ['repo:archetype-ada', 'repo:tool-rag-methods']
+setup:
+  - { use: kin, save: { kin: $.kin_id } }
+  - { use: service, with: { slug: lo }, save: { svc: $.setup_id } }
+  - { kind: task, name: l'autre mission, as: member, setup: '{{ saved.svc }}', save: { other: '$.task_id' } }
+cases:
+  - name: le kin ouvre un brouillon, une autre mission le supprime
+    steps:
+      - use: call_tool
+        with:
+          kin: '{{ saved.kin }}'
+          tool: services_manager
+          args: '{"action": {"action": "open_draft", "setup_id": "{{ saved.svc }}"}}'
+          says: '"success": true'
+        save: { mission: $.mission_id }
+      - kind: db
+        vars: { svc: '{{ saved.svc }}' }
+        query: SELECT <string> id AS id FROM setup_versions WHERE setup_id = type::record($svc) AND is_draft = true;
+        save: { draft: '$[0].id' }
+        expect:
+          - rows: 1
+      - kind: grpc
+        target: provider
+        service: agentic_mesh_protocol.setup.v1.SetupVersionService
+        method: DeleteSetupVersion
+        task: '{{ saved.other }}'
+        request: { setup_version_id: '{{ saved.draft }}' }
+        expect:
+          - code: OK
+
+  - name: première écriture → refusée, le kin apprend que son brouillon est perdu, rien n'est publié
+    steps:
+      - use: call_tool
+        with:
+          kin: '{{ saved.kin }}'
+          mission: '{{ saved.mission }}'
+          tool: services_manager
+          args: >-
+            {"action": {"action": "patch", "setup_id": "{{ saved.svc }}", "path": "note", "value": "après perte",
+            "structure": {"note": "Note"}}}
+          says: Ton brouillon de ce service
+          also: '"success": false'
+      - kind: db
+        vars: { svc: '{{ saved.svc }}' }
+        query: '{{ vars.service_state }}'
+        expect:
+          - { path: '$[0].versions', equals: ['1.0.0'] }
+          - { path: '$[0].content.note', equals: texte publié }
+
+  - name: seconde écriture → acceptée, le refus n'est levé qu'une fois
+    steps:
+      - use: call_tool
+        with:
+          kin: '{{ saved.kin }}'
+          mission: '{{ saved.mission }}'
+          tool: services_manager
+          args: >-
+            {"action": {"action": "patch", "setup_id": "{{ saved.svc }}", "path": "note", "value": "après perte",
+            "structure": {"note": "Note"}}}
+          says: '"success": true'
+      - kind: db
+        vars: { svc: '{{ saved.svc }}' }
+        query: '{{ vars.service_state }}'
+        expect:
+          - { path: '$[0].versions', length: 2 }
+          - { path: '$[0].content.note', equals: après perte }
+teardown:
+  - { use: drop_service, with: { slug: lo } }

@@ -24,7 +24,7 @@ wheels = [
 
 [[package]]
 name = "agentic-mesh-protocol"
-version = "1.4.0.dev0"
+version = "1.5.0.dev1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "bump-my-version" },
@@ -34,9 +34,9 @@ dependencies = [
     { name = "protobuf" },
     { name = "protovalidate" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/42/a8/54d42f145d7dacd9e56c6513714edce9c15eec38befaa7bd92ea0596255d/agentic_mesh_protocol-1.4.0.dev0.tar.gz", hash = "sha256:22549001b99de4fc6e60eb9e92b41c0b9d066a9e65db1f3680833818a8829b2a", size = 152825, upload-time = "2026-12-11T08:33:46.656Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/e2/a0/df006d9350bae11a4a0a11ed48ab2f03b0db849c56a6c52972fd68096e61/agentic_mesh_protocol-1.5.0.dev1.tar.gz", hash = "sha256:9fe375613b11f0709f53bb1b3dc4dcf0df4960d04569777d7ed3435dc761037e", size = 156875, upload-time = "2026-12-23T09:52:01.624Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/29/0c/1dbf2e278b36453e5a3e82f2d2016803b84872e0257e3bed1fb73b0f2ac0/agentic_mesh_protocol-1.4.0.dev0-py3-none-any.whl", hash = "sha256:a6e80860bd922c74faffc541cc780451823a34ed117920193be54e3f3430118c", size = 219788, upload-time = "2026-12-11T08:33:45.261Z" },
+    { url = "https://files.pythonhosted.org/packages/9a/17/b0704504a027db912f8129b622d90aa924a782125e0edf7a1e8850687aee/agentic_mesh_protocol-1.5.0.dev1-py3-none-any.whl", hash = "sha256:8177f90dfcf5278aeaa94af79600ef1fb2ce0adec367991ead63fefa75e2af9e", size = 223065, upload-time = "2026-12-23T09:52:00.142Z" },
 ]
 
 [[package]]
@@ -1314,7 +1314,7 @@ tests = [
 [package.metadata]
 requires-dist = [
     { name = "ag-ui-protocol", specifier = "==1.0.0" },
-    { name = "agentic-mesh-protocol", specifier = "==1.4.0.dev0" },
+    { name = "agentic-mesh-protocol", specifier = "==1.5.0.dev1" },
     { name = "agno", marker = "extra == 'agno'", specifier = ">=3.1.8,<4" },
     { name = "anyio", specifier = ">=4.13.0" },
     { name = "grpcio-health-checking", specifier = "==1.85.4" },
@@ -4904,7 +4904,7 @@ name = "protobuf-py"
 version = "0.7.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "protobuf-py-ext", marker = "platform_machine == 'arm64' and platform_python_implementation == 'CPython' and sys_platform == 'darwin' or (platform_machine == 'aarch64' or platform_machine == 'x86_64') and platform_python_implementation == 'CPython' and sys_platform == 'linux' or (platform_machine == 'AMD64' or platform_machine == 'ARM64') and platform_python_implementation == 'CPython' and sys_platform == 'win32'" },
+    { name = "protobuf-py-ext", marker = "(platform_machine == 'arm64' and platform_python_implementation == 'CPython' and sys_platform == 'darwin') or (platform_machine == 'aarch64' and platform_python_implementation == 'CPython' and sys_platform == 'linux') or (platform_machine == 'x86_64' and platform_python_implementation == 'CPython' and sys_platform == 'linux') or (platform_machine == 'AMD64' and platform_python_implementation == 'CPython' and sys_platform == 'win32') or (platform_machine == 'ARM64' and platform_python_implementation == 'CPython' and sys_platform == 'win32')" },
     { name = "protobuf-py-pure" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/f2/fd/905856e412bd77c9e64948547fdf4441e21871912b9df3d42a41b61d48e8/protobuf_py-0.7.0.tar.gz", hash = "sha256:2cec47c0462f8d0bfc1a1cbbe9cf766ec65ca95130700f0afeb962e9d7d3454f", size = 8396, upload-time = "2026-10-22T05:40:37.533Z" }

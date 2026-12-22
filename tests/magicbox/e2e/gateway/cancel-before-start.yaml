@@ -1,0 +1,96 @@
+# Annulation reçue avant que la tâche existe : le SDK garde une pierre tombale `cancel:<task>` que StartStream relit.
+#
+# gRPC   : agentic_mesh_protocol.gateway.v1.GatewayService/SendSignal et /StartStream —
+#          src/digitalkin/grpc_servers/gateway_servicer.py (Lua de SendSignal ; relecture de la pierre tombale dans
+#          StartStream : gardée si elle vient de la même mission ou n'en nomme aucune, retirée si elle vient d'une autre).
+# Redis  : `cancel:<task>` = mission de l'appelant (métadonnée `x-mission-id`), TTL 600 s.
+# Module : l'outil Storage, jamais lancé (consommateur injoignable) : aucun coût, aucun run.
+#
+# L'arrêt d'un module réellement en marche : runs/user-stop.yaml.
+id: gateway.cancel-before-start
+title: SendSignal(cancel) avant StartStream — la pierre tombale n'arrête que sa mission
+tags: [gateway, redis, grpc]
+requires:
+  modules: ['repo:tool-storage']
+vars:
+  task_foreign: 'e2e:{{ run.tag }}:foreign'
+  task_own: 'e2e:{{ run.tag }}:own'
+  setup_id: 'setups:e2e_{{ run.tag }}_sig'
+  mission_id: 'missions:e2e_{{ run.tag }}_sig'
+  mission_other: 'missions:e2e_{{ run.tag }}_other'
+cases:
+  - name: tâche inconnue → success=false, mais l'annulation est gardée avec un TTL
+    steps:
+      - kind: grpc
+        target: module:repo:tool-storage
+        service: agentic_mesh_protocol.gateway.v1.GatewayService
+        method: SendSignal
+        metadata: { x-mission-id: '{{ vars.mission_id }}' }
+        request: { cancel: { task_id: '{{ vars.task_own }}' } }
+        expect:
+          - code: OK
+          - { path: '$.response.success', equals: false }
+      - kind: redis
+        command: GET
+        key: 'cancel:{{ vars.task_own }}'
+        expect: [{ path: '$', equals: '{{ vars.mission_id }}' }]
+      - kind: redis
+        name: la pierre tombale expire seule
+        command: TTL
+        key: 'cancel:{{ vars.task_own }}'
+        expect: [{ path: '$', gte: 1 }, { path: '$', lte: 600 }]
+
+  - name: la mission qui a annulé démarre sa tâche → la pierre tombale reste en place
+    steps:
+      - kind: grpc
+        target: module:repo:tool-storage
+        service: agentic_mesh_protocol.gateway.v1.GatewayService
+        method: StartStream
+        metadata: { x-client-address: 'localhost:9' }
+        request:
+          { task_id: '{{ vars.task_own }}', setup_id: '{{ vars.setup_id }}', mission_id: '{{ vars.mission_id }}' }
+        expect:
+          - code: OK
+          - { path: '$.response.accepted', equals: true }
+      - kind: redis
+        command: GET
+        key: 'cancel:{{ vars.task_own }}'
+        expect: [{ path: '$', equals: '{{ vars.mission_id }}' }]
+
+  - name: annulation d'une autre mission → retirée au démarrage, elle n'arrête pas la tâche d'autrui
+    steps:
+      - kind: grpc
+        name: une autre mission annule d'avance
+        target: module:repo:tool-storage
+        service: agentic_mesh_protocol.gateway.v1.GatewayService
+        method: SendSignal
+        metadata: { x-mission-id: '{{ vars.mission_other }}' }
+        request: { cancel: { task_id: '{{ vars.task_foreign }}' } }
+        expect:
+          - code: OK
+          - { path: '$.response.success', equals: false }
+      - kind: redis
+        command: GET
+        key: 'cancel:{{ vars.task_foreign }}'
+        expect: [{ path: '$', equals: '{{ vars.mission_other }}' }]
+      - kind: grpc
+        name: la vraie mission démarre
+        target: module:repo:tool-storage
+        service: agentic_mesh_protocol.gateway.v1.GatewayService
+        method: StartStream
+        metadata: { x-client-address: 'localhost:9' }
+        request:
+          { task_id: '{{ vars.task_foreign }}', setup_id: '{{ vars.setup_id }}', mission_id: '{{ vars.mission_id }}' }
+        expect:
+          - code: OK
+          - { path: '$.response.accepted', equals: true }
+      - kind: redis
+        name: plus de pierre tombale
+        command: EXISTS
+        key: 'cancel:{{ vars.task_foreign }}'
+        expect: [{ path: '$', equals: 0 }]
+teardown:
+  - { kind: redis, command: DEL, key: 'cancel:{{ vars.task_own }}' }
+  - { kind: redis, command: DEL, key: 'cancel:{{ vars.task_foreign }}' }
+  - { kind: redis, command: DEL, key: 'task:{{ vars.task_own }}:stream' }
+  - { kind: redis, command: DEL, key: 'task:{{ vars.task_foreign }}:stream' }

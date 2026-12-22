@@ -46,9 +46,11 @@ from digitalkin.community.agno.toolkits.registry.action import (
     SetVersionAction,
     UpdateAction,
 )
-from digitalkin.community.agno.toolkits.registry.base import RegistryAction
+from digitalkin.community.agno.toolkits.registry.base import DraftTarget, RegistryAction
 from digitalkin.logger import logger
 from digitalkin.models.settings.services_manager import get_services_manager_settings
+from digitalkin.services.setup.exceptions import SetupNotFoundError
+from digitalkin.services.setup.setup_strategy import SetupWrite
 from digitalkin.utils.json_structure import JsonStructure
 from digitalkin.utils.setup_content_validator import SetupContentValidator
 
@@ -64,8 +66,8 @@ class ServiceReceipt(BaseModel):
 
     Attributes:
         setup_id: The written service.
-        setup_version_id: The version the write cut: the one the service serves, or the staged one.
-        version: That version's label.
+        setup_version_id: The version the write cut: the published one, a staged one, or the open draft.
+        version: That version's label; empty for a draft, and for a staged write the setup service does not label.
         path: The written element's key path (``products[3]`` for an item pushed onto
             ``products``); empty for a write of the whole configuration.
         content_chars: Size of the saved configuration, in JSON characters.
@@ -78,26 +80,23 @@ class ServiceReceipt(BaseModel):
     content_chars: int
 
     @classmethod
-    def of(cls, setup: SetupData, path: str, version: SetupVersionData | None = None) -> ServiceReceipt:
-        """Describe a saved write.
-
-        ``content_chars`` counts the version as the setup service answers it, as ``get`` does: a number sent as
-        ``1.0`` is saved and read back as ``1``.
+    def of(cls, write: SetupWrite, path: str, content: dict[str, Any]) -> ServiceReceipt:
+        """Describe a write the setup service answered with its location only.
 
         Args:
-            setup: The setup the write returned.
+            write: Where the write landed.
             path: The written element's key path; empty for the whole configuration.
-            version: The version the write cut, when it is not the one the setup serves (a staged write).
+            content: The configuration the write sent.
 
         Returns:
             The receipt.
         """
-        version = version or setup.current_setup_version
-        chars = len(json.dumps(version.content, ensure_ascii=False))
-        # TODO(validate): RECEIPT-SAVED-CHARS a write receipt's content_chars equals get's for the same version
-        logger.info("[VALIDATE RECEIPT-SAVED-CHARS] receipt of %s: %s holds %d characters", setup.id, version.id, chars)
         return cls(
-            setup_id=setup.id, setup_version_id=version.id, version=version.version, path=path, content_chars=chars
+            setup_id=write.setup_id,
+            setup_version_id=write.setup_version_id,
+            version=write.version,
+            path=path,
+            content_chars=len(json.dumps(content, ensure_ascii=False)),
         )
 
 
@@ -160,12 +159,20 @@ class DescribedContent(BaseModel):
 
 
 class GetServiceAction(GetAction):
-    """Fetch one service by id, with its current version, status and visibility, without its configuration."""
+    """Fetch one service by id, with the version you read, status and visibility, without its configuration.
+
+    The version you read is the one your mission's open draft holds, else the published current one: the
+    answer's ``target`` says which.
+    """
 
     structure: bool = Field(
         default=True,
         description="Include the structure map (true by default). A map too large to return is refused: then "
         "call get with structure=false, and read the map with the structure action, paged, or search_structure.",
+    )
+    published: bool = Field(
+        default=False,
+        description="Read the published version even while your draft is open, to compare it with the draft.",
     )
 
     async def execute(self, ctx: RegistryActionCtx) -> Any:
@@ -174,15 +181,16 @@ class GetServiceAction(GetAction):
         A large service's configuration would fill the model's context; ``load`` reads it, by key or by page.
 
         Returns:
-            The setup as ``get`` answers it, its ``current_setup_version`` carrying ``content_chars``
-            instead of ``content``, and ``structure_entries`` instead of ``structure`` when ``structure``
-            is false.
+            The setup as ``get`` answers it, its ``current_setup_version`` (the mission's draft when one is
+            open, else the published current version) carrying ``content_chars`` instead of ``content``,
+            and ``structure_entries`` instead of ``structure`` when ``structure`` is false.
 
         Raises:
             ValueError: ``structure`` is true and the map is larger than ``structure_max_chars``.
         """
         setup = await ctx.ensure_kind(self.setup_id)
-        version = setup.current_setup_version
+        version, self._target = await ctx.base(setup, published=self.published)
+        setup = setup.model_copy(update={"current_setup_version": version})
         stored = version.structure or {}
         if self.structure:
             chars = len(json.dumps(stored, ensure_ascii=False))
@@ -194,9 +202,19 @@ class GetServiceAction(GetAction):
                     "limit (or search_structure)."
                 )
                 raise ValueError(msg)
-            data = setup.model_dump(mode="json", exclude={"current_setup_version": {"content"}})
-        else:
-            data = setup.model_dump(mode="json", exclude={"current_setup_version": {"content", "structure"}})
+        # The draft fields name whichever mission holds the draft: ``target`` carries what this mission may see.
+        data = setup.model_dump(
+            mode="json",
+            exclude={
+                "current_setup_version": {"content"} if self.structure else {"content", "structure"},
+                "draft_setup_version_id": True,
+                "draft_mission_id": True,
+                "draft_expires_at": True,
+            },
+        )
+        # TODO(validate): DRAFT-GET-HIDES-HOLDER get never shows a draft's id or mission, only target does
+        logger.debug("[VALIDATE DRAFT-GET-HIDES-HOLDER] get %s answered without the draft fields", self.setup_id)
+        if not self.structure:
             data["current_setup_version"]["structure_entries"] = len(stored)
         data["current_setup_version"]["content_chars"] = len(json.dumps(version.content, ensure_ascii=False))
         return data
@@ -257,7 +275,13 @@ class CreateServiceAction(RegistryAction, LiteralEscapes, DescribedContent):
             documentation=self.documentation,
             structure=self.structure,
         )
-        return ServiceReceipt.of(setup, "")
+        self._target = DraftTarget(target="published")
+        version = setup.current_setup_version
+        return ServiceReceipt.of(
+            SetupWrite(setup_id=setup.id, setup_version_id=version.id, version=version.version, draft=False),
+            "",
+            version.content,
+        )
 
 
 class StructureServiceAction(RegistryAction):
@@ -291,8 +315,9 @@ class StructureServiceAction(RegistryAction):
     async def execute(self, ctx: RegistryActionCtx) -> Any:
         """Return the stored ``{key path: summary}`` map, one branch of it, or a page of it.
 
-        The map is the one written by whoever created or updated the setup, read from the
-        current version rather than from the search index, which may lag a write. A setup
+        The map is the one written by whoever created or updated the setup, read from the version this
+        mission reads (its open draft, else the published current one) rather than from the search index,
+        which may lag a write. A setup
         stored before the map existed has an empty one.
 
         Returns:
@@ -302,7 +327,7 @@ class StructureServiceAction(RegistryAction):
         Raises:
             ValueError: An unpaged map (or branch) larger than one page.
         """
-        version = (await ctx.ensure_kind(self.setup_id)).current_setup_version
+        version, self._target = await ctx.base(await ctx.ensure_kind(self.setup_id))
         # The map keys a list index in the bracket form: a dotted one (items.1) names that branch too.
         branch = self.prefix and JsonStructure.canonical(version.content, self.prefix)
         if branch != self.prefix:
@@ -327,7 +352,9 @@ class StructureServiceAction(RegistryAction):
             )
             raise ValueError(msg)
         offset = self.offset or 0
-        page, next_offset = JsonStructure.page(dict(sorted(entries.items())), offset, self.limit, budget)
+        # TODO(validate): STRUCTURE-INDEX-ORDER a paged structure lists items[2] before items[10]
+        logger.debug("[VALIDATE STRUCTURE-INDEX-ORDER] structure page of %s at %d", self.setup_id, offset)
+        page, next_offset = JsonStructure.page(entries, offset, self.limit, budget, paths=True)
         return {"entries": page, "offset": offset, "total": len(entries), "next_offset": next_offset}
 
 
@@ -351,20 +378,20 @@ class SearchStructureServiceAction(RegistryAction):
     async def execute(self, ctx: RegistryActionCtx) -> Any:
         """Return one page of the map entries matching every word of ``query``.
 
+        Searches the map of the version this mission reads (its open draft, else the published current one).
+
         Returns:
             ``{entries, offset, total, next_offset}``, entries sorted by path, ``total`` the number of matches.
         """
-        setup = await ctx.ensure_kind(self.setup_id)
+        version, self._target = await ctx.base(await ctx.ensure_kind(self.setup_id))
         words = self.query.lower().split()
-        matches = dict(
-            sorted(
-                (path, text)
-                for path, text in (setup.current_setup_version.structure or {}).items()
-                if all(word in f"{path} {text}".lower() for word in words)
-            )
-        )
+        matches = {
+            path: text
+            for path, text in (version.structure or {}).items()
+            if all(word in f"{path} {text}".lower() for word in words)
+        }
         budget = get_services_manager_settings().structure_max_chars
-        page, next_offset = JsonStructure.page(matches, self.offset, self.limit, budget)
+        page, next_offset = JsonStructure.page(matches, self.offset, self.limit, budget, paths=True)
         return {"entries": page, "offset": self.offset, "total": len(matches), "next_offset": next_offset}
 
 
@@ -393,6 +420,10 @@ class LoadServiceAction(RegistryAction):
         ge=1,
         description="How many items, characters or keys the page holds. Omit it for as many as fit in one page.",
     )
+    published: bool = Field(
+        default=False,
+        description="Read the published version even while your draft is open, to compare it with the draft.",
+    )
 
     async def execute(self, ctx: RegistryActionCtx) -> Any:  # ruff: ignore[too-many-locals] - one paging path per kind
         """Return the service's configuration, the part ``key`` names, or a page of it.
@@ -418,7 +449,7 @@ class LoadServiceAction(RegistryAction):
         """
         # TODO(validate): LOAD-ONE-READ a load reads only its part: one GetSetup, the kind check on its module_id
         logger.debug("[VALIDATE LOAD-ONE-READ] load %s key=%r", self.setup_id, self.key)
-        content = (await ctx.ensure_kind(self.setup_id, key=self.key)).current_setup_version.content
+        content = await self._read(ctx)
         # The setup service answers a keyed read as ``{key: part}``, whatever the key's depth.
         part = content.get(self.key) if self.key else content
         page_chars, offset = get_services_manager_settings().load_page_chars, self.offset or 0
@@ -513,6 +544,41 @@ class LoadServiceAction(RegistryAction):
         msg = "offset and limit page a list, a text or an object; load a key holding one"
         raise ValueError(msg)
 
+    async def _read(self, ctx: RegistryActionCtx) -> dict[str, Any]:
+        """Read the configuration, or the part ``key`` names, from the version this mission reads.
+
+        A published read passes ``key`` to the setup service. With the mission's draft open the key is resolved on
+        the whole draft, which may hold a key the published version lacks.
+
+        Args:
+            ctx: The action context.
+
+        Returns:
+            The configuration, or ``{key: part}``.
+
+        Raises:
+            SetupNotFoundError: ``key`` names nothing in the version read.
+        """
+        missing: SetupNotFoundError | None = None
+        try:
+            setup = await ctx.ensure_kind(self.setup_id, key=self.key)
+        except SetupNotFoundError as error:
+            missing = error
+            setup = await ctx.ensure_kind(self.setup_id)
+        version, self._target = await ctx.base(setup, published=self.published)
+        if self.key and self._target.target == "draft":
+            path = JsonStructure.canonical(version.content, self.key)
+            found = JsonStructure.resolve(version.content, [path])
+            # TODO(validate): DRAFT-READ a keyed load on a draft resolves its key on the whole draft, or "no path"
+            logger.info("[VALIDATE DRAFT-READ] keyed read of draft %s: %s as %s", self.setup_id, self.key, path)
+            if not found:
+                msg = f"setup_id = {self.setup_id}: no path {self.key} in the configuration"
+                raise SetupNotFoundError(msg) from missing
+            return {self.key: found[path]}
+        if missing is not None:
+            raise missing
+        return version.content
+
 
 class UpdateServiceAction(UpdateAction, LiteralEscapes, DescribedContent):
     """Update a service, refreshing the key map alongside the configuration.
@@ -521,7 +587,8 @@ class UpdateServiceAction(UpdateAction, LiteralEscapes, DescribedContent):
     carries a new map, as create does; the stored one is replaced by it.
 
     Scope: rewrites the whole configuration and the whole structure map, and sets the name (required: send the
-    current one to keep it); the documentation changes only when given. Cuts a new version; visibility and
+    current one to keep it; while a draft is open only the current one is accepted, rename after
+    ``publish_draft``); the documentation changes only when given. Cuts a new version; visibility and
     history are kept.
     """
 
@@ -532,24 +599,50 @@ class UpdateServiceAction(UpdateAction, LiteralEscapes, DescribedContent):
         "replaces the stored map, so resupply every entry still worth finding.",
     )
 
-    def _type_payload(self) -> dict[str, Any]:
-        """Carry the refreshed map onto the new revision.
-
-        Returns:
-            The ``structure`` entry for the update payload, list indices in the bracket form.
-        """
-        return {"structure": self.structure}
-
     async def execute(self, ctx: RegistryActionCtx) -> Any:
-        """Cut the new version under the service's lock (held within one process), then describe it.
+        """Write the new configuration and map into the mission's draft, else as a new published version.
+
+        Runs under the service's lock (held within one process). The documentation not given is the base version's.
 
         Returns:
-            The receipt of the new version.
+            The receipt of the written version.
+
+        Raises:
+            ValueError: The name differs from the service's while this mission's draft is open.
         """
         async with ctx.lock(self.setup_id):
-            saved = await super().execute(ctx)
-            version = await ctx.written_version(saved, self.content, current=self.set_as_current)
-        return ServiceReceipt.of(saved, "", version)
+            setup = await ctx.ensure_kind(self.setup_id)
+            await ctx.validate_content(setup.module_id, self.content, setup.current_setup_version.content)
+            base, self._target = await ctx.base(setup)
+            draft = self._target.target == "draft"
+            if draft and self.name != setup.name:
+                # TODO(validate): DRAFT-NO-RENAME an update renaming a service while its draft is open is refused
+                logger.info(
+                    "[VALIDATE DRAFT-NO-RENAME] %s: rename refused while draft %s is open",
+                    self.setup_id,
+                    self._target.draft_id,
+                )
+                msg = (
+                    f"a draft is open on {self.setup_id}: send its current name {setup.name!r}, "
+                    "and pass the new name to publish_draft"
+                )
+                raise ValueError(msg)
+            # TODO(validate): DRAFT-WRITE with a draft open every write lands in it (draft, never current, its id)
+            logger.info("[VALIDATE DRAFT-WRITE] %s: write targets %s", self.setup_id, self._target.target)
+            write = await ctx.setup.write_revision({
+                "setup_id": self.setup_id,
+                "name": self.name,
+                "content": self.content,
+                "set_as_current": self.set_as_current and not draft,
+                "documentation": base.documentation if self.documentation is None else self.documentation,
+                "structure": self.structure,
+                "draft": draft,
+                "setup_version_id": self._target.draft_id,
+                "mission_id": ctx.mission_id() if draft else "",
+            })
+        if draft:
+            self._target.draft_expires_at = write.draft_expires_at or self._target.draft_expires_at
+        return ServiceReceipt.of(write, "", self.content)
 
 
 class ServiceRevisionAction(RegistryAction):
@@ -565,12 +658,13 @@ class ServiceRevisionAction(RegistryAction):
     setup_version_id: str | None = Field(
         default=None,
         description="The version to edit, from a ``list_versions`` ``setup_version_id``. Omit to edit "
-        "the version the service currently serves.",
+        "the version the service currently serves. Refused while a draft is open (the draft is edited), and for a "
+        "draft's id.",
     )
     set_as_current: bool = Field(
         default=True,
         description="Activate the new version immediately (the default). Pass false to stage it, then "
-        "activate it later with ``set_version``.",
+        "activate it later with ``set_version``. Ignored while a draft is open: a draft is never current.",
     )
 
     @abstractmethod
@@ -603,30 +697,47 @@ class ServiceRevisionAction(RegistryAction):
             The receipt of the new version.
 
         Raises:
-            ValueError: ``setup_version_id`` belongs to another setup, or the edit is refused.
+            ValueError: ``setup_version_id`` belongs to another setup or names a draft, or the edit is refused.
         """
         async with ctx.lock(self.setup_id):
             setup = await ctx.ensure_kind(self.setup_id)
-            base = setup.current_setup_version
+            base, self._target = await ctx.base(setup)
+            draft = self._target.target == "draft"
             if self.setup_version_id:
+                if draft:
+                    msg = f"a draft is open on {self.setup_id}: edit the draft or publish/discard it first"
+                    raise ValueError(msg)
                 base = await ctx.setup.get_setup_version({"setup_version_id": self.setup_version_id})
                 if base.setup_id != self.setup_id:
                     msg = f"{self.setup_version_id} is not a version of {self.setup_id}; refused"
+                    raise ValueError(msg)
+                if base.draft:
+                    # TODO(validate): DRAFT-VERSION-ID-REFUSED an edit never starts from a draft's setup_version_id
+                    logger.info(
+                        "[VALIDATE DRAFT-VERSION-ID-REFUSED] %s: edit from draft %s refused", self.setup_id, base.id
+                    )
+                    msg = f"{self.setup_version_id} is a draft, not a version to edit; refused"
                     raise ValueError(msg)
             content = copy.deepcopy(base.content)
             self._bracket(content)
             path, structure = self._edit(content, base.structure or {})
             content = SetupContentValidator.reject_unsafe_keys(content)
-            saved = await ctx.setup.update_setup({
+            # TODO(validate): DRAFT-WRITE with a draft open every write lands in it (draft, never current, its id)
+            logger.info("[VALIDATE DRAFT-WRITE] %s: write targets %s", self.setup_id, self._target.target)
+            write = await ctx.setup.write_revision({
                 "setup_id": self.setup_id,
                 "name": setup.name,
                 "content": content,
-                "set_as_current": self.set_as_current,
+                "set_as_current": self.set_as_current and not draft,
                 "documentation": base.documentation,
                 "structure": structure,
+                "draft": draft,
+                "setup_version_id": self._target.draft_id,
+                "mission_id": ctx.mission_id() if draft else "",
             })
-            version = await ctx.written_version(saved, content, current=self.set_as_current)
-        return ServiceReceipt.of(saved, path, version)
+        if draft:
+            self._target.draft_expires_at = write.draft_expires_at or self._target.draft_expires_at
+        return ServiceReceipt.of(write, path, content)
 
 
 class ServiceEditAction(ServiceRevisionAction):
@@ -1071,6 +1182,20 @@ class GenerateServiceAction(RegistryAction, LiteralEscapes):
                 try:
                     value = json.loads(text)
                 except json.JSONDecodeError as error:
+                    if text and (error.pos >= len(text) or error.msg.startswith("Unterminated string")):
+                        # The JSON stops mid-value: the reply hit the model's output limit, and asking the same
+                        # size again would be cut again.
+                        # TODO(validate): WRITER-CUT a section cut at the output limit fails at once with "split it"
+                        logger.warning(
+                            "[VALIDATE WRITER-CUT] generate: section %s cut after %d chars, not retried",
+                            section.path,
+                            len(text),
+                        )
+                        msg = (
+                            f"the reply was cut after {len(text)} characters, at the model's output limit: split "
+                            "this section into smaller ones (fewer items each) and generate them again"
+                        )
+                        raise ValueError(msg) from error
                     failure = error
                     messages += [
                         Message(role="assistant", content=text[-2000:]),
@@ -1093,6 +1218,9 @@ class GenerateServiceAction(RegistryAction, LiteralEscapes):
     ) -> tuple[dict[str, str], list[dict[str, Any]], list[dict[str, Any]]]:
         """Place every written section into ``content``, in order, and describe each in the map.
 
+        A section path indexing a list with "." (``items.0``) is read as ``items[0]``. A reply wrapping a
+        list section's items in an object named like the list (``{"items": [...]}`` for ``items``) is unwrapped.
+
         Args:
             content: A copy of the version current at save time; edited in place.
             structure: That version's map.
@@ -1105,29 +1233,30 @@ class GenerateServiceAction(RegistryAction, LiteralEscapes):
         failed: list[dict[str, Any]] = []
         # Per list path, the (at, item count) of each insertion so far: a later ``at`` counts them.
         inserted: dict[str, list[tuple[int, int]]] = {}
-        for index, (section, value) in enumerate(zip(self.sections, replies, strict=True)):
-            current = JsonStructure.resolve(content, [section.path]).get(section.path)
+        for index, (section, reply) in enumerate(zip(self.sections, replies, strict=True)):
+            path = JsonStructure.canonical(content, section.path)
+            current = JsonStructure.resolve(content, [path]).get(path)
             at = (
                 None
                 if section.at is None
-                else section.at + sum(count for start, count in inserted.get(section.path, []) if start <= section.at)
+                else section.at + sum(count for start, count in inserted.get(path, []) if start <= section.at)
             )
-            error = value if isinstance(value, BaseException) else None
-            if (
-                error is None
-                and not isinstance(current, list)
-                and any(item["path"] == section.path for item in written)
-            ):
+            error = reply if isinstance(reply, BaseException) else None
+            value, wrapped = reply, next(iter(reply.values())) if isinstance(reply, dict) and len(reply) == 1 else None
+            if isinstance(current, list) and isinstance(wrapped, list) and next(iter(reply)) == path.rsplit(".", 1)[-1]:
+                # TODO(validate): GENERATE-UNWRAP a list section answered as {"items": [...]} pushes the items
+                logger.info("[VALIDATE GENERATE-UNWRAP] generate: section %d at %s unwrapped from its key", index, path)
+                value = wrapped
+            if error is None and not isinstance(current, list) and any(item["path"] == path for item in written):
                 error = ValueError(
-                    f"another section of this call already wrote {section.path!r}; sections share a path only to "
-                    "fill a list"
+                    f"another section of this call already wrote {path!r}; sections share a path only to fill a list"
                 )
             if error is None:
                 try:
-                    SetupContentValidator.reject_unsafe_keys({section.path: value})
+                    SetupContentValidator.reject_unsafe_keys({path: value})
                     if not self.literal_escapes:
-                        SetupContentValidator.reject_escaped_text({section.path: value})
-                    replaced = JsonStructure.place(content, section.path, value, at)
+                        SetupContentValidator.reject_escaped_text({path: value})
+                    replaced = JsonStructure.place(content, path, value, at)
                 except ValueError as refused:
                     error = refused
             if error is not None:
@@ -1136,31 +1265,31 @@ class GenerateServiceAction(RegistryAction, LiteralEscapes):
                 logger.warning(
                     "generate: section %d at %s failed (%s), list slot %s, instructions of %d chars",
                     index,
-                    section.path,
+                    path,
                     reason,
                     slot,
                     len(section.instructions),
                 )
                 failed.append({
                     "section": index,
-                    "path": section.path,
+                    "path": path,
                     "instructions": section.instructions,
                     "reason": reason,
                     "at": slot,
                 })
                 continue
             if section.at is not None:
-                inserted.setdefault(section.path, []).append((section.at, len(value) if isinstance(value, list) else 1))
+                inserted.setdefault(path, []).append((section.at, len(value) if isinstance(value, list) else 1))
                 # TODO(validate): GENERATE-AT a redone list slice lands where it belonged
-                logger.info("[VALIDATE GENERATE-AT] generate: section %d inserted at %s[%d]", index, section.path, at)
+                logger.info("[VALIDATE GENERATE-AT] generate: section %d inserted at %s[%d]", index, path, at)
             if replaced:
-                structure = {**JsonStructure.prune(structure, section.path), section.path: section.summary}
+                structure = {**JsonStructure.prune(structure, path), path: section.summary}
             else:
                 # A section pushing one slice onto a described list keeps the list's description.
-                structure.setdefault(section.path, section.summary)
+                structure.setdefault(path, section.summary)
             written.append({
                 "section": index,
-                "path": section.path,
+                "path": path,
                 "chars": len(json.dumps(value, ensure_ascii=False)),
                 "items": len(value) if isinstance(value, list) else None,
             })
@@ -1178,9 +1307,12 @@ class GenerateServiceAction(RegistryAction, LiteralEscapes):
             The receipt of the new version, each written section and each failed one.
 
         Raises:
-            ValueError: No writer model is bound, or every section failed.
+            ValueError: No writer model is bound, every section failed, or this mission's draft was published or
+                discarded while the sections were written.
         """
-        await ctx.ensure_kind(self.setup_id)
+        setup = await ctx.ensure_kind(self.setup_id)
+        # The draft this call writes into, seen before the sections: the save must land in that same draft.
+        seen = setup.draft_setup_version_id if ctx.owns_draft(setup) else None
         if ctx.writer is None:
             msg = "generate needs a model to write the sections and none is bound; write the parts with append"
             raise ValueError(msg)
@@ -1199,23 +1331,36 @@ class GenerateServiceAction(RegistryAction, LiteralEscapes):
             raise cancelled
         async with ctx.lock(self.setup_id):
             setup = await ctx.ensure_kind(self.setup_id)
-            base = setup.current_setup_version
+            base, self._target = await ctx.base(setup)
+            if seen is not None and self._target.draft_id != seen:
+                # TODO(validate): GENERATE-DRAFT-GONE a draft closed while generate writes: nothing saved or published
+                logger.info("[VALIDATE GENERATE-DRAFT-GONE] %s: draft %s closed during generate", self.setup_id, seen)
+                msg = "the draft was published or discarded during generate; nothing saved"
+                raise ValueError(msg)
+            draft = self._target.target == "draft"
             content = copy.deepcopy(base.content)
             structure = dict(base.structure or {})
             structure, written, failed = self._merge(content, structure, replies)
             if not written:
                 msg = f"every section failed, nothing was saved: {failed}"
                 raise ValueError(msg)
-            saved = await ctx.setup.update_setup({
+            # TODO(validate): DRAFT-WRITE with a draft open every write lands in it (draft, never current, its id)
+            logger.info("[VALIDATE DRAFT-WRITE] %s: write targets %s", self.setup_id, self._target.target)
+            write = await ctx.setup.write_revision({
                 "setup_id": self.setup_id,
                 "name": setup.name,
                 "content": content,
-                "set_as_current": True,
+                "set_as_current": not draft,
                 "documentation": base.documentation,
                 "structure": JsonStructure.clip(structure),
+                "draft": draft,
+                "setup_version_id": self._target.draft_id,
+                "mission_id": ctx.mission_id() if draft else "",
             })
+        if draft:
+            self._target.draft_expires_at = write.draft_expires_at or self._target.draft_expires_at
         return GenerateReceipt(
-            **ServiceReceipt.of(saved, "").model_dump(),
+            **ServiceReceipt.of(write, "", content).model_dump(),
             sections=written,
             failed=failed,
             hint="The configuration was saved without the failed sections. Call generate again with only those, "
@@ -1246,11 +1391,172 @@ class SetServiceVersionAction(SetVersionAction):
         # TODO(validate): SET-VERSION-LOCK a set_version during a write waits for it ([VALIDATE SERVICE-WRITE-LOCK])
         async with ctx.lock(self.setup_id):
             saved = await super().execute(ctx)
+        self._target = DraftTarget(target="published")
         # TODO(validate): SET-VERSION-RECEIPT a service set_version answers a receipt, not the version's content
         logger.info(
             "[VALIDATE SET-VERSION-RECEIPT] set_version: %s now serves %s", self.setup_id, self.setup_version_id
         )
-        return ServiceReceipt.of(saved, "")
+        version = saved.current_setup_version
+        return ServiceReceipt.of(
+            SetupWrite(setup_id=saved.id, setup_version_id=version.id, version=version.version, draft=False),
+            "",
+            version.content,
+        )
+
+
+class OpenDraftServiceAction(RegistryAction):
+    """Open a draft of a service: a working copy only this mission sees, edited by every other action.
+
+    Until ``publish_draft`` the published service is untouched. Opening again resumes the open draft.
+
+    Scope: opens the draft; edits nothing.
+    """
+
+    display_name = "Open draft"
+    action: Literal["open_draft"] = "open_draft"
+    writes: ClassVar[bool] = True
+    setup_id: str = Field(..., description="The service setup id to open a draft of.")
+
+    async def execute(self, ctx: RegistryActionCtx) -> Any:
+        """Open this mission's draft, or resume it, from the version the mission reads.
+
+        Returns:
+            The draft's id and when it expires.
+        """
+        async with ctx.lock(self.setup_id):
+            setup = await ctx.ensure_kind(self.setup_id)
+            base, _ = await ctx.base(setup)
+            write = await ctx.setup.write_revision({
+                "setup_id": self.setup_id,
+                "name": setup.name,
+                "content": base.content,
+                "documentation": base.documentation,
+                "structure": base.structure,
+                "draft": True,
+                "mission_id": ctx.mission_id(),
+            })
+        self._target = DraftTarget(
+            target="draft", draft_id=write.setup_version_id, draft_expires_at=write.draft_expires_at
+        )
+        # TODO(validate): DRAFT-OPEN open_draft opens one draft per service and resumes it when called again
+        logger.info("[VALIDATE DRAFT-OPEN] %s: draft %s open", self.setup_id, write.setup_version_id)
+        return {
+            "setup_id": self.setup_id,
+            "draft_id": write.setup_version_id,
+            "expires_at": write.draft_expires_at.isoformat() if write.draft_expires_at else None,
+            "expires_in_minutes": self._target.draft_expires_in_minutes,
+        }
+
+
+class ServiceDraftAction(RegistryAction):
+    """Base of the actions that close this mission's open draft.
+
+    Abstract: each subclass publishes or discards it.
+    """
+
+    writes: ClassVar[bool] = True
+    setup_id: str = Field(..., description="The service setup whose open draft to close.")
+
+    async def _held(self, ctx: RegistryActionCtx, setup: SetupData) -> SetupVersionData:
+        """Return this mission's draft.
+
+        Args:
+            ctx: The action context.
+            setup: The setup as ``get_setup`` returned it.
+
+        Returns:
+            The draft version.
+
+        Raises:
+            ValueError: This mission holds no draft of the setup.
+        """
+        version, target = await ctx.base(setup)
+        if target.target != "draft":
+            msg = f"no draft of this mission is open on {self.setup_id}; open_draft first"
+            raise ValueError(msg)
+        return version
+
+
+class PublishDraftServiceAction(ServiceDraftAction):
+    """Publish this mission's draft as one new version of the service.
+
+    A refused publish leaves the draft open: fix it and publish again.
+
+    Scope: publishes the open draft; edits nothing.
+    """
+
+    display_name = "Publish draft"
+    action: Literal["publish_draft"] = "publish_draft"
+    set_as_current: bool = Field(
+        default=True,
+        description="Activate the published version immediately (the default). Pass false to stage it, then "
+        "activate it later with ``set_version``.",
+    )
+    name: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=255,
+        description="Rename the service with this publish, in the same version. Omit to keep its name.",
+    )
+
+    async def execute(self, ctx: RegistryActionCtx) -> Any:
+        """Cut the draft's content as a published version.
+
+        Returns:
+            The receipt of the published version.
+        """
+        async with ctx.lock(self.setup_id):
+            setup = await ctx.ensure_kind(self.setup_id)
+            draft = await self._held(ctx, setup)
+            write = await ctx.setup.write_revision({
+                "setup_id": self.setup_id,
+                "name": self.name or setup.name,
+                "content": draft.content,
+                "documentation": draft.documentation,
+                "structure": draft.structure,
+                "set_as_current": self.set_as_current,
+                "draft": False,
+                "setup_version_id": draft.id,
+                "mission_id": ctx.mission_id(),
+            })
+        self._target = DraftTarget(target="published")
+        # TODO(validate): DRAFT-PUBLISH publish_draft cuts exactly one version from the draft and closes it
+        logger.info("[VALIDATE DRAFT-PUBLISH] %s: draft %s published as %s", self.setup_id, draft.id, write.version)
+        if self.name:
+            # TODO(validate): DRAFT-PUBLISH-RENAME publish_draft with a name renames the service in the same version
+            logger.info("[VALIDATE DRAFT-PUBLISH-RENAME] %s renamed on publish of %s", self.setup_id, draft.id)
+        return ServiceReceipt.of(write, "", draft.content)
+
+
+class DiscardDraftServiceAction(ServiceDraftAction):
+    """Throw away this mission's draft: the service stays as published.
+
+    Scope: deletes the open draft; nothing published changes.
+    """
+
+    display_name = "Discard draft"
+    action: Literal["discard_draft"] = "discard_draft"
+
+    async def execute(self, ctx: RegistryActionCtx) -> Any:
+        """Delete the draft.
+
+        Returns:
+            The service id and the discarded draft's id.
+
+        Raises:
+            ValueError: The setup service did not delete the draft and gave no reason; its refusal, when it
+                gives one, is raised as it is.
+        """
+        async with ctx.lock(self.setup_id):
+            setup = await ctx.ensure_kind(self.setup_id)
+            draft = await self._held(ctx, setup)
+            if not await ctx.setup.delete_setup_version({"setup_version_id": draft.id, "raise_refusal": True}):
+                msg = f"draft {draft.id} of {self.setup_id} was not deleted"
+                raise ValueError(msg)
+        self._target = DraftTarget(target="published")
+        # TODO(validate): DRAFT-DISCARD discard_draft removes the draft; the service reads as published again
+        logger.info("[VALIDATE DRAFT-DISCARD] %s: draft %s discarded", self.setup_id, draft.id)
+        return {"setup_id": self.setup_id, "discarded": draft.id}
 
 
 ServiceActions = Annotated[
@@ -1269,6 +1575,9 @@ ServiceActions = Annotated[
     | DeleteAction
     | ChangeVisibilityAction
     | ListVersionsAction
-    | SetServiceVersionAction,
+    | SetServiceVersionAction
+    | OpenDraftServiceAction
+    | PublishDraftServiceAction
+    | DiscardDraftServiceAction,
     Field(discriminator="action"),
 ]

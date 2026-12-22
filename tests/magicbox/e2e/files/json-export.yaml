@@ -1,0 +1,59 @@
+# De l'enregistrement au fichier : l'export part du stockage, passe par S3 et entre dans l'historique du kin.
+#
+# SDK : FileHistoryMixin (`file_history`, un enregistrement par mission, plusieurs auteurs), GrpcFilesystem.upload.
+id: files.json-export
+title: Exporter un enregistrement en fichier JSON, connu de l'historique de la conversation
+tags: [files, storage, s3, m2m, kin, db]
+requires:
+  identities: [member]
+  modules: ['repo:archetype-ada', 'repo:tool-rag-methods', 'repo:tool-storage']
+setup:
+  - { use: kin_storage, save: { kin: $.kin_id, tool: $.tool } }
+cases:
+  - name: export_json → fichier lisible par l'utilisateur, au contenu de l'enregistrement
+    steps:
+      - use: call_tool
+        with:
+          kin: '{{ saved.kin }}'
+          tool: '{{ saved.tool }}__write_json'
+          args: '{"collection": "e2e", "record_id": "rapport", "content": {"code": "{{ run.tag }}", "n": 42}}'
+          says: 'Record written: e2e/rapport'
+        save: { mission: $.mission_id }
+      - use: call_tool
+        with:
+          kin: '{{ saved.kin }}'
+          mission: '{{ saved.mission }}'
+          tool: '{{ saved.tool }}__export_json'
+          args: '{"sources": [{"collection": "e2e", "record_ids": ["rapport"]}]}'
+          says: Exported 1 file(s)
+      - kind: files
+        as: member
+        mission: '{{ saved.mission }}'
+        name: '*e2e_rapport.json'
+        content: text
+        save: { file: '$.files[0].file_id' }
+        expect:
+          - { path: '$.files', length: 1 }
+          - { path: '$.files[0].json.code', equals: '{{ run.tag }}' }
+          - { path: '$.files[0].json.n', equals: 42 }
+
+  - name: derrière — objet S3 présent, historique de la mission à jour
+    steps:
+      - kind: db
+        vars: { file: '{{ saved.file }}', mission: '{{ saved.mission }}' }
+        query: |
+          RETURN {
+            uri: type::record($file).storage_uri,
+            histories: (SELECT VALUE string::contains(<string> data, 'e2e_rapport.json') FROM storage
+              WHERE context = type::record($mission) AND collection = 'file_history')
+          };
+        save: { uri: '$[0].uri' }
+        expect:
+          - { path: '$[0].histories', length: 1 }
+          - { path: '$[0].histories[0]', equals: true }
+      - kind: s3
+        action: head
+        uri: '{{ saved.uri }}'
+        expect:
+          - { path: '$.exists', equals: true }
+          - { path: '$.size_bytes', gte: 1 }

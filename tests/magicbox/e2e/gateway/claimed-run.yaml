@@ -1,0 +1,88 @@
+# Un run en marche n'appartient qu'à sa mission : ni second départ, ni annulation par une autre.
+#
+# SDK   : GatewayServicer — StartStream refuse une tâche déjà réservée (`idem:<task>` = `<process>|<mission>`) ;
+#         SendSignal compare la mission de l'appelant (`x-mission-id`) à celle de la réservation, dans le même script Lua
+#         que la publication : refusé, rien n'est publié et aucune pierre tombale n'est posée.
+# Risque : un second départ ferait répondre le kin deux fois ; une annulation étrangère couperait la réponse d'autrui.
+id: gateway.claimed-run
+title: Un run en cours refuse un second StartStream et l'annulation d'une autre mission
+tags: [gateway, cancel, grpc, redis, kin]
+requires:
+  identities: [member]
+  modules: ['repo:archetype-ada', 'repo:tool-rag-methods']
+setup:
+  - { use: kin, save: { kin: $.kin_id } }
+cases:
+  - name: les deux appels sont refusés, le run va au bout comme si de rien n'était
+    steps:
+      - kind: kin_chat
+        as: member
+        kin: '{{ saved.kin }}'
+        message: 'e2e-{{ run.tag }} — Sans outil, écris un texte de 400 mots sur les phares.'
+        until: started
+        timeout_s: 120
+        save: { mission: '$.mission_id', run: '$.run_id' }
+      - kind: wait
+        name: la tâche est réservée par sa mission
+        every_s: 1
+        timeout_s: 30
+        until:
+          kind: redis
+          command: GET
+          key: 'idem:{{ saved.run }}'
+          expect: [{ path: '$', contains: '{{ saved.mission }}' }]
+      - kind: grpc
+        name: second départ de la même tâche
+        target: module:repo:archetype-ada
+        service: agentic_mesh_protocol.gateway.v1.GatewayService
+        method: StartStream
+        metadata: { x-client-address: 'localhost:9' }
+        request: { task_id: '{{ saved.run }}', setup_id: '{{ saved.kin }}', mission_id: '{{ saved.mission }}' }
+        expect:
+          - code: OK
+          - { path: '$.response.accepted', equals: false }
+      - kind: grpc
+        name: annulation signée par une autre mission
+        target: module:repo:archetype-ada
+        service: agentic_mesh_protocol.gateway.v1.GatewayService
+        method: SendSignal
+        metadata: { x-mission-id: 'missions:e2e_{{ run.tag }}_intrus' }
+        request: { cancel: { task_id: '{{ saved.run }}' } }
+        expect:
+          - code: OK
+          - { path: '$.response.success', equals: false }
+      - kind: redis
+        name: aucune pierre tombale
+        command: EXISTS
+        key: 'cancel:{{ saved.run }}'
+        expect: [{ path: '$', equals: 0 }]
+      - kind: kin_wait
+        run: '{{ saved.run }}'
+        timeout_s: 240
+        expect:
+          - status: terminé
+          - { path: "$.event_types[?(@=='RUN_STARTED')]", count: 1 }
+          - { path: "$.event_types[?(@=='RUN_FINISHED')]", count: 1 }
+          - { path: "$.events[?(@.type=='RUN_FINISHED')].outcome.type", not_equals: cancelled }
+
+  - name: la tâche finie reste réservée → un départ tardif ne la rejoue pas
+    steps:
+      - kind: redis
+        command: XLEN
+        key: 'task:{{ saved.run }}:stream'
+        save: { entries: '$' }
+        expect: [{ path: '$', gte: 2 }]
+      - kind: grpc
+        target: module:repo:archetype-ada
+        service: agentic_mesh_protocol.gateway.v1.GatewayService
+        method: StartStream
+        metadata: { x-client-address: 'localhost:9' }
+        request: { task_id: '{{ saved.run }}', setup_id: '{{ saved.kin }}', mission_id: '{{ saved.mission }}' }
+        expect:
+          - code: OK
+          - { path: '$.response.accepted', equals: false }
+      - kind: redis
+        name: le flux n'a pas été remplacé
+        command: XLEN
+        key: 'task:{{ saved.run }}:stream'
+        expect: [{ path: '$', same_as: '{{ saved.entries }}' }]

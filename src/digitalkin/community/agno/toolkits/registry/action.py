@@ -75,7 +75,8 @@ class SearchAction(RegistryAction):
     statuses: list[RegistrySetupStatus] | None = Field(
         default=None,
         description="Filter by setup status. Omit for the invocable ones (ready, configuration_succeeded); "
-        'pass e.g. ["failed"] to inspect broken setups. "unspecified" and "validating" are not filterable.',
+        'pass e.g. ["failed"] to inspect broken setups. "unspecified", "validating" and "archived" (deleted) '
+        "are not filterable.",
     )
     visibilities: list[RegistryVisibility] | None = Field(
         default=None, description="Filter by visibility (public / private / internal). Omit for no filter."
@@ -97,9 +98,10 @@ class SearchAction(RegistryAction):
     def reject_unfilterable_statuses(
         cls, statuses: list[RegistrySetupStatus] | None
     ) -> list[RegistrySetupStatus] | None:
-        """Refuse the statuses the registry cannot filter on.
+        """Refuse the statuses the registry cannot filter on, or that name setups no action can open.
 
-        ``UNSPECIFIED`` has no proto name to encode and the registry refuses ``VALIDATING``.
+        ``UNSPECIFIED`` has no proto name to encode and the registry refuses ``VALIDATING``. An ``ARCHIVED``
+        setup is deleted: the registry still lists it when asked, but every read of its id answers not found.
 
         Args:
             statuses: The requested status filter.
@@ -108,11 +110,19 @@ class SearchAction(RegistryAction):
             The filter, unchanged.
 
         Raises:
-            ValueError: If the filter holds ``unspecified`` or ``validating``.
+            ValueError: If the filter holds ``unspecified``, ``validating`` or ``archived``.
         """
-        if statuses and (RegistrySetupStatus.UNSPECIFIED in statuses or RegistrySetupStatus.VALIDATING in statuses):
-            logger.info("unfilterable statuses refused: %s", statuses)
-            msg = '"unspecified" and "validating" cannot be used as a search status filter'
+        if statuses and {
+            RegistrySetupStatus.UNSPECIFIED,
+            RegistrySetupStatus.VALIDATING,
+            RegistrySetupStatus.ARCHIVED,
+        }.intersection(statuses):
+            # TODO(validate): SEARCH-ARCHIVED-REFUSED a search for archived setups is refused before the registry call
+            logger.info("[VALIDATE SEARCH-ARCHIVED-REFUSED] unfilterable statuses refused: %s", statuses)
+            msg = (
+                '"unspecified", "validating" and "archived" cannot be used as a search status filter '
+                "(an archived setup is deleted and cannot be read)"
+            )
             raise ValueError(msg)
         return statuses
 
@@ -239,14 +249,6 @@ class UpdateAction(RegistryAction):
         "replace it, or an empty string to clear it.",
     )
 
-    def _type_payload(self) -> dict[str, Any]:  # ruff: ignore[no-self-use]
-        """Fields this object type adds to the update.
-
-        Returns:
-            Nothing by default; ``services_manager`` overrides it to refresh the structure map.
-        """
-        return {}
-
     async def execute(self, ctx: RegistryActionCtx) -> Any:
         """Cut a new version of the setup's content and rename it.
 
@@ -267,7 +269,6 @@ class UpdateAction(RegistryAction):
             "documentation": (
                 setup.current_setup_version.documentation if self.documentation is None else self.documentation
             ),
-            **self._type_payload(),
         })
 
 
@@ -305,8 +306,10 @@ class DeleteAction(RegistryAction):
         Returns:
             ``True`` on success.
         """
-        await ctx.ensure_kind(self.setup_id, orphan_ok=True)
-        return await ctx.setup.delete_setup({"setup_id": self.setup_id})
+        # The service's lock: a delete never lands in the middle of a read-modify-write of this process.
+        async with ctx.lock(self.setup_id):
+            await ctx.ensure_kind(self.setup_id, orphan_ok=True)
+            return await ctx.setup.delete_setup({"setup_id": self.setup_id})
 
 
 class ChangeVisibilityAction(RegistryAction):
@@ -333,8 +336,10 @@ class ChangeVisibilityAction(RegistryAction):
         Returns:
             The setup with its updated visibility.
         """
-        await ctx.ensure_kind(self.setup_id)
-        await ctx.setup.change_visibility({"setup_id": self.setup_id, "visibility": self.visibility})
+        # The service's lock: the change never lands in the middle of a read-modify-write of this process.
+        async with ctx.lock(self.setup_id):
+            await ctx.ensure_kind(self.setup_id)
+            await ctx.setup.change_visibility({"setup_id": self.setup_id, "visibility": self.visibility})
         # change_visibility composes its response from a snapshot read before the write, so a
         # concurrent update makes it echo a stale version/content. Re-read the committed state so the
         # response reflects the write (and any concurrent one), not a pre-write in-memory object.

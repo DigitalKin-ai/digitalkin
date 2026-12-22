@@ -1,0 +1,51 @@
+# Un gros service se lit par morceaux : le kin reçoit un refus chiffré puis des pages, jamais un résultat tronqué.
+#
+# SDK : LoadServiceAction (« too large to return whole … page it with offset and limit »), réponse paginée
+#       {page, offset, total, next_offset}. Le contenu passe par GetSetup (structure_key) puis le résultat d'outil AG-UI.
+id: services.large-read
+title: Une configuration trop grosse se lit page par page
+tags: [services, kin, db]
+requires:
+  identities: [member]
+  modules: ['repo:archetype-ada', 'repo:tool-rag-methods']
+setup:
+  - { use: kin, save: { kin: $.kin_id } }
+  - { use: service, with: { slug: lg }, save: { svc: $.setup_id, v1: $.version_id } }
+  - kind: db
+    name: 3 000 produits dans le catalogue
+    vars: { v1: '{{ saved.v1 }}' }
+    query: |
+      UPDATE type::record($v1) SET content.catalog.products = array::map(<array> 0..3000, |$i| {
+        sku: string::concat('SKU-', <string> $i), price: $i, label: string::repeat('produit de test ', 4) });
+      RETURN array::len(type::record($v1).content.catalog.products);
+    expect:
+      - { path: '$[0]', equals: 3000 }
+cases:
+  - name: load sans pagination → refusé avec la taille et la marche à suivre
+    steps:
+      - use: call_tool
+        with:
+          kin: '{{ saved.kin }}'
+          tool: services_manager
+          args: '{"action": {"action": "load", "setup_id": "{{ saved.svc }}", "key": "catalog.products"}}'
+          says: too large to return whole
+          also: offset and limit
+        save: { mission: $.mission_id }
+
+  - name: 'page demandée à partir de {{ item.offset }} → {{ item.sku }} présent, total exact'
+    each:
+      - { offset: 0, sku: SKU-0, suite: '"next_offset": 5' }
+      - { offset: 2995, sku: SKU-2999, suite: '"next_offset": null' }
+    steps:
+      - use: call_tool
+        with:
+          kin: '{{ saved.kin }}'
+          mission: '{{ saved.mission }}'
+          tool: services_manager
+          args: >-
+            {"action": {"action": "load", "setup_id": "{{ saved.svc }}", "key": "catalog.products",
+            "offset": {{ item.offset }}, "limit": 5}}
+          says: '"total": 3000, {{ item.suite }}'
+          also: '{{ item.sku }}'
+teardown:
+  - { use: drop_service, with: { slug: lg } }

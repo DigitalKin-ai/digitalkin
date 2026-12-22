@@ -1,0 +1,116 @@
+# Outil du front : le kin s'arrête pour demander, l'utilisateur répond, un nouveau run reprend où l'autre s'est arrêté.
+#
+# SDK  : community/agno/hitl.py — l'outil déclaré par le client met le run en pause (RUN_FINISHED `interrupt`), la pause
+#        est rangée dans la collection `paused_runs` ; la réponse (message `tool` portant le toolCallId) la reprend.
+# Back : POST /v2/chat/stream `{messages, tools, forwardedProps}` ; la réponse SSE est lue en entier par l'étape `http`,
+#        les événements sont vérifiés dans `messages.events`.
+# `kin_chat` n'envoie pas d'outils client : les deux messages passent par `http`.
+id: runs.human-in-the-loop
+title: Le kin attend la réponse de l'utilisateur, puis reprend dans un nouveau run
+tags: [runs, hitl, kin, db]
+requires:
+  identities: [member]
+  modules: ['repo:archetype-ada', 'repo:tool-rag-methods']
+vars:
+  mission: 'missions:{{ ulid() }}'
+  tools:
+    - name: ask_color
+      description: Demande à l'utilisateur de choisir une couleur. Seul moyen de la connaître.
+      parameters:
+        type: object
+        properties: { question: { type: string } }
+        required: [question]
+setup:
+  - { use: kin, save: { kin: $.kin_id } }
+cases:
+  - name: le kin appelle l'outil du front → run fini en « interrupt », pause enregistrée
+    steps:
+      - kind: http
+        name: message avec l'outil du front
+        as: member
+        method: POST
+        path: /v2/chat/stream
+        timeout_s: 180
+        json:
+          messages:
+            - id: 'msg-{{ run.tag }}-1'
+              role: user
+              content:
+                - type: text
+                  text: >-
+                    Appelle l'outil `ask_color` une seule fois pour me demander ma couleur, puis termine par une phrase
+                    qui cite la couleur que j'aurai donnée.
+          tools: '{{ vars.tools }}'
+          context: []
+          state: null
+          forwardedProps: { setupId: '{{ saved.kin }}', missionId: '{{ vars.mission }}' }
+        expect:
+          - status: 200
+      - kind: wait
+        every_s: 2
+        timeout_s: 60
+        until:
+          kind: db
+          vars: { mission: '{{ vars.mission }}' }
+          query: |
+            LET $m = type::record($mission);
+            LET $row = (SELECT run_id, status, events FROM messages WHERE mission_id = $m)[0];
+            RETURN {
+              status: $row.status,
+              call: $row.events[WHERE type = 'TOOL_CALL_START' AND toolCallName = 'ask_color'][0].toolCallId,
+              outcome: $row.events[WHERE type = 'RUN_FINISHED'][0].outcome.type,
+              paused: array::len((SELECT VALUE id FROM storage WHERE context = $m AND collection = 'paused_runs'))
+            };
+          expect:
+            - { path: '$[0].status', equals: completed }
+            - { path: '$[0].call', type: string }
+            - { path: '$[0].outcome', equals: interrupt }
+            - { path: '$[0].paused', equals: 1 }
+        save: { call: '$[0].call' }
+
+  - name: l'utilisateur répond → un second run reprend avec sa réponse, la pause est consommée
+    steps:
+      - kind: http
+        as: member
+        method: POST
+        path: /v2/chat/stream
+        timeout_s: 180
+        json:
+          messages:
+            - { id: 'msg-{{ run.tag }}-2', role: tool, toolCallId: '{{ saved.call }}', content: 'TURQUOISE{{ run.tag }}' }
+          tools: '{{ vars.tools }}'
+          context: []
+          state: null
+          forwardedProps: { setupId: '{{ saved.kin }}', missionId: '{{ vars.mission }}' }
+        expect:
+          - status: 200
+      - kind: wait
+        every_s: 2
+        timeout_s: 60
+        until:
+          kind: db
+          vars: { mission: '{{ vars.mission }}' }
+          query: |
+            LET $m = type::record($mission);
+            LET $rows = (SELECT status, events, created_at FROM messages WHERE mission_id = $m ORDER BY created_at);
+            RETURN {
+              runs: array::len($rows),
+              status: $rows[1].status,
+              errors: array::len($rows[1].events[WHERE type = 'RUN_ERROR']),
+              text: array::join($rows[1].events[WHERE type = 'TEXT_MESSAGE_CONTENT'].delta, ''),
+              paused: array::len((SELECT VALUE id FROM storage WHERE context = $m AND collection = 'paused_runs'))
+            };
+          expect:
+            - { path: '$[0].runs', equals: 2 }
+            - { path: '$[0].status', equals: completed }
+            - { path: '$[0].errors', equals: 0 }
+            - { path: '$[0].text', contains: 'TURQUOISE{{ run.tag }}' }
+            - { path: '$[0].paused', equals: 0 }
+teardown:
+  - kind: db
+    name: mission retirée
+    vars: { mission: '{{ vars.mission }}' }
+    query: |
+      DELETE storage WHERE context = type::record($mission);
+      DELETE messages WHERE mission_id = type::record($mission);
+      DELETE type::record($mission);
