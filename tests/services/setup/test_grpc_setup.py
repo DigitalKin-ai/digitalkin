@@ -289,12 +289,6 @@ class TestRequestsOnTheWire:
                 id="update-version-clearing-values",
             ),
             pytest.param(
-                lambda client, ids: client.delete_setup_version({"setup_version_id": ids["staged"]}),
-                "DeleteSetupVersion",
-                lambda ids: setup_version_dto_pb2.DeleteSetupVersionRequest(setup_version_id=ids["staged"]),
-                id="delete-version",
-            ),
-            pytest.param(
                 # The proto floors limit at 1: an unset or zero limit must not reach the wire as 0.
                 lambda client, ids: client.list_setup_versions({"setup_id": ids["setup"], "limit": 0}),
                 "ListSetupVersions",
@@ -663,33 +657,27 @@ class TestResultsFromTheBackend:
         assert type(refused.value) is SetupServiceError
         assert str(refused.value) == f"records:r1: {code} {detail}"
 
-    @pytest.mark.parametrize(
-        ("method", "rpc", "payload"),
-        [
-            ("delete_setup", "DeleteSetup", {"setup_id": "setups:s1"}),
-            ("delete_setup_version", "DeleteSetupVersion", {"setup_version_id": "setup_versions:v1"}),
-        ],
-    )
     @pytest.mark.parametrize("code", ["NOT_FOUND", "FAILED_PRECONDITION", "PERMISSION_DENIED"])
-    async def test_a_refused_deletion_is_false_and_logged_with_its_reason(
-        self,
-        wire: SetupWire,
-        caplog: pytest.LogCaptureFixture,
-        method: str,
-        rpc: str,
-        payload: dict[str, Any],
-        code: str,
+    async def test_a_refused_setup_deletion_is_false_and_logged_with_its_reason(
+        self, wire: SetupWire, caplog: pytest.LogCaptureFixture, code: str
     ) -> None:
-        wire.peer.answer(rpc, SetupWire.RESPONSES[rpc](result=SetupWire.refusal("records:r1", code, "kept")))
+        wire.peer.answer("DeleteSetup", setup_dto_pb2.DeleteSetupResponse(result=SetupWire.refusal("r1", code, "kept")))
 
         with caplog.at_level(logging.WARNING, logger="digitalkin"):
-            deleted = await operator.methodcaller(method, payload)(wire.client)
+            deleted = await wire.client.delete_setup({"setup_id": "setups:s1"})
 
         assert deleted is False
-        (identifier,) = payload.values()
         assert [r.getMessage() for r in caplog.records if "deletion refused" in r.getMessage()] == [
-            f"Setup{' version' if 'version' in method else ''} '{identifier}' deletion refused: {code} kept"
+            f"Setup 'setups:s1' deletion refused: {code} kept"
         ]
+
+    @pytest.mark.parametrize("code", ["NOT_FOUND", "FAILED_PRECONDITION", "PERMISSION_DENIED"])
+    async def test_a_refused_version_deletion_raises_its_reason(self, wire: SetupWire, code: str) -> None:
+        refusal = SetupWire.refusal("setup_versions:v1", code, "kept")
+        wire.peer.answer("DeleteSetupVersion", setup_version_dto_pb2.DeleteSetupVersionResponse(result=refusal))
+
+        with pytest.raises(SetupServiceError, match=f"setup_versions:v1: {code} kept"):
+            await wire.client.delete_setup_version({"setup_version_id": "setup_versions:v1"})
 
     async def test_a_page_keeps_its_readable_setups_in_order_and_the_backend_total(
         self, wire: SetupWire, caplog: pytest.LogCaptureFixture
@@ -1229,16 +1217,41 @@ class TestDraftsOnTheWire:
             assert (written.setup_version_id, written.version) == ("", "")
             assert "[VALIDATE SETUP-WRITE-ID-FALLBACK]" not in caplog.text
 
-    async def test_a_refused_version_deletion_raises_its_text_only_on_request(self, wire: SetupWire) -> None:
+    async def test_deleting_a_draft_sends_its_id_alone(self, wire: SetupWire) -> None:
         setup = await wire.client.create_setup({"name": "seeded", "content": {"v": 0}})
-        published = {"setup_version_id": setup.current_setup_version.id}
+        opened = await wire.client.write_revision(self.payload(setup.id, draft=True))
+        wire.peer.calls.clear()
 
-        assert await wire.client.delete_setup_version(published) is False
+        assert await wire.client.delete_setup_version({"setup_version_id": opened.setup_version_id}) is True
+
+        request = setup_version_dto_pb2.DeleteSetupVersionRequest(setup_version_id=opened.setup_version_id)
+        assert wire.peer.calls == [("DeleteSetupVersion", request)]
+
+    async def test_a_refused_version_deletion_raises_its_text(self, wire: SetupWire) -> None:
+        setup = await wire.client.create_setup({"name": "seeded", "content": {"v": 0}})
+
         with pytest.raises(SetupServiceError, match="a published version cannot be deleted"):
-            await wire.client.delete_setup_version({**published, "raise_refusal": True})
-        assert await wire.client.delete_setup_version({"setup_version_id": "setup_versions:gone"}) is False
+            await wire.client.delete_setup_version({"setup_version_id": setup.current_setup_version.id})
         with pytest.raises(SetupNotFoundError, match="Setup version not found"):
-            await wire.client.delete_setup_version({"setup_version_id": "setup_versions:gone", "raise_refusal": True})
+            await wire.client.delete_setup_version({"setup_version_id": "setup_versions:gone"})
+
+    async def test_an_expired_draft_stays_its_holders_until_another_mission_writes(self, wire: SetupWire) -> None:
+        setup = await wire.client.create_setup({"name": "seeded", "content": {"v": 0}})
+        opened = await wire.client.write_revision(self.payload(setup.id, draft=True))
+        opened_at = wire.backend.drafts[setup.id][2]
+
+        wire.backend.clock = lambda: opened_at + 3599
+        with pytest.raises(ServerError, match="already being edited"):
+            await wire.client.write_revision(self.payload(setup.id, draft=True, mission_id="missions:m2"))
+        wire.backend.clock = lambda: opened_at + 3600
+        kept = await wire.client.write_revision(self.payload(setup.id, draft=True))
+        wire.backend.clock = lambda: opened_at + 7200
+        replaced = await wire.client.write_revision(self.payload(setup.id, draft=True, mission_id="missions:m2"))
+
+        assert kept.setup_version_id == opened.setup_version_id
+        assert replaced.setup_version_id != opened.setup_version_id
+        with pytest.raises(SetupNotFoundError):
+            await wire.client.get_setup_version({"setup_version_id": opened.setup_version_id})
 
 
 @pytest.mark.security
@@ -1429,8 +1442,10 @@ class TestVersionWorkflow:
         assert len(wire.backend.versions[setup.id]) == 3
 
         # The backend deletes drafts only: neither the serving version nor a staged one goes.
-        assert await wire.client.delete_setup_version({"setup_version_id": middle}) is False
-        assert await wire.client.delete_setup_version({"setup_version_id": cut.id}) is False
+        with pytest.raises(SetupServiceError):
+            await wire.client.delete_setup_version({"setup_version_id": middle})
+        with pytest.raises(SetupServiceError):
+            await wire.client.delete_setup_version({"setup_version_id": cut.id})
         assert len(wire.backend.versions[setup.id]) == 3
 
     async def test_a_rollback_keeps_the_history_order_and_moves_only_the_serving_id(self, wire: SetupWire) -> None:

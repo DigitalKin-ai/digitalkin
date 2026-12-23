@@ -66,6 +66,27 @@ class WireSetup(DefaultSetup):
         return SetupVersionData(**ProtoUtils.proto_to_dict(received, with_defaults=True))
 
     @classmethod
+    def setup_message(cls, setup: SetupData) -> setup_messages_pb2.Setup:
+        """Encode a stored setup as the backend would send it.
+
+        Args:
+            setup: The stored setup.
+
+        Returns:
+            The ``Setup`` message.
+        """
+        return setup_messages_pb2.Setup(
+            id=setup.id,
+            organization_id=setup.organisation_id,
+            owner_id=setup.owner_id,
+            module_id=setup.module_id,
+            name=setup.name,
+            status=setup.status.name,
+            visibility=setup.visibility.name,
+            current_setup_version=cls.version_message(setup.current_setup_version),
+        )
+
+    @classmethod
     def setup_over_the_wire(cls, setup: SetupData) -> SetupData:
         """Send a stored setup over the wire and read it as ``GrpcSetup`` does.
 
@@ -75,21 +96,7 @@ class WireSetup(DefaultSetup):
         Returns:
             The setup as a gRPC client receives it.
         """
-        message = setup_messages_pb2.Setup(
-            id=setup.id,
-            organization_id=setup.organisation_id,
-            owner_id=setup.owner_id,
-            module_id=setup.module_id,
-            name=setup.name,
-            status=setup.status.name,
-            visibility=setup.visibility.name,
-            current_setup_version=cls.version_message(setup.current_setup_version),
-            draft_setup_version_id=setup.draft_setup_version_id,
-            draft_mission_id=setup.draft_mission_id,
-        )
-        if setup.draft_expires_at is not None:
-            message.draft_expires_at.FromDatetime(setup.draft_expires_at)
-        received = setup_messages_pb2.Setup.FromString(message.SerializeToString())
+        received = setup_messages_pb2.Setup.FromString(cls.setup_message(setup).SerializeToString())
         return SetupData(**ProtoUtils.proto_to_dict(received, with_defaults=True))
 
     async def get_setup(self, setup_dict: dict[str, Any]) -> SetupData:

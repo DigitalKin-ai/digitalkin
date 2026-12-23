@@ -656,46 +656,29 @@ class GrpcSetup(SetupStrategy, GrpcClientWrapper):
         """Delete a setup version by its unique identifier. Horizon answers ``UNIMPLEMENTED`` until DEV-940.
 
         Args:
-            setup_dict: Dictionary with the 'setup_version_id' and optional 'raise_refusal' (bool): raise
-                the refusal below instead of answering False.
+            setup_dict: Dictionary with the 'setup_version_id'.
 
         Returns:
-            bool: True once deleted, False when the version does not exist (the NOT_FOUND status)
-                or the result holds an OperationError.
+            bool: True once deleted; a refusal is raised.
 
         Raises:
             ValueError: If the setup_version_id is missing.
             ServerError: If gRPC operation fails.
-            SetupNotFoundError: With 'raise_refusal', the version does not exist.
-            SetupServiceError: For any unexpected internal error, or with 'raise_refusal' the
-                OperationError, its code and message kept.
+            SetupNotFoundError: The version does not exist (the NOT_FOUND status).
+            SetupServiceError: For any unexpected internal error, or the result holds an OperationError, its
+                code and message kept.
         """
         setup_version_id = setup_dict.get("setup_version_id")
         if not setup_version_id:
             msg = "setup_version_id is required for deletion"
             raise ValueError(msg)
-        refuse = bool(setup_dict.get("raise_refusal"))
-        try:
-            async with self.handle_grpc_errors("Setup Version Deletion"):
-                request = setup_version_dto_pb2.DeleteSetupVersionRequest(setup_version_id=setup_version_id)
-                result = (await self.exec_grpc_query("DeleteSetupVersion", request)).result
-        except SetupNotFoundError as error:
-            logger.warning("Setup version '%s' deletion refused: %s", setup_version_id, error)
-            if refuse:
-                raise
-            return False
-        if result.WhichOneof("outcome") == "error":
-            logger.warning(
-                "Setup version '%s' deletion refused: %s %s",
-                setup_version_id,
-                result.error.code,
-                result.error.message,
-            )
-            if refuse:
+        async with self.handle_grpc_errors("Setup Version Deletion"):
+            request = setup_version_dto_pb2.DeleteSetupVersionRequest(setup_version_id=setup_version_id)
+            result = (await self.exec_grpc_query("DeleteSetupVersion", request)).result
+            if result.WhichOneof("outcome") == "error":
                 # TODO(validate): DRAFT-DISCARD-REASON a refused discard_draft answers the setup service's reason
                 logger.info("[VALIDATE DRAFT-DISCARD-REASON] deletion of %s refused, reason raised", setup_version_id)
                 GrpcErrorHandlerMixin.raise_on_error(result, SetupServiceError)
-            return False
         logger.debug("Setup version '%s' deleted", setup_version_id)
         return True
 

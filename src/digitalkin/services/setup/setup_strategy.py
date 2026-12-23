@@ -386,14 +386,13 @@ class SetupStrategy(ABC):
         """Delete a setup version by its unique identifier.
 
         Args:
-            setup_dict: Dictionary with the 'setup_version_id' and optional 'raise_refusal' (bool): raise
-                the setup service's refusal instead of answering False.
+            setup_dict: Dictionary with the 'setup_version_id'.
 
         Returns:
-            bool: True once deleted, False when the version could not be deleted.
+            bool: True once deleted; a refusal is raised.
 
         Raises:
-            SetupServiceError: With 'raise_refusal', the version could not be deleted; the message is
+            SetupServiceError: The version could not be deleted; the message is
                 the setup service's reason (``SetupNotFoundError`` for a missing version).
         """
 

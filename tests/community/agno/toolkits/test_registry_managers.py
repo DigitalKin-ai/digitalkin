@@ -15,6 +15,9 @@ from agno.models.message import Message
 from agno.models.response import ModelResponse
 from pydantic import ValidationError
 
+from tests.community.agno.toolkits.registry_wire_setup import WireSetup
+from tests.services.setup.in_process_setup import InProcessSetup
+
 from digitalkin.community.agno.safe_litellm import SafeLiteLLM
 from digitalkin.community.agno.toolkits import KinsManager, ServicesManager, ToolsManager
 from digitalkin.community.agno.toolkits.registry.action import (
@@ -45,7 +48,7 @@ from digitalkin.community.agno.toolkits.registry.services.action import (
     UpdateServiceAction,
     UpdateStructureServiceAction,
 )
-from digitalkin.grpc_servers.exceptions import PermissionDeniedError
+from digitalkin.grpc_servers.exceptions import PermissionDeniedError, ServerError
 from digitalkin.models.services.registry import (
     ModuleInfo,
     RegistryModuleType,
@@ -125,6 +128,29 @@ def _stores() -> tuple[DefaultSetup, DefaultRegistry]:
                 config=content,
             )
         )
+    return setup, registry
+
+
+def _draft_stores() -> tuple[InProcessSetup, DefaultRegistry]:
+    """``_stores()`` served by the real ``GrpcSetup`` over the backend double, which alone holds drafts."""
+    local, registry = _stores()
+    setup = InProcessSetup()
+    for setup_id, stored in local.setups.items():
+        version = stored.current_setup_version.model_copy(update={"id": f"setup_versions:{setup_id[7:]}"})
+        setup.backend.setups[setup_id] = WireSetup.setup_message(
+            stored.model_copy(
+                update={
+                    "organisation_id": "organizations:org",
+                    "owner_id": "users:owner",
+                    "current_setup_version": version,
+                }
+            )
+        )
+        setup.backend.versions[setup_id] = [WireSetup.version_message(version)]
+    # ``create`` answers the double's own module.
+    registry._modules[setup.backend.module_id] = ModuleInfo(
+        module_id=setup.backend.module_id, module_type=RegistryModuleType.SERVICE, module_name="created"
+    )
     return setup, registry
 
 
@@ -4474,7 +4500,7 @@ class TestDraftBase:
     """DEV-941: ``base`` resolves the version an action reads, and the envelope names it."""
 
     @staticmethod
-    def _ctx(setup: DefaultSetup, registry: DefaultRegistry, mission: str) -> RegistryActionCtx:
+    def _ctx(setup: InProcessSetup, registry: DefaultRegistry, mission: str) -> RegistryActionCtx:
         context = SimpleNamespace(session=SimpleNamespace(current_ids=lambda: {"mission_id": mission}))
         return RegistryActionCtx(
             setup=setup,
@@ -4483,7 +4509,7 @@ class TestDraftBase:
             context=context,  # type: ignore[arg-type]
         )
 
-    async def _open_draft(self, setup: DefaultSetup, mission: str) -> str:
+    async def _open_draft(self, setup: InProcessSetup, mission: str) -> str:
         write = await setup.write_revision({
             "setup_id": "setups:nikita",
             "name": "Nikita",
@@ -4494,9 +4520,9 @@ class TestDraftBase:
         return write.setup_version_id
 
     async def test_base_is_own_draft(self) -> None:
-        setup, registry = _stores()
-        draft_id = await self._open_draft(setup, "m1")
-        ctx = self._ctx(setup, registry, "m1")
+        setup, registry = _draft_stores()
+        draft_id = await self._open_draft(setup, "missions:m1")
+        ctx = self._ctx(setup, registry, "missions:m1")
 
         version, target = await ctx.base(await setup.get_setup({"setup_id": "setups:nikita"}))
 
@@ -4507,7 +4533,7 @@ class TestDraftBase:
         assert target.held_by_other_mission is False
 
     async def test_base_is_own_draft_when_the_mission_id_comes_back_escaped(self) -> None:
-        setup, registry = _stores()
+        setup, registry = _draft_stores()
         draft_id = await self._open_draft(setup, "missions:⟨8f2e-4a1b⟩")
 
         _, target = await self._ctx(setup, registry, "missions:8f2e-4a1b").base(
@@ -4518,16 +4544,16 @@ class TestDraftBase:
         assert target.draft_id == draft_id
 
     async def test_a_bracketed_number_is_another_mission(self) -> None:
-        setup, registry = _stores()
+        setup, registry = _draft_stores()
         await self._open_draft(setup, "missions:⟨1⟩")
         ctx = self._ctx(setup, registry, "missions:1")
 
         assert ctx.owns_draft(await setup.get_setup({"setup_id": "setups:nikita"})) is False
 
     async def test_base_is_published_when_draft_belongs_to_other_mission(self) -> None:
-        setup, registry = _stores()
-        await self._open_draft(setup, "m2")
-        ctx = self._ctx(setup, registry, "m1")
+        setup, registry = _draft_stores()
+        await self._open_draft(setup, "missions:m2")
+        ctx = self._ctx(setup, registry, "missions:m1")
 
         saved = await setup.get_setup({"setup_id": "setups:nikita"})
         version, target = await ctx.base(saved)
@@ -4539,41 +4565,41 @@ class TestDraftBase:
         assert target.draft_expires_at == saved.draft_expires_at
 
     async def test_base_is_published_unheld_when_other_missions_draft_expired(self) -> None:
-        setup, registry = _stores()
-        await self._open_draft(setup, "m2")
+        setup, registry = _draft_stores()
+        await self._open_draft(setup, "missions:m2")
         saved = await setup.get_setup({"setup_id": "setups:nikita"})
         expired = saved.model_copy(
             update={"draft_expires_at": dt.datetime.now(dt.timezone.utc) - dt.timedelta(seconds=1)}
         )
 
-        version, target = await self._ctx(setup, registry, "m1").base(expired)
+        version, target = await self._ctx(setup, registry, "missions:m1").base(expired)
 
         assert version.id == saved.current_setup_version.id
         assert target.model_dump(exclude_none=True) == {"target": "published", "held_by_other_mission": False}
 
     async def test_base_is_own_draft_even_expired(self) -> None:
-        setup, registry = _stores()
-        draft_id = await self._open_draft(setup, "m1")
+        setup, registry = _draft_stores()
+        draft_id = await self._open_draft(setup, "missions:m1")
         saved = await setup.get_setup({"setup_id": "setups:nikita"})
         expired = saved.model_copy(
             update={"draft_expires_at": dt.datetime.now(dt.timezone.utc) - dt.timedelta(seconds=1)}
         )
 
-        version, target = await self._ctx(setup, registry, "m1").base(expired)
+        version, target = await self._ctx(setup, registry, "missions:m1").base(expired)
 
         assert (version.id, target.target, target.draft_id) == (draft_id, "draft", draft_id)
 
     async def test_base_is_published_without_draft(self) -> None:
-        setup, registry = _stores()
+        setup, registry = _draft_stores()
         saved = await setup.get_setup({"setup_id": "setups:nikita"})
 
-        version, target = await self._ctx(setup, registry, "m1").base(saved)
+        version, target = await self._ctx(setup, registry, "missions:m1").base(saved)
 
         assert version.id == saved.current_setup_version.id
         assert target.model_dump(exclude_none=True) == {"target": "published", "held_by_other_mission": False}
 
     def test_mission_id_is_empty_without_a_context(self) -> None:
-        setup, registry = _stores()
+        setup, registry = _draft_stores()
 
         ctx = RegistryActionCtx(setup=setup, registry=registry, module_type=RegistryModuleType.SERVICE)
 
@@ -4583,12 +4609,12 @@ class TestDraftBase:
         action = ListVersionsAction(setup_id="setups:nikita")
         action._target = DraftTarget(target="draft", draft_id="v1")
 
-        env = _env(await ServicesManager(*_stores()).services_manager(action))
+        env = _env(await ServicesManager(*_draft_stores()).services_manager(action))
 
         assert env["metadata"]["target"] == {"target": "draft", "draft_id": "v1", "held_by_other_mission": False}
 
     async def test_envelope_has_no_target_for_kins_manager(self) -> None:
-        env = _env(await KinsManager(*_stores()).kins_manager(GetAction(setup_id="setups:isaac")))
+        env = _env(await KinsManager(*_draft_stores()).kins_manager(GetAction(setup_id="setups:isaac")))
 
         assert env["metadata"]["success"] is True
         assert "target" not in env["metadata"]
@@ -4599,7 +4625,7 @@ class TestDraftLifecycle:
     """DEV-941: ``open_draft`` / ``publish_draft`` / ``discard_draft``."""
 
     @staticmethod
-    def _manager(setup: DefaultSetup, registry: DefaultRegistry, mission: str = "m1") -> ServicesManager:
+    def _manager(setup: InProcessSetup, registry: DefaultRegistry, mission: str = "missions:m1") -> ServicesManager:
         context = SimpleNamespace(
             session=SimpleNamespace(current_ids=lambda: {"mission_id": mission}), callbacks=SimpleNamespace()
         )
@@ -4612,7 +4638,7 @@ class TestDraftLifecycle:
         )
 
     async def test_open_patch_publish_gives_one_version(self) -> None:
-        setup, registry = _stores()
+        setup, registry = _draft_stores()
         manager = self._manager(setup, registry)
         before = len((await setup.list_setup_versions({"setup_id": "setups:nikita"})).setup_versions)
 
@@ -4634,7 +4660,7 @@ class TestDraftLifecycle:
         assert not after.draft_setup_version_id
 
     async def test_open_draft_twice_resumes(self) -> None:
-        setup, registry = _stores()
+        setup, registry = _draft_stores()
         manager = self._manager(setup, registry)
 
         first = _env(await manager.services_manager(OpenDraftServiceAction(setup_id="setups:nikita")))
@@ -4645,7 +4671,7 @@ class TestDraftLifecycle:
         assert second["output"]["expires_at"]
 
     async def test_publish_refused_keeps_draft_open(self) -> None:
-        setup, registry = _stores()
+        setup, registry = _draft_stores()
         manager = self._manager(setup, registry)
         opened = _env(await manager.services_manager(OpenDraftServiceAction(setup_id="setups:nikita")))
         real = setup.write_revision
@@ -4658,7 +4684,7 @@ class TestDraftLifecycle:
             setup=setup,
             registry=registry,
             module_type=RegistryModuleType.SERVICE,
-            context=SimpleNamespace(session=SimpleNamespace(current_ids=lambda: {"mission_id": "m1"})),  # type: ignore[arg-type]
+            context=SimpleNamespace(session=SimpleNamespace(current_ids=lambda: {"mission_id": "missions:m1"})),  # type: ignore[arg-type]
         ).base(saved)
 
         assert env["metadata"]["success"] is False
@@ -4667,7 +4693,7 @@ class TestDraftLifecycle:
         assert target.target == "draft"
 
     async def test_publish_and_discard_without_draft_refused_without_service_call(self) -> None:
-        setup, registry = _stores()
+        setup, registry = _draft_stores()
         manager = self._manager(setup, registry)
         setup.write_revision = AsyncMock()  # type: ignore[method-assign]
         setup.delete_setup_version = AsyncMock()  # type: ignore[method-assign]
@@ -4684,7 +4710,7 @@ class TestDraftLifecycle:
         setup.delete_setup_version.assert_not_called()
 
     async def test_discard_draft_restores_published_view(self) -> None:
-        setup, registry = _stores()
+        setup, registry = _draft_stores()
         manager = self._manager(setup, registry)
         opened = _env(await manager.services_manager(OpenDraftServiceAction(setup_id="setups:nikita")))
         await self._edit(manager, 9)
@@ -4703,15 +4729,15 @@ class TestDraftActions:
     """DEV-941: every ``services_manager`` action reads and writes this mission's open draft."""
 
     @staticmethod
-    def _manager(setup: DefaultSetup, registry: DefaultRegistry, mission: str = "m1") -> ServicesManager:
+    def _manager(setup: InProcessSetup, registry: DefaultRegistry, mission: str = "missions:m1") -> ServicesManager:
         context = SimpleNamespace(
             session=SimpleNamespace(current_ids=lambda: {"mission_id": mission}), callbacks=SimpleNamespace()
         )
         return ServicesManager(setup, registry, context)  # type: ignore[arg-type]
 
     @classmethod
-    async def _opened(cls, mission: str = "m1") -> tuple[ServicesManager, DefaultSetup, str]:
-        setup, registry = _stores()
+    async def _opened(cls, mission: str = "missions:m1") -> tuple[ServicesManager, InProcessSetup, str]:
+        setup, registry = _draft_stores()
         manager = cls._manager(setup, registry, mission)
         opened = _env(await manager.services_manager(OpenDraftServiceAction(setup_id="setups:nikita")))
         return manager, setup, opened["output"]["draft_id"]
@@ -4757,10 +4783,9 @@ class TestDraftActions:
         assert draft.content == content
         assert (draft.structure or {}) == structure
 
-    async def test_expired_draft_stays_the_holders_target(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    async def test_expired_draft_stays_the_holders_target(self) -> None:
         manager, setup, draft_id = await self._opened()
-        now = time.time()
-        monkeypatch.setattr("digitalkin.services.setup.default_setup.time.time", lambda: now + 3601)
+        setup.age_draft("setups:nikita", 3601)
 
         env = _env(
             await manager.services_manager(
@@ -4840,10 +4865,10 @@ class TestDraftActions:
         assert "no path nope" in env["error"]
 
     async def test_reads_with_foreign_draft_say_published_and_held(self) -> None:
-        setup, registry = _stores()
-        await self._manager(setup, registry, "m2").services_manager(OpenDraftServiceAction(setup_id="setups:nikita"))
+        setup, registry = _draft_stores()
+        await self._manager(setup, registry, "missions:m2").services_manager(OpenDraftServiceAction(setup_id="setups:nikita"))
 
-        env = _env(await self._manager(setup, registry, "m1").services_manager(LoadServiceAction(setup_id="setups:nikita")))
+        env = _env(await self._manager(setup, registry, "missions:m1").services_manager(LoadServiceAction(setup_id="setups:nikita")))
 
         assert env["output"] == {"branding": True}
         assert env["metadata"]["target"]["target"] == "published"
@@ -4851,11 +4876,11 @@ class TestDraftActions:
         assert env["metadata"]["target"]["draft_expires_at"]
 
     async def test_write_with_foreign_draft_returns_back_refusal(self) -> None:
-        setup, registry = _stores()
-        await self._manager(setup, registry, "m2").services_manager(OpenDraftServiceAction(setup_id="setups:nikita"))
+        setup, registry = _draft_stores()
+        await self._manager(setup, registry, "missions:m2").services_manager(OpenDraftServiceAction(setup_id="setups:nikita"))
 
         env = _env(
-            await self._manager(setup, registry, "m1").services_manager(
+            await self._manager(setup, registry, "missions:m1").services_manager(
                 PatchServiceAction(setup_id="setups:nikita", path="branding", value=2, structure={})
             )
         )
@@ -4867,23 +4892,13 @@ class TestDraftActions:
         }
 
     async def test_open_draft_with_foreign_draft_carries_back_refusal(self) -> None:
-        setup, registry = _stores()
-        await self._manager(setup, registry, "m2").services_manager(OpenDraftServiceAction(setup_id="setups:nikita"))
-        with pytest.raises(SetupServiceError) as refused:
-            await setup.write_revision({
-                "setup_id": "setups:nikita",
-                "name": "Nikita",
-                "content": {"x": 1},
-                "draft": True,
-                "mission_id": "m1",
-            })
-
+        setup, registry = _draft_stores()
+        await self._manager(setup, registry, "missions:m2").services_manager(OpenDraftServiceAction(setup_id="setups:nikita"))
         env = _env(
-            await self._manager(setup, registry, "m1").services_manager(OpenDraftServiceAction(setup_id="setups:nikita"))
+            await self._manager(setup, registry, "missions:m1").services_manager(OpenDraftServiceAction(setup_id="setups:nikita"))
         )
 
         assert env["metadata"]["success"] is False
-        assert str(refused.value) in env["error"]
         assert "already being edited" in env["error"]
 
     async def test_setup_version_id_is_refused_while_a_draft_is_open(self) -> None:
@@ -4896,7 +4911,7 @@ class TestDraftActions:
                     path="branding",
                     value=2,
                     structure={},
-                    setup_version_id="setups:nikita:v",
+                    setup_version_id="setup_versions:nikita",
                 )
             )
         )
@@ -4905,7 +4920,7 @@ class TestDraftActions:
         assert "a draft is open on setups:nikita: edit the draft or publish/discard it first" in env["error"]
 
     async def test_staged_write_receipt_uses_returned_id(self) -> None:
-        setup, registry = _stores()
+        setup, registry = _draft_stores()
         manager = self._manager(setup, registry)
         setup.list_setup_versions = AsyncMock(wraps=setup.list_setup_versions)  # type: ignore[method-assign]
 
@@ -4937,21 +4952,14 @@ class TestDraftActions:
         assert loaded["output"] == {"branding": 2}
         assert loaded["metadata"]["target"]["target"] == "draft"
 
-    @pytest.mark.parametrize(
-        ("failure", "text"),
-        [
-            (AsyncMock(return_value=False), "draft {draft} of setups:nikita was not deleted"),
-            (AsyncMock(side_effect=SetupServiceError("gone")), "gone"),
-        ],
-    )
-    async def test_discard_draft_when_delete_fails_is_a_clear_refusal(self, failure: AsyncMock, text: str) -> None:
+    async def test_discard_draft_when_delete_fails_is_a_clear_refusal(self) -> None:
         manager, setup, draft_id = await self._opened()
-        setup.delete_setup_version = failure  # type: ignore[method-assign]
+        setup.delete_setup_version = AsyncMock(side_effect=SetupServiceError("gone"))  # type: ignore[method-assign]
 
         env = _env(await manager.services_manager(DiscardDraftServiceAction(setup_id="setups:nikita")))
 
         assert env["metadata"]["success"] is False
-        assert text.format(draft=draft_id) in env["error"]
+        assert "gone" in env["error"]
         assert (await setup.get_setup({"setup_id": "setups:nikita"})).draft_setup_version_id == draft_id
 
 
@@ -4977,13 +4985,13 @@ class TestDraftFixWave:
     _manager = staticmethod(TestDraftActions._manager)
 
     @classmethod
-    async def _opened(cls, mission: str = "m1") -> tuple[ServicesManager, DefaultSetup, str]:
+    async def _opened(cls, mission: str = "missions:m1") -> tuple[ServicesManager, InProcessSetup, str]:
         return await TestDraftActions._opened(mission)
 
     @pytest.mark.parametrize("close", [DiscardDraftServiceAction, PublishDraftServiceAction])
     async def test_a_draft_closed_during_generate_saves_nothing(self, close: type, caplog: Any) -> None:
         manager, setup, draft_id = await self._opened()
-        before = [version.id for version in setup.versions["setups:nikita"]]
+        before = [version.id for version in setup.backend.versions["setups:nikita"]]
         published = (await setup.get_setup({"setup_id": "setups:nikita"})).current_setup_version.id
 
         async def close_the_draft() -> None:
@@ -5005,7 +5013,7 @@ class TestDraftFixWave:
         assert "the draft was published or discarded during generate; nothing saved" in env["error"]
         assert after.draft_setup_version_id is None
         assert "intro" not in after.current_setup_version.content
-        published_now = [version.id for version in setup.versions["setups:nikita"]]
+        published_now = [version.id for version in setup.backend.versions["setups:nikita"]]
         # Only the closing action may cut a version (publish), and generate never makes one current.
         assert published_now[: len(before)] == before
         assert len(published_now) == len(before) + (close is PublishDraftServiceAction)
@@ -5014,7 +5022,7 @@ class TestDraftFixWave:
         assert f"[VALIDATE GENERATE-DRAFT-GONE] setups:nikita: draft {draft_id} closed" in caplog.text
 
     async def test_generate_without_a_draft_still_saves_a_published_version(self) -> None:
-        setup, registry = _stores()
+        setup, registry = _draft_stores()
         manager = self._manager(setup, registry)
         manager.bind_writer(_Writer({"intro": ['"Welcome"']}))  # type: ignore[arg-type]
 
@@ -5066,26 +5074,26 @@ class TestDraftFixWave:
         assert (saved.name, saved.current_setup_version.content) == ("Nikita", {"x": 1})
 
     async def test_a_draft_write_never_renames_the_setup(self) -> None:
-        setup, _ = _stores()
+        setup, _ = _draft_stores()
 
         await setup.write_revision({
             "setup_id": "setups:nikita",
             "name": "Draft name",
             "content": {"x": 1},
             "draft": True,
-            "mission_id": "m1",
+            "mission_id": "missions:m1",
         })
 
         assert (await setup.get_setup({"setup_id": "setups:nikita"})).name == "Nikita"
 
     async def test_create_and_set_version_carry_a_published_target(self) -> None:
-        setup, registry = _stores()
+        setup, registry = _draft_stores()
         manager = self._manager(setup, registry)
 
         created = _env(await manager.services_manager(CreateServiceAction(name="Fresh", content={"a": 1}, structure={})))
         activated = _env(
             await manager.services_manager(
-                SetServiceVersionAction(setup_id="setups:nikita", setup_version_id="setups:nikita:v")
+                SetServiceVersionAction(setup_id="setups:nikita", setup_version_id="setup_versions:nikita")
             )
         )
 
@@ -5094,14 +5102,14 @@ class TestDraftFixWave:
             assert env["metadata"]["target"] == {"target": "published", "held_by_other_mission": False}
 
     async def test_an_edit_from_a_draft_version_id_is_refused(self, caplog: Any) -> None:
-        setup, registry = _stores()
-        await self._manager(setup, registry, "m2").services_manager(OpenDraftServiceAction(setup_id="setups:nikita"))
+        setup, registry = _draft_stores()
+        await self._manager(setup, registry, "missions:m2").services_manager(OpenDraftServiceAction(setup_id="setups:nikita"))
         foreign = (await setup.get_setup({"setup_id": "setups:nikita"})).draft_setup_version_id
         assert foreign is not None
 
         with caplog.at_level("INFO"):
             env = _env(
-                await self._manager(setup, registry, "m1").services_manager(
+                await self._manager(setup, registry, "missions:m1").services_manager(
                     PatchServiceAction(
                         setup_id="setups:nikita", path="branding", value=2, structure={}, setup_version_id=foreign
                     )
@@ -5113,15 +5121,15 @@ class TestDraftFixWave:
         assert "[VALIDATE DRAFT-VERSION-ID-REFUSED] setups:nikita" in caplog.text
 
     async def test_get_never_shows_another_missions_draft_ids(self) -> None:
-        setup, registry = _stores()
-        await self._manager(setup, registry, "m2").services_manager(OpenDraftServiceAction(setup_id="setups:nikita"))
+        setup, registry = _draft_stores()
+        await self._manager(setup, registry, "missions:m2").services_manager(OpenDraftServiceAction(setup_id="setups:nikita"))
 
-        env = _env(await self._manager(setup, registry, "m1").services_manager(GetServiceAction(setup_id="setups:nikita")))
+        env = _env(await self._manager(setup, registry, "missions:m1").services_manager(GetServiceAction(setup_id="setups:nikita")))
 
         assert env["metadata"]["success"] is True, env
         for field in ("draft_setup_version_id", "draft_mission_id", "draft_expires_at"):
             assert field not in env["output"]
-        assert "m2" not in json.dumps(env["output"])
+        assert "missions:m2" not in json.dumps(env["output"])
         assert env["metadata"]["target"]["held_by_other_mission"] is True
         assert env["metadata"]["target"]["draft_expires_at"]
         assert "draft_id" not in env["metadata"]["target"]
@@ -5145,14 +5153,14 @@ class TestDraftFixWave:
 
         assert env["metadata"]["success"] is False
         assert text in env["error"]
-        setup.delete_setup_version.assert_awaited_once_with({"setup_version_id": draft_id, "raise_refusal": True})
+        setup.delete_setup_version.assert_awaited_once_with({"setup_version_id": draft_id})
 
-    async def test_discard_of_a_draft_already_gone_names_the_local_refusal(self) -> None:
+    async def test_discard_of_a_draft_already_gone_says_it_was_not_found(self) -> None:
         manager, setup, draft_id = await self._opened()
         real = setup.delete_setup_version
 
         async def gone_first(setup_dict: dict[str, Any]) -> bool:
-            setup.drafts.pop("setups:nikita")
+            setup.backend.drafts.pop("setups:nikita")
             return await real(setup_dict)
 
         setup.delete_setup_version = gone_first  # type: ignore[method-assign]
@@ -5160,21 +5168,21 @@ class TestDraftFixWave:
         env = _env(await manager.services_manager(DiscardDraftServiceAction(setup_id="setups:nikita")))
 
         assert env["metadata"]["success"] is False
-        assert f"setup_version_id = {draft_id}: DOESN'T EXIST" in env["error"]
+        assert f"Setup version not found with id {draft_id}" in env["error"]
 
     async def test_draft_base_log_says_whether_another_mission_holds_the_draft(self, caplog: Any) -> None:
-        setup, registry = _stores()
-        await self._manager(setup, registry, "m2").services_manager(OpenDraftServiceAction(setup_id="setups:nikita"))
+        setup, registry = _draft_stores()
+        await self._manager(setup, registry, "missions:m2").services_manager(OpenDraftServiceAction(setup_id="setups:nikita"))
 
         with caplog.at_level("INFO"):
-            await self._manager(setup, registry, "m1").services_manager(LoadServiceAction(setup_id="setups:nikita"))
+            await self._manager(setup, registry, "missions:m1").services_manager(LoadServiceAction(setup_id="setups:nikita"))
 
         assert "[VALIDATE DRAFT-BASE] setups:nikita reads published (draft None, held_by_other_mission True)" in (
             caplog.text
         )
 
     def test_the_tool_text_says_a_replaced_draft_refuses_the_next_write_once(self) -> None:
-        description = (ServicesManager(*_stores()).async_functions["services_manager"].description or "").lower()
+        description = (ServicesManager(*_draft_stores()).async_functions["services_manager"].description or "").lower()
 
         assert "your next write is then refused once: read the service with 'get' before writing again" in description
         assert "after 1 h without a write, another mission can replace the draft" in description
@@ -5186,10 +5194,10 @@ class TestDraftMagicboxWave:
     """DEV-941 magicbox run: rename on publish, published reads, fresh expiry, minutes left."""
 
     @staticmethod
-    async def _opened() -> tuple[ServicesManager, DefaultSetup]:
-        setup, registry = _stores()
+    async def _opened() -> tuple[ServicesManager, InProcessSetup]:
+        setup, registry = _draft_stores()
         context = SimpleNamespace(
-            session=SimpleNamespace(current_ids=lambda: {"mission_id": "m1"}), callbacks=SimpleNamespace()
+            session=SimpleNamespace(current_ids=lambda: {"mission_id": "missions:m1"}), callbacks=SimpleNamespace()
         )
         manager = ServicesManager(setup, registry, context)  # type: ignore[arg-type]
         await manager.services_manager(OpenDraftServiceAction(setup_id="setups:nikita"))
@@ -5263,15 +5271,15 @@ class TestDraftMagicboxWave:
         assert env["metadata"]["target"]["target"] == "draft"
         assert env["metadata"]["target"]["draft_expires_at"] == later.isoformat().replace("+00:00", "Z")
 
-    async def test_default_setup_answers_a_draft_write_with_its_expiry(self) -> None:
-        setup, _ = _stores()
+    async def test_a_draft_write_answers_its_expiry(self) -> None:
+        setup, _ = _draft_stores()
 
         write = await setup.write_revision({
             "setup_id": "setups:nikita",
             "name": "Nikita",
             "content": {"draft": 1},
             "draft": True,
-            "mission_id": "m1",
+            "mission_id": "missions:m1",
         })
 
         assert write.draft_expires_at is not None
@@ -5287,3 +5295,184 @@ class TestDraftMagicboxWave:
 
     def test_target_without_expiry_has_no_minutes(self) -> None:
         assert "draft_expires_in_minutes" not in DraftTarget(target="published").model_dump(exclude_none=True)
+
+
+@pytest.mark.unit
+class TestForeignDraftStaysHidden:
+    """A session never learns another session's draft id or mission, and never changes that draft."""
+
+    _manager = staticmethod(TestDraftActions._manager)
+
+    @classmethod
+    async def _held_by_m2(cls) -> tuple[ServicesManager, InProcessSetup, str]:
+        """Return m1's manager over a service whose draft m2 holds, and that draft's id."""
+        _, setup, draft_id = await TestDraftActions._opened("missions:m2")
+        return cls._manager(setup, _draft_stores()[1], "missions:m1"), setup, draft_id
+
+    @pytest.mark.parametrize(
+        "action",
+        [
+            OpenDraftServiceAction(setup_id="setups:nikita"),
+            PatchServiceAction(setup_id="setups:nikita", path="branding", value=2, structure={}),
+            AppendServiceAction(setup_id="setups:nikita", path="extra", value=1, structure={}),
+            RemoveServiceAction(setup_id="setups:nikita", path="branding"),
+            UpdateStructureServiceAction(setup_id="setups:nikita", entries={"branding": "the brand"}),
+            UpdateServiceAction(setup_id="setups:nikita", name="Nikita", content={"x": 1}, structure={}),
+            GenerateServiceAction(
+                setup_id="setups:nikita",
+                brief="a brand",
+                sections=[ServiceSection(path="intro", instructions="write intro", summary="the welcome")],
+            ),
+            PublishDraftServiceAction(setup_id="setups:nikita"),
+            DiscardDraftServiceAction(setup_id="setups:nikita"),
+        ],
+        ids=lambda action: action.action,
+    )
+    async def test_every_write_is_refused_without_naming_the_draft(self, action: Any) -> None:
+        manager, setup, draft_id = await self._held_by_m2()
+        manager.bind_writer(_Writer({"intro": ['"Welcome"']}))  # type: ignore[arg-type]
+        before = (setup.backend.drafts["setups:nikita"], list(setup.backend.versions["setups:nikita"]))
+
+        answer = await manager.services_manager(action)
+
+        assert _env(answer)["metadata"]["success"] is False
+        assert draft_id not in answer
+        assert (setup.backend.drafts["setups:nikita"], setup.backend.versions["setups:nikita"]) == before
+
+    @pytest.mark.parametrize("draft_id", ["setup_versions:8f2e4a1b", "setup_versions:⟨8f2e-4a1b⟩"])
+    async def test_the_backends_refusal_hides_the_draft_id(self, draft_id: str, caplog: Any) -> None:
+        manager, setup, _ = await self._held_by_m2()
+        # Horizon's own text (SetupDraftInProgressError).
+        text = (
+            f"Une autre version de ce service est déjà en cours d'édition (brouillon `{draft_id}`, dernière écriture "
+            "`2026-12-23T10:00:00.000Z`, expire à `2026-12-23T11:00:00.000Z`). Ne réessaie pas : demande à "
+            "l'utilisateur s'il veut supprimer ce brouillon."
+        )
+        setup.write_revision = AsyncMock(  # type: ignore[method-assign]
+            side_effect=ServerError(f"[UpdateSetup] FAILED_PRECONDITION: {text}")
+        )
+
+        with caplog.at_level("INFO"):
+            env = _env(await manager.services_manager(OpenDraftServiceAction(setup_id="setups:nikita")))
+
+        assert env["metadata"]["success"] is False
+        assert "8f2e" not in env["error"]
+        assert "expire à `2026-12-23T11:00:00.000Z`" in env["error"]
+        assert "Ne réessaie pas" in env["error"]
+        assert draft_id in caplog.text
+
+    async def test_change_visibility_answers_without_the_draft_fields(self) -> None:
+        manager, _, draft_id = await self._held_by_m2()
+
+        answer = await manager.services_manager(ChangeVisibilityAction(setup_id="setups:nikita", visibility="internal"))
+
+        assert _env(answer)["metadata"]["success"] is True
+        assert draft_id not in answer
+        assert not {"draft_setup_version_id", "draft_mission_id", "draft_expires_at"} & _env(answer)["output"].keys()
+
+
+@pytest.mark.unit
+class TestDraftTraffic:
+    """What a draft action asks of the setup service, and how the hour without a write is counted."""
+
+    _manager = staticmethod(TestDraftActions._manager)
+
+    async def test_discard_never_reads_the_drafts_content(self) -> None:
+        manager, setup, _ = await TestDraftActions._opened()
+        setup.sent()
+
+        await manager.services_manager(DiscardDraftServiceAction(setup_id="setups:nikita"))
+
+        assert setup.sent() == ["GetSetup", "DeleteSetupVersion"]
+
+    async def test_publish_reads_the_draft_once(self) -> None:
+        manager, setup, _ = await TestDraftActions._opened()
+        setup.sent()
+
+        await manager.services_manager(PublishDraftServiceAction(setup_id="setups:nikita"))
+
+        assert setup.sent() == ["GetSetup", "GetSetupVersion", "UpdateSetup"]
+
+    async def test_resuming_a_live_draft_writes_nothing_and_keeps_its_expiry(self) -> None:
+        manager, setup, draft_id = await TestDraftActions._opened()
+        setup.age_draft("setups:nikita", 1800)
+        expires = (await setup.get_setup({"setup_id": "setups:nikita"})).draft_expires_at
+        setup.sent()
+
+        env = _env(await manager.services_manager(OpenDraftServiceAction(setup_id="setups:nikita")))
+
+        assert setup.sent() == ["GetSetup"]
+        assert expires is not None
+        assert env["output"]["draft_id"] == draft_id
+        assert env["output"]["expires_at"] == expires.isoformat()
+        assert env["output"]["expires_in_minutes"] in {29, 30}
+        assert env["metadata"]["target"]["draft_id"] == draft_id
+
+    async def test_resuming_an_expired_draft_renews_it_with_its_content(self) -> None:
+        manager, setup, draft_id = await TestDraftActions._opened()
+        await TestDraftLifecycle._edit(manager, 5)
+        setup.age_draft("setups:nikita", 3601)
+
+        env = _env(await manager.services_manager(OpenDraftServiceAction(setup_id="setups:nikita")))
+
+        assert env["output"]["draft_id"] == draft_id
+        assert env["output"]["expires_in_minutes"] >= 58
+        assert (await setup.get_setup_version({"setup_version_id": draft_id})).content == {"branding": 5}
+
+    async def test_each_write_renews_the_hour(self) -> None:
+        manager, setup, _ = await TestDraftActions._opened()
+        setup.age_draft("setups:nikita", 3000)
+
+        env = _env(
+            await manager.services_manager(
+                PatchServiceAction(setup_id="setups:nikita", path="branding", value=2, structure={})
+            )
+        )
+
+        assert env["metadata"]["target"]["draft_expires_in_minutes"] >= 58
+
+    @pytest.mark.parametrize(("age", "taken"), [(3500, False), (3601, True)])
+    async def test_another_mission_takes_over_only_once_the_hour_is_past(self, age: int, taken: bool) -> None:
+        _, setup, draft_id = await TestDraftActions._opened("missions:m2")
+        setup.age_draft("setups:nikita", age)
+
+        env = _env(
+            await self._manager(setup, _draft_stores()[1]).services_manager(
+                OpenDraftServiceAction(setup_id="setups:nikita")
+            )
+        )
+
+        assert env["metadata"]["success"] is taken
+        saved = await setup.get_setup({"setup_id": "setups:nikita"})
+        assert saved.draft_mission_id == ("missions:m1" if taken else "missions:m2")
+        assert (saved.draft_setup_version_id == draft_id) is not taken
+
+    async def test_500_products_in_several_calls_give_one_published_version(self) -> None:
+        """DEV-941's acceptance: a large catalog written part by part never piles up versions."""
+        setup, registry = _draft_stores()
+        manager = self._manager(setup, registry)
+        products = [{"sku": f"P{n:03d}", "name": f"product {n}", "price": n / 4} for n in range(500)]
+        await manager.services_manager(OpenDraftServiceAction(setup_id="setups:nikita"))
+        await manager.services_manager(
+            PatchServiceAction(
+                setup_id="setups:nikita", path="branding", value=[], structure={"branding": "the products"}
+            )
+        )
+
+        for start in range(0, 500, 50):
+            env = _env(
+                await manager.services_manager(
+                    AppendServiceAction(
+                        setup_id="setups:nikita", path="branding", items=products[start : start + 50], structure={}
+                    )
+                )
+            )
+            assert env["metadata"]["success"] is True, env
+        during = await setup.get_setup({"setup_id": "setups:nikita"})
+        await manager.services_manager(PublishDraftServiceAction(setup_id="setups:nikita"))
+
+        after = await setup.get_setup({"setup_id": "setups:nikita"})
+        assert during.current_setup_version.content == {"branding": True}
+        assert after.current_setup_version.content == {"branding": products}
+        assert after.draft_setup_version_id is None
+        assert (await setup.list_setup_versions({"setup_id": "setups:nikita"})).total_count == 2

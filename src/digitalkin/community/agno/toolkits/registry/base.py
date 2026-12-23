@@ -55,7 +55,7 @@ if TYPE_CHECKING:
 
     from digitalkin.models.module import ModuleContext
     from digitalkin.services.registry.registry_strategy import RegistryStrategy
-    from digitalkin.services.setup.setup_strategy import SetupData, SetupStrategy, SetupVersionData
+    from digitalkin.services.setup.setup_strategy import SetupData, SetupStrategy, SetupVersionData, SetupWrite
 
 
 class BaseActionCtx:
@@ -246,6 +246,49 @@ class RegistryActionCtx(BaseActionCtx):
             extra=ids,
         )
         return version, target
+
+    async def write(
+        self,
+        setup_id: str,
+        target: DraftTarget,
+        *,
+        name: str,
+        content: dict[str, Any],
+        documentation: str,
+        structure: dict[str, str] | None,
+        set_as_current: bool,
+    ) -> SetupWrite:
+        """Write an edited version where :meth:`base` read it: into the mission's draft, else as a new version.
+
+        Args:
+            setup_id: The setup being written.
+            target: What ``base`` answered; a draft's expiry is updated to the one the write set.
+            name: The setup's name.
+            content: The whole configuration.
+            documentation: The version's documentation.
+            structure: The version's key map.
+            set_as_current: Activate the new version; ignored for a draft, which is never current.
+
+        Returns:
+            Where the write landed.
+        """
+        draft = target.target == "draft"
+        # TODO(validate): DRAFT-WRITE with a draft open every write lands in it (draft, never current, its id)
+        logger.info("[VALIDATE DRAFT-WRITE] %s: write targets %s", setup_id, target.target)
+        write = await self.setup.write_revision({
+            "setup_id": setup_id,
+            "name": name,
+            "content": content,
+            "set_as_current": set_as_current and not draft,
+            "documentation": documentation,
+            "structure": structure,
+            "draft": draft,
+            "setup_version_id": target.draft_id,
+            "mission_id": self.mission_id() if draft else "",
+        })
+        if draft:
+            target.draft_expires_at = write.draft_expires_at or target.draft_expires_at
+        return write
 
     async def validate_content(self, module_id: str, content: dict[str, Any], stored: dict[str, Any]) -> None:
         """Validate ``content`` against the module's config schema before a write (best-effort).
@@ -560,7 +603,14 @@ class RegistryObjectToolKit(DkToolkit):
             return False, self._fail(f"permission denied: {op}: {reason}", tool=op)
         except (SetupServiceError, RegistryServiceError, ServerError, ValueError) as error:
             logger.warning("%s: %s failed: %s", type(self).__name__, op, error)
-            return False, self._fail(str(error), tool=op)
+            text = str(error)
+            if isinstance(error, ServerError):
+                # The setup service names the draft that blocks a write, whichever mission holds it.
+                text, hidden = re.subn(r"setup_versions:(?:⟨[^⟩]*⟩|[\w-]+)", "<hidden>", text)
+                if hidden:
+                    # TODO(validate): DRAFT-REFUSAL-HIDES-ID a write another mission's draft refuses never names it
+                    logger.info("[VALIDATE DRAFT-REFUSAL-HIDES-ID] %s refused, version id hidden", op)
+            return False, self._fail(text, tool=op)
         except Exception as error:
             # Backend contract surprises (KeyError, TypeError, ...) must not
             # raise into the agent loop either.
@@ -603,6 +653,9 @@ class RegistryObjectToolKit(DkToolkit):
         """
         if isinstance(value, BaseModel):
             data = value.model_dump(mode="json")
+            # A setup's draft fields name whichever mission holds the draft: only ``target`` reaches the model.
+            for field in ("draft_setup_version_id", "draft_mission_id", "draft_expires_at"):
+                data.pop(field, None)
             visibility = data.get("visibility")
             if isinstance(visibility, str) and visibility.startswith("VISIBILITY_"):
                 data["visibility"] = visibility.removeprefix("VISIBILITY_").lower()
