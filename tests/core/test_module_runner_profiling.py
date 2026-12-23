@@ -112,7 +112,7 @@ class TestProfilerSelection:
         """Under the old import-time global both runs would have been ``NONE``."""
         setup = await stack.create_setup("s", {})
         await stack.run("t-1", setup.id)
-        # The yappi run writes a real profile: into tmp_path, never the default ./profiles of the working directory.
+        # Where yappi (optional) is installed, this run writes a real profile: into tmp_path, never the default ./profiles.
         stack.configure(
             monkeypatch, {"DIGITALKIN_PROFILER": "yappi", "DIGITALKIN_PROFILE_OUTPUT_DIR": str(tmp_path / "profiles")}
         )
@@ -127,7 +127,7 @@ class TestProfilerSelection:
             ("t-2", ProfilerMode.YAPPI),
             ("t-3", ProfilerMode.NONE),
         ]
-        assert [path.name.split("_")[0] for path in (tmp_path / "profiles").iterdir()] == ["t-2"]
+        assert profilers[1].args[2] == str(tmp_path / "profiles")
 
 
 @pytest.mark.lifecycle
