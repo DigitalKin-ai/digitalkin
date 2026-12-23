@@ -1103,10 +1103,13 @@ class AgUiMixin:
             )
             return
 
-        end_output = AgUiToolCallEndOutput(
-            event=AgUiToolCallEndEvent(tool_call_id=tool_call_id, **self._authored(event))
-        )
-        await self._send_agui(context, end_output)
+        # A call that paused the run has ended already: only its result is left to send.
+        running = run is None or run.state["tools"][tool_call_id]["status"] == "running"
+        if running:
+            end_output = AgUiToolCallEndOutput(
+                event=AgUiToolCallEndEvent(tool_call_id=tool_call_id, **self._authored(event))
+            )
+            await self._send_agui(context, end_output)
 
         result_content = tool.result or str(event.content or "")
         if result_content:
@@ -1122,7 +1125,7 @@ class AgUiMixin:
             )
             await self._send_agui(context, result_output)
 
-        if run is not None:
+        if run is not None and running:
             await run.update(context, (("tools", tool_call_id, "status"), "completed"))
 
     async def _handle_tool_call_error(

@@ -468,7 +468,11 @@ class TestConnectionToolDeadlines:
         client.exec_grpc_query = types.MethodType(_record, client)
         return calls
 
-    async def test_both_rpcs_use_the_connection_call_deadline(self, client, recorded, monkeypatch) -> None:
+    async def test_reading_the_tools_is_bounded_like_a_search_and_a_call_by_its_own_deadline(
+        self, client, recorded, monkeypatch
+    ) -> None:
+        """GetConnectionTools reads a stored list: waiting for it as long as for a tool would hold the message."""
+        monkeypatch.setenv("DIGITALKIN_KNOWLEDGE_SEARCH_TIMEOUT_S", "7")
         monkeypatch.setenv("DIGITALKIN_KNOWLEDGE_CALL_TIMEOUT_S", "42")
         get_knowledge_settings.cache_clear()
         try:
@@ -477,7 +481,7 @@ class TestConnectionToolDeadlines:
         finally:
             get_knowledge_settings.cache_clear()
 
-        assert recorded == [("GetConnectionTools", 42.0), ("CallConnectionTool", 42.0)]
+        assert recorded == [("GetConnectionTools", 7.0), ("CallConnectionTool", 42.0)]
 
     def test_the_default_call_deadline_outlasts_the_back_s_60_seconds(self) -> None:
         get_knowledge_settings.cache_clear()

@@ -25,6 +25,7 @@ from digitalkin.community.agno.toolkits.connection import ConnectionToolkit
 from digitalkin.community.agno.toolkits.registry.loader.action import LoadActionCtx, LoadActions
 from digitalkin.grpc_servers.exceptions import PermissionDeniedError
 from digitalkin.logger import logger
+from digitalkin.models.settings.knowledge import get_knowledge_settings
 from digitalkin.services.knowledge.exceptions import KnowledgeServiceError
 
 if TYPE_CHECKING:
@@ -103,19 +104,20 @@ class LoadManager(DkToolkit):
             else None
         )
 
-    async def restore_connections(self, entries: list[ConnectionEntry]) -> None:
+    async def restore_connections(self, entries: list[ConnectionEntry]) -> None:  # ruff: ignore[complex-structure]
         """Rebuild the connections loaded at earlier turns of this conversation, with this turn's allowed tools.
 
         Silent — no history message, no notification — so the tool list the model reads stays the same from turn
         to turn, and its prompt cache with it. Only a connection the run still offers comes back; one that cannot
         is skipped for this turn and kept on the mission. One the run no longer offers (switched off in the
         conversation, not ready, disconnected) is named in the loader's instructions, so the model does not look
-        for its functions.
+        for its functions. A service that does not answer within ``search_timeout_s`` costs the turn its connections,
+        never the message.
 
         Args:
             entries: The run's ``connection_tools`` entries.
         """
-        if not entries or self._ctx is None or self._base_tools is None:
+        if self._ctx is None or self._base_tools is None:
             return
         offered = {entry.connection_id for entry in entries}
         loaded = {tool.connection_id for tool in self._base_tools if isinstance(tool, ConnectionToolkit)}
@@ -135,16 +137,33 @@ class LoadManager(DkToolkit):
                     connection_id,
                 )
         if withdrawn:
+            # Alone when no connection is offered: the user switched off the only one.
+            self.add_instructions = True
+            listed = f"{self.instructions}\n" if self.instructions else ""
             self.instructions = (
-                f"{self.instructions}\nLoaded earlier but not available this turn (switched off by the user in this"
+                f"{listed}Loaded earlier but not available this turn (switched off by the user in this"
                 f" conversation, or not ready), their functions are gone: connection_id {', '.join(withdrawn)}."
             )
         # Concurrent: one GetConnectionTools each (the stored toolset, no MCP call), on the path of every message.
+        # Bounded, retries included: nothing of the run has reached the user yet.
+        timeout = get_knowledge_settings().search_timeout_s
         answers = await asyncio.gather(
-            *(self._ctx.knowledge.get_connection_tools(connection_id) for connection_id in ids), return_exceptions=True
+            *(
+                asyncio.wait_for(self._ctx.knowledge.get_connection_tools(connection_id), timeout)
+                for connection_id in ids
+            ),
+            return_exceptions=True,
         )
         for connection_id, answer in zip(ids, answers, strict=True):
-            if isinstance(answer, (KnowledgeServiceError, PermissionDeniedError, ValueError)):
+            if isinstance(answer, TimeoutError):
+                # TODO(validate): CONNECTION-RESTORE-BOUNDED a silent ContextService delays a message by 10 s at most
+                logger.warning(
+                    "[VALIDATE CONNECTION-RESTORE-BOUNDED] restore_connections: %s not restored this turn: no answer"
+                    " within %s s",
+                    connection_id,
+                    timeout,
+                )
+            elif isinstance(answer, (KnowledgeServiceError, PermissionDeniedError, ValueError)):
                 logger.warning("restore_connections: %s not restored this turn: %s", connection_id, answer)
             elif isinstance(answer, BaseException):
                 raise answer

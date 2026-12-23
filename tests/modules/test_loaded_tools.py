@@ -190,9 +190,7 @@ class TestLoadedToolStoreFailSoft:
             saved = await store.save(DOCS)
 
         assert saved is False
-        assert logs.problems() == [
-            f"LoadedToolStore: could not persist '{DOCS}'; it will not survive this turn"
-        ]
+        assert logs.problems() == [f"LoadedToolStore: could not persist '{DOCS}'; it will not survive this turn"]
         assert logs.at(logging.INFO, "persisted") == []
         storage.down.clear()
         assert await store.list_setup_ids() == [FILES]
@@ -452,6 +450,16 @@ class TestLoadedConnections:
         await context.forget_loaded_connection("conn_1")
 
         assert await stage.turn(CappedStorage(MISSION)).loaded_connection_ids() == []
+
+    async def test_forgetting_a_connection_never_drops_a_tool(self, stage: Stage) -> None:
+        """Tools share the collection: a model that unloads a connection with a tool's setup id must not lose it."""
+        storage = CappedStorage(MISSION)
+        context = stage.turn(storage)
+        await context.persist_loaded_tool(DOCS)
+
+        await context.forget_loaded_connection(DOCS)
+
+        assert await LoadedToolStore(storage).list_setup_ids() == [DOCS]
 
     async def test_without_the_collection_a_connection_lasts_the_turn(self, stage: Stage) -> None:
         """A module that never registered the collection keeps the old behaviour, at no storage call."""

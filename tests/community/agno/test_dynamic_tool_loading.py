@@ -237,7 +237,7 @@ class TestPausedToolHandling:
         runner = AgnoHitlRunner(agent=SimpleNamespace(), store=SimpleNamespace(), tool_loader=rig.loader)
         paused = Paused.run(Paused.tool("load_manager", LOAD_RAG))
 
-        assert await runner._load_paused_tools(paused) is True
+        assert await runner._load_paused_tools(paused) == [paused.tools[0]]
 
         result = paused.tools[0].result
         assert json.loads(result)["output"]["status"] == "loaded"
@@ -257,7 +257,7 @@ class TestPausedToolHandling:
             Paused.tool("load_manager", LOAD_RAG, tid="tc2"),
         )
 
-        assert await runner._load_paused_tools(paused) is True
+        assert await runner._load_paused_tools(paused) == [paused.tools[2]]
 
         assert [tool.result is None for tool in paused.tools] == [True, False, False]
         assert paused.tools[1].result == "{}", "a call that already has its result is not run again"
@@ -270,7 +270,7 @@ class TestPausedToolHandling:
         runner = AgnoHitlRunner(agent=SimpleNamespace(), store=SimpleNamespace(), tool_loader=rig.loader)
         paused = Paused.run(Paused.tool("frontend_tool", LOAD_RAG))
 
-        assert await runner._load_paused_tools(paused) is False
+        assert await runner._load_paused_tools(paused) == []
 
         assert paused.tools[0].result is None
         assert paused.requirements[0].is_resolved() is False
@@ -280,7 +280,7 @@ class TestPausedToolHandling:
         runner = AgnoHitlRunner(agent=SimpleNamespace(), store=SimpleNamespace())
         paused = Paused.run(Paused.tool("load_manager", LOAD_RAG))
 
-        assert await runner._load_paused_tools(paused) is False
+        assert await runner._load_paused_tools(paused) == []
         assert runner._pending_external(paused) is True
 
     def test_an_unresolved_member_requirement_keeps_the_run_pending(self) -> None:
@@ -300,7 +300,7 @@ class TestPausedToolHandling:
         paused = Paused.run(Paused.tool("load_manager", LOAD_RAG), member="member-1")
         paused.tools = []
 
-        assert await runner._load_paused_tools(paused) is True
+        assert await runner._load_paused_tools(paused) == [paused.requirements[0].tool_execution]
 
         assert paused.requirements[0].is_resolved() is True
         assert head.loaded_setups() == []
@@ -326,6 +326,14 @@ class _SilentAdapter:
 
     def flush(self) -> list[Any]:
         """Flush nothing.
+
+        Returns:
+            No event.
+        """
+        return []
+
+    def settle_paused(self, _tools: list[Any]) -> list[Any]:
+        """Settle nothing.
 
         Returns:
             No event.

@@ -56,6 +56,7 @@ if TYPE_CHECKING:
     from ag_ui.core.types import Message as AgUiMessage
     from ag_ui.core.types import Tool as AgUiTool
     from agno.agent import Agent
+    from agno.models.response import ToolExecution
 
     from digitalkin.community.agno.toolkits.base import DkToolkit
     from digitalkin.community.agno.toolkits.registry.loader.kit import LoadManager
@@ -78,6 +79,8 @@ class PausedRunRecord(BaseModel):
     run_id: str
     pending_tool_call_ids: list[str] = Field(default_factory=list)
     payload: dict[str, Any] = Field(default_factory=dict, description="RunOutput.to_dict()")
+    loader_instructions: str | None = None
+    """The connection list the paused run's stored system message holds."""
 
 
 HITL_STORAGE_CONFIG: dict[str, type[BaseModel]] = {_PAUSED_RUNS_COLLECTION: PausedRunRecord}
@@ -99,12 +102,15 @@ class PausedRunStore:
         """
         self._storage = storage
 
-    async def save(self, run_output: RunOutput | TeamRunOutput, thread_id: str) -> PauseInfo:
+    async def save(
+        self, run_output: RunOutput | TeamRunOutput, thread_id: str, loader_instructions: str | None = None
+    ) -> PauseInfo:
         """Serialize and store a paused ``RunOutput`` or ``TeamRunOutput``.
 
         Args:
             run_output: The paused Agno run (``is_paused=True``).
             thread_id: AG-UI thread identifier (the record key).
+            loader_instructions: The ``load_manager`` instructions the run's system message holds.
 
         Returns:
             A :class:`PauseInfo` describing what was persisted.
@@ -139,6 +145,7 @@ class PausedRunStore:
             run_id=run_output.run_id or "",
             pending_tool_call_ids=pending,
             payload=payload,
+            loader_instructions=loader_instructions,
         )
         await self._storage.upsert(
             collection=self.COLLECTION,
@@ -577,7 +584,7 @@ class AgnoHitlRunner:
                 task.add_done_callback(self._requests.discard)
             yield event
 
-    async def continue_paused_run(
+    async def continue_paused_run(  # ruff: ignore[complex-structure, too-many-branches]
         self,
         thread_id: str,
         tool_results: dict[str, str],
@@ -642,6 +649,23 @@ class AgnoHitlRunner:
             if tool_exec is not None and req.needs_external_execution and tool_exec.tool_call_id in tool_results:
                 req.set_external_execution_result(tool_results[tool_exec.tool_call_id])
 
+        # Agno continues on the stored system message: give it this turn's connection list.
+        offered = self._tool_loader.instructions if self._tool_loader is not None else None
+        listed = record.loader_instructions
+        system = next((message for message in run_output.messages or [] if message.role == "system"), None)
+        if offered != listed and system is not None and isinstance(system.content, str):
+            if listed and listed in system.content:
+                system.content = system.content.replace(listed, offered or "")
+            elif offered:
+                system.content = f"{system.content}\n{offered}"
+            # TODO(validate): HITL-RESUME-CONNECTIONS a resumed run reads the connections of its own turn
+            logger.info(
+                "[VALIDATE HITL-RESUME-CONNECTIONS] thread_id=%s connection list refreshed (%d -> %d chars)",
+                thread_id,
+                len(listed or ""),
+                len(offered or ""),
+            )
+
         if user_message is not None:
             # Agno appends each answered call's tool message after the run's messages on continue, so a
             # user message placed there would precede them. Write the tool messages first (Agno skips a
@@ -652,13 +676,18 @@ class AgnoHitlRunner:
             tail = messages[turn + 1 :] if turn is not None else []
             answered = {message.tool_call_id for message in tail}
             unanswered = [call for call in calls if call not in answered]
+            # Answered by the front, or in-process before the pause (a load_manager call of the same turn).
+            executions = {
+                tool.tool_call_id: tool
+                for tool in run_output.tools or []
+                if tool.external_execution_required and tool.result is not None
+            }
             # TODO(validate): HITL-RESUME-USER-MESSAGE the model reads the user message after the tool results
-            if calls and all(message.role == "tool" for message in tail) and set(unanswered) <= tool_results.keys():
-                executions = {tool.tool_call_id: tool for tool in run_output.tools or []}
+            if calls and all(message.role == "tool" for message in tail) and set(unanswered) <= executions.keys():
                 messages.extend(
                     AgnoMessage(
                         role=self._agent.model.tool_message_role,  # type: ignore[union-attr]
-                        content=tool_results[call],
+                        content=executions[call].result,
                         tool_call_id=call,
                         tool_name=executions[call].tool_name,
                         tool_args=executions[call].tool_args,
@@ -932,7 +961,7 @@ class AgnoHitlRunner:
             )
         return " ".join(texts)
 
-    async def _drive(
+    async def _drive(  # ruff: ignore[complex-structure]
         self,
         *,
         stream: Any,
@@ -989,7 +1018,10 @@ class AgnoHitlRunner:
                 # Resolve any load_manager calls in-process; if the pause has nothing left for the
                 # front, auto-continue so discover -> load -> use reads as a single turn. Before the
                 # flush, which would tell the front every open delegation waits on the user.
-                if await self._load_paused_tools(paused_run) and not self._pending_external(paused_run):
+                loaded = await self._load_paused_tools(paused_run)
+                for event in adapter.settle_paused(loaded):
+                    await send(event)
+                if loaded and not self._pending_external(paused_run):
                     # Agno caches the tools-factory output per run, so a continue would re-resolve
                     # from the stale pre-load cache and miss the just-loaded tool. Invalidate it.
                     from agno.utils.callables import aclear_callable_cache  # pyright: ignore[reportMissingImports]
@@ -1005,7 +1037,11 @@ class AgnoHitlRunner:
 
                 for event in adapter.flush():
                     await send(event)
-                pause_info = await self._store.save(run_output=paused_run, thread_id=thread_id)
+                pause_info = await self._store.save(
+                    run_output=paused_run,
+                    thread_id=thread_id,
+                    loader_instructions=self._tool_loader.instructions if self._tool_loader is not None else None,
+                )
                 # Attach AG-UI-shaped messages so the front can materialise the tool_call.
                 pause_info.new_messages = HitlEvents.agno_messages_to_agui(paused_run.messages or [])
                 return pause_info
@@ -1106,7 +1142,7 @@ class AgnoHitlRunner:
             if hidden is not None:
                 hidden.discard(request)
 
-    async def _load_paused_tools(self, run_output: RunOutput | TeamRunOutput) -> bool:
+    async def _load_paused_tools(self, run_output: RunOutput | TeamRunOutput) -> list[ToolExecution]:
         """Resolve ``load_manager`` calls in a paused run, writing each tool result in place.
 
         The host's own calls run with the host's loader; on a Team, each member requirement
@@ -1116,10 +1152,10 @@ class AgnoHitlRunner:
             run_output: The paused Agno run.
 
         Returns:
-            ``True`` if at least one ``load_manager`` call was handled, else ``False`` (no
-            loader wired, or the pause carries only frontend tools).
+            The ``load_manager`` calls handled, with their result; empty when no loader is wired or
+            the pause carries only frontend tools.
         """
-        handled = False
+        handled: list[ToolExecution] = []
         if self._tool_loader is not None:
             loader_tool = self._tool_loader.tool_name
             for tool in run_output.tools or []:
@@ -1127,7 +1163,7 @@ class AgnoHitlRunner:
                     result = await self._tool_loader.run_paused(tool.tool_args or {})
                     tool.result = result
                     self._resolve_requirement(run_output, tool.tool_call_id, result)
-                    handled = True
+                    handled.append(tool)
         # A members factory has nothing to resolve: its members are built per run.
         if not isinstance(self._agent, Team) or not isinstance(self._agent.members, list):
             return handled
@@ -1135,9 +1171,10 @@ class AgnoHitlRunner:
         for requirement in run_output.requirements or []:
             member = members.get(requirement.member_agent_id) if requirement.member_agent_id else None
             loader = self._find_loader(member.tools) if member is not None else None
-            if loader is not None and await loader.resolve_requirement(requirement):
+            call = requirement.tool_execution
+            if loader is not None and call is not None and await loader.resolve_requirement(requirement):
                 logger.info("AgnoHitlRunner: resolved load_manager for member %s", requirement.member_agent_id)
-                handled = True
+                handled.append(call)
         return handled
 
     @staticmethod

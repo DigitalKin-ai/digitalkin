@@ -269,6 +269,19 @@ class TestInlineRefsAtTheEdges:
             "default": {},
         }
 
+    @pytest.mark.parametrize("definition", [True, False])
+    def test_a_boolean_definition_leaves_what_the_field_says(self, definition: bool) -> None:
+        """JSON Schema allows ``true`` as a definition; an MCP server that sends one must not break the schema."""
+        schema = {
+            "$defs": {"Any": definition},
+            "properties": {
+                "value": {"$ref": "#/$defs/Any", "description": "Anything"},
+                "bare": {"$ref": "#/$defs/Any"},
+            },
+        }
+
+        assert LlmReadySchema.inline_refs(schema) == {"properties": {"value": {"description": "Anything"}, "bare": {}}}
+
     def test_a_ref_key_inside_data_is_data(self) -> None:
         """A tool that takes a JSON pointer as input shows one in its default and its examples."""
         pointer = {"$ref": "#/$defs/Box", "note": "the value a caller sends"}

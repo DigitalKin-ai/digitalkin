@@ -171,8 +171,12 @@ class GrpcKnowledge(KnowledgeStrategy, GrpcClientWrapper, GrpcErrorHandlerMixin)
             KnowledgeServiceError: If the gRPC call fails.
         """
         self.check_connection_call(connection_id)
+        # The stored list, no MCP call behind it: a search's deadline is enough.
         response = await self._connection_rpc(
-            "GetConnectionTools", context_dto_pb2.GetConnectionToolsRequest(connection_id=connection_id), retry=True
+            "GetConnectionTools",
+            context_dto_pb2.GetConnectionToolsRequest(connection_id=connection_id),
+            timeout_s=get_knowledge_settings().search_timeout_s,
+            retry=True,
         )
         result = response.result
         if result.WhichOneof("outcome") != "toolset":
@@ -219,7 +223,9 @@ class GrpcKnowledge(KnowledgeStrategy, GrpcClientWrapper, GrpcErrorHandlerMixin)
         request = context_dto_pb2.CallConnectionToolRequest(connection_id=connection_id, tool_name=tool_name)
         request.arguments.update(arguments)
         # Never retried: the tool may have run (an issue created) before the transport failed.
-        response = await self._connection_rpc("CallConnectionTool", request, retry=False)
+        response = await self._connection_rpc(
+            "CallConnectionTool", request, timeout_s=get_knowledge_settings().call_timeout_s, retry=False
+        )
         result = response.result
         if result.WhichOneof("outcome") != "output":
             raise ConnectionToolError(result.error.code, result.error.message)
@@ -253,12 +259,13 @@ class GrpcKnowledge(KnowledgeStrategy, GrpcClientWrapper, GrpcErrorHandlerMixin)
             return [GrpcKnowledge._whole_numbers(item) for item in value]
         return value
 
-    async def _connection_rpc(self, method: str, request: Any, *, retry: bool) -> Any:
-        """Send one connection RPC under the call deadline; a transport failure is a service error.
+    async def _connection_rpc(self, method: str, request: Any, *, timeout_s: float, retry: bool) -> Any:
+        """Send one connection RPC; a transport failure is a service error.
 
         Args:
             method: The ContextService method.
             request: Its request.
+            timeout_s: Deadline of each attempt.
             retry: Whether a transient transport failure is retried.
 
         Returns:
@@ -270,9 +277,7 @@ class GrpcKnowledge(KnowledgeStrategy, GrpcClientWrapper, GrpcErrorHandlerMixin)
         """
         async with self.handle_grpc_errors(method, KnowledgeServiceError):
             try:
-                return await self.exec_grpc_query(
-                    method, request, timeout=get_knowledge_settings().call_timeout_s, retry=retry
-                )
+                return await self.exec_grpc_query(method, request, timeout=timeout_s, retry=retry)
             except PermissionDeniedError:
                 raise
             except ServerError as e:

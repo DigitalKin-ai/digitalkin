@@ -496,10 +496,17 @@ class ModuleContext:
     async def forget_loaded_connection(self, connection_id: str) -> None:
         """Stop restoring a connection at this mission's next turns.
 
+        Tools share the collection: an id that is not a recorded connection is left alone.
+
         Args:
             connection_id: The unloaded connection.
         """
-        await LoadedToolStore(self.storage).forget(connection_id)
+        store = LoadedToolStore(self.storage)
+        if connection_id in await store.list_connection_ids():
+            await store.forget(connection_id)
+            return
+        # TODO(validate): UNLOAD-KEEPS-TOOL unload_connection given a tool's setup id does not forget that tool
+        logger.info("[VALIDATE UNLOAD-KEEPS-TOOL] %s is not a recorded connection, nothing forgotten", connection_id)
 
     async def rehydrate_loaded_tools(self) -> int:
         """Re-resolve this mission's previously-loaded tools into the ``dynamic`` layer.

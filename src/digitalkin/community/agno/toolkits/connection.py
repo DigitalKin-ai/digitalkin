@@ -127,8 +127,8 @@ class ConnectionToolkit(DkToolkit):
             schema = tool.input_schema or {"type": "object", "properties": {}}
             try:
                 parameters = LlmReadySchema.inline_refs(schema)
-            except (KeyError, RecursionError):
-                # A dangling or recursive $ref from the server: kept as sent, the server checks the arguments.
+            except (KeyError, RecursionError, TypeError):
+                # A dangling or recursive $ref, or malformed $defs: kept as sent, the server checks the arguments.
                 logger.warning("Connection %s: schema of %s kept with its $refs", self.connection_id, tool.name)
                 parameters = schema
             if parameters.get("type") == "object" and "properties" not in parameters:

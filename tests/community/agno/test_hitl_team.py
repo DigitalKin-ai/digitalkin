@@ -363,6 +363,7 @@ class TestMemberLoad:
             ("subagent_start", "run-2", "analyst", None),
             ("tool_start", "call-load-0", "run-2"),
             ("tool_end", "call-load-0", None, "run-2"),
+            ("tool_end", "call-load-0", None, "run-2"),
             ("tool_start", "call-search", "run-2"),
             ("tool_end", "call-search", "document_search__search_documents(query=pricing) completed", "run-2"),
             ("text_start", "M1", "analyst", "run-2"),
@@ -395,7 +396,9 @@ class TestMemberLoad:
             ("subagent_start", "run-2", "analyst", None),
             ("tool_start", "call-load-0", "run-2"),
             ("tool_end", "call-load-0", None, "run-2"),
+            ("tool_end", "call-load-0", None, "run-2"),
             ("tool_start", "call-load-1", "run-2"),
+            ("tool_end", "call-load-1", None, "run-2"),
             ("tool_end", "call-load-1", None, "run-2"),
             ("tool_start", "call-search", "run-2"),
             ("tool_end", "call-search", "document_search__search_documents(query=pricing) completed", "run-2"),
@@ -455,7 +458,9 @@ class TestLeaderLoad:
             ("run_started", "run-1", "thread-1"),
             ("tool_start", "call-load-0", None),
             ("tool_end", "call-load-0", None, None),
+            ("tool_end", "call-load-0", None, None),
             ("tool_start", "call-load-1", None),
+            ("tool_end", "call-load-1", None, None),
             ("tool_end", "call-load-1", None, None),
             ("tool_start", "call-search", None),
             ("tool_end", "call-search", "document_search__search_documents(query=pricing) completed", None),
@@ -519,6 +524,7 @@ class TestLeaderLoad:
         assert [row[:2] for row in rows] == [
             ("run_started", "run-1"),
             ("tool_start", "call-load"),
+            ("tool_end", "call-load"),
             ("tool_end", "call-load"),
             ("tool_start", "call-delegate"),
             ("subagent_start", "run-2"),
@@ -640,7 +646,7 @@ class TestLoadLoopBounds:
         )
         runner = AgnoHitlRunner(agent=team, storage=WireStorage(dict(HITL_STORAGE_CONFIG)), tool_loader=rig.loader)
 
-        assert await runner._load_paused_tools(restored) is True
+        assert await runner._load_paused_tools(restored) == [restored.tools[1]]
 
         assert [tool.result == answered for tool in restored.tools or []] == [True, False]
         assert rig.loaded_setups() == ["setups:rag"]
@@ -713,6 +719,7 @@ class TestMemberAcrossAHumanPause:
             ("tool_end", "call-load-0", None, "run-2"),
             ("tool_start", "call-ask", None),
             ("tool_end", "call-ask", None, None),
+            ("tool_end", "call-load-0", None, "run-2"),
             ("tool_end", "call-delegate", "delegate_task_to_member(member_id=analyst, task=pricing?) completed", None),
             ("subagent_end", "run-2", None, "suspended"),
         ]
@@ -725,6 +732,7 @@ class TestMemberAcrossAHumanPause:
             ("run_started", "run-3", "thread-2"),
             ("subagent_start", "run-2", "analyst", None),
             ("tool_start", "call-load-1", "run-2"),
+            ("tool_end", "call-load-1", None, "run-2"),
             ("tool_end", "call-load-1", None, "run-2"),
             ("tool_start", "call-search", "run-2"),
             ("tool_end", "call-search", "document_search__search_documents(query=pricing) completed", "run-2"),

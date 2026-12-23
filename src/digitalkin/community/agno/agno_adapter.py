@@ -142,6 +142,8 @@ class AgnoStreamAdapter:
         self._is_paused: bool = False
         self._paused_tool_executions: list[Any] = []
         self._paused_requirements: list[Any] = []
+        # External calls announced by a pause, with their opener's attribution: id -> (tool, subagent, metadata).
+        self._paused_calls: dict[str, tuple[ToolInfo, str | None, dict[str, Any] | None]] = {}
 
         self._dispatch: dict[Any, Callable[..., list[BaseAgentRunEvent]]] | None = None
         self._team_event: type | None = None
@@ -185,6 +187,43 @@ class AgnoStreamAdapter:
         self._is_paused = False
         self._paused_tool_executions = []
         self._paused_requirements = []
+
+    def settle_paused(self, tools: list[Any]) -> list[BaseAgentRunEvent]:
+        """Give the front the result of paused calls the runner resolved itself (``load_manager``).
+
+        Their start and end went out with the pause. Call before :meth:`flush`, which closes the
+        delegations they are attributed to.
+
+        Args:
+            tools: The Agno tool executions, their result written.
+
+        Returns:
+            One ToolCallCompletedEvent per call the pause announced.
+        """
+        events: list[BaseAgentRunEvent] = []
+        for tool in tools:
+            paused = self._paused_calls.pop(tool.tool_call_id, None)
+            if paused is None:
+                continue
+            info, subagent_run_id, metadata = paused
+            # TODO(validate): AGUI-LOAD-RESULT a load_manager call gets its result, so it never reads as pending
+            logger.info(
+                "[VALIDATE AGUI-LOAD-RESULT] tool call %s (%s) resolved in-process, result of %d chars",
+                tool.tool_call_id,
+                info.tool_name,
+                len(tool.result),
+            )
+            events.append(
+                ToolCallCompletedEvent(
+                    event=AgentRunEvent.TOOL_CALL_COMPLETED,
+                    tool=info.model_copy(update={"result": tool.result}),
+                    content=None,
+                    subagent_run_id=subagent_run_id,
+                    timestamp=None,
+                    metadata=metadata,
+                )
+            )
+        return events
 
     def _subagent_of(self, run_key: str) -> str | None:
         """The delegation that owns a run, or None when the top-level agent does.
@@ -382,6 +421,7 @@ class AgnoStreamAdapter:
         logger.info("[VALIDATE AGNO-EVENT-TIMESTAMP] run %s started at %s", run_id, timestamp)
         self._cited_urls.clear()
         self._closed_tool_call_ids.clear()
+        self._paused_calls.clear()
         self._completed_run_ids.clear()
         self._reasoning_steps.clear()
         self._active_run_id = run_id
@@ -1022,6 +1062,7 @@ class AgnoStreamAdapter:
             opened = self._open_tool_calls.pop(tool_call_id, None)
             if opened is not None:
                 # Agno already streamed its start: close that call, never open the id twice.
+                self._paused_calls[tool_call_id] = (opened[2], self._subagent_of(opened[0]), opened[1])
                 events.append(
                     ToolCallCompletedEvent(
                         event=AgentRunEvent.TOOL_CALL_COMPLETED,
@@ -1039,6 +1080,7 @@ class AgnoStreamAdapter:
                 tool_call_id,
             )
             subagent_run_id = self._subagent_of(self._run_key)
+            self._paused_calls[tool_call_id] = (tool_info, subagent_run_id, None)
             events.extend((
                 ToolCallStartedEvent(
                     event=AgentRunEvent.TOOL_CALL_STARTED,

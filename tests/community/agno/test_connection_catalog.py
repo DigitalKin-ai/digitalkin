@@ -4,6 +4,7 @@ The back writes the entry (the client's own is stripped there); here what matter
 reaches the system message of the run, and that a bad one costs the run nothing.
 """
 
+import asyncio
 import json
 from types import SimpleNamespace
 from typing import Any
@@ -24,6 +25,7 @@ from digitalkin.community.agno.hitl import AgnoHitlRunner
 from digitalkin.community.agno.toolkits import LoadManager
 from digitalkin.community.agno.toolkits.connection import ConnectionCatalog, ConnectionEntry, ConnectionToolkit
 from digitalkin.models.services.knowledge import ConnectionTool, ConnectionToolset
+from digitalkin.models.settings.knowledge import get_knowledge_settings
 from digitalkin.services.knowledge.exceptions import ConnectionToolError, KnowledgeServiceError
 
 pytestmark = [pytest.mark.comp_community, pytest.mark.unit]
@@ -236,12 +238,53 @@ class TestRestoreConnections:
 
         assert base == [loader]
 
-    async def test_a_run_offered_no_connection_reads_no_storage(self) -> None:
-        loader, _, context = restoring_loader(["c1"], toolset("c1", ["a"]))
+    async def test_switching_off_the_only_connection_is_told_to_the_model(self) -> None:
+        """Nothing is offered any more: without the note the model still answers that the connection is on."""
+        loader, base, context = restoring_loader(["c1"], toolset("c1", ["a"]))
+        loader.offer_connections([])
 
         await loader.restore_connections([])
 
-        context.loaded_connection_ids.assert_not_awaited()
+        assert base == [loader]
+        assert loader.add_instructions is True
+        assert loader.instructions == (
+            "Loaded earlier but not available this turn (switched off by the user in this conversation, or not"
+            " ready), their functions are gone: connection_id c1."
+        )
+        context.knowledge.get_connection_tools.assert_not_awaited()
+
+    async def test_a_mission_that_never_loaded_a_connection_gets_no_note(self) -> None:
+        loader, _, _ = restoring_loader([], None)
+        loader.offer_connections([])
+
+        await loader.restore_connections([])
+
+        assert loader.instructions is None
+
+    async def test_a_service_that_never_answers_does_not_hold_the_message(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The restore runs before RUN_STARTED: the silent connection is skipped, the other one comes back."""
+        loader, base, context = restoring_loader(["c1", "c2"], None)
+
+        async def answer(connection_id: str) -> ConnectionToolset:
+            if connection_id == "c1":
+                await asyncio.Event().wait()
+            return toolset(connection_id, ["a"])
+
+        context.knowledge.get_connection_tools = answer
+        monkeypatch.setenv("DIGITALKIN_KNOWLEDGE_SEARCH_TIMEOUT_S", "0.05")
+        get_knowledge_settings.cache_clear()
+        try:
+            async with asyncio.timeout(5):
+                await loader.restore_connections([
+                    entry("c1", "Linear", ["a"], 1),
+                    entry("c2", "Linear 2", ["a"], 1),
+                ])
+        finally:
+            get_knowledge_settings.cache_clear()
+
+        assert [tool.connection_id for tool in base if isinstance(tool, ConnectionToolkit)] == ["c2"]
 
 
 class _RecordingModel(Model):

@@ -149,10 +149,11 @@ class TestConnectionToolkit:
 
         assert _function(toolkit, "linear_mcp__walk").parameters == {"type": "object", "properties": {"node": {}}}
 
-    def test_a_schema_that_cannot_be_inlined_is_kept_as_sent(self) -> None:
+    @pytest.mark.parametrize("defs", [None, [], {}], ids=["null", "list", "missing"])
+    def test_a_schema_that_cannot_be_inlined_is_kept_as_sent(self, defs: Any) -> None:
         # Any MCP server can send one: the server checks its arguments, so an un-inlined schema costs
         # the model some guessing, whereas a crash would cost the whole connection.
-        schema = {"type": "object", "properties": {"x": {"$ref": "#/$defs/Missing"}}}
+        schema = {"type": "object", "properties": {"x": {"$ref": "#/$defs/Missing"}}, "$defs": defs}
         toolkit = ConnectionToolkit(toolset("c1", "linear_mcp", ["walk"], schema=schema), knowledge(), set())
 
         assert _function(toolkit, "linear_mcp__walk").parameters == schema

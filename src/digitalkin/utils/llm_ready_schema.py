@@ -53,6 +53,7 @@ class LlmReadySchema:
         entries, ``$defs``...), never inside ``default``, ``const``, ``enum`` or ``examples``, and never as a
         property name.
         The keys beside a ``$ref`` (a field's description, default) are kept over the definition's.
+        A boolean definition leaves only those keys: it describes nothing to merge.
         A definition met again inside itself is not inlined: only the keys beside that ``$ref`` remain.
 
         Args:
@@ -64,7 +65,7 @@ class LlmReadySchema:
         schema = copy.deepcopy(schema)
         defs = schema.pop("$defs", {})
 
-        def _resolve(obj: Any, seen: frozenset[str]) -> Any:
+        def _resolve(obj: Any, seen: frozenset[str]) -> Any:  # ruff: ignore[complex-structure]
             """Resolve the ``$ref`` of a subschema; data keywords (default, const, examples...) are left alone.
 
             Returns:
@@ -117,6 +118,12 @@ class LlmReadySchema:
                 )
                 return walked
             resolved = _resolve(defs[ref_key], seen | {ref_key})
+            if not isinstance(resolved, dict):
+                # TODO(validate): LLM-SCHEMA-BOOL-DEF a $ref to a boolean definition no longer fails the schema
+                logger.info(
+                    "[VALIDATE LLM-SCHEMA-BOOL-DEF] llm schema: %s is %r, only %s kept", ref, resolved, list(walked)
+                )
+                return walked
             if walked:
                 # TODO(validate): LLM-SCHEMA-REF-SIBLINGS a field description/default by its $ref is kept
                 logger.debug(

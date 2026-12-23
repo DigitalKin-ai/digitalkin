@@ -170,7 +170,7 @@ the run completes, with `outcome.type == "suspended"` on a HITL pause (source: `
 3. `RUN_FINISHED` with `outcome = {type: "success", pendingToolCallIds: [...]}` and the legacy
    `result = {status: "awaiting_tool_result", pending_tool_call_ids}`. In AG-UI 1.0 a run stopped on frontend tool
    calls is completed, not interrupted. The list is exactly the run's tool calls left without a `TOOL_CALL_RESULT`,
-   in order.
+   in order: a `load_manager` call of the same run is resolved by the SDK and has its result.
 4. The next input answers every pending call with a tool message keyed by `toolCallId`; no `resume[]`. A user message
    may follow them (the user answered in the chat instead of the widget): the model reads it right after the tool
    results. The resumed run sends `RUN_STARTED` + a fresh `STATE_SNAPSHOT`, then continues.
