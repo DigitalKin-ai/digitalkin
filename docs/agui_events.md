@@ -46,20 +46,18 @@ Each frame is the `data` Struct of one `StreamRequest` (the dial-back push) or `
   "tools": {"<toolCallId>": {"name": "rag__search", "toolDisplayName": "Document search",
                              "functionDisplayName": "Search documents", "status": "running",
                              "subagentRunId": null, "startedAt": 1759650000000, "error": null}},
-  "subagents": {"<subagentRunId>": {"name": "writer", "status": "running", "startedAt": 1759650000000, "error": null}},
-  "interrupts": [{"id": "…", "reason": "tool_call", "toolCallId": "…", "message": "Waiting for the result of …"}]
+  "subagents": {"<subagentRunId>": {"name": "writer", "status": "running", "startedAt": 1759650000000, "error": null}}
 }
 ```
 
 | Path | Values | Changes when |
 |---|---|---|
-| `run.status` | `running` → `completed` \| `failed` \| `cancelled` \| `interrupted` | `RUN_FINISHED`, `RUN_ERROR`, cancel, HITL pause |
+| `run.status` | `running` → `completed` \| `failed` \| `cancelled` | `RUN_FINISHED` (a HITL pause included), `RUN_ERROR`, cancel |
 | `run.error` | message | the run fails |
 | `run.heartbeatAt` | epoch ms | every `DIGITALKIN_MODULE_HEARTBEAT_INTERVAL_S` (30 s) of silence while the run is open |
 | `tools.<id>.status` | `running` → `completed` \| `failed` \| `awaiting_input` | tool start, end, failure, HITL pause |
 | `tools.<id>.error` | the error text; when the tool's error is a JSON object with an `error` key, that key's value (the JSON itself goes to `TOOL_CALL_RESULT`); `run cancelled` on a user stop | the tool failed |
 | `subagents.<id>.status` | `running` → `completed` \| `failed` \| `suspended` | subagent start, end, failure, HITL pause; a user stop sets `failed` with error `run cancelled` |
-| `interrupts` | list | the run pauses for a human; empty again on the resumed run |
 
 `SUBAGENT_FINISHED` and `SUBAGENT_ERROR` change the state only for a subagent announced by `SUBAGENT_STARTED`.
 Elapsed time is `now − startedAt`; `heartbeatAt` proves the task is alive while nothing else moves.
@@ -71,7 +69,7 @@ Elapsed time is `now − startedAt`; `heartbeatAt` proves the task is alive whil
 | `agui_run_started` | RUN_STARTED | A run begins, including the resume after a pause | Open the run, show "working" |
 | `agui_state_snapshot` | STATE_SNAPSHOT | Right after RUN_STARTED | Replace local state |
 | `agui_state_delta` | STATE_DELTA | Any status change above, and the heartbeat | Apply the patch, re-render the pipeline |
-| `agui_run_finished` | RUN_FINISHED | The run completed, paused for a human, **or** was stopped by the user | `outcome.type == "interrupt"`: show each `outcome.interrupts[i].message` and wait for the user. `outcome.type == "cancelled"`: neutral "stopped", keep the partial answer. Otherwise: close the run. Legacy clients read `result.status == "awaiting_tool_result"`. `usage`: the run's tokens per provider and model |
+| `agui_run_finished` | RUN_FINISHED | The run completed, stopped on frontend tool calls, **or** was stopped by the user | `outcome.pendingToolCallIds` not empty: run those frontend tools and wait for the user; answer them in the next input (see [Human in the loop](#human-in-the-loop)). `outcome.type == "cancelled"`: neutral "stopped", keep the partial answer. Otherwise: close the run. Legacy clients read `result.status == "awaiting_tool_result"`. `usage`: the run's tokens per provider and model |
 | `agui_run_error` | RUN_ERROR | The run failed | Close the run as an error. `metadata.retryable == true`: offer a retry |
 
 `RUN_ERROR.code` values are the `RunErrorCode` members listed with their `retryable` hint in
@@ -168,11 +166,14 @@ the run completes, with `outcome.type == "suspended"` on a HITL pause (source: `
 ## Human in the loop
 
 1. `TOOL_CALL_START` / `ARGS` / `END` for the frontend tool, with no result.
-2. `STATE_DELTA`: `tools.<id>.status = awaiting_input`, `interrupts`, `run.status = interrupted`.
-3. `RUN_FINISHED` with `outcome = {type: "interrupt", interrupts: [{id, reason: "tool_call", toolCallId, message}]}`
-   and the legacy `result`.
-4. The user answers in a message carrying every pending tool result. The resumed run sends `RUN_STARTED` + a fresh
-   `STATE_SNAPSHOT`, then continues.
+2. `STATE_DELTA`: `tools.<id>.status = awaiting_input`, `run.status = completed`.
+3. `RUN_FINISHED` with `outcome = {type: "success", pendingToolCallIds: [...]}` and the legacy
+   `result = {status: "awaiting_tool_result", pending_tool_call_ids}`. In AG-UI 1.0 a run stopped on frontend tool
+   calls is completed, not interrupted. The list is exactly the run's tool calls left without a `TOOL_CALL_RESULT`,
+   in order.
+4. The next input answers every pending call with a tool message keyed by `toolCallId`; no `resume[]`. A user message
+   may follow them (the user answered in the chat instead of the widget): the model reads it right after the tool
+   results. The resumed run sends `RUN_STARTED` + a fresh `STATE_SNAPSHOT`, then continues.
 
 ## Sources
 
@@ -323,5 +324,5 @@ See [Gateway protocol](gateway_protocol.md#the-stream-sentinel-namespace) for th
 | Setup, preload or the task-slot wait runs long | `stream.heartbeat` every 30 s of silence |
 | No output for 300 s on the dial-back | `stream.error DIAL_BACK_IDLE_TIMEOUT`, `stream.end`; the task is cancelled, nothing follows |
 | The module process dies | the dial-back call fails with a gRPC transport error, no `stream.end`; a gateway `Stream` reader on another replica gets `stream.error STREAM_IDLE_TIMEOUT` after `DIGITALKIN_GATEWAY_STREAM_READ_IDLE_TIMEOUT_S` (300 s), then `stream.end` |
-| Waiting on the human | open subagents `SUBAGENT_FINISHED outcome=suspended`, `RUN_FINISHED outcome.type = interrupt` |
+| Waiting on the human | open subagents `SUBAGENT_FINISHED outcome=suspended`, `RUN_FINISHED outcome = {type: success, pendingToolCallIds}` |
 | The run input is invalid | `RUN_ERROR code=INPUT_INVALID` (no `RUN_STARTED`), `stream.error INPUT_VALIDATION_ERROR`, `stream.end` |

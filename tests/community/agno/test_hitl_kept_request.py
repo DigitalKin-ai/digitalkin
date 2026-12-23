@@ -335,6 +335,28 @@ class TestPausedRuns:
 
         assert mission.sent(1) == [("user", "ORNITHORYNQUE-47"), ("assistant", None), ("tool", "42")]
 
+    async def test_a_user_message_sent_with_the_answer_stays_in_the_history(self) -> None:
+        """DEV-1113: the chat answer follows the tool result, once each, and the next turn still reads it."""
+        mission = Mission("tool_calls", "stop", "stop")
+        await mission.turn("Remplis le formulaire", form=True)
+
+        async def quiet(_event: Any) -> None:  # ruff: ignore[unused-async] - the runner awaits its callback
+            return None
+
+        await mission.runner.continue_paused_run(
+            "t1", {"call-ask": "42"}, send=quiet, agui_tools=list(Mission.FORM), user_message="ORNITHORYNQUE-47"
+        )
+        await mission.turn("et ensuite ?")
+
+        resumed = [
+            ("user", "Remplis le formulaire"),
+            ("assistant", None),
+            ("tool", "42"),
+            ("user", "ORNITHORYNQUE-47"),
+        ]
+        assert mission.sent(1) == resumed
+        assert mission.sent(2) == [*resumed, ("assistant", "Voici."), ("user", "et ensuite ?")]
+
 
 @pytest.mark.edge_case
 class TestOwnerAndRefusals:

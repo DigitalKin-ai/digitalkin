@@ -46,7 +46,6 @@ INITIAL = {
     "run": {"status": "running", "error": None, "heartbeatAt": None},
     "tools": {},
     "subagents": {},
-    "interrupts": [],
 }
 
 
@@ -113,14 +112,14 @@ class TestStatePatches:
     async def test_the_state_does_not_alias_the_value_it_was_given(self, ctx: ModuleContext, wire: Wire) -> None:
         run = AgUiRunState()
         entry = {"status": "running"}
-        listed = [{"id": "i1"}]
+        listed = {"s1": {"status": "running"}}
 
-        await run.update(ctx, (("tools", "c1"), entry), (("interrupts",), listed))
+        await run.update(ctx, (("tools", "c1"), entry), (("subagents",), listed))
         entry["status"] = "mutated by the caller"
-        listed.append({"id": "i2"})
+        listed["s2"] = {"status": "running"}
 
         assert run.state["tools"]["c1"] == {"status": "running"}
-        assert run.state["interrupts"] == [{"id": "i1"}]
+        assert run.state["subagents"] == {"s1": {"status": "running"}}
 
     async def test_a_later_snapshot_carries_everything_patched_so_far(self, ctx: ModuleContext, wire: Wire) -> None:
         trigger = await _started(ctx)

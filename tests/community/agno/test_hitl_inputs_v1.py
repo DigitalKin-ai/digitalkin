@@ -298,22 +298,13 @@ class TestFreshRun:
         assert info is not None
         assert info.pending_tool_call_ids == ["call-1", "call-2"]
         assert desk.pending() == ["call-1", "call-2"]
-        interrupts = [
-            {
-                "id": call_id,
-                "reason": "tool_call",
-                "toolCallId": call_id,
-                "message": "Waiting for the result of a frontend tool",
-            }
-            for call_id in ("call-1", "call-2")
-        ]
         assert [{key: value for key, value in event.items() if key != "timestamp"} for event in desk.wire.events] == (
             [
                 {
                     "type": "RUN_FINISHED",
                     "threadId": "t1",
                     "runId": info.run_id,
-                    "outcome": {"type": "interrupt", "interrupts": interrupts},
+                    "outcome": {"type": "success", "pendingToolCallIds": ["call-1", "call-2"]},
                     "result": {"status": "awaiting_tool_result", "pending_tool_call_ids": ["call-1", "call-2"]},
                 }
             ]
@@ -422,7 +413,7 @@ class TestResume:
         assert (desk.seen, desk.events) == ([], [])
         assert desk.pending() == (["call-1", "call-2"] if kept else None)
 
-    async def test_a_resume_that_pauses_again_announces_the_next_interrupt(self) -> None:
+    async def test_a_resume_that_pauses_again_announces_the_next_call(self) -> None:
         """The continued run asks its next question: the front is told, and the stored pause moves to it."""
         desk = Desk()
 
@@ -461,12 +452,93 @@ class TestResume:
         )
         assert desk.pending() == ["call-2"]
         assert [
-            (event["type"], [item["toolCallId"] for item in event["outcome"]["interrupts"]], event["result"])
+            (event["type"], event["outcome"]["pendingToolCallIds"], event["result"])
             for event in desk.wire.events
         ] == [
             ("RUN_FINISHED", ["call-1"], {"status": "awaiting_tool_result", "pending_tool_call_ids": ["call-1"]}),
             ("RUN_FINISHED", ["call-2"], {"status": "awaiting_tool_result", "pending_tool_call_ids": ["call-2"]}),
         ]
+
+    async def test_a_user_message_after_the_results_is_read_after_them(self) -> None:
+        """DEV-1113: the user answers in the chat instead of the widget; results are given out of call order."""
+        desk = Desk()
+        await desk.pause()
+        data = Desk.input(
+            UserMessage(id="u1", content="ask the user"),
+            ToolMessage(id="tm2", tool_call_id="call-2", content='{"cancelled": true}'),
+            ToolMessage(id="tm1", tool_call_id="call-1", content="22°C"),
+            UserMessage(
+                id="u2",
+                content=[TextPart(text="autre"), ImagePart(source=DataSource(value=Desk.PNG, mime_type="image/png"))],
+            ),
+        )
+
+        assert await desk.runner.handle_agui_input(data, send=desk.send) is None
+
+        assert desk.seen == [
+            [
+                ("user", "ask the user", []),
+                ("assistant", None, []),
+                ("tool", "22°C", []),
+                ("tool", '{"cancelled": true}', []),
+                ("user", "autre", [(b"\x89PNG-bytes", "image/png")]),
+            ]
+        ]
+        assert desk.pending() is None
+
+    async def test_the_archetypes_prompt_and_images_replace_the_message_sent_with_the_results(self) -> None:
+        """An archetype builds the prompt itself (attached files, documents) and passes it with its images."""
+        desk = Desk()
+        await desk.pause()
+        data = Desk.input(
+            ToolMessage(id="tm1", tool_call_id="call-1", content="x"),
+            ToolMessage(id="tm2", tool_call_id="call-2", content="y"),
+            UserMessage(id="u2", content="autre"),
+        )
+        given = Image(content=b"first", mime_type="image/jpeg")
+
+        await desk.runner.handle_agui_input(data, send=desk.send, message="autre\n[file: report.pdf]", images=[given])
+
+        assert desk.seen[-1][-3:] == [
+            ("tool", "x", []),
+            ("tool", "y", []),
+            ("user", "autre\n[file: report.pdf]", [(b"first", "image/jpeg")]),
+        ]
+
+    async def test_a_user_message_before_the_results_is_not_a_new_one(self) -> None:
+        """The archetype passes the last user message as its prompt on every input: it was already answered."""
+        desk = Desk()
+        await desk.pause()
+        data = Desk.input(
+            UserMessage(id="u1", content="ask the user"),
+            ToolMessage(id="tm1", tool_call_id="call-1", content="x"),
+            ToolMessage(id="tm2", tool_call_id="call-2", content="y"),
+        )
+
+        await desk.runner.handle_agui_input(data, send=desk.send, message="ask the user")
+
+        assert [role for role, _, _ in desk.seen[-1]] == ["user", "assistant", "tool", "tool"]
+
+    async def test_a_message_the_paused_turn_cannot_take_is_dropped_and_logged_by_size(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A result is missing, so agno refuses the continue; the message's text never reaches the log."""
+        desk = Desk()
+        await desk.pause()
+
+        with (
+            caplog.at_level(logging.WARNING, logger="digitalkin.community.agno.hitl"),
+            pytest.raises(ValueError, match="pick_date requires external execution"),
+        ):
+            await desk.runner.continue_paused_run(
+                thread_id="t1", tool_results={"call-1": "x"}, send=desk.send, user_message="ORNITHORYNQUE-47"
+            )
+
+        assert [record.getMessage() for record in caplog.records if "HITL-RESUME-USER-MESSAGE" in record.msg] == [
+            "[VALIDATE HITL-RESUME-USER-MESSAGE] thread_id=t1 user message (16 chars) dropped, the paused turn "
+            "['call-1', 'call-2'] does not end on tool calls answered here (['call-1'])"
+        ]
+        assert "ORNITHORYNQUE-47" not in caplog.text
 
     async def test_a_new_message_after_a_pause_runs_fresh_with_that_message(self) -> None:
         desk = Desk()

@@ -43,10 +43,10 @@ class Front:
             await self.host.send_message(self.wire.context, event)
 
     async def pause(self, *pending: str) -> list[dict[str, Any]]:
-        """Close the run on the interrupt for ``pending``.
+        """Close the run on the frontend tool calls ``pending``.
 
         Returns:
-            The frames the interrupt added, without their timestamps.
+            The frames the pause added, without their timestamps.
         """
         before = len(self.wire.events)
         await HitlEvents.emit_awaiting_tool_result(
@@ -65,26 +65,12 @@ class Front:
         """
         return Speaker.tool(call_id, name, tool_args={"question": "which?"}, external_execution_required=True)
 
-    @staticmethod
-    def interrupt(call_id: str, tool_name: str) -> dict[str, Any]:
-        """The interrupt the front shows for one pending call.
-
-        Returns:
-            The interrupt, in its wire shape.
-        """
-        return {
-            "id": call_id,
-            "reason": "tool_call",
-            "toolCallId": call_id,
-            "message": f"Waiting for the result of {tool_name}",
-        }
-
 
 @pytest.mark.wire
 class TestPauseOnAnOpenRun:
-    """Steps 2 and 3 of the documented flow: the state delta, then the interrupt ``RUN_FINISHED``."""
+    """Steps 2 and 3 of the documented flow: the state delta, then the ``success`` ``RUN_FINISHED`` naming the pending calls."""
 
-    async def test_each_pending_frontend_tool_gets_its_interrupt_and_the_server_tool_is_left_alone(self) -> None:
+    async def test_each_pending_frontend_tool_is_named_and_the_server_tool_is_left_alone(self) -> None:
         """Two frontend tools wait; the server tool that completed in the same run keeps its status."""
         front = Front()
         await front.play(
@@ -96,22 +82,20 @@ class TestPauseOnAnOpenRun:
 
         frames = await front.pause("ask-2", "ask-1")
 
-        interrupts = [Front.interrupt("ask-2", "pick_date"), Front.interrupt("ask-1", "ask_user")]
         assert frames == [
             {
                 "type": "STATE_DELTA",
                 "delta": [
                     {"op": "replace", "path": "/tools/ask-2/status", "value": "awaiting_input"},
                     {"op": "replace", "path": "/tools/ask-1/status", "value": "awaiting_input"},
-                    {"op": "replace", "path": "/interrupts", "value": interrupts},
-                    {"op": "replace", "path": "/run/status", "value": "interrupted"},
+                    {"op": "replace", "path": "/run/status", "value": "completed"},
                 ],
             },
             {
                 "type": "RUN_FINISHED",
                 "threadId": "s1",
                 "runId": "r1",
-                "outcome": {"type": "interrupt", "interrupts": interrupts},
+                "outcome": {"type": "success", "pendingToolCallIds": ["ask-2", "ask-1"]},
                 "result": {"status": "awaiting_tool_result", "pending_tool_call_ids": ["ask-2", "ask-1"]},
             },
         ]
@@ -124,23 +108,21 @@ class TestPauseOnAnOpenRun:
             "ask-2": "awaiting_input",
         }
 
-    async def test_a_pending_call_the_run_never_announced_is_still_an_interrupt(self) -> None:
-        """The state has no entry to move for it, and its message names no tool."""
+    async def test_a_pending_call_the_run_never_announced_is_still_named(self) -> None:
+        """The state has no entry to move for it."""
         front = Front()
         await front.play(front.lead.started(), front.lead.paused([Front.asked("ask-1", "ask_user")]))
 
         delta, finished = await front.pause("ask-1", "ghost")
 
-        interrupts = [Front.interrupt("ask-1", "ask_user"), Front.interrupt("ghost", "a frontend tool")]
         assert delta["delta"] == [
             {"op": "replace", "path": "/tools/ask-1/status", "value": "awaiting_input"},
-            {"op": "replace", "path": "/interrupts", "value": interrupts},
-            {"op": "replace", "path": "/run/status", "value": "interrupted"},
+            {"op": "replace", "path": "/run/status", "value": "completed"},
         ]
-        assert finished["outcome"] == {"type": "interrupt", "interrupts": interrupts}
+        assert finished["outcome"] == {"type": "success", "pendingToolCallIds": ["ask-1", "ghost"]}
         assert finished["result"] == {"status": "awaiting_tool_result", "pending_tool_call_ids": ["ask-1", "ghost"]}
 
-    async def test_the_interrupt_carries_the_tokens_the_run_spent_per_provider_and_model(self) -> None:
+    async def test_the_pause_carries_the_tokens_the_run_spent_per_provider_and_model(self) -> None:
         """Two calls of one model add up; a call reported once the run is paused belongs to no run."""
         front = Front()
         await front.play(front.lead.started(), front.lead.paused([Front.asked("ask-1", "ask_user")]))
@@ -178,8 +160,8 @@ class TestPauseOnAnOpenRun:
         assert run is not None
         assert [usage.total_tokens for usage in run.usage] == [15, 3, 7]
 
-    async def test_the_resumed_run_starts_from_a_fresh_snapshot_with_no_interrupt(self) -> None:
-        """Step 4: a new ``RUN_STARTED`` and a ``STATE_SNAPSHOT`` whose interrupts are empty again."""
+    async def test_the_resumed_run_starts_from_a_fresh_snapshot(self) -> None:
+        """Step 4: a new ``RUN_STARTED`` and a ``STATE_SNAPSHOT`` holding nothing of the paused run."""
         front = Front()
         await front.play(front.lead.started(), front.lead.paused([Front.asked("ask-1", "ask_user")]))
         await front.pause("ask-1")
@@ -196,7 +178,6 @@ class TestPauseOnAnOpenRun:
             "run": {"status": "running", "error": None, "heartbeatAt": None},
             "tools": {},
             "subagents": {},
-            "interrupts": [],
         }
         assert resumed.wire.context.agui_run is not front.wire.context.agui_run
         assert [frame["type"] for frame in resumed.wire.events[-2:]] == ["STATE_DELTA", "RUN_FINISHED"]
@@ -207,7 +188,7 @@ class TestPauseOnAnOpenRun:
 class TestPauseOutsideTheNominalFlow:
     """No open run, a run already closed, or nothing left to ask."""
 
-    async def test_without_a_run_only_the_interrupt_is_sent(self) -> None:
+    async def test_without_a_run_only_the_terminal_event_is_sent(self) -> None:
         """A module that never opened an AG-UI run has no state to move."""
         front = Front()
 
@@ -218,14 +199,14 @@ class TestPauseOutsideTheNominalFlow:
                 "type": "RUN_FINISHED",
                 "threadId": "s1",
                 "runId": "r1",
-                "outcome": {"type": "interrupt", "interrupts": [Front.interrupt("call-9", "a frontend tool")]},
+                "outcome": {"type": "success", "pendingToolCallIds": ["call-9"]},
                 "result": {"status": "awaiting_tool_result", "pending_tool_call_ids": ["call-9"]},
             }
         ]
         assert front.wire.context.agui_run is None
 
-    async def test_a_run_already_interrupted_is_not_moved_a_second_time(self) -> None:
-        """The second interrupt still names the tool, and sends no state delta nor usage."""
+    async def test_a_run_already_paused_is_not_moved_a_second_time(self) -> None:
+        """The second pause still names the call, and sends no state delta nor usage."""
         front = Front()
         await front.play(front.lead.started(), front.lead.paused([Front.asked("ask-1", "ask_user")]))
         AgUiRunState.record_usage(
@@ -243,13 +224,13 @@ class TestPauseOutsideTheNominalFlow:
                 "type": "RUN_FINISHED",
                 "threadId": "s1",
                 "runId": "r1",
-                "outcome": {"type": "interrupt", "interrupts": [Front.interrupt("ask-1", "ask_user")]},
+                "outcome": {"type": "success", "pendingToolCallIds": ["ask-1"]},
                 "result": {"status": "awaiting_tool_result", "pending_tool_call_ids": ["ask-1"]},
             }
         ]
 
-    async def test_with_nothing_pending_the_run_finishes_without_an_interrupt_outcome(self) -> None:
-        """The legacy result still says the run waits; there is no interrupt to show."""
+    async def test_with_nothing_pending_the_run_finishes_without_an_outcome(self) -> None:
+        """The legacy result still says the run waits; there is no call to name."""
         front = Front()
         await front.play(front.lead.started())
 
@@ -259,8 +240,7 @@ class TestPauseOutsideTheNominalFlow:
             {
                 "type": "STATE_DELTA",
                 "delta": [
-                    {"op": "replace", "path": "/interrupts", "value": []},
-                    {"op": "replace", "path": "/run/status", "value": "interrupted"},
+                    {"op": "replace", "path": "/run/status", "value": "completed"},
                 ],
             },
             {
