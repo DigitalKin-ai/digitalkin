@@ -1,6 +1,6 @@
 """Fixtures for L1 integration tests against real Redis (docker-compose).
 
-Requires: `docker compose --profile redis up -d` before running.
+Requires: `docker compose up -d tests-redis` before running.
 All tests are marked @pytest.mark.integration and skip if Redis is unreachable.
 """
 

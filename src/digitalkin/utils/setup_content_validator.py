@@ -13,14 +13,16 @@ from __future__ import annotations
 import math
 import re
 from functools import partial
-from typing import Annotated, Any, ClassVar, Literal, Union, cast
+from typing import Annotated, Any, ClassVar, Literal, Union, cast, get_args, get_origin
 
 from pydantic import (
     AfterValidator,
     BaseModel,
     BeforeValidator,
     ConfigDict,
+    Discriminator,
     Field,
+    Tag,
     ValidationError,
     create_model,
     model_validator,
@@ -59,8 +61,20 @@ class SetupContentValidator:
     _DOCUMENTATION_MAX: ClassVar[int] = 300  # the protocol's max_len on setup documentation.
     # The JSON-schema keywords each JSON type enforces, as pydantic ``Field`` keywords.
     _CONSTRAINTS: ClassVar[dict[str, dict[str, str]]] = {
-        "integer": {"minimum": "ge", "maximum": "le", "exclusiveMinimum": "gt", "exclusiveMaximum": "lt"},
-        "number": {"minimum": "ge", "maximum": "le", "exclusiveMinimum": "gt", "exclusiveMaximum": "lt"},
+        "integer": {
+            "minimum": "ge",
+            "maximum": "le",
+            "exclusiveMinimum": "gt",
+            "exclusiveMaximum": "lt",
+            "multipleOf": "multiple_of",
+        },
+        "number": {
+            "minimum": "ge",
+            "maximum": "le",
+            "exclusiveMinimum": "gt",
+            "exclusiveMaximum": "lt",
+            "multipleOf": "multiple_of",
+        },
         "string": {"minLength": "min_length", "maxLength": "max_length", "pattern": "pattern"},
         "array": {"minItems": "min_length", "maxItems": "max_length"},
         "object": {"minProperties": "min_length", "maxProperties": "max_length"},
@@ -80,6 +94,21 @@ class SetupContentValidator:
         if any(ord(char) < cls._FIRST_PRINTABLE and char not in "\t\n\r" for char in value):
             msg = "string must not contain control characters (e.g. NUL, ANSI escape)"
             raise ValueError(msg)
+        return value
+
+    @classmethod
+    def whole_float_to_int(cls, value: Any) -> Any:
+        """Read a whole float as the integer it stands for; any other value is left to the strict check.
+
+        A module's model accepts ``5.0`` for an integer field, so the check does too.
+
+        Returns:
+            ``int(value)`` for a whole float, else the value unchanged.
+        """
+        if isinstance(value, float) and value.is_integer():
+            # TODO(validate): SETUP-CONTENT-WHOLE-FLOAT an update writing 5.0 in an integer field is accepted
+            logger.debug("[VALIDATE SETUP-CONTENT-WHOLE-FLOAT] %r read as an integer", value)
+            return int(value)
         return value
 
     @classmethod
@@ -214,7 +243,7 @@ class SetupContentValidator:
             The content unchanged when every ``output_format_spec`` fits.
 
         Raises:
-            ValueError: An ``output_format_spec`` string is at or over the limit.
+            ValueError: An ``output_format_spec`` string is 4096 characters or longer.
         """
         stack: list[tuple[str, Any]] = [("", content)]
         while stack:
@@ -266,7 +295,8 @@ class SetupContentValidator:
 
         Raises:
             ValueError: The content violates the schema (missing/wrong-typed/out-of-enum/null/extra
-                field), with a concise per-field message the caller can act on.
+                field, a bound, a pattern, a control character), with a concise per-field message the caller can
+                act on.
         """
         raw_defs = schema.get("$defs")
         defs: dict[str, Any] = raw_defs if isinstance(raw_defs, dict) else {}
@@ -475,6 +505,40 @@ class SetupContentValidator:
                 )
                 # TODO(validate): SETUP-SCHEMA-UNION-KEYS a value of a later anyOf/oneOf branch or type is accepted
                 logger.debug("[VALIDATE SETUP-SCHEMA-UNION-KEYS] %s of %d branches compiled", combinator, len(members))
+                tag = prop["discriminator"].get("propertyName") if isinstance(prop.get("discriminator"), dict) else None
+                models = tuple(member for member in members if member is not type(None))
+                # A branch is tagged when its field read by ``tag`` is a one-string Literal (fields are keyed f<n>).
+                tags = [
+                    next(
+                        (
+                            args[0]
+                            for info in model.model_fields.values()
+                            if info.alias == tag and get_origin(info.annotation) is Literal
+                            for args in (get_args(info.annotation),)
+                            if len(args) == 1 and isinstance(args[0], str)
+                        ),
+                        None,
+                    )
+                    for model in models
+                    if isinstance(tag, str) and isinstance(model, type) and issubclass(model, BaseModel)
+                ]
+                if len(models) > 1 and len(tags) == len(models) and None not in tags:
+                    # TODO(validate): SETUP-CONTENT-UNION a tagged union is held to the branch its tag names
+                    logger.debug("[VALIDATE SETUP-CONTENT-UNION] %s %s validated by its %r tag", combinator, field, tag)
+                    tagged: Any = Annotated[
+                        Union[  # ruff: ignore[non-pep604-annotation-union]
+                            tuple(
+                                Annotated[model, Tag(value)]
+                                for model, value in zip(models, cast("list[str]", tags), strict=True)
+                            )
+                        ],
+                        Discriminator(
+                            lambda value: value.get(tag) if isinstance(value, dict) else None,
+                            custom_error_type="union_tag",
+                            custom_error_message=f"{tag!r} must be one of {', '.join(map(repr, tags))}",
+                        ),
+                    ]
+                    return tagged if len(models) == len(members) else Union[tagged, None]  # ruff: ignore[non-pep604-annotation-union]
                 return Any if not members or Any in members else Union[members]  # ruff: ignore[non-pep604-annotation-union]
         json_type = prop.get("type")
         if isinstance(json_type, list):  # a type list is the union of its types.
@@ -494,6 +558,8 @@ class SetupContentValidator:
         constraints = cls._constraints(prop, json_type, field)
         if base is str:
             return Annotated[str, Field(strict=True, **constraints), AfterValidator(cls.reject_control_chars)]
+        if base is int:
+            return Annotated[int, Field(strict=True, **constraints), BeforeValidator(cls.whole_float_to_int)]
         if base in cls._STRICT_SCALARS:
             return Annotated[base, Field(strict=True, **constraints)]
         return Annotated[base, Field(**constraints)] if constraints else base
@@ -524,20 +590,15 @@ class SetupContentValidator:
         boolean from matching a number member and a number from matching a boolean one.
 
         Returns:
-            The guarded ``Literal`` of the scalar members, or ``None`` when the property is not an
-            enumeration (or carries no scalar member).
+            The guarded ``Literal`` of the members, or ``None`` when the property is not an enumeration
+            or lists a member that is no scalar.
         """
         enum = prop.get("enum")
         values = enum if isinstance(enum, list) else ([prop["const"]] if "const" in prop else None)
-        if not values:
+        # Keeping only part of the values would refuse the others: close the choice only when all are scalars.
+        if not values or not all(v is None or isinstance(v, (str, int, float)) for v in values):  # all hashable.
             return None
-        usable = tuple(
-            int(v) if isinstance(v, float) and v.is_integer() else v
-            for v in values
-            if v is None or isinstance(v, (str, int, float))  # all hashable.
-        )
-        if not usable:
-            return None
+        usable = tuple(int(v) if isinstance(v, float) and v.is_integer() else v for v in values)
         # TODO(validate): SETUP-SCHEMA-NUMBER-ENUM a numeric enum stays closed past a Struct, fractional members kept
         logger.debug("[VALIDATE SETUP-SCHEMA-NUMBER-ENUM] closed choice %r compiled", usable)
         return Annotated[Literal[usable], BeforeValidator(partial(cls._same_json_type, usable))]

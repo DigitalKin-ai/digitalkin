@@ -1,7 +1,7 @@
 """``CircuitBreaker`` against a reference model, over generated call histories.
 
 The model below is written from the documented state machine (``grpc_servers/utils/circuit_breaker.py``,
-``docs/grpc-tuning.md``), not from the code:
+``docs/architecture.md`` "Circuit breakers"), not from the code:
 
 - CLOSED: every call passes; ``fail_max`` *consecutive* failures open the circuit, a success ends the streak.
 - OPEN: every call fails fast until ``reset_timeout`` seconds have passed since the circuit opened.

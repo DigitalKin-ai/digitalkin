@@ -38,17 +38,17 @@ class GrpcServerSettings(BaseSettings):
 
     keepalive_time: NonNegativeInt = Field(
         120000,
-        description="Interval for server keepalive pings.",
+        description="Interval for server keepalive pings, in milliseconds.",
         alias="SERVER_GRPC_OPTIONS_KEEPALIVE_TIME",
     )
     keepalive_timeout: NonNegativeInt = Field(
         20000,
-        description="Timeout for server keepalive pings.",
+        description="Timeout for server keepalive pings, in milliseconds.",
         alias="SERVER_GRPC_OPTIONS_KEEPALIVE_TIMEOUT",
     )
     min_ping_interval: NonNegativeInt = Field(
         10000,
-        description="Minimum interval between HTTP/2 pings on the server side.",
+        description="Minimum interval between HTTP/2 pings on the server side, in milliseconds.",
         alias="SERVER_GRPC_OPTIONS_MIN_PING_INTERVAL",
     )
     max_receive_message_lenght: NonNegativeInt = Field(

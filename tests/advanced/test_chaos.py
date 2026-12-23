@@ -416,9 +416,10 @@ class TestConcurrentCallers:
         assert await asyncio.gather(*calls) == [b"reply:parallel-%d" % index for index in range(6)]
         assert fault.peak_in_flight == 6
 
-    async def test_call_in_flight_when_the_circuit_opened_closes_it_by_succeeding(self, fault: FaultServer) -> None:
-        # ``CircuitBreaker.record_success``: "Resets failure counter and closes circuit": a reply proves the peer up,
-        # whatever the state the breaker reached while that call was on the wire.
+    async def test_a_reply_landing_after_the_circuit_opened_reaches_its_caller_but_leaves_it_open(
+        self, fault: FaultServer, clock: ManualClock
+    ) -> None:
+        # record_success: an outcome of an older epoch is ignored; only the half-open probe closes the circuit.
         fault.gates[b"slow-ok"] = asyncio.Event()
         slow = asyncio.create_task(fault.call(b"slow-ok"))
         await Waiter.until(lambda: fault.hits_for(b"slow-ok") == 1, what="the slow call to reach the peer")
@@ -427,11 +428,11 @@ class TestConcurrentCallers:
         fault.gates[b"slow-ok"].set()
 
         assert await slow == b"reply:slow-ok"
-        assert Outage.breaker().state == CBState.CLOSED
-        assert await fault.call(b"served-again") == b"reply:served-again"
-        # The streak restarted from zero: two failures leave the circuit closed.
-        await Outage.failed_call(fault, b"new-1")
-        await Outage.failed_call(fault, b"new-2")
+        assert Outage.breaker().state == CBState.OPEN
+        with pytest.raises(ServerError, match=r"retry after"):
+            await fault.call(b"too-early")
+        clock.advance(30.0)
+        assert await fault.call(b"probe") == b"reply:probe"
         assert Outage.breaker().state == CBState.CLOSED
 
     async def test_failure_streak_follows_the_order_in_which_calls_complete(self, fault: FaultServer) -> None:

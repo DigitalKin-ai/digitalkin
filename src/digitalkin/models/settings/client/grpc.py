@@ -65,17 +65,18 @@ class GrpcClientSettings(BaseSettings):
 
     keepalive_time: NonNegativeInt = Field(
         default=15000,
-        description="Interval for client keepalive pings.",
+        description="Interval for client keepalive pings, in milliseconds.",
         alias="CLIENT_GRPC_OPTIONS_KEEPALIVE_TIME",
     )
     keepalive_timeout: NonNegativeInt = Field(
         default=5000,
-        description="Timeout for client keepalive pings.",
+        description="Timeout for client keepalive pings, in milliseconds.",
         alias="CLIENT_GRPC_OPTIONS_KEEPALIVE_TIMEOUT",
     )
     min_ping_interval: NonNegativeInt = Field(
         default=10000,
-        description="Minimum interval between HTTP/2 pings on the client side. Must be >= the server minimum.",
+        description="Minimum interval between HTTP/2 pings on the client side, in milliseconds. Must be >= the "
+        "server minimum.",
         alias="CLIENT_GRPC_OPTIONS_MIN_PING_INTERVAL",
     )
     max_receive_message_length: NonNegativeInt = Field(
@@ -118,11 +119,10 @@ class GrpcClientSettings(BaseSettings):
     enable_retries: bool = Field(
         default=False,
         description="Enable the gRPC C++ retry layer. Disabled by default: the per-channel service_config retry "
-        "policy would otherwise stack on top of the Python-level retry loop in `exec_grpc_query`. "
+        "policy (UNAVAILABLE, RESOURCE_EXHAUSTED, DEADLINE_EXCEEDED) would otherwise stack on top of the "
+        "Python-level retry loop in `exec_grpc_query` (UNAVAILABLE, INTERNAL, DEADLINE_EXCEEDED). "
         "On a cold registry channel returning UNAVAILABLE for multiple tool refs, the C++ retries "
-        "caused an 8 s wall-clock gap (see monitoring/reports/sdk-8sec-gap-rootcause.md). The Python "
-        "loop already covers the same retryable status codes (UNAVAILABLE, INTERNAL, "
-        "DEADLINE_EXCEEDED) with a more conservative budget.",
+        "caused an 8 s wall-clock gap.",
         alias="CLIENT_GRPC_OPTIONS_ENABLE_RETRIES",
     )
 

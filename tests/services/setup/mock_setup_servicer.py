@@ -65,7 +65,9 @@ class MockSetupServicer(
             protovalidate.validate(request)
         except protovalidate.ValidationError as error:
             broken = "; ".join(
-                ".".join(element.field_name for element in violation.proto.field.elements)
+                ".".join(
+                    element.field_name for element in (violation.proto.field.elements if violation.proto.field else ())
+                )
                 + f" [{violation.proto.rule_id}]"
                 for violation in error.violations
             )

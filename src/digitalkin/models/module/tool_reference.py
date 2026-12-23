@@ -155,7 +155,7 @@ class ToolReference(BaseModel):
                     ToolReference._resolve_single(entry, registry, communication),
                     timeout=timeout,
                 )
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 logger.warning(
                     "Tool resolve failed: setup_id=%s reason=resolve_timeout timeout_s=%.1f",
                     entry.setup_id,
@@ -394,10 +394,11 @@ def tool_reference_input(
         tag_ids: Tag IDs for the user to choose from.
         categories: Categories for the user to choose from.
         max_tools: Maximum tools allowed. 0 for unlimited.
-        min_tools: Minimum tools required. 0 for no minimum.
+        min_tools: Minimum tools required. 0 for no minimum; above 0 the field has no default.
 
     Returns:
-        Annotated type for use in Pydantic models.
+        Annotated type for use in Pydantic models; it refuses a selection outside ``min_tools``-``max_tools`` with a
+        ValidationError.
     """
 
     def validate_tools_count(v: ToolReference) -> ToolReference:
@@ -422,7 +423,7 @@ def tool_reference_input(
         """Serialize ToolReference as list of dicts for frontend compatibility.
 
         Returns:
-            List of tool selection dicts with id and subtools.
+            List of ``{"setupId", "triggers"}`` selection dicts.
         """
         return [{"setupId": t.setup_id, "triggers": t.triggers} for t in v.selected_tools]
 
