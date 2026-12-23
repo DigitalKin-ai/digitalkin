@@ -67,7 +67,7 @@ class GrpcCost(CostStrategy, GrpcClientWrapper, GrpcErrorHandlerMixin):
         )
         try:
             await asyncio.wait_for(self._resend_parked(), timeout=get_client_settings().cost_flush_timeout)
-        except asyncio.TimeoutError:  # not the builtin before Python 3.11
+        except TimeoutError:  # not the builtin before Python 3.11
             # TODO(validate): COST-FLUSH-BUDGET a slow cost service delays stream.end by the flush budget at most
             logger.warning(
                 "[VALIDATE COST-FLUSH-BUDGET] flush budget spent, %d costs still parked",
@@ -84,7 +84,7 @@ class GrpcCost(CostStrategy, GrpcClientWrapper, GrpcErrorHandlerMixin):
         """
         try:
             await asyncio.wait_for(self._resend_parked(), timeout=get_client_settings().cost_flush_timeout)
-        except asyncio.TimeoutError:
+        except TimeoutError:
             pass  # what is still parked is logged below
         finally:
             for metadata, request, cost_config_name in self._parked:
@@ -131,7 +131,7 @@ class GrpcCost(CostStrategy, GrpcClientWrapper, GrpcErrorHandlerMixin):
                     json_format.ParseDict(data["request"], cost_dto_pb2.CreateCostRequest()),
                     data["config"],
                 ))
-            except (ValueError, KeyError, TypeError, json_format.ParseError) as error:  # ruff: ignore[try-except-in-loop]
+            except (ValueError, KeyError, TypeError, json_format.ParseError) as error:
                 await self.outbox.bury("cost", key, entry, f"unreadable entry: {error!r}")
         if not self._parked:
             return

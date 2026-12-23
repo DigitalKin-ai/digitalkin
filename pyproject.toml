@@ -8,7 +8,7 @@
     license         = { file = "LICENSE" }
     name            = "digitalkin"
     readme          = "README.md"
-    requires-python = ">=3.10"
+    requires-python = ">=3.11"
 
     keywords = [ "agent", "digitalkin", "grpc", "kin", "sdk" ]
 
@@ -18,7 +18,6 @@
         "License :: Other/Proprietary License",
         "Operating System :: OS Independent",
         "Programming Language :: Python :: 3 :: Only",
-        "Programming Language :: Python :: 3.10",
         "Programming Language :: Python :: 3.11",
         "Programming Language :: Python :: 3.12",
         "Programming Language :: Python :: 3.13",
@@ -28,22 +27,25 @@
 
     dependencies = [
         "ag-ui-protocol==1.0.0",
-        "agentic-mesh-protocol==1.2.0",
+        "agentic-mesh-protocol==1.5.0.dev1",
         "anyio>=4.13.0",
-        "cel-python>=0.5",
-        "grpcio-health-checking==1.82.1",
-        "grpcio-reflection==1.82.1",
-        "grpcio-status==1.82.1",
+        "grpcio-health-checking==1.85.4",
+        "grpcio-reflection==1.85.4",
+        "grpcio-status==1.85.4",
         "httpx[http2]>=0.28.1,<1",
-        "protovalidate>=1.2.0,<2",
+        "protovalidate>=2.1.0,<3",
         "pydantic-settings>=2.14.1",
         "pydantic>=2.12.4",
+        "pyoxigraph>=0.5.13",
+        "pyparsing>=3.1",
+        "rdflib>=7.6,<8",
         "redis[hiredis]>=7.4.0,<9",
+        "typing-extensions>=4.5",
     ]
-    version = "1.0.7.dev8"
+    version = "1.3.0.dev0"
 
     [project.optional-dependencies]
-        agno = [ "agno>=3.1.8,<4", "semantic-text-splitter>=0.27" ]
+        agno = [ "agno>=3.1.8,<4", "litellm[proxy]>=1.85.0", "semantic-text-splitter>=0.27" ]
         langfuse = [
             "langfuse>=4.11.0",
             "openinference-instrumentation-agno>=1.0.15",
@@ -116,7 +118,6 @@
         "mkdocs>=1.6.1",
         "mkdocstrings-python>=2.0.3",
         "mkdocstrings>=1.0.4",
-        "tomli>=2.4.1",
     ]
     tests = [
         "agno>=3.1.8,<4",
@@ -142,6 +143,8 @@
         "pytest-json-report>=1.5.0",
         "pytest-timeout>=2.4.0",
         "pytest-xdist>=3.8.0",
+        # Reference SHACL validator for the gate compiler tests (oracle only, not a runtime dependency)
+        "pyshacl>=0.40.2",
         "pytest>=9.0.3",
         "semantic-text-splitter>=0.27",
     ]
@@ -149,14 +152,14 @@
     package-dir = { "" = "src" }
 
     [tool.setuptools.packages.find]
-        where = [ "examples", "src" ]
+        where = [ "src" ]
 [tool.ruff]
 
     indent-width   = 4
     line-length    = 120
     show-fixes     = true
     src            = [ "src" ]
-    target-version = "py310"
+    target-version = "py311"
     unsafe-fixes   = true
     # Enable preview features.
     exclude = [
@@ -181,7 +184,6 @@
         "build",
         "dist",
         "docs/*",
-        "examples/*",
         "factory.py",
         "generate_certificates.py",
         "node_modules",
@@ -258,7 +260,7 @@
                 "missing-type-function-argument",
                 "missing-type-args",
                 "missing-type-kwargs",
-                "missing-return-type-undocumented-public-function",
+                "missing-return-type-public-function",
                 "any-type",
                 "unused-function-argument",
                 "unused-method-argument",
@@ -302,13 +304,14 @@
         skip-magic-trailing-comma = false
 
 [tool.mypy]
-    exclude                = [ "examples", "scripts", "tests" ]
+    exclude                = [ "scripts", "tests" ]
     ignore_missing_imports = true
     warn_redundant_casts   = true
     warn_unused_ignores    = true
 
 [tool.pytest.ini_options]
 
+    addopts      = "--strict-markers"
     asyncio_mode = "auto"
     log_cli      = false
     log_level    = "ERROR"
@@ -319,10 +322,12 @@
     timeout        = 10
     timeout_method = "signal" # More reliable for asyncio tests on Linux
 
-    addopts = "--strict-markers"
+    # The deprecated local Default* strategies back most harnesses; their own test asserts the warning.
+    filterwarnings = [ "ignore:Default\\w+ is deprecated:DeprecationWarning" ]
 
     # Custom markers: every test carries one component marker (what it covers) and at least one kind marker.
     markers = [
+        "benchmarks: marks pytest-benchmark timing tests, kept out of the unit leg (run with -m benchmarks)",
         "comp_community: component - community adapters (agno, litellm, langfuse)",
         "comp_core: component - task and job managers, module runner, Redis client",
         "comp_gateway: component - gateway servicer, streams, dial-back, M2M",
@@ -342,12 +347,12 @@
         "contract: marks gRPC proto contract verification tests",
         "e2e: marks end-to-end tests requiring full Docker Compose stack",
         "edge_case: marks tests for boundary conditions and edge cases",
-        "flaky: marks known-flaky tests for the quarantine plugin (tests/fixtures/flakiness.py)",
         "grpc: marks tests for gRPC service functionality",
         "idempotency: marks tests for retry and duplicate request handling",
         "integration: marks tests that require external service connections (deselect with '-m \"not integration\"')",
         "property: marks property-based tests using Hypothesis",
         "regression: marks tests for previously fixed bugs",
+        "service_knowledge_graph: marks every test of the knowledge-graph service (client, engines, wire, toolkit)",
         "smoke: marks critical path tests that should always pass",
         "stability: marks long-running stability and soak tests",
         "stress: marks stress/load tests for performance under pressure",

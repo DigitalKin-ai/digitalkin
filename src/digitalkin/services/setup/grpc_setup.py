@@ -1,6 +1,7 @@
 """Digital Kin Setup Service gRPC Client."""
 
 import asyncio
+import datetime as dt
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from typing import Any
@@ -30,6 +31,7 @@ from digitalkin.services.setup.setup_strategy import (
     SetupStrategy,
     SetupVersionData,
     SetupVersionPage,
+    SetupWrite,
 )
 from digitalkin.utils.json_structure import JsonStructure
 from digitalkin.utils.proto_utils import ProtoUtils
@@ -134,7 +136,7 @@ class GrpcSetup(SetupStrategy, GrpcClientWrapper):
                 details,
             )
             raise ServerError(msg) from e
-        except (asyncio.TimeoutError, ConnectionError, OSError) as e:
+        except (TimeoutError, ConnectionError, OSError) as e:
             error_type = type(e).__name__
             msg = f"{error_type} in {operation}: {e}"
             logger.error(
@@ -318,9 +320,9 @@ class GrpcSetup(SetupStrategy, GrpcClientWrapper):
             The created setup with its initial version and structure.
 
         Raises:
-            ValueError: If name or content is missing, content holds a NaN or infinite number, or
-                output_format_spec or documentation is oversized.
-            ServerError: If gRPC operation fails.
+            ValueError: If name or content is missing, content holds a NaN or infinite number, an
+                output_format_spec reaches 4096 characters, or documentation is over 300.
+            ServerError: If gRPC operation fails, or the service refuses a name over 255 characters.
             SetupServiceError: If the result holds an OperationError or an unexpected error occurs.
         """
         if not setup_dict.get("name") or not isinstance(setup_dict.get("content"), dict):
@@ -356,7 +358,7 @@ class GrpcSetup(SetupStrategy, GrpcClientWrapper):
 
         Raises:
             ValueError: If setup_id, name or content is missing, content holds a NaN or infinite
-                number, or output_format_spec or documentation is oversized.
+                number, an output_format_spec reaches 4096 characters, or documentation is over 300.
             ServerError: If gRPC operation fails.
             SetupServiceError: If the result holds an OperationError or an unexpected error occurs.
         """
@@ -383,6 +385,100 @@ class GrpcSetup(SetupStrategy, GrpcClientWrapper):
             GrpcErrorHandlerMixin.raise_on_error(response.result, SetupServiceError)
             logger.debug("Setup '%s' updated successfully", setup_dict["setup_id"])
             return self._to_setup_data(response.result.setup)
+
+    async def write_revision(self, setup_dict: dict[str, Any]) -> SetupWrite:
+        """Write a draft or a published version of a setup through UpdateSetup, asking no content back.
+
+        Args:
+            setup_dict: Dictionary with 'setup_id', 'name', 'content', optional 'documentation',
+                'structure', 'set_as_current' (defaults to True; never sent for a draft, which is
+                never current), 'draft' (defaults to False), 'setup_version_id' (the draft being
+                written or published) and 'mission_id', sent as the ``x-mission-id`` header.
+
+        Returns:
+            Where the write landed; the label is empty for a draft and for a version not made current. Never
+            the content. A back that answers no written id (older than the draft fields) gives, for a write
+            made current, the current version's id and label; otherwise an empty id.
+
+        Raises:
+            ValueError: If setup_id, name or content is missing, content holds a NaN or infinite
+                number, output_format_spec or documentation is oversized, or a draft write has
+                no 'mission_id'.
+            SetupNotFoundError: The setup, or the draft 'setup_version_id' names, does not exist.
+            ServerError: If gRPC operation fails, a live draft of another mission included
+                (FAILED_PRECONDITION, its text kept).
+            SetupServiceError: If the result holds an OperationError or an unexpected error occurs.
+        """
+        if (
+            not setup_dict.get("setup_id")
+            or not setup_dict.get("name")
+            or not isinstance(setup_dict.get("content"), dict)
+        ):
+            msg = "setup_id, name and content (object) are required"
+            raise ValueError(msg)
+        if not setup_dict["content"]:
+            # Horizon reads an empty content as "no new version" and answers a plain rename: nothing is written.
+            msg = "the content cannot be empty: the setup service stores no empty configuration, keep at least one key"
+            raise ValueError(msg)
+        draft = bool(setup_dict.get("draft"))
+        asked_id = setup_dict.get("setup_version_id") or None
+        mission_id = setup_dict.get("mission_id") or ""
+        if (draft or asked_id is not None) and not mission_id:
+            msg = "mission_id is required to write a draft"
+            raise ValueError(msg)
+        SetupContentValidator.reject_oversized_output_format_spec(setup_dict["content"])
+        SetupContentValidator.reject_non_finite_numbers(setup_dict["content"])
+        SetupContentValidator.reject_oversized_documentation(setup_dict.get("documentation") or "")
+        async with self.handle_grpc_errors("Setup Write"):
+            request = setup_dto_pb2.UpdateSetupRequest(
+                setup_id=setup_dict["setup_id"],
+                # Horizon refuses any name on a draft write, even the setup's own: the name lands on publish.
+                name=None if draft else setup_dict["name"],
+                revision=self._revision(setup_dict),
+                set_as_current=not draft and bool(setup_dict.get("set_as_current", True)),
+                draft=draft,
+                setup_version_id=asked_id,
+                return_content=False,
+            )
+            response = await self.exec_grpc_query(
+                "UpdateSetup", request, metadata=(("x-mission-id", mission_id),) if mission_id else None
+            )
+            GrpcErrorHandlerMixin.raise_on_error(response.result, SetupServiceError)
+            # TODO(validate): SETUP-WRITE-LEAN a write asks no content back: the answer carries the written id only
+            logger.info(
+                "[VALIDATE SETUP-WRITE-LEAN] setup %s written as %s (draft=%s)",
+                setup_dict["setup_id"],
+                response.setup_version_id,
+                draft,
+            )
+            current = response.result.setup.current_setup_version
+            written = response.setup_version_id
+            if not written and request.set_as_current:
+                # A back older than the draft fields answers no written id; a write made current is the current one.
+                written = current.id
+                # TODO(validate): SETUP-WRITE-ID-FALLBACK an older back's current write answers its current version id
+                logger.info(
+                    "[VALIDATE SETUP-WRITE-ID-FALLBACK] setup %s answered no written id: current version %s (%s) used",
+                    setup_dict["setup_id"],
+                    current.id,
+                    current.version,
+                )
+            served = response.result.setup
+            # TODO(validate): DRAFT-WRITE-EXPIRY a draft write's receipt carries the expiry that write set
+            logger.info(
+                "[VALIDATE DRAFT-WRITE-EXPIRY] setup %s draft write answered expiry %s",
+                setup_dict["setup_id"],
+                served.draft_expires_at.ToJsonString() if draft and served.HasField("draft_expires_at") else None,
+            )
+            return SetupWrite(
+                setup_id=setup_dict["setup_id"],
+                setup_version_id=written,
+                version=current.version if written and current.id == written else "",
+                draft=draft,
+                draft_expires_at=served.draft_expires_at.ToDatetime(tzinfo=dt.UTC)
+                if draft and served.HasField("draft_expires_at")
+                else None,
+            )
 
     async def delete_setup(self, setup_dict: dict[str, Any]) -> bool:
         """Delete a setup by its unique identifier: the backend archives it, and an archived setup reads as not found.
@@ -460,7 +556,7 @@ class GrpcSetup(SetupStrategy, GrpcClientWrapper):
 
         Raises:
             ValueError: If setup_id, version or content is missing, content holds a NaN or infinite
-                number, or output_format_spec or documentation is oversized.
+                number, an output_format_spec reaches 4096 characters, or documentation is over 300.
             ServerError: If gRPC operation fails.
             SetupServiceError: If the result holds an OperationError or an unexpected error occurs.
         """
@@ -523,8 +619,8 @@ class GrpcSetup(SetupStrategy, GrpcClientWrapper):
 
         Raises:
             ValueError: If setup_version_id is missing, no field is supplied, content is not an
-                object or holds a NaN or infinite number, or output_format_spec or documentation is
-                oversized.
+                object or holds a NaN or infinite number, an output_format_spec reaches 4096 characters,
+                or documentation is over 300.
             ServerError: If gRPC operation fails.
             SetupServiceError: If the result holds an OperationError or an unexpected error occurs.
         """
@@ -561,39 +657,33 @@ class GrpcSetup(SetupStrategy, GrpcClientWrapper):
             return SetupVersionData(**ProtoUtils.proto_to_dict(response.result.version, with_defaults=True))
 
     async def delete_setup_version(self, setup_dict: dict[str, Any]) -> bool:
-        """Delete a setup version by its unique identifier. Horizon answers ``UNIMPLEMENTED``.
+        """Delete a setup version by its unique identifier. The setup service deletes drafts only.
 
         Args:
             setup_dict: Dictionary with the 'setup_version_id'.
 
         Returns:
-            bool: True once deleted, False when the version does not exist (the NOT_FOUND status)
-                or the result holds an OperationError.
+            bool: True once deleted; a refusal is raised.
 
         Raises:
             ValueError: If the setup_version_id is missing.
-            ServerError: If gRPC operation fails.
-            SetupServiceError: For any unexpected internal error.
+            ServerError: If gRPC operation fails, the refusal to delete a published version included
+                (FAILED_PRECONDITION, its text kept).
+            SetupNotFoundError: The version does not exist (the NOT_FOUND status).
+            SetupServiceError: For any unexpected internal error, or the result holds an OperationError, its
+                code and message kept.
         """
         setup_version_id = setup_dict.get("setup_version_id")
         if not setup_version_id:
             msg = "setup_version_id is required for deletion"
             raise ValueError(msg)
-        try:
-            async with self.handle_grpc_errors("Setup Version Deletion"):
-                request = setup_version_dto_pb2.DeleteSetupVersionRequest(setup_version_id=setup_version_id)
-                result = (await self.exec_grpc_query("DeleteSetupVersion", request)).result
-        except SetupNotFoundError as error:
-            logger.warning("Setup version '%s' deletion refused: %s", setup_version_id, error)
-            return False
-        if result.WhichOneof("outcome") == "error":
-            logger.warning(
-                "Setup version '%s' deletion refused: %s %s",
-                setup_version_id,
-                result.error.code,
-                result.error.message,
-            )
-            return False
+        async with self.handle_grpc_errors("Setup Version Deletion"):
+            request = setup_version_dto_pb2.DeleteSetupVersionRequest(setup_version_id=setup_version_id)
+            result = (await self.exec_grpc_query("DeleteSetupVersion", request)).result
+            if result.WhichOneof("outcome") == "error":
+                # TODO(validate): DRAFT-DISCARD-REASON a refused discard_draft answers the setup service's reason
+                logger.info("[VALIDATE DRAFT-DISCARD-REASON] deletion of %s refused, reason raised", setup_version_id)
+                GrpcErrorHandlerMixin.raise_on_error(result, SetupServiceError)
         logger.debug("Setup version '%s' deleted", setup_version_id)
         return True
 
@@ -630,7 +720,7 @@ class GrpcSetup(SetupStrategy, GrpcClientWrapper):
             for result in GrpcErrorHandlerMixin.successful_results("ListSetupVersions", response.results):
                 try:
                     versions.append(SetupVersionData(**ProtoUtils.proto_to_dict(result.version, with_defaults=True)))
-                except (ValueError, json_format.Error) as error:  # ruff: ignore[try-except-in-loop]
+                except (ValueError, json_format.Error) as error:
                     logger.warning(
                         "[VALIDATE SETUP-LIST-SKIP-UNREADABLE] ListSetupVersions dropped version %s (%d bytes): %s",
                         result.identifier,

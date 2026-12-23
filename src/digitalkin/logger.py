@@ -4,7 +4,7 @@ import json
 import logging
 import os
 import sys
-from datetime import datetime, timezone
+from datetime import UTC, datetime, timezone
 from logging.handlers import RotatingFileHandler
 from typing import Any, ClassVar
 
@@ -50,7 +50,7 @@ class ColorJSONFormatter(logging.Formatter):
             str: The colored JSON formatted log record.
         """
         log_obj: dict[str, Any] = {
-            "timestamp": datetime.fromtimestamp(record.created, tz=timezone.utc).isoformat(),
+            "timestamp": datetime.fromtimestamp(record.created, tz=UTC).isoformat(),
             "level": record.levelname.lower(),
             "message": record.getMessage(),
             "module": record.module,
@@ -110,7 +110,7 @@ class PlainJSONFormatter(logging.Formatter):
             str: The compact JSON formatted log record.
         """
         log_obj: dict[str, Any] = {
-            "timestamp": datetime.fromtimestamp(record.created, tz=timezone.utc).isoformat(),
+            "timestamp": datetime.fromtimestamp(record.created, tz=UTC).isoformat(),
             "level": record.levelname.lower(),
             "message": record.getMessage(),
             "module": record.module,

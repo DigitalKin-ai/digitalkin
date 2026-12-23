@@ -35,7 +35,7 @@ CONTENT: dict[str, Any] = {
 
 @pytest.mark.edge_case
 class TestNotFoundStatus:
-    """Each method answers a NOT_FOUND status as its docstring says: a lookup error, or False for a deletion."""
+    """Each method answers a NOT_FOUND status as its docstring says: a lookup error, or False for a setup's deletion."""
 
     @pytest.mark.parametrize(("method", "rpc", "payload"), SetupWire.CALLS)
     async def test_the_status_is_a_lookup_error_or_a_refused_deletion(
@@ -43,7 +43,7 @@ class TestNotFoundStatus:
     ) -> None:
         wire.peer.answer(rpc, (grpc.StatusCode.NOT_FOUND, "Setup not found with id setups:s1"))
 
-        if method.startswith("delete_"):
+        if method == "delete_setup":
             assert await operator.methodcaller(method, payload)(wire.client) is False
             return
         with pytest.raises(SetupServiceError) as missing:

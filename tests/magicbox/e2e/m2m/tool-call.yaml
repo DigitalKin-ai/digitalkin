@@ -1,0 +1,68 @@
+# Un kin appelle un outil : deux modules, deux tâches, deux flux Redis, une seule conversation.
+#
+# SDK  : ModuleToolkit → GrpcCommunication.call_module (AssociateTask, StartStream chez l'outil, dial-back vers le kin),
+#        logs `[m2m]` ; côté outil, ModuleRunner écrit son propre `task:<id>:stream`.
+# Back : `messages.sub_task_ids` garde les tâches filles (jamais remplacées, seulement ajoutées).
+id: m2m.tool-call
+title: Un appel d'outil ouvre une tâche fille, rend son résultat et laisse sa trace
+tags: [m2m, storage, redis, kin, db]
+requires:
+  identities: [member]
+  modules: ['repo:archetype-ada', 'repo:tool-rag-methods', 'repo:tool-storage']
+setup:
+  - { use: kin_storage, save: { kin: $.kin_id, tool: $.tool } }
+cases:
+  - name: write_json → l'outil répond et l'enregistrement est celui de la mission
+    steps:
+      - use: call_tool
+        with:
+          kin: '{{ saved.kin }}'
+          tool: '{{ saved.tool }}__write_json'
+          args: '{"collection": "e2e", "record_id": "r1", "content": {"code": "{{ run.tag }}", "accents": "éàü €"}}'
+          says: 'Record written: e2e/r1'
+        save: { mission: $.mission_id, run: $.run_id }
+      - kind: db
+        name: propriétaire, contexte et contenu de l'enregistrement
+        vars: { mission: '{{ saved.mission }}', owner: '{{ id.member.user_id }}', tag: '{{ run.tag }}' }
+        query: |
+          SELECT owner_id = type::record($owner) AS mine, string::contains(<string> data, $tag) AS code,
+              string::contains(<string> data, 'éàü €') AS accents
+            FROM storage WHERE context = type::record($mission) AND collection = 'e2e' AND record_id = 'r1';
+        expect:
+          - rows: 1
+          - { path: '$[0].mine', equals: true }
+          - { path: '$[0].code', equals: true }
+          - { path: '$[0].accents', equals: true }
+
+  - name: derrière — une tâche fille rattachée au message, son flux clos et réservé à la même mission
+    steps:
+      - kind: db
+        vars: { run: '{{ saved.run }}' }
+        query: SELECT sub_task_ids FROM messages WHERE run_id = $run;
+        save: { child: '$[0].sub_task_ids[0]' }
+        expect:
+          - { path: '$[0].sub_task_ids[*]', count: { gte: 1 } }
+          - { path: '$[0].sub_task_ids[0]', not_equals: '{{ saved.run }}' }
+      - kind: redis
+        command: GET
+        key: 'idem:{{ saved.child }}'
+        expect: [{ path: '$', contains: '{{ saved.mission }}' }]
+      - kind: redis
+        command: XREVRANGE
+        key: 'task:{{ saved.child }}:stream'
+        window: 1
+        expect: [{ path: '$[0].fields.eos', equals: 'true' }]
+      - kind: redis
+        command: TTL
+        key: 'task:{{ saved.child }}:stream'
+        expect: [{ path: '$', gte: 1 }, { path: '$', lte: 360 }]
+
+  - name: message suivant dans la conversation → l'outil relit ce qu'il a écrit
+    steps:
+      - use: call_tool
+        with:
+          kin: '{{ saved.kin }}'
+          mission: '{{ saved.mission }}'
+          tool: '{{ saved.tool }}__read_json'
+          args: '{"collection": "e2e", "record_id": "r1"}'
+          says: '{{ run.tag }}'

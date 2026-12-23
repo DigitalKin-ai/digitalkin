@@ -7,6 +7,7 @@ from typing import Any
 
 from google.protobuf import json_format, struct_pb2
 from pydantic import ValidationError
+from typing_extensions import deprecated
 
 from digitalkin.logger import logger
 from digitalkin.models.services.registry import RegistrySetupStatus
@@ -18,19 +19,27 @@ from digitalkin.services.setup.setup_strategy import (
     SetupStrategy,
     SetupVersionData,
     SetupVersionPage,
+    SetupWrite,
 )
 from digitalkin.utils.json_structure import JsonStructure
 from digitalkin.utils.proto_utils import ProtoUtils
 from digitalkin.utils.setup_content_validator import SetupContentValidator
 
 
+@deprecated(
+    "DefaultSetup is deprecated: the local strategies are no longer kept equal to the services; "
+    "use the remote strategy (GrpcSetup)"
+)
 class DefaultSetup(SetupStrategy):
-    """In-memory implementation of the setup strategy (same contract as GrpcSetup).
+    """Deprecated: no longer kept equal to the setup service; use GrpcSetup.
+
+    In-memory implementation of the setup strategy.
 
     A write is held to the rules the backend enforces (a name of 1 to 255 characters, a version
     label of at most 128, an object content a protobuf Struct can carry, a page offset of 0 or
     more), is built whole before it changes anything, and stores its content as the Struct carries
     it. Every answer is a copy: changing it, or the dict a write was given, leaves the store as is.
+    It holds no draft: a draft write is refused.
     """
 
     setups: dict[str, SetupData]
@@ -126,7 +135,7 @@ class DefaultSetup(SetupStrategy):
             documentation=setup_dict.get("documentation") or "",
             content=self._carried(setup_dict.get("content")),
             structure=None if structure is None else JsonStructure.clip(structure),
-            creation_date=dt.datetime.now(dt.timezone.utc),
+            creation_date=dt.datetime.now(dt.UTC),
         )
 
     def _get_or_raise(self, setup_id: str, *, archived: bool = False) -> SetupData:
@@ -273,7 +282,7 @@ class DefaultSetup(SetupStrategy):
 
         Raises:
             ValueError: If name (1 to 255 characters) or content (an object a Struct carries) is
-                invalid, or documentation is over 300 characters.
+                invalid, an output_format_spec reaches 4096 characters, or documentation is over 300.
         """
         SetupContentValidator.reject_oversized_output_format_spec(setup_dict.get("content") or {})
         SetupContentValidator.reject_oversized_documentation(setup_dict.get("documentation") or "")
@@ -318,8 +327,8 @@ class DefaultSetup(SetupStrategy):
 
         Raises:
             SetupServiceError: setup_id does not exist.
-            ValueError: If the update payload is invalid, the name is over 255 characters, or
-                documentation is over 300 characters.
+            ValueError: If the update payload is invalid, the name is over 255 characters, an
+                output_format_spec reaches 4096 characters, or documentation is over 300.
         """
         setup = self._get_or_raise(setup_dict.get("setup_id", ""), archived=True)
         name = setup_dict.get("name", "")
@@ -343,6 +352,28 @@ class DefaultSetup(SetupStrategy):
         if setup_dict.get("set_as_current", True):
             setup.current_setup_version = version
         return setup.model_copy(deep=True)
+
+    async def write_revision(self, setup_dict: dict[str, Any]) -> SetupWrite:
+        """Write a published version of a setup, as ``update_setup`` does, without answering its content.
+
+        Args:
+            setup_dict: The ``update_setup`` payload. 'draft' and 'setup_version_id' are refused: only the
+                setup service holds drafts.
+
+        Returns:
+            Where the write landed. Never the content.
+
+        Raises:
+            SetupServiceError: setup_id does not exist, or the write targets a draft.
+        """
+        if setup_dict.get("draft") or setup_dict.get("setup_version_id"):
+            # TODO(validate): SETUP-LOCAL-NO-DRAFT a draft write on the local store is refused, nothing stored
+            logger.info("[VALIDATE SETUP-LOCAL-NO-DRAFT] draft write refused on setup %s", setup_dict.get("setup_id"))
+            msg = "DefaultSetup holds no draft; drafts need the setup service (GrpcSetup)"
+            raise SetupServiceError(msg)
+        setup = await self.update_setup(setup_dict)
+        version = self.versions[setup.id][-1]
+        return SetupWrite(setup_id=setup.id, setup_version_id=version.id, version=version.version, draft=False)
 
     async def delete_setup(self, setup_dict: dict[str, Any]) -> bool:
         """Archive a setup, as the backend's soft delete does.
@@ -400,7 +431,7 @@ class DefaultSetup(SetupStrategy):
 
         Raises:
             ValueError: If setup_id, version or content is missing, the version label is over 128
-                characters, or output_format_spec or documentation is oversized.
+                characters, an output_format_spec reaches 4096 characters, or documentation is over 300.
             SetupServiceError: setup_id does not exist.
         """
         content = setup_dict.get("content")
@@ -444,7 +475,8 @@ class DefaultSetup(SetupStrategy):
 
         Raises:
             ValueError: If no field is supplied, content is not an object, the version label is
-                over 128 characters, or output_format_spec or documentation is oversized.
+                over 128 characters, an output_format_spec reaches 4096 characters, or documentation is
+                over 300.
             SetupServiceError: setup_version_id does not exist.
         """
         label = setup_dict.get("version") or None
@@ -482,26 +514,18 @@ class DefaultSetup(SetupStrategy):
         return edited.model_copy(deep=True)
 
     async def delete_setup_version(self, setup_dict: dict[str, Any]) -> bool:
-        """Delete a setup version by its unique identifier.
+        """Refuse to delete a setup version: the backend deletes drafts only, and this store holds none.
 
         Args:
             setup_dict: Dictionary with the 'setup_version_id'.
 
-        Returns:
-            bool: True once deleted, False when the version does not exist or is the one its
-                setup currently serves (activate another version first).
+        Raises:
+            SetupNotFoundError: The version does not exist.
+            SetupServiceError: The version is published.
         """
-        setup_version_id = setup_dict.get("setup_version_id", "")
-        try:
-            setup, version = self._find_version_or_raise(setup_version_id)
-        except SetupServiceError:
-            logger.debug("DELETE setup_version_id = %s: DOESN'T EXIST", setup_version_id)
-            return False
-        if version.id == setup.current_setup_version.id:
-            logger.warning("Setup version '%s' is current on setup '%s'; deletion refused", version.id, setup.id)
-            return False
-        self.versions[setup.id].remove(version)
-        return True
+        _, version = self._find_version_or_raise(setup_dict.get("setup_version_id", ""))
+        msg = f"setup version '{version.id}' is published; deletion refused"
+        raise SetupServiceError(msg)
 
     async def list_setup_versions(self, setup_dict: dict[str, Any]) -> SetupVersionPage:
         """List a setup's versions, most recent first.

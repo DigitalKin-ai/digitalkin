@@ -21,7 +21,6 @@ from google.protobuf import json_format, struct_pb2
 from pydantic import BaseModel
 
 from digitalkin.core.job_manager.single_job_manager import SingleJobManager
-from digitalkin.core.resilience.bulkhead import Bulkhead
 from digitalkin.core.task_manager.redis.redis_signal import SharedRedisListener
 from digitalkin.grpc_servers.utils import circuit_breaker
 from digitalkin.grpc_servers.utils.grpc_client_wrapper import GrpcClientWrapper
@@ -31,7 +30,6 @@ from digitalkin.models.services.services import ServicesMode
 from digitalkin.models.settings.client.client import get_client_settings
 from digitalkin.models.settings.gateway import get_gateway_settings
 from digitalkin.models.settings.redis import get_redis_settings
-from digitalkin.models.settings.resilience import get_bulkhead_settings
 from digitalkin.models.settings.task_manager import get_job_manager_settings, get_task_manager_settings
 from digitalkin.modules._base_module import BaseModule
 from digitalkin.modules.trigger_handler import TriggerHandler
@@ -55,7 +53,6 @@ class Settings:
         for name, value in env.items():
             monkeypatch.setenv(name, value)
         for factory in (
-            get_bulkhead_settings,
             get_client_settings,
             get_gateway_settings,
             get_job_manager_settings,
@@ -161,7 +158,6 @@ class FaultServer:
         """
         Settings.apply(monkeypatch, env)
         await GrpcClientWrapper.close_all_cached_channels()
-        Bulkhead.clear_all()
         fault = cls()
         port = fault._server.add_insecure_port("127.0.0.1:0")
         await fault._server.start()
@@ -173,7 +169,6 @@ class FaultServer:
             for gate in fault.gates.values():
                 gate.set()
             await GrpcClientWrapper.close_all_cached_channels()
-            Bulkhead.clear_all()
             await fault._server.stop(0)
 
 

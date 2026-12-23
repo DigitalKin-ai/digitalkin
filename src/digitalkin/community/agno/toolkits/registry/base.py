@@ -16,16 +16,26 @@ Each manager is then a thin subclass declaring its ``module_type`` and a single
 from __future__ import annotations
 
 import asyncio
+import datetime as dt
 import json
+import re
 import time
 import weakref
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, ClassVar, Generic, TypeVar
+from typing import TYPE_CHECKING, Any, ClassVar, Generic, Literal, TypeVar
 
 from agno.tools.function import Function
 from google.protobuf.message import Message as ProtoMessage
-from pydantic import BaseModel, TypeAdapter, ValidationError, create_model, field_validator
+from pydantic import (
+    BaseModel,
+    PrivateAttr,
+    TypeAdapter,
+    ValidationError,
+    computed_field,
+    create_model,
+    field_validator,
+)
 
 from digitalkin.community.agno.toolkits.base import DkToolkit
 from digitalkin.grpc_servers.exceptions import PermissionDeniedError, ServerError
@@ -33,7 +43,7 @@ from digitalkin.logger import logger
 from digitalkin.models.services.registry import RegistryModuleType
 from digitalkin.modules.tool_error import ToolError
 from digitalkin.services.registry.exceptions import RegistryModuleNotFoundError, RegistryServiceError
-from digitalkin.services.setup.exceptions import SetupServiceError
+from digitalkin.services.setup.exceptions import SetupNotFoundError, SetupServiceError
 from digitalkin.utils.json_structure import JsonStructure
 from digitalkin.utils.proto_utils import ProtoUtils
 from digitalkin.utils.setup_content_validator import SetupContentValidator
@@ -45,7 +55,7 @@ if TYPE_CHECKING:
 
     from digitalkin.models.module import ModuleContext
     from digitalkin.services.registry.registry_strategy import RegistryStrategy
-    from digitalkin.services.setup.setup_strategy import SetupData, SetupStrategy, SetupVersionData
+    from digitalkin.services.setup.setup_strategy import SetupData, SetupStrategy, SetupVersionData, SetupWrite
 
 
 class BaseActionCtx:
@@ -83,6 +93,35 @@ class BaseAction(BaseModel, ABC, Generic[CtxT]):
         Returns:
             The raw result the manager's dispatcher normalises and wraps in the envelope.
         """
+
+
+class DraftTarget(BaseModel):
+    """Which version of a setup an action read or wrote, reported in the envelope's ``target``.
+
+    Attributes:
+        target: ``draft`` when the action worked on this mission's draft, ``published`` otherwise.
+        draft_id: The draft's version id, when ``target`` is ``draft``.
+        draft_expires_at: When this mission's draft expires (another mission may then replace it), or when
+            another mission's draft, which blocks writes, expires. UTC.
+        held_by_other_mission: Another mission holds the setup's draft; the action saw the published version.
+    """
+
+    target: Literal["draft", "published"]
+    draft_id: str | None = None
+    draft_expires_at: dt.datetime | None = None
+    held_by_other_mission: bool = False
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def draft_expires_in_minutes(self) -> int | None:
+        """Whole minutes left before ``draft_expires_at``, 0 once past; ``None`` without an expiry.
+
+        A model reads a UTC timestamp as local time: the minutes left need no clock.
+        """
+        if self.draft_expires_at is None:
+            return None
+        expires = self.draft_expires_at.replace(tzinfo=self.draft_expires_at.tzinfo or dt.UTC)
+        return max(0, int((expires - dt.datetime.now(dt.UTC)).total_seconds() // 60))
 
 
 @dataclass(frozen=True, slots=True)
@@ -129,69 +168,172 @@ class RegistryActionCtx(BaseActionCtx):
             logger.info("[VALIDATE SERVICE-WRITE-LOCK] Write on %s waits for another", setup_id)
         return lock
 
-    async def written_version(self, saved: SetupData, content: dict[str, Any], *, current: bool) -> SetupVersionData:
-        """Return the version a revision cut: the one ``saved`` serves, or, staged, the newest one holding ``content``.
-
-        The lock holds within one process only: another gateway may stage a version of the same setup in between, so
-        a staged version is found by its content, never as the newest one.
-
-        Args:
-            saved: The setup ``update_setup`` returned.
-            content: The content the revision wrote.
-            current: Whether the revision was activated (``set_as_current``).
+    def mission_id(self) -> str:
+        """Return the mission this module runs for.
 
         Returns:
-            The version the revision cut.
+            The mission id, empty without a module context.
+        """
+        return "" if self.context is None else self.context.session.current_ids()["mission_id"]
+
+    def owns_draft(self, setup: SetupData) -> bool:
+        """Tell whether the setup's draft is held by this mission.
+
+        SurrealDB escapes a record id holding anything outside ``[A-Za-z0-9_]`` (``missions:⟨8f2e-4a1b⟩``),
+        and the same id may reach the module unescaped: both sides are compared with the brackets
+        removed, except around a number, where they mark a string key apart from an integer one.
+
+        Args:
+            setup: The setup as ``get_setup`` returned it.
+
+        Returns:
+            True when a draft is open and its mission is this one.
+        """
+        mission = self.mission_id()
+        if not setup.draft_mission_id or not mission:
+            return False
+        ids = [
+            re.sub(
+                r"⟨([^⟩]*)⟩",
+                lambda part: part.group(0) if re.fullmatch(r"-?\d+(\.\d+)?", part.group(1)) else part.group(1),
+                value,
+            )
+            for value in (setup.draft_mission_id, mission)
+        ]
+        return ids[0] == ids[1]
+
+    def published_target(self, setup: SetupData) -> DraftTarget:
+        """Describe the published version as an action's target, without reading any draft.
+
+        Args:
+            setup: The setup as ``get_setup`` returned it, carrying its draft fields.
+
+        Returns:
+            The target, flagged as held with its expiry while another mission's draft locks the setup.
+        """
+        if not setup.draft_setup_version_id or self.owns_draft(setup):
+            return DraftTarget(target="published")
+        expires = setup.draft_expires_at
+        # An expired draft no longer locks the setup against another mission (its next write replaces it).
+        held = expires is None or expires.replace(tzinfo=expires.tzinfo or dt.UTC) > dt.datetime.now(dt.UTC)
+        return DraftTarget(target="published", draft_expires_at=expires if held else None, held_by_other_mission=held)
+
+    async def read_draft(self, setup_id: str, draft_id: str) -> SetupVersionData:
+        """Read a draft by the id the setup named, which may have closed since.
+
+        Args:
+            setup_id: The setup holding the draft.
+            draft_id: The draft's version id.
+
+        Returns:
+            The version: still a draft, or the published version it became (a draft keeps its id).
 
         Raises:
-            SetupServiceError: A staged revision that the recent version history does not show; the write itself is
-                saved.
+            SetupNotFoundError: The draft was discarded, or replaced after it expired.
         """
-        if current:
-            return saved.current_setup_version
-        serving = saved.current_setup_version.id
-        versions = (await self.setup.list_setup_versions({"setup_id": saved.id})).setup_versions
-        # The wire holds every number as a double, so an int above 2**53 reads back rounded: the content is matched
-        # as sent (a backend answering the stored objects) or with its numbers as doubles (the wire).
-        doubles = json.loads(json.dumps(content), parse_int=float)
-        written = next((v for v in versions if v.id != serving and v.content in (content, doubles)), None)
-        if written is None:
-            logger.error(
-                "Staged revision of %s not found among its %d newest versions (serving: %s): %s",
-                saved.id,
-                len(versions),
-                serving,
-                [v.id for v in versions],
+        try:
+            return await self.setup.get_setup_version({"setup_version_id": draft_id})
+        except SetupNotFoundError as error:
+            msg = (
+                f"the draft of {setup_id} no longer exists (discarded, or replaced after it expired): "
+                "read the service again with 'get'"
             )
-            msg = f"the staged version of {saved.id} was saved but could not be identified: find it with list_versions"
-            raise SetupServiceError(msg)
-        if written.content != content:
-            # TODO(validate): STAGED-RECEIPT-DOUBLE a staged write of an int above 2**53 answers the version it cut
-            logger.info(
-                "[VALIDATE STAGED-RECEIPT-DOUBLE] Staged %s of %s found with its numbers read as doubles",
-                written.id,
-                saved.id,
-            )
-        # TODO(validate): STAGED-RECEIPT a staged write answers the version it cut, even with another gateway staging
-        logger.info(
-            "[VALIDATE STAGED-RECEIPT] Staged %s of %s (serving %s, %d newer versions skipped)",
-            written.id,
-            saved.id,
-            serving,
-            versions.index(written),
-        )
-        return written
+            raise SetupNotFoundError(msg) from error
 
-    async def validate_content(self, module_id: str, content: dict[str, Any]) -> None:
+    async def base(self, setup: SetupData, *, published: bool = False) -> tuple[SetupVersionData, DraftTarget]:
+        """Resolve the version an action reads and edits: this mission's draft, else the published one.
+
+        Args:
+            setup: The setup as ``get_setup`` returned it, carrying its draft fields.
+            published: Read the published version even when this mission's draft is open.
+
+        Returns:
+            The base version and the target to report in the envelope. Another mission's draft is
+            never read: the published version is returned, flagged as held with its expiry while the
+            draft still locks the setup. This mission's own draft is read whatever its expiry.
+        """
+        if not setup.draft_setup_version_id:
+            return setup.current_setup_version, DraftTarget(target="published")
+        ids = None if self.context is None else self.context.session.current_ids()
+        owned = self.owns_draft(setup)
+        if owned and not published:
+            version = await self.read_draft(setup.id, setup.draft_setup_version_id)
+            target = DraftTarget(target="draft", draft_id=version.id, draft_expires_at=setup.draft_expires_at)
+        else:
+            if owned:
+                # TODO(validate): DRAFT-READ-PUBLISHED get/load published=true read the published version, draft open
+                logger.info("[VALIDATE DRAFT-READ-PUBLISHED] %s: published version read, own draft open", setup.id)
+            version = setup.current_setup_version
+            target = self.published_target(setup)
+        # TODO(validate): DRAFT-BASE the base of an action is this mission's draft, never another mission's
+        logger.info(
+            "[VALIDATE DRAFT-BASE] %s reads %s (draft %s, held_by_other_mission %s)",
+            setup.id,
+            target.target,
+            target.draft_id,
+            target.held_by_other_mission,
+            extra=ids,
+        )
+        return version, target
+
+    async def write(
+        self,
+        setup_id: str,
+        target: DraftTarget,
+        *,
+        name: str,
+        content: dict[str, Any],
+        documentation: str,
+        structure: dict[str, str] | None,
+        set_as_current: bool,
+    ) -> SetupWrite:
+        """Write an edited version where :meth:`base` read it: into the mission's draft, else as a new version.
+
+        Args:
+            setup_id: The setup being written.
+            target: What ``base`` answered; a draft's expiry is updated to the one the write set.
+            name: The setup's name.
+            content: The whole configuration.
+            documentation: The version's documentation.
+            structure: The version's key map.
+            set_as_current: Activate the new version; ignored for a draft, which is never current.
+
+        Returns:
+            Where the write landed.
+        """
+        draft = target.target == "draft"
+        # TODO(validate): DRAFT-WRITE with a draft open every write lands in it (draft, never current, its id)
+        logger.info("[VALIDATE DRAFT-WRITE] %s: write targets %s", setup_id, target.target)
+        write = await self.setup.write_revision({
+            "setup_id": setup_id,
+            "name": name,
+            "content": content,
+            "set_as_current": set_as_current and not draft,
+            "documentation": documentation,
+            "structure": structure,
+            "draft": draft,
+            "setup_version_id": target.draft_id,
+            "mission_id": self.mission_id() if draft else "",
+        })
+        if draft:
+            target.draft_expires_at = write.draft_expires_at or target.draft_expires_at
+        return write
+
+    async def validate_content(self, module_id: str, content: dict[str, Any], stored: dict[str, Any]) -> None:
         """Validate ``content`` against the module's config schema before a write (best-effort).
 
         No-op when no context is wired, for a service, or when the schema can't be fetched (the
         module's own ``ConfigSetupModule`` stays the authoritative backstop). When the schema IS available and
         the content doesn't match, raises so the dispatcher returns a correctable fail envelope.
 
+        A top-level key the schema leaves out but the stored version holds with the same value passes:
+        the schema hides a module's internal fields (``ui:widget: hidden``) its config setup writes, such
+        as ``processed_knowledge_files``, so they can be kept as they are, not changed.
+
         Args:
             module_id: The backing module whose config schema to validate against.
             content: The setup ``content`` about to be written.
+            stored: The content of the setup's current version.
 
         Raises:
             ValueError: The content is missing a required field or has a wrong-typed one.
@@ -205,7 +347,12 @@ class RegistryActionCtx(BaseActionCtx):
         except Exception as error:
             logger.warning("content validation skipped (schema fetch failed for %s): %s", module_id, error)
             return
-        SetupContentValidator.validate(content, schema)
+        declared = schema.get("properties") or {}
+        kept = {key for key, value in content.items() if key not in declared and key in stored and stored[key] == value}
+        if kept:
+            # TODO(validate): SETUP-HIDDEN-FIELD-KEPT an rdf-kg/storage setup updated with its own content is accepted
+            logger.info("[VALIDATE SETUP-HIDDEN-FIELD-KEPT] %s keeps hidden keys %s as stored", module_id, sorted(kept))
+        SetupContentValidator.validate({key: value for key, value in content.items() if key not in kept}, schema)
 
     async def ensure_kind(self, setup_id: str, *, orphan_ok: bool = False, key: str | None = None) -> SetupData:
         """Read a setup by id and assert its backing module is this manager's type.
@@ -232,7 +379,8 @@ class RegistryActionCtx(BaseActionCtx):
             ValueError: The setup's backing module is not of this manager's type.
             RegistryModuleNotFoundError: The backing module cannot be resolved and ``orphan_ok``
                 is not set.
-            SetupServiceError: The setup does not exist, or ``key`` names nothing in its configuration.
+            SetupNotFoundError: ``key`` names nothing in the configuration, whichever read found that out.
+            SetupServiceError: The setup does not exist.
         """
         try:
             setup = await self.setup.get_setup({"setup_id": setup_id, "structure_key": key or ""})
@@ -250,7 +398,11 @@ class RegistryActionCtx(BaseActionCtx):
             path = JsonStructure.canonical(version.content, key)
             found = JsonStructure.resolve(version.content, [path])
             if not found:
-                raise
+                # The model reads one "not found" whatever answered: never the setup service's raw gRPC refusal.
+                # TODO(validate): KEYED-READ-NOT-FOUND a load of a missing key answers "no path", never the gRPC text
+                logger.info("[VALIDATE KEYED-READ-NOT-FOUND] keyed read of %s: %s not found", setup_id, key)
+                msg = f"setup_id = {setup_id}: no path {key} in the configuration"
+                raise SetupNotFoundError(msg) from error
             # TODO(validate): KEYED-READ-LOCAL a keyed read the setup service refuses is resolved on the whole setup
             logger.info("[VALIDATE KEYED-READ-LOCAL] keyed read of %s: %s resolved locally as %s", setup_id, key, path)
             return setup.model_copy(
@@ -295,6 +447,12 @@ class RegistryAction(BaseAction[RegistryActionCtx], ABC):
     """
 
     writes: ClassVar[bool] = False
+    _target: DraftTarget | None = PrivateAttr(default=None)
+
+    @property
+    def target(self) -> DraftTarget | None:
+        """The version this action worked on, set by actions that resolve a draft; ``None`` otherwise."""
+        return self._target
 
     @field_validator("name", "documentation", check_fields=False)
     @classmethod
@@ -474,7 +632,14 @@ class RegistryObjectToolKit(DkToolkit):
             return False, self._fail(f"permission denied: {op}: {reason}", tool=op)
         except (SetupServiceError, RegistryServiceError, ServerError, ValueError) as error:
             logger.warning("%s: %s failed: %s", type(self).__name__, op, error)
-            return False, self._fail(str(error), tool=op)
+            text = str(error)
+            if isinstance(error, ServerError):
+                # The setup service names the draft that blocks a write, whichever mission holds it.
+                text, hidden = re.subn(r"setup_versions:(?:⟨[^⟩]*⟩|[\w-]+)", "<hidden>", text)
+                if hidden:
+                    # TODO(validate): DRAFT-REFUSAL-HIDES-ID a write another mission's draft refuses never names it
+                    logger.info("[VALIDATE DRAFT-REFUSAL-HIDES-ID] %s refused, version id hidden", op)
+            return False, self._fail(text, tool=op)
         except Exception as error:
             # Backend contract surprises (KeyError, TypeError, ...) must not
             # raise into the agent loop either.
@@ -517,6 +682,9 @@ class RegistryObjectToolKit(DkToolkit):
         """
         if isinstance(value, BaseModel):
             data = value.model_dump(mode="json")
+            # A setup's draft fields name whichever mission holds the draft: only ``target`` reaches the model.
+            for field in ("draft_setup_version_id", "draft_mission_id", "draft_expires_at"):
+                data.pop(field, None)
             visibility = data.get("visibility")
             if isinstance(visibility, str) and visibility.startswith("VISIBILITY_"):
                 data["visibility"] = visibility.removeprefix("VISIBILITY_").lower()
@@ -553,7 +721,15 @@ class RegistryObjectToolKit(DkToolkit):
                 return result
             if action.writes:
                 await self._invalidate()
-            return self._ok(self._jsonable(result), tool=action.action)
+            return self._ok(
+                self._jsonable(result),
+                tool=action.action,
+                **(
+                    {}
+                    if action.target is None
+                    else {"target": action.target.model_dump(mode="json", exclude_none=True)}
+                ),
+            )
         except Exception as error:
             logger.exception("%s: action dispatch failed unexpectedly", type(self).__name__)
             return self._fail(f"action failed: {type(error).__name__}: {error}", tool="dispatch")

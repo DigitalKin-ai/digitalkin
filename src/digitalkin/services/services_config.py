@@ -11,7 +11,9 @@ from digitalkin.models.services.storage import MissionRecord
 from digitalkin.services.communication import CommunicationStrategy, DefaultCommunication, GrpcCommunication
 from digitalkin.services.cost import CostStrategy, DefaultCost, GrpcCost
 from digitalkin.services.filesystem import DefaultFilesystem, FilesystemStrategy, GrpcFilesystem
+from digitalkin.services.graph import DefaultGraph, EmbeddedGraphDb, GraphStrategy, GrpcGraph
 from digitalkin.services.identity import DefaultIdentity, IdentityStrategy
+from digitalkin.services.knowledge import DefaultKnowledge, GrpcKnowledge, KnowledgeStrategy
 from digitalkin.services.registry import DefaultRegistry, GrpcRegistry, RegistryStrategy
 from digitalkin.services.secret import DefaultSecret, GrpcSecret, SecretStrategy
 from digitalkin.services.services_models import ServicesStrategy
@@ -38,8 +40,10 @@ class ServicesConfig(BaseModel):
         "cost",
         "registry",
         "filesystem",
+        "graph",
         "identity",
         "communication",
+        "knowledge",
         "user_profile",
         "secret",
     }
@@ -62,18 +66,21 @@ class ServicesConfig(BaseModel):
         super().__init__(**kwargs)
         self.mode = mode
 
-        # No per-request IDs → safe to share as singletons.
-        self._stateless_strategies: frozenset[str] = frozenset({"registry", "communication"})
+        # No per-request IDs → safe to share as singletons. The knowledge search carries the
+        # mission in the call metadata, not in the strategy, so one client serves every mission.
+        self._stateless_strategies: frozenset[str] = frozenset({"registry", "communication", "knowledge"})
 
         defaults: dict[str, ServicesStrategy] = {
             "storage": ServicesStrategy(local=DefaultStorage, remote=GrpcStorage),
             "cost": ServicesStrategy(local=DefaultCost, remote=GrpcCost),
             "registry": ServicesStrategy(local=DefaultRegistry, remote=GrpcRegistry),
             "filesystem": ServicesStrategy(local=DefaultFilesystem, remote=GrpcFilesystem),
+            "graph": ServicesStrategy(local=DefaultGraph, remote=GrpcGraph),
             "identity": ServicesStrategy(local=DefaultIdentity, remote=DefaultIdentity),
             "communication": ServicesStrategy(local=DefaultCommunication, remote=GrpcCommunication),
             "user_profile": ServicesStrategy(local=DefaultUserProfile, remote=GrpcUserProfile),
             "secret": ServicesStrategy(local=DefaultSecret, remote=GrpcSecret),
+            "knowledge": ServicesStrategy(local=DefaultKnowledge, remote=GrpcKnowledge),
         }
 
         # Apply strategy overrides
@@ -86,6 +93,12 @@ class ServicesConfig(BaseModel):
         # module; a module's own entry wins. A new dict, the module's class attribute is shared.
         storage = self._configs["storage"]
         self._configs["storage"] = {**storage, "config": {"mission": MissionRecord, **(storage.get("config") or {})}}
+
+        # Every DefaultGraph of this config shares one in-process database (the old process-wide singleton, now
+        # owned by the config, so a server or a test builds its own). A module-supplied `db` wins.
+        graph_config = self._configs["graph"]
+        if self.mode == ServicesMode.LOCAL and issubclass(self._strategies["graph"].local, DefaultGraph):
+            self._configs["graph"] = {"db": EmbeddedGraphDb(), **graph_config}
 
         # The secret service is backed by the UserProfileService — reuse the
         # user_profile client_config (same host/port) when no dedicated secret
@@ -194,6 +207,11 @@ class ServicesConfig(BaseModel):
         return self._strategies["filesystem"][self.mode.value]
 
     @property
+    def graph(self) -> type[GraphStrategy]:
+        """The graph service strategy class for the current mode."""
+        return self._strategies["graph"][self.mode.value]
+
+    @property
     def identity(self) -> type[IdentityStrategy]:
         """The identity service strategy class for the current mode."""
         return self._strategies["identity"][self.mode.value]
@@ -212,6 +230,11 @@ class ServicesConfig(BaseModel):
     def secret(self) -> type[SecretStrategy]:
         """The secret service strategy class for the current mode."""
         return self._strategies["secret"][self.mode.value]
+
+    @property
+    def knowledge(self) -> type[KnowledgeStrategy]:
+        """The knowledge service strategy class for the current mode."""
+        return self._strategies["knowledge"][self.mode.value]
 
     async def update_mode(self, mode: ServicesMode) -> None:
         """Update the strategy mode, closing the cached singletons of the previous mode.

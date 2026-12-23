@@ -44,7 +44,7 @@ class LocalTaskManager(BaseTaskManager):
 
         Raises:
             ValueError: If task_id duplicated
-            RuntimeError: If task overload
+            RuntimeError: If admission is refused (full capacity, slot wait timed out) or the manager was shut down.
         """
         await self._acquire_task_slot(coro)
         registered = False

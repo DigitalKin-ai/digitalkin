@@ -31,6 +31,8 @@ class BackendPeer(grpc.aio.ServerInterceptor):
     def __init__(self) -> None:
         self.calls: list[tuple[str, Message]] = []
         self.deadlines: list[float | None] = []
+        # The invocation metadata of each call, parallel to ``calls``.
+        self.metadata: list[dict[str, str]] = []
         self.script: dict[str, list[Message | tuple[grpc.StatusCode, str] | float]] = {}
         self.port = 0
         self.server = grpc.aio.server(interceptors=[self])
@@ -49,6 +51,7 @@ class BackendPeer(grpc.aio.ServerInterceptor):
         async def behavior(request: Message, context: grpc.aio.ServicerContext) -> Any:
             self.calls.append((rpc, request))
             self.deadlines.append(context.time_remaining())
+            self.metadata.append({pair.key: pair.value for pair in context.invocation_metadata() or ()})
             queued = self.script.get(rpc)
             if queued:
                 outcome = queued.pop(0)

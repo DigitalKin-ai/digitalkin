@@ -1,0 +1,97 @@
+# Création par un kin : le service est privé, rattaché à l'auteur, lisible par lui seul.
+#
+# SDK  : CreateServiceAction (« always created private »), LoadServiceAction ; base.py `_guard` (un refus d'accès est un
+#        résultat d'outil, pas une erreur de run).
+# Back : CreateSetup déduit propriétaire, organisation et module SERVICE ; GetSetup vérifie l'accès.
+#
+# Exige la ligne du module SERVICE de la plateforme (celle à laquelle CreateSetup rattache tout service).
+id: services.create
+title: Un service créé par un kin est privé et illisible d'une autre organisation
+tags: [services, access, kin, db]
+requires:
+  identities: [member, outsider]
+  modules: ['repo:archetype-ada', 'repo:tool-rag-methods']
+vars:
+  service_name: 'e2e {{ run.tag }} créé par un kin'
+  secret: 'tarif-confidentiel-{{ run.tag }}'
+setup:
+  - kind: db
+    name: la base a le module SERVICE de la plateforme
+    query: RETURN array::len((SELECT VALUE id FROM modules WHERE module_type = 'SERVICE')) > 0;
+    expect:
+      - { path: '$[0]', equals: true }
+  - { use: kin, save: { kin: $.kin_id } }
+  - { use: kin, with: { as: outsider }, save: { kin_out: $.kin_id } }
+cases:
+  - name: create → service privé, au nom de l'auteur du chat, en 1.0.0, carte de structure gardée
+    steps:
+      - use: call_tool
+        with:
+          kin: '{{ saved.kin }}'
+          tool: services_manager
+          args: >-
+            {"action": {"action": "create", "name": "{{ vars.service_name }}",
+            "documentation": "Service de test e2e",
+            "content": {"grille": {"tarif": "{{ vars.secret }}"}, "niveau": 3},
+            "structure": {"grille.tarif": "Tarif appliqué", "niveau": "Niveau de service"}}}
+          says: '"success": true'
+        save: { mission: $.mission_id }
+      - kind: db
+        vars: { name: '{{ vars.service_name }}', owner: '{{ id.member.user_id }}', org: '{{ id.member.org_id }}' }
+        query: |
+          SELECT <string> id AS id, visibility, owner_id = type::record($owner) AS mine,
+              organization_id = type::record($org) AS my_org, module_id.module_type AS kind,
+              current_setup_version_id.version AS version, current_setup_version_id.content AS content,
+              current_setup_version_id.structure AS structure
+            FROM setups WHERE name = $name;
+        save: { svc: '$[0].id' }
+        expect:
+          - rows: 1
+          - { path: '$[0].visibility', equals: PRIVATE }
+          - { path: '$[0].mine', equals: true }
+          - { path: '$[0].my_org', equals: true }
+          - { path: '$[0].kind', equals: SERVICE }
+          - { path: '$[0].version', equals: '1.0.0' }
+          - { path: '$[0].content.grille.tarif', equals: '{{ vars.secret }}' }
+          - { path: "$[0].structure['grille.tarif']", equals: Tarif appliqué }
+
+  - name: le kin relit une seule clé dans une autre conversation
+    steps:
+      - use: call_tool
+        with:
+          kin: '{{ saved.kin }}'
+          tool: services_manager
+          args: '{"action": {"action": "load", "setup_id": "{{ saved.svc }}", "key": "grille.tarif"}}'
+          says: '{{ vars.secret }}'
+
+  - name: '{{ item.action }} par un kin d''une autre organisation → refusé, rien du contenu ne fuit'
+    each:
+      - { action: load }
+      - { action: get }
+      - { action: open_draft }
+    steps:
+      - use: call_tool
+        with:
+          as: outsider
+          kin: '{{ saved.kin_out }}'
+          tool: services_manager
+          args: '{"action": {"action": "{{ item.action }}", "setup_id": "{{ saved.svc }}"}}'
+          says: '"success": false'
+        save: { mission_out: $.mission_id }
+      - kind: db
+        vars: { mission: '{{ saved.mission_out }}', secret: '{{ vars.secret }}', svc: '{{ saved.svc }}' }
+        query: |
+          RETURN {
+            leaked: (SELECT VALUE string::contains(<string> events, $secret) FROM messages
+              WHERE mission_id = type::record($mission))[0],
+            draft: type::record($svc).draft_setup_version_id != NONE
+          };
+        expect:
+          - { path: '$[0].leaked', equals: false }
+          - { path: '$[0].draft', equals: false }
+teardown:
+  - kind: db
+    vars: { name: '{{ vars.service_name }}' }
+    query: |
+      DELETE setup_versions WHERE setup_id INSIDE (SELECT VALUE id FROM setups WHERE name = $name);
+      DELETE setups WHERE name = $name;

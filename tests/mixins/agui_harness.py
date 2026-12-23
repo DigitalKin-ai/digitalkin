@@ -413,11 +413,7 @@ class StructStorage(StorageStrategy):
         offset: int = 0,
     ) -> list[StorageRecord]:
         await self._hop("list", record_id)
-        keys = [
-            key
-            for key in self.rows
-            if key[:2] == (context, collection) and (not record_id or key[2] == record_id)
-        ]
+        keys = [key for key in self.rows if key[:2] == (context, collection) and (not record_id or key[2] == record_id)]
         return [self._record(*key) for key in keys[offset : offset + (limit or 20)]]
 
     async def _remove_collection(self, collection: str, context: str) -> bool:
@@ -480,7 +476,9 @@ class Contexts:
             communication=None,  # type: ignore[arg-type]
             cost=None,  # type: ignore[arg-type]
             filesystem=filesystem,  # type: ignore[arg-type]
+            graph=None,  # type: ignore[arg-type]
             identity=None,  # type: ignore[arg-type]
+            knowledge=None,  # type: ignore[arg-type]
             registry=None,  # type: ignore[arg-type]
             secret=None,  # type: ignore[arg-type]
             storage=storage or StructStorage(mission_id),

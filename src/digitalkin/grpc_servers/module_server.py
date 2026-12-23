@@ -70,7 +70,7 @@ class ModuleServer(BaseServer):
         self._gateway_servicer: GatewayServicer | None = None
         self._gateway_redis_client: RedisClient | None = None
 
-        self._prepare_registry_config()
+        self._prepare_platform_configs()
 
     def _register_servicers(self) -> None:
         """Register module and gateway servicers.
@@ -205,21 +205,25 @@ class ModuleServer(BaseServer):
         SetupModel.clear_clean_model_cache()
 
     async def _invalidate_channels(self) -> None:  # ruff: ignore[no-self-use]
-        from digitalkin.core.resilience.bulkhead import Bulkhead
         from digitalkin.grpc_servers.utils.grpc_client_wrapper import GrpcClientWrapper
 
         # M9: close channels (resets ref_counts, clears stubs + breakers) instead of a bare cache clear.
         await GrpcClientWrapper.close_all_cached_channels()
-        Bulkhead.clear_all()
 
-    def _prepare_registry_config(self) -> None:
-        """Inject registry client config into module_class for spawned instances."""
+    def _prepare_platform_configs(self) -> None:
+        """Inject the Service Provider client config into module_class for spawned instances.
+
+        Covers the services a module never configures itself because they are platform
+        machinery served by that same provider: the registry, and the knowledge base the
+        customer connected. The server's address wins, as it did for the registry alone.
+        """
         if not self.client_config:
             return
 
         if "services_config_params" not in self.module_class.__dict__:
             self.module_class.services_config_params = dict(self.module_class.services_config_params)
-        self.module_class.services_config_params["registry"] = {"client_config": self.client_config}
+        for service in ("registry", "knowledge"):
+            self.module_class.services_config_params[service] = {"client_config": self.client_config}
 
     async def _init_and_register(self) -> None:
         """Initialize registry client, health-check, and register.
@@ -313,10 +317,11 @@ class ModuleServer(BaseServer):
         """Stop the module server.
 
         Order: stop accepting RPCs (health NOT_SERVING, deregister, server stop within ``grace``),
-        cancel running tasks, stop the gateway, close Redis clients, then close channels.
+        cancel running tasks (10 s grace), stop the gateway, shut the module servicer down, close the
+        gateway Redis client, clear the module's shared state, close the registry, then close channels.
 
         Args:
-            grace: Seconds in-flight RPCs get before they are aborted.
+            grace: Seconds in-flight RPCs get before they are aborted. Defaults to None: aborted at once.
         """
         if self._health_servicer is not None:
             self._health_servicer.enter_graceful_shutdown()

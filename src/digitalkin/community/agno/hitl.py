@@ -2,7 +2,6 @@
 
 Pauses on external tool calls, persists the run via storage, and
 resumes via ``acontinue_run`` once the front replies.
-See ``docs/community/agno.md`` for the full flow.
 """
 
 from __future__ import annotations
@@ -47,6 +46,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from digitalkin.community.agno.db import StorageDb
 from digitalkin.community.agno.models import AgUiRunInput, PauseInfo
+from digitalkin.community.agno.toolkits.connection import ConnectionCatalog
 from digitalkin.models.settings.agui import get_agui_settings
 
 if TYPE_CHECKING:
@@ -354,7 +354,8 @@ class AgnoHitlRunner:
 
     MAX_AUTO_CONTINUES: ClassVar[int] = 100
     """In-process ``load_manager`` continues of one run: a long task loads many tools, a reload loop
-    never ends, and each continue also resets Agno's ``tool_call_limit``."""
+    never ends, and each continue also resets Agno's ``tool_call_limit``. Past it the run ends on
+    RUN_ERROR ``AUTO_CONTINUE_LIMIT``."""
 
     def __init__(
         self,
@@ -667,6 +668,14 @@ class AgnoHitlRunner:
     ) -> tuple[bool, PauseInfo | None]:
         """Try to resume a paused run from an AG-UI input.
 
+        Every pending tool call must be answered in one input: a partial set answers RUN_STARTED then
+        RUN_ERROR ``TOOL_RESULTS_PARTIAL`` and keeps the paused run. A new user message with no tool
+        result drops the paused run.
+
+        Args:
+            input_data: The AG-UI run input.
+            send: Digitalkin-event callback.
+
         Returns:
             ``(False, None)`` if no resume should happen, ``(True, None)``
             on completion, or ``(True, PauseInfo)`` on re-pause.
@@ -779,6 +788,11 @@ class AgnoHitlRunner:
             ``None`` on completion or no actionable input; a :class:`PauseInfo`
             on pause.
         """
+        # Before a resume too: the resumed run reads the same instructions and tools as the one it continues.
+        if self._tool_loader is not None:
+            entries = ConnectionCatalog.from_context(input_data.context)
+            self._tool_loader.offer_connections(entries)
+            await self._tool_loader.restore_connections(entries)
         resumed, pause_info = await self.try_resume(input_data=input_data, send=send)
         if resumed:
             if pause_info is not None and context is not None:

@@ -1189,6 +1189,18 @@ class TestPage:
 
         assert seen == sorted(document.items())
 
+    @pytest.mark.property
+    @given(path=st.text(alphabet='ab.[]01-"\\٣', max_size=10))
+    @settings(max_examples=600)
+    def test_a_path_sorts_by_the_segments_the_grammar_reads(self, path: str) -> None:
+        """The split without decoding gives the very key the decoder gives, whatever the path."""
+        try:
+            segments = JsonStructure._decode(path)
+        except ValueError:
+            segments = [path]
+
+        assert JsonStructure.order(path) == (tuple((int(isinstance(s, str)), s) for s in segments), path)
+
     @pytest.mark.wire
     def test_a_configuration_read_back_from_a_struct_is_paged_within_the_budget(self) -> None:
         """Values come back from a real Struct as floats (``2**53 + 1`` as ``9007199254740992.0``), which are longer as JSON."""

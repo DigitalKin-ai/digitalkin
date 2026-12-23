@@ -9,7 +9,9 @@ from digitalkin.models.services.services import ServicesMode
 from digitalkin.services.communication import CommunicationStrategy
 from digitalkin.services.cost import CostStrategy
 from digitalkin.services.filesystem import FilesystemStrategy
+from digitalkin.services.graph import GraphStrategy
 from digitalkin.services.identity import IdentityStrategy
+from digitalkin.services.knowledge import KnowledgeStrategy
 from digitalkin.services.registry import RegistryStrategy
 from digitalkin.services.secret import SecretStrategy
 from digitalkin.services.storage import StorageStrategy
@@ -22,7 +24,9 @@ T = TypeVar(
     bound=CommunicationStrategy
     | CostStrategy
     | FilesystemStrategy
+    | GraphStrategy
     | IdentityStrategy
+    | KnowledgeStrategy
     | RegistryStrategy
     | SecretStrategy
     | StorageStrategy
@@ -49,7 +53,7 @@ class ServicesStrategy(BaseModel, Generic[T]):
             mode (str): The mode to get the strategy for.
 
         Returns:
-            The strategy based on the mode.
+            The strategy based on the mode; the local one, logged, for an unknown mode.
         """
         modes: dict[str, type[T]] = {ServicesMode.LOCAL.value: self.local, ServicesMode.REMOTE.value: self.remote}
         if mode not in modes:

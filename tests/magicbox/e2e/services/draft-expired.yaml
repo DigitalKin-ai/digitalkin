@@ -1,0 +1,55 @@
+# Brouillon expiré : une autre conversation peut prendre la main, la première l'apprend une fois et ne publie rien.
+#
+# SDK  : base.py (une fois son brouillon perdu, la conversation doit rouvrir un brouillon), texte du refus rendu tel quel.
+# Back : SETUP_DRAFT_TTL_SECONDS (3600 par défaut) lu au démarrage du provider ; relancé ici avec 40 s pour ce cas.
+id: services.draft-expired
+title: Un brouillon expiré est remplacé par celui d'une autre conversation
+tags: [services, drafts, kin, db, slow]
+requires:
+  identities: [member]
+  modules: ['repo:archetype-ada', 'repo:tool-rag-methods']
+  disruptive: true
+setup:
+  - { use: kin, save: { kin: $.kin_id } }
+  - { use: service, with: { slug: ex }, save: { svc: $.setup_id } }
+cases:
+  - name: A expire, B prend la main, A est prévenue et rien de A n'est publié
+    steps:
+      - kind: service
+        service: node-service-provider
+        action: restart
+        env: { SETUP_DRAFT_TTL_SECONDS: '40' }
+      - use: call_tool
+        with:
+          kin: '{{ saved.kin }}'
+          tool: services_manager
+          args: '{"action": {"action": "open_draft", "setup_id": "{{ saved.svc }}"}}'
+          says: '"success": true'
+        save: { mission_a: $.mission_id }
+      - { kind: wait, seconds: 45 }
+      - use: call_tool
+        with:
+          kin: '{{ saved.kin }}'
+          tool: services_manager
+          args: '{"action": {"action": "open_draft", "setup_id": "{{ saved.svc }}"}}'
+          says: '"success": true'
+        save: { mission_b: $.mission_id }
+      - use: call_tool
+        with:
+          kin: '{{ saved.kin }}'
+          mission: '{{ saved.mission_a }}'
+          tool: services_manager
+          args: >-
+            {"action": {"action": "patch", "setup_id": "{{ saved.svc }}", "path": "note", "value": "écrit par A",
+            "structure": {"note": "Note libre"}}}
+          says: '"success": false'
+      - kind: db
+        name: aucune version publiée, rien de A dans le brouillon de B
+        vars: { svc: '{{ saved.svc }}' }
+        query: '{{ vars.service_state }}'
+        expect:
+          - { path: '$[0].versions', length: 1 }
+          - { path: '$[0].content.note', equals: texte publié }
+          - { path: '$[0].draft_content.note', equals: texte publié }
+teardown:
+  - { use: drop_service, with: { slug: ex } }

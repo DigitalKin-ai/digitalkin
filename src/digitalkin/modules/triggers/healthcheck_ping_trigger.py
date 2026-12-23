@@ -1,6 +1,6 @@
 """Healthcheck ping trigger - simple alive check."""
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime, timezone
 from typing import Any, ClassVar, Literal
 
 from digitalkin.logger import logger
@@ -17,7 +17,8 @@ from digitalkin.modules.trigger_handler import TriggerHandler
 class HealthcheckPingTrigger(TriggerHandler, BaseMixin):
     """Handler for simple ping healthcheck.
 
-    Responds immediately with "pong" status to verify the module is responsive.
+    Responds immediately with "pong" status to verify the module is responsive; ``latency_ms`` is the time from
+    the handler's creation in ``prepare()`` to ``handle()``.
     """
 
     protocol: Literal["healthcheck_ping"] = "healthcheck_ping"
@@ -29,7 +30,7 @@ class HealthcheckPingTrigger(TriggerHandler, BaseMixin):
         """Initialize the handler."""
         super().__init__(context)
         # UTC instants: two readings in the module's zone subtract as wall times, off by the DST shift.
-        self._request_time = datetime.now(tz=timezone.utc)
+        self._request_time = datetime.now(tz=UTC)
 
     async def handle(
         self,
@@ -44,7 +45,7 @@ class HealthcheckPingTrigger(TriggerHandler, BaseMixin):
             setup_data: The setup configuration (unused for healthcheck).
             context: The module context.
         """
-        latency_ms = (datetime.now(tz=timezone.utc) - self._request_time).total_seconds() * 1000
+        latency_ms = (datetime.now(tz=UTC) - self._request_time).total_seconds() * 1000
         # TODO(validate): HEALTHCHECK-PING-UTC-LATENCY latency_ms is the elapsed time, also across a DST change
         logger.info(
             "[VALIDATE HEALTHCHECK-PING-UTC-LATENCY] healthcheck_ping latency %.1f ms from UTC instants",

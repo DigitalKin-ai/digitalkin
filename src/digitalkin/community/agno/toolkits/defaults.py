@@ -9,6 +9,8 @@ from agno.models.base import Model
 from agno.team import Team
 
 from digitalkin.community.agno.toolkits.chat_history import ChatHistoryTools
+from digitalkin.community.agno.toolkits.graph import GraphTools
+from digitalkin.community.agno.toolkits.knowledge import KnowledgeTools
 from digitalkin.community.agno.toolkits.registry.kins.kit import KinsManager
 from digitalkin.community.agno.toolkits.registry.loader.kit import LoadManager
 from digitalkin.community.agno.toolkits.registry.services.kit import ServicesManager
@@ -16,13 +18,13 @@ from digitalkin.community.agno.toolkits.registry.tools.kit import ToolsManager
 from digitalkin.community.agno.toolkits.user_profile import UserProfileTools
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Mapping
 
     from digitalkin.models.module.module_context import ModuleContext
 
 
 class DefaultToolkits:
-    """Assemble the default DigitalKin toolkits (chat history, user profile, registry).
+    """Assemble the default DigitalKin toolkits (chat history, user profile, knowledge, registry; graph opt-in).
 
     Two-phase usage — ChatHistoryTools and LoadManager need the constructed Agent/Team::
 
@@ -41,13 +43,15 @@ class DefaultToolkits:
         *,
         tools: list[Any] | None = None,
         chat_history: bool = True,
+        graph: bool = False,
+        graph_options: Mapping[str, Any] | None = None,
     ) -> list[Any]:
         """Build the default toolkits from a module context.
 
-        ``UserProfileTools`` is added only when ``context.user_profile`` is wired, the three
-        registry managers (Tools / Services / Kins) only when ``context.setup`` is. LoadManager
-        is always added last and bound to the returned list so dynamically-loaded tools land in
-        the exact list the agent's factory splats.
+        ``UserProfileTools`` is added only when ``context.user_profile`` is wired, ``KnowledgeTools``
+        only when ``context.knowledge`` is, the three registry managers (Tools / Services / Kins)
+        only when ``context.setup`` is. LoadManager is always added last and bound to the returned
+        list so dynamically-loaded tools land in the exact list the agent's factory splats.
 
         Args:
             context: The module context carrying the services and (optional) setup service.
@@ -55,22 +59,30 @@ class DefaultToolkits:
             tools: Toolkits the defaults are appended to, in place; this same list is returned.
             chat_history: ``False`` for sub-agents (team members, workflow steps), which have
                 no session of their own to read.
+            graph: ``True`` adds :class:`GraphTools` over ``context.graph``, the ``KnowledgeGraph`` (opt-in: it
+                gives the agent write access to the knowledge graph).
+            graph_options: Keyword arguments of :class:`GraphTools` (``per_mission_graphs``, ``schema_mode``,
+                ``ontology_sha256``, ``query_set_sha256``...).
 
         Returns:
-            [*tools, ChatHistoryTools?, UserProfileTools?, (ToolsManager, ServicesManager,
-             KinsManager)?, LoadManager].
+            [*tools, ChatHistoryTools?, UserProfileTools?, KnowledgeTools?, (ToolsManager,
+                ServicesManager, KinsManager)?, GraphTools?, LoadManager].
         """
         toolkits = [] if tools is None else tools
         if chat_history:
             toolkits.append(ChatHistoryTools(session_id=session_id, context=context))
         if context.user_profile is not None:
             toolkits.append(UserProfileTools(context.user_profile, context=context))
+        if context.knowledge is not None:
+            toolkits.append(KnowledgeTools(context.knowledge, context=context))
         if context.setup is not None:
             toolkits.extend((
                 ToolsManager(context.setup, context.registry, context=context),
                 ServicesManager(context.setup, context.registry, context=context),
                 KinsManager(context.setup, context.registry, context=context),
             ))
+        if graph:
+            toolkits.append(GraphTools(context.graph, context=context, **(graph_options or {})))
         loader = LoadManager(context=context)
         toolkits.append(loader)
         loader.bind_tools(toolkits)

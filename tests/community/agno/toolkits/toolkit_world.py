@@ -23,6 +23,7 @@ from digitalkin.models.services.registry import ModuleInfo, RegistryModuleStatus
 from digitalkin.services.communication.communication_strategy import CommunicationStrategy
 from digitalkin.services.cost.default_cost import DefaultCost
 from digitalkin.services.filesystem.default_filesystem import DefaultFilesystem
+from digitalkin.services.graph import DefaultGraph
 from digitalkin.services.identity.default_identity import DefaultIdentity
 from digitalkin.services.registry import DefaultRegistry
 from digitalkin.services.secret.default_secret import DefaultSecret
@@ -265,7 +266,9 @@ class World:
             communication=self.communication,
             cost=DefaultCost(*ids, config={}),
             filesystem=DefaultFilesystem(*ids),
+            graph=DefaultGraph(*ids),
             identity=DefaultIdentity(*ids),
+            knowledge=None,  # type: ignore[arg-type]
             registry=self.registry,
             secret=DefaultSecret(*ids),
             storage=self.storage,

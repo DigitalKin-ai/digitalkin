@@ -315,7 +315,7 @@ class JsonStructure:
 
     @classmethod
     def page(
-        cls, value: list[Any] | dict[str, Any], offset: int, limit: int | None, budget: int
+        cls, value: list[Any] | dict[str, Any], offset: int, limit: int | None, budget: int, *, paths: bool = False
     ) -> tuple[list[Any] | dict[str, Any], int | None]:
         """Cut one page out of a list or an object (its keys sorted).
 
@@ -330,11 +330,17 @@ class JsonStructure:
             offset: The first item of the page.
             limit: The most items the page may hold; ``None`` for as many as fit.
             budget: The most JSON characters a page may take.
+            paths: The object's keys are key paths (a structure map): sort them by their segments, list
+                indexes as numbers (``items[2]`` before ``items[10]``).
 
         Returns:
             The page, of the same type as ``value``, and the offset of the next page, ``None`` after the last.
         """
-        items = sorted(value.items()) if isinstance(value, dict) else value
+        items = (
+            (sorted(value.items(), key=lambda item: cls.order(item[0])) if paths else sorted(value.items()))
+            if isinstance(value, dict)
+            else value
+        )
         last = len(items) if limit is None else min(len(items), offset + limit)
         end, used = offset, 2
         for item in items[offset:last]:
@@ -349,6 +355,35 @@ class JsonStructure:
             end += 1
         page = dict(items[offset:end]) if isinstance(value, dict) else items[offset:end]
         return page, end if end < len(items) else None
+
+    @classmethod
+    def order(cls, path: str) -> tuple[tuple[tuple[int, int | str], ...], str]:
+        """Give a key path its place in a sorted structure map: segment by segment, list indexes as numbers.
+
+        Args:
+            path: A key path in the grammar above; a malformed one sorts by its text.
+
+        Returns:
+            A sort key: ``items[2]`` sorts before ``items[10]``, a list index before an object key, and the
+            path's text settles two paths with the same segments.
+        """
+        # Every page sorts the whole map: a path without a quoted key is split here, about three times faster.
+        plain: list[tuple[int, int | str]] = []
+        for part in path.replace("[", ".[").split("."):
+            if not part.startswith("["):
+                if part:
+                    plain.append((1, part))
+            elif part.endswith("]") and part[1:-1].isascii() and part[1:-1].isdigit():
+                plain.append((0, int(part[1:-1])))
+            else:
+                break
+        else:
+            return tuple(plain), path
+        try:
+            segments = cls._decode(path)
+        except ValueError:
+            segments = [path]
+        return tuple((0, segment) if isinstance(segment, int) else (1, segment) for segment in segments), path
 
     @classmethod
     def child(cls, path: str | None, segment: str | int) -> str:

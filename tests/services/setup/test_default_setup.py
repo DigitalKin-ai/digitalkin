@@ -64,10 +64,14 @@ class TestCreateAndRead:
             "module_id": "local",
             "status": RegistrySetupStatus.READY,
             "visibility": Visibility.PRIVATE,
+            "draft_setup_version_id": None,
+            "draft_mission_id": None,
+            "draft_expires_at": None,
         }
         assert version.model_dump(exclude={"id", "creation_date"}) == {
             "setup_id": created.id,
             "version": "1.0.0",
+            "draft": False,
             "documentation": "the house voice",
             "content": {"llm": {"provider": "litellm"}, "tools": [{"name": "a"}]},
             "structure": {"llm.provider": "which backend routes the call", "absent.key": "kept unjudged"},
@@ -304,6 +308,7 @@ class TestVersionHistory:
         assert fetched.model_dump(exclude={"id", "creation_date"}) == {
             "setup_id": created.id,
             "version": "9.0.0",
+            "draft": False,
             "documentation": "ninth",
             "content": {"v": 9},
             "structure": {"v": "the v knob"},
@@ -427,7 +432,7 @@ class TestVersionHistory:
         # The serving version is neither the newest nor the first of the page.
         assert (page.total_count, page.current_setup_version_id) == (5, cut[1].id)
 
-    async def test_only_a_staged_version_can_be_deleted_and_only_that_one_goes(self, store: DefaultSetup) -> None:
+    async def test_a_published_version_cannot_be_deleted(self, store: DefaultSetup) -> None:
         created = await store.create_setup({"name": "n", "content": {"v": 0}})
         first = created.current_setup_version.id
         staged = [
@@ -435,22 +440,19 @@ class TestVersionHistory:
             for n in (1, 2)
         ]
 
-        assert await store.delete_setup_version({"setup_version_id": first}) is False
-        assert await store.delete_setup_version({"setup_version_id": staged[0].id}) is True
-        assert await store.delete_setup_version({"setup_version_id": staged[0].id}) is False
-        assert await store.delete_setup_version({"setup_version_id": "never-existed"}) is False
+        # The backend deletes drafts only: serving, staged or former, a published version stays.
+        with pytest.raises(SetupServiceError, match="is published"):
+            await store.delete_setup_version({"setup_version_id": first})
+        with pytest.raises(SetupServiceError, match="is published"):
+            await store.delete_setup_version({"setup_version_id": staged[0].id})
+        with pytest.raises(SetupNotFoundError):
+            await store.delete_setup_version({"setup_version_id": "never-existed"})
+        await store.set_current_setup_version({"setup_id": created.id, "setup_version_id": staged[1].id})
+        with pytest.raises(SetupServiceError, match="is published"):
+            await store.delete_setup_version({"setup_version_id": first})
 
         page = await store.list_setup_versions({"setup_id": created.id})
-        assert ([v.id for v in page.setup_versions], page.total_count) == ([staged[1].id, first], 2)
-        with pytest.raises(SetupServiceError, match=f"^setup_version_id = {staged[0].id}: DOESN'T EXIST$"):
-            await store.get_setup_version({"setup_version_id": staged[0].id})
-
-        # Once another version serves, the former serving one can go.
-        await store.set_current_setup_version({"setup_id": created.id, "setup_version_id": staged[1].id})
-        assert await store.delete_setup_version({"setup_version_id": first}) is True
-        assert [v.id for v in (await store.list_setup_versions({"setup_id": created.id})).setup_versions] == [
-            staged[1].id
-        ]
+        assert ([v.id for v in page.setup_versions], page.total_count) == ([staged[1].id, staged[0].id, first], 3)
 
     async def test_a_version_is_judged_against_its_own_setup_not_the_first_one_stored(
         self, store: DefaultSetup
@@ -465,13 +467,15 @@ class TestVersionHistory:
         serving = target.current_setup_version.id
         staged = await store.create_setup_version({"setup_id": target.id, "version": "2", "content": {"t": 1}})
 
-        assert await store.delete_setup_version({"setup_version_id": serving}) is False
-        assert await store.delete_setup_version({"setup_version_id": staged.id}) is True
+        with pytest.raises(SetupServiceError, match="is published"):
+            await store.delete_setup_version({"setup_version_id": serving})
+        with pytest.raises(SetupServiceError, match="is published"):
+            await store.delete_setup_version({"setup_version_id": staged.id})
 
         target_page = await store.list_setup_versions({"setup_id": target.id})
         bystander_page = await store.list_setup_versions({"setup_id": bystander.id})
         assert ([v.id for v in target_page.setup_versions], target_page.current_setup_version_id) == (
-            [serving],
+            [staged.id, serving],
             serving,
         )
         assert [v.id for v in bystander_page.setup_versions] == [
@@ -921,3 +925,42 @@ class TestAFailedWriteLeavesNoTrace:
                 await store.create_setup({"name": "refused", **broken})
 
         assert Stored.snapshot(store) == held
+
+
+@pytest.mark.unit
+class TestNoDraft:
+    """The local store holds no draft: only a published version is written, a draft write is refused."""
+
+    @pytest.mark.parametrize("fields", [{"draft": True}, {"setup_version_id": "setup_versions:d"}])
+    async def test_a_draft_write_is_refused_and_stores_nothing(
+        self, store: DefaultSetup, fields: dict[str, Any]
+    ) -> None:
+        created = await store.create_setup({"name": "n", "content": {"v": 0}})
+        held = Stored.snapshot(store)
+
+        with pytest.raises(SetupServiceError, match="holds no draft"):
+            await store.write_revision({
+                "setup_id": created.id,
+                "name": "n",
+                "content": {"v": 1},
+                "mission_id": "missions:m1",
+                **fields,
+            })
+
+        assert Stored.snapshot(store) == held
+
+    @pytest.mark.parametrize("current", [True, False])
+    async def test_a_published_write_answers_the_version_it_cut(self, store: DefaultSetup, current: bool) -> None:
+        created = await store.create_setup({"name": "n", "content": {"v": 0}})
+
+        written = await store.write_revision({
+            "setup_id": created.id,
+            "name": "renamed",
+            "content": {"v": 1},
+            "set_as_current": current,
+        })
+
+        saved = await store.get_setup({"setup_id": created.id})
+        assert (written.version, written.draft, saved.name) == ("1.0.1", False, "renamed")
+        assert (saved.current_setup_version.id == written.setup_version_id) is current
+        assert (await store.get_setup_version({"setup_version_id": written.setup_version_id})).content == {"v": 1}

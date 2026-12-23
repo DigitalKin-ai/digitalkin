@@ -29,7 +29,8 @@ class AgentSetup(SetupModel):
     )
 ```
 
-Call `get_clean_model(force=True)` during module initialization to resolve fetchers.
+`get_clean_model(..., force=True)` resolves the fetchers. The SDK calls it when it serves the setup schemas
+(source: `modules/_base_module.py` · `BaseModule.get_setup_format`, `BaseModule.get_config_setup_format`).
 
 ## Combining Static and Dynamic
 
@@ -54,15 +55,18 @@ When `force=True` is used, the resolved `enum` values are merged into `json_sche
 
 - `Dynamic(**fetchers)` - Alias for `DynamicField`, metadata class for `Annotated` fields with dynamic fetchers
 - `DynamicField(**fetchers)` - Full class name (use `Dynamic` for cleaner code)
-- `ResolveResult` - Structured result from `resolve_safe()` with `values`, `errors`, `success`, and `partial` properties
+- `ResolveResult` - Structured result from `resolve_safe()`: `values` and `errors` dicts, `success` and `partial`
+  properties, `get(key, default)`
 
 ### Static methods of `DynamicSchemaResolver`
 
 - `DynamicSchemaResolver.get_dynamic_metadata(field_info)` - Extract `Dynamic` metadata from a FieldInfo
 - `DynamicSchemaResolver.has_dynamic(field_info)` - Check if field has `Dynamic` metadata
 - `DynamicSchemaResolver.get_fetchers(field_info)` - Extract fetcher callables from field
-- `DynamicSchemaResolver.resolve(fetchers, *, timeout=None)` - Resolve fetchers to values in parallel (async, raises on error)
-- `DynamicSchemaResolver.resolve_safe(fetchers, *, timeout=None)` - Resolve fetchers with structured error handling (async, returns `ResolveResult`)
+- `DynamicSchemaResolver.resolve(fetchers)` - Resolve fetchers to values in parallel (async); raises the first
+  fetcher exception unchanged, without cancelling the others; no timeout
+- `DynamicSchemaResolver.resolve_safe(fetchers, *, budget=None)` - Resolve fetchers with structured error handling
+  (async, returns `ResolveResult`, never raises)
 
 ### Types
 
@@ -73,7 +77,6 @@ When `force=True` is used, the resolved `enum` values are merged into `json_sche
 The `force` parameter on `SetupModel.get_clean_model()` triggers fetcher resolution:
 
 ```python
-# During module initialization
 model = await MySetup.get_clean_model(
     config_fields=True,
     hidden_fields=False,
@@ -122,39 +125,46 @@ resolved = await DynamicSchemaResolver.resolve(fetchers)
 # resolved = {"models": [...], "languages": [...], "defaults": {...}}
 ```
 
-## Timeout Support
+## Time bounds
 
-Both `DynamicSchemaResolver.resolve()` and `DynamicSchemaResolver.resolve_safe()` support timeouts:
+`resolve()` takes no timeout: bound it with `asyncio.timeout`. `resolve_safe()` takes `budget` (seconds): the
+fetchers still running when it expires are cancelled and recorded as `TimeoutError` in `errors`, and the call returns
+the partial result (source: `utils/dynamic_schema.py` · `DynamicSchemaResolver`).
 
 ```python
+import asyncio
+
 from digitalkin.utils import DynamicSchemaResolver
 
-# Using resolve() - raises asyncio.TimeoutError on timeout
+# resolve(): the caller's timeout cancels the whole call
 try:
-    result = await DynamicSchemaResolver.resolve(fetchers, timeout=5.0)  # 5 second timeout
-except asyncio.TimeoutError:
+    async with asyncio.timeout(5.0):
+        result = await DynamicSchemaResolver.resolve(fetchers)
+except TimeoutError:
     print("Resolution timed out")
 
-# Using resolve_safe() - captures timeout as error
-result = await DynamicSchemaResolver.resolve_safe(fetchers, timeout=5.0)
-if not result.success:
-    for key, error in result.errors.items():
-        if isinstance(error, asyncio.TimeoutError):
-            print(f"{key} timed out")
+# resolve_safe(): timed-out fetchers land in errors
+result = await DynamicSchemaResolver.resolve_safe(fetchers, budget=5.0)
+for key, error in result.errors.items():
+    if isinstance(error, TimeoutError):
+        print(f"{key} timed out")
 ```
+
+`get_clean_model(force=True)` calls `resolve_safe()` without a budget: a fetcher that never returns blocks the schema
+request. Bound slow fetchers inside the fetcher itself.
 
 ## Error Handling
 
 ### Using `resolve()` (fail-fast)
 
-Errors propagate immediately:
+The first exception a fetcher raises propagates unchanged; the other fetchers are not cancelled and keep running:
 
 ```python
 from digitalkin.utils import DynamicSchemaResolver
 
 try:
     resolved = await DynamicSchemaResolver.resolve(fetchers)
-except ValueError as e:
+except Exception as e:  # whatever the failing fetcher raised
     print(f"A fetcher failed: {e}")
 ```
 
@@ -184,7 +194,8 @@ else:
 models = result.get("models", ["gpt-4"])
 ```
 
-`SetupModel.get_clean_model()` uses `resolve_safe()` internally, allowing partial success when some fetchers fail.
+`SetupModel.get_clean_model(force=True)` uses `resolve_safe()`: a failed fetcher is logged and its field keeps its
+declared `json_schema_extra` (source: `models/module/setup_types.py` · `SetupModel`).
 
 ## Nested Model Support
 
@@ -227,11 +238,3 @@ Supported annotations, at any depth:
 - Self-referencing models: refreshed once, the reference back to the model itself is left as declared
 
 A model met several times in one `get_clean_model(force=True)` call is refreshed once.
-
-## Example Module
-
-See `examples/modules/dynamic_setup_module.py` for a complete example demonstrating:
-- Async fetchers simulating API calls
-- Sync fetchers for static values
-- Integration with the `DataModel`/`DataTrigger` pattern
-- Using `get_clean_model(force=True)` for schema generation

@@ -17,7 +17,7 @@ from digitalkin.modules.trigger_handler import TriggerHandler
 class HealthcheckServicesTrigger(TriggerHandler, BaseMixin):
     """Handler for services healthcheck.
 
-    Reports the health status of all configured services (storage, cost, filesystem, etc.).
+    Lists the nine context services, healthy when wired and unknown when None; no service is probed.
     """
 
     protocol: Literal["healthcheck_services"] = "healthcheck_services"
@@ -45,8 +45,10 @@ class HealthcheckServicesTrigger(TriggerHandler, BaseMixin):
             "storage": context.storage,
             "cost": context.cost,
             "filesystem": context.filesystem,
+            "graph": context.graph.port,
             "registry": context.registry,
             "identity": context.identity,
+            "knowledge": context.knowledge,
             "communication": context.communication,
             "user_profile": context.user_profile,
             "secret": context.secret,
@@ -68,7 +70,7 @@ class HealthcheckServicesTrigger(TriggerHandler, BaseMixin):
         else:
             overall_status = "unhealthy"
 
-        # TODO(validate): HEALTHCHECK-SERVICES-ALL identity, communication and secret are listed and graded
+        # TODO(validate): HEALTHCHECK-SERVICES-ALL identity, communication, secret and graph are listed and graded
         logger.info(
             "[VALIDATE HEALTHCHECK-SERVICES-ALL] healthcheck_services graded %s: %s",
             overall_status,

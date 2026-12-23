@@ -1,6 +1,6 @@
 """Storage model."""
 
-from enum import Enum
+from enum import Enum, StrEnum
 from typing import Any
 
 from pydantic import BaseModel, Field
@@ -8,7 +8,7 @@ from pydantic import BaseModel, Field
 from digitalkin.models.services.filesystem import FileMetadata
 
 
-class BaseRole(str, Enum):
+class BaseRole(StrEnum):
     """Officially supported Role Enum for chat messages."""
 
     ASSISTANT = "assistant"

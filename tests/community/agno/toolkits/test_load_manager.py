@@ -394,10 +394,9 @@ class TestRunPaused:
             {"action": {"action": "tool", "setup_id": "setups:rag"}},
             {"action": "tool", "setup_id": "setups:rag"},
             {"action": {"action": "tool"}, "setup_id": "setups:rag"},
-            {"setup_id": "setups:rag"},
             {"action": '{"action": "tool", "setup_id": "setups:rag"}'},
         ],
-        ids=["nested-object", "flattened", "fields-beside-the-object", "defaulted-discriminator", "json-string"],
+        ids=["nested-object", "flattened", "fields-beside-the-object", "json-string"],
     )
     async def test_the_shapes_a_model_sends_a_nested_action_in_are_accepted(self, tool_args: dict[str, Any]) -> None:
         """``DkToolkit._nest_action``: flattened and JSON-string actions are accepted rather than refused."""
@@ -417,6 +416,9 @@ class TestRunPaused:
             {"action": "service", "setup_id": "setups:rag"},
             {"action": {"action": "tool"}},
             {"action": {"action": "tool", "setup_id": 7}},
+            {"setup_id": "setups:rag"},
+            {"action": {"action": "connection", "connection_id": ""}},
+            {"action": {"action": "unload_connection", "connection_id": "c" * 257}},
             {"action": ["tool", "setups:rag"]},
             {"action": "{not json"},
         ],
@@ -427,6 +429,9 @@ class TestRunPaused:
             "flattened-out-of-union",
             "missing-setup-id",
             "setup-id-not-a-string",
+            "no-discriminator",
+            "empty-connection-id",
+            "connection-id-too-long",
             "list",
             "broken-json",
         ],
@@ -439,7 +444,7 @@ class TestRunPaused:
         envelope = json.loads(await rig.loader.run_paused(tool_args))
 
         assert envelope == {
-            "error": "invalid load action; accepted actions: tool",
+            "error": "invalid load action; accepted actions: connection, tool, unload_connection",
             "metadata": {"success": False, "tool": "load"},
         }
         assert rig.base_tools == []
@@ -531,6 +536,7 @@ class TestLoaderWiring:
             ({"action": {"action": "tool", "setup_id": "s1"}}, ("Load Manager", "Load tool")),
             ({"action": '{"action": "tool"}'}, ("Load Manager", "Load tool")),
             ({"action": "tool", "setup_id": "s1"}, ("Load Manager", "Load tool")),
+            ({"action": {"action": "connection", "connection_id": "c1"}}, ("Load Manager", "Load connection")),
             ({"action": "service"}, ("Load Manager", "Service")),
             ({"action": {"action": "drop table;"}}, ("Load Manager", None)),
             ({}, ("Load Manager", None)),
@@ -597,6 +603,6 @@ class TestResolveRequirement:
         assert await rig.loader.resolve_requirement(bare) is True
 
         assert json.loads(bare.external_execution_result or "") == {
-            "error": "invalid load action; accepted actions: tool",
+            "error": "invalid load action; accepted actions: connection, tool, unload_connection",
             "metadata": {"success": False, "tool": "load"},
         }

@@ -10,20 +10,31 @@ copyright: Copyright &copy; 2025 Digitalkin
 edit_uri: edit/main/docs/
 exclude_docs: |
   validation_checklist.md
+validation:
+  nav:
+    omitted_files: warn
 
 nav:
 - Home: index.md
-- Architecture: architecture.md
-- Writing modules: module_authoring.md
-- Contracts:
+- Overview:
+  - overview/index.md
+  - The knowledge graph, simply: overview/knowledge_graph.md
+  - Why it is built this way: overview/choices.md
+- Technical reference:
+  - Architecture: architecture.md
+  - Writing modules: module_authoring.md
+  - Knowledge graph: knowledge_graph.md
   - Gateway protocol: gateway_protocol.md
   - AG-UI events: agui_events.md
-- Operations:
+  - Limits and refusals: limits.md
   - Deploy and tune: operations.md
   - Environment variables: environment_variables.md
-- Testing: testing.md
+  - Testing: testing.md
 - Changelog:
   - changelog/index.md
+  - 1.3.0: changelog/1.3.0.md
+  - 1.2.0: changelog/1.2.0.md
+  - 1.1.0: changelog/1.1.0.md
   - 1.0.7: changelog/1.0.7.md
   - 1.0.6: changelog/1.0.6.md
   - 1.0.5: changelog/1.0.5.md
@@ -37,7 +48,9 @@ nav:
   - 0.4.1: changelog/0.4.1.md
   - 0.4.0: changelog/0.4.0.md
   - 0.3.5.dev0: changelog/0.3.5.dev0.md
-- API reference: api/api.md
+- API reference:
+  - api/api.md
+  - Dynamic schemas: api/dynamic_schema.md
 
 theme:
   name: material
@@ -159,18 +172,25 @@ plugins:
 - llmstxt:
     full_output: llms-full.txt
     sections:
-      Guides:
+      Overview:
       - index.md
+      - overview/index.md
+      - overview/knowledge_graph.md
+      - overview/choices.md
+      Guides:
       - architecture.md
       - module_authoring.md
+      - knowledge_graph.md
       - operations.md
       - testing.md
       Contracts:
       - gateway_protocol.md
       - agui_events.md
+      - limits.md
       - environment_variables.md
       API:
       - api/api.md
+      - api/dynamic_schema.md
 - git-revision-date-localized:
     enabled: !ENV [DEPLOY, false]
     enable_creation_date: true

@@ -1,0 +1,100 @@
+# Un setup devenu inutilisable après sa configuration : le run échoue tout de suite, avec un code qui dit pourquoi.
+#
+# SDK : ModuleRunner — SETUP_VALIDATION_ERROR (le contenu ne valide plus le modèle du module), MODULE_RUNTIME_ERROR
+#       (`initialize` lève : modèle LLM inconnu du proxy) ; `stream.error` fatal puis fin, un seul terminal.
+# Back : le code du module arrive tel quel au front et en base (messages.error_code).
+#
+# La version est changée en base après la configuration : c'est l'état que laisse un modèle retiré du catalogue ou un
+# module dont le schéma a changé, que ni l'api ni ConfigSetupModule ne laisseraient écrire. Le module garde un setup 600 s
+# en cache : le signal `invalidate` (gateway/invalidate-setup) lui fait relire la version cassée.
+id: runs.setup-broken
+title: Un kin dont le setup n'est plus valide échoue avec un code clair, puis remarche une fois réparé
+tags: [runs, errors, kin, db]
+requires:
+  identities: [member]
+  modules: ['repo:archetype-ada', 'repo:tool-rag-methods']
+cases:
+  - name: '{{ item.cas }} → {{ item.code }}, puis réparation'
+    each:
+      - cas: modèle LLM inconnu
+        code: MODULE_RUNTIME_ERROR
+        casse: UPDATE $v SET content.agent_setup.model_name = 'e2e-modele-inexistant';
+      - cas: configuration tronquée
+        code: SETUP_VALIDATION_ERROR
+        casse: UPDATE $v UNSET content.agent_setup;
+    steps:
+      - { use: kin, save: { kin: $.kin_id } }
+      - kind: db
+        name: la version servie est cassée (contenu d'origine gardé)
+        vars: { kin: '{{ saved.kin }}' }
+        query: |
+          LET $v = type::record($kin).current_setup_version_id;
+          LET $before = $v.content;
+          {{ item.casse }}
+          RETURN { version: <string> $v, content: $before };
+        save: { version: '$[0].version', content: '$[0].content' }
+        expect:
+          - { path: '$[0].content.agent_setup.model_name', type: string }
+      - kind: grpc
+        name: le module oublie la version gardée en cache
+        target: module:repo:archetype-ada
+        service: agentic_mesh_protocol.gateway.v1.GatewayService
+        method: SendSignal
+        metadata: { x-setup-id: '{{ saved.kin }}' }
+        request: { invalidate: { scope: SETUP } }
+        expect:
+          - code: OK
+          - { path: '$.response.success', equals: true }
+      - kind: kin_chat
+        as: member
+        kin: '{{ saved.kin }}'
+        message: Réponds en une phrase.
+        timeout_s: 90
+        save: { mission: '$.mission_id' }
+        expect:
+          - { path: '$.status', equals: erreur }
+          - { path: "$.event_types[?(@=='RUN_ERROR')]", count: 1 }
+          - { path: "$.event_types[?(@=='RUN_FINISHED')]", count: 0 }
+          - { path: "$.events[?(@.type=='RUN_ERROR')].code", equals: '{{ item.code }}' }
+      - kind: db
+        vars: { mission: '{{ saved.mission }}' }
+        query: SELECT run_id, status, error_code FROM messages WHERE mission_id = type::record($mission);
+        save: { run: '$[0].run_id' }
+        expect:
+          - rows: 1
+          - { path: '$[0].status', equals: error }
+          - { path: '$[0].error_code', equals: '{{ item.code }}' }
+      - kind: redis
+        name: le flux est clos malgré l'échec
+        command: XREVRANGE
+        key: 'task:{{ saved.run }}:stream'
+        window: 1
+        expect: [{ path: '$[0].fields.eos', equals: 'true' }]
+      - kind: http
+        name: l'utilisateur remet une configuration valide
+        as: member
+        method: PATCH
+        path: '/v1/kins/{{ saved.kin | urlencode }}/setup'
+        json: { setup: '{{ saved.content }}' }
+        expect:
+          - status: 200
+      - kind: wait
+        every_s: 3
+        timeout_s: 180
+        until:
+          kind: http
+          as: member
+          method: GET
+          path: '/v1/kins/{{ saved.kin | urlencode }}'
+          expect:
+            - status: 200
+            - { path: '$.data.setup.status', equals: READY }
+      # Le setup cassé est resté en cache du module (600 s) si la reconfiguration ne l'en a pas sorti.
+      - kind: kin_chat
+        name: le même kin répond de nouveau
+        as: member
+        kin: '{{ saved.kin }}'
+        message: Réponds en une phrase.
+        expect:
+          - status: terminé
+          - { path: "$.event_types[?(@=='RUN_ERROR')]", count: 0 }

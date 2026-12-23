@@ -1,11 +1,11 @@
 """Utility protocols for SDK-provided functionality.
 
 These protocols are automatically available to all modules and don't need to be
-explicitly included in module output unions.
+explicitly included in module input or output unions.
 """
 
 import json
-from datetime import datetime, timezone
+from datetime import UTC, datetime, timezone
 from typing import Any, ClassVar, Literal
 
 from google.protobuf import json_format, struct_pb2
@@ -53,7 +53,7 @@ class StreamStartOutput(UtilityProtocol):
     task_id: str
     mission_id: str
     setup_id: str
-    started_at: str = Field(default_factory=lambda: datetime.now(tz=timezone.utc).isoformat())
+    started_at: str = Field(default_factory=lambda: datetime.now(tz=UTC).isoformat())
 
 
 class EndOfStreamOutput(UtilityProtocol):
@@ -162,7 +162,7 @@ class HealthcheckServicesInput(UtilityProtocol):
 class HealthcheckServicesOutput(UtilityProtocol):
     """Output for healthcheck services response.
 
-    Reports the health status of all configured services.
+    Lists each context service as healthy when wired, unknown when None; no service is probed.
     """
 
     protocol: Literal["healthcheck_services"] = "healthcheck_services"
@@ -185,7 +185,8 @@ class HealthcheckStatusInput(UtilityProtocol):
 class HealthcheckStatusOutput(UtilityProtocol):
     """Output for healthcheck status response.
 
-    Comprehensive module status including uptime, active jobs, and metadata.
+    Uptime since the trigger class was imported, the answering task's ids; ``module_status`` is always
+    ``RUNNING`` and ``active_jobs`` always 1.
     """
 
     protocol: Literal["healthcheck_status"] = "healthcheck_status"

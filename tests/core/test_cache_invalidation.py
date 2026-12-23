@@ -6,8 +6,8 @@ read from the caller's ``x-setup-id`` header, and skipped with a warning without
 full wipe. The gateway also fans the invalidation out on ``signal_ch:_global_`` so peer replicas apply it,
 tagged with its origin so the emitting process does not apply it twice.
 
-Covers ``SetupModel._clean_model_cache`` (bound + clear), ``BaseModule.clear_shared``, the ``Bulkhead``
-registry bound, ``ModuleServicer`` invalidation, ``ModuleServer._handle_cache_invalidation`` and
+Covers ``SetupModel._clean_model_cache`` (bound + clear), ``BaseModule.clear_shared``,
+``ModuleServicer`` invalidation, ``ModuleServer._handle_cache_invalidation`` and
 ``GatewayServicer.SendSignal(invalidate)`` with the real ``SharedRedisListener`` on fakeredis. Every cache
 is the production one, observed through its public reads (a stale setup is a stale ``resolve_setup``).
 """
@@ -25,7 +25,6 @@ from pydantic import Field
 from redis.exceptions import ConnectionError as RedisConnectionError
 
 from digitalkin.core.common import ModuleFactory
-from digitalkin.core.resilience.bulkhead import Bulkhead
 from digitalkin.core.task_manager.redis.redis_idempotency import RedisIdempotency
 from digitalkin.core.task_manager.redis.redis_signal import SharedRedisListener
 from digitalkin.grpc_servers.gateway_servicer import GatewayServicer
@@ -55,7 +54,6 @@ def _isolated_class_caches() -> Iterator[None]:
     """
     registries: list[dict[Any, Any]] = [
         SetupModel._clean_model_cache,
-        Bulkhead._instances,
         CircuitBreaker._instances,
         GrpcClientWrapper._channel_cache,
         GrpcClientWrapper._ref_counts,
@@ -89,7 +87,6 @@ class _Process:
         self.b_id = ""
         self.old_shared: dict[str, Any] = {}
         self.old_model: type | None = None
-        self.old_bulkhead: Bulkhead | None = None
         self.old_breaker: CircuitBreaker | None = None
         self.old_channel: grpc.aio.Channel | None = None
         self.channel_key = ""
@@ -118,7 +115,6 @@ class _Process:
         self.old_shared = self.stack.module_class._shared
         self.old_shared["warm"] = True
         self.old_model = await ScriptSetup.get_clean_model(config_fields=False, hidden_fields=True)
-        self.old_bulkhead = Bulkhead.for_service("svc-warm")
         self.old_breaker = CircuitBreaker.get_or_create("svc-warm")
         # A real cached channel; nothing listens there and nothing is sent, the cache entry is what matters.
         config = ClientConfig(host="127.0.0.1", port=1)
@@ -150,9 +146,8 @@ class _Process:
             out.add("models")
         assert self.old_channel is not None
         channel_gone = GrpcClientWrapper._channel_cache.get(self.channel_key) is not self.old_channel
-        bulkhead_gone = Bulkhead.for_service("svc-warm") is not self.old_bulkhead
         breaker_gone = CircuitBreaker.get_or_create("svc-warm") is not self.old_breaker
-        assert channel_gone == bulkhead_gone == breaker_gone, "channels, bulkheads and breakers go together"
+        assert channel_gone == breaker_gone, "channels and breakers go together"
         if channel_gone:
             # Closed, not merely forgotten: a channel dropped from the cache while open leaks its connection.
             assert self.old_channel.get_state() is grpc.ChannelConnectivity.SHUTDOWN
@@ -262,46 +257,6 @@ class TestSharedCacheSwap:
             assert fresh.context.shared is not running.context.shared
             later = ModuleFactory.create_module_instance(stack.module_class, "job-later", "m", "s", "v")
             assert later.context.shared is fresh.context.shared, "instances of one generation do share"
-
-
-@pytest.mark.edge_case
-class TestBulkheadRegistryBound:
-    """``Bulkhead._instances`` is a bounded singleton registry."""
-
-    def test_same_service_gets_the_same_bulkhead_until_removed(self) -> None:
-        storage = Bulkhead.for_service("storage")
-        registry = Bulkhead.for_service("registry")
-
-        assert Bulkhead.for_service("storage") is storage
-        Bulkhead.remove("storage")
-        Bulkhead.remove("never-created")
-
-        assert Bulkhead.for_service("registry") is registry
-        assert Bulkhead.for_service("storage") is not storage
-        assert sorted(Bulkhead._instances) == ["registry", "storage"]
-
-    def test_bound_evicts_the_oldest_service_only(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setattr(Bulkhead, "_MAX_INSTANCES", 3)
-        made = {name: Bulkhead.for_service(name) for name in ("s1", "s2", "s3")}
-
-        # A hit on a full registry evicts nothing.
-        assert Bulkhead.for_service("s1") is made["s1"]
-        assert list(Bulkhead._instances) == ["s1", "s2", "s3"]
-
-        Bulkhead.for_service("s4")
-
-        assert list(Bulkhead._instances) == ["s2", "s3", "s4"]
-        assert Bulkhead.for_service("s2") is made["s2"]
-        assert Bulkhead.for_service("s3") is made["s3"]
-
-    def test_clear_all_drops_every_service(self) -> None:
-        first = Bulkhead.for_service("a")
-        Bulkhead.for_service("b")
-
-        Bulkhead.clear_all()
-
-        assert Bulkhead._instances == {}
-        assert Bulkhead.for_service("a") is not first
 
 
 @pytest.mark.unit

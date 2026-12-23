@@ -1,0 +1,50 @@
+# Un outil en panne ne fait pas tomber le kin : il le dit, et l'outil resert dès qu'il est revenu.
+#
+# SDK : GrpcCommunication.call_module (`[m2m] StartStream failed` / `call_module_failed`), disjoncteur par cible (5 échecs,
+#       30 s) ; l'échec est rendu au modèle comme résultat d'outil, jamais comme erreur du run.
+id: m2m.tool-down
+title: Outil arrêté — le kin finit sa réponse, puis l'outil remarche dans la même conversation
+tags: [m2m, resilience, kin, db]
+requires:
+  identities: [member]
+  modules: ['repo:archetype-ada', 'repo:tool-rag-methods', 'repo:tool-storage']
+  disruptive: true
+setup:
+  - { use: kin_storage, save: { kin: $.kin_id, tool: $.tool } }
+cases:
+  - name: outil arrêté → run terminé sans RUN_ERROR, rien d'écrit, échec tracé
+    steps:
+      - { kind: service, service: 'repo:tool-storage', action: stop }
+      - kind: kin_chat
+        as: member
+        kin: '{{ saved.kin }}'
+        message: |
+          Appelle l'outil `{{ saved.tool }}__write_json` une seule fois, avec exactement ces arguments JSON :
+          {"collection": "e2e", "record_id": "panne", "content": {"n": 1}}
+          S'il échoue, ne réessaie pas : dis-le en une phrase.
+        timeout_s: 300
+        save: { mission: '$.mission_id' }
+        expect:
+          - status: terminé
+          - { path: "$.event_types[?(@=='RUN_ERROR')]", count: 0 }
+          - { path: "$.events[?(@.type=='TOOL_CALL_START')]", count: { gte: 1 } }
+          - { path: '$.event_types', last: RUN_FINISHED }
+      - kind: logs
+        services: ['repo:archetype-ada']
+        match: '\[m2m\] (StartStream failed|call_module_failed|breaker)'
+        since: case
+      - kind: db
+        vars: { mission: '{{ saved.mission }}' }
+        query: SELECT id FROM storage WHERE context = type::record($mission) AND collection = 'e2e';
+        expect:
+          - rows: 0
+
+  - name: outil revenu → le même appel aboutit dans la même conversation
+    steps:
+      - use: call_tool
+        with:
+          kin: '{{ saved.kin }}'
+          mission: '{{ saved.mission }}'
+          tool: '{{ saved.tool }}__write_json'
+          args: '{"collection": "e2e", "record_id": "retour", "content": {"n": 2}}'
+          says: 'Record written: e2e/retour'

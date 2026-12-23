@@ -1,0 +1,111 @@
+# Brouillon d'un service, du point de vue d'un kin : ouvert, modifié sur place, relu, publié en une seule version.
+#
+# SDK    : services_manager — src/digitalkin/community/agno/toolkits/registry/services/action.py (open_draft, patch, load,
+#          publish_draft) et ../base.py (`base` : la version lue est le brouillon de la mission, sinon la version publiée).
+# Back   : UpdateSetup draft / publication — déjà testé en gRPC par sa propre suite (setups/drafts). Ici, c'est le kin qui
+#          agit : l'identité du détenteur vient de la mission du chat, d'un run à l'autre.
+# Tables : setups.draft_setup_version_id, setup_versions.is_draft / draft_mission_id.
+# Exige un back et une AMP qui portent les brouillons (DraftSetup) ; sans eux, open_draft échoue au premier cas.
+#
+# Les cas se suivent dans la même conversation : chacun part de l'état du précédent.
+id: services.draft-lifecycle
+title: Un kin ouvre, modifie et publie le brouillon d'un service
+tags: [services, drafts, kin, db]
+requires:
+  identities: [member]
+  modules: ['repo:archetype-ada', 'repo:tool-rag-methods']
+setup:
+  - { use: kin, save: { kin: $.kin_id } }
+  - { use: service, with: { slug: dl }, save: { svc: $.setup_id } }
+cases:
+  - name: open_draft → un brouillon tenu par la mission du chat, le service publié ne bouge pas
+    steps:
+      - use: call_tool
+        with:
+          kin: '{{ saved.kin }}'
+          tool: services_manager
+          args: '{"action": {"action": "open_draft", "setup_id": "{{ saved.svc }}"}}'
+          says: '"success": true'
+          also: draft
+        save: { mission: $.mission_id }
+      - kind: db
+        vars: { svc: '{{ saved.svc }}' }
+        query: '{{ vars.service_state }}'
+        expect:
+          - { path: '$[0].drafts', equals: 1 }
+          - { path: '$[0].pointer', equals: true }
+          - { path: '$[0].current', equals: '1.0.0' }
+          - { path: '$[0].versions', equals: ['1.0.0'] }
+      - kind: db
+        name: le détenteur est la mission de la conversation
+        vars: { svc: '{{ saved.svc }}', mission: '{{ saved.mission }}' }
+        query: |
+          SELECT draft_mission_id = type::record($mission) AS ours FROM setup_versions
+            WHERE setup_id = type::record($svc) AND is_draft = true;
+        expect:
+          - rows: 1
+          - { path: '$[0].ours', equals: true }
+
+  - name: patch au run suivant → écrit dans le même brouillon, rien de publié ne change
+    steps:
+      - use: call_tool
+        with:
+          kin: '{{ saved.kin }}'
+          mission: '{{ saved.mission }}'
+          tool: services_manager
+          args: >-
+            {"action": {"action": "patch", "setup_id": "{{ saved.svc }}", "path": "llm.temperature", "value": 0.7,
+            "structure": {"llm.temperature": "Température relevée par le test"}}}
+          says: '"success": true'
+          also: '"target": "draft"'
+      - kind: db
+        vars: { svc: '{{ saved.svc }}' }
+        query: '{{ vars.service_state }}'
+        expect:
+          - { path: '$[0].drafts', equals: 1 }
+          - { path: '$[0].draft_content.llm.temperature', equals: 0.7 }
+          # Un patch n'emporte que l'élément visé : le reste du brouillon est celui de la version publiée.
+          - { path: '$[0].draft_content.llm.model', equals: petit }
+          - { path: '$[0].draft_content.catalog.products', length: 2 }
+          - { path: '$[0].content.llm.temperature', equals: 0.2 }
+          - { path: '$[0].versions', equals: ['1.0.0'] }
+
+  - name: 'load lit {{ item.lu }}'
+    each:
+      - { lu: 'le brouillon par défaut', flag: 'false', valeur: '0.7', cible: '"target": "draft"' }
+      - { lu: 'la version publiée avec published=true', flag: 'true', valeur: '0.2', cible: '"success": true' }
+    steps:
+      - use: call_tool
+        with:
+          kin: '{{ saved.kin }}'
+          mission: '{{ saved.mission }}'
+          tool: services_manager
+          args: >-
+            {"action": {"action": "load", "setup_id": "{{ saved.svc }}", "key": "llm.temperature",
+            "published": {{ item.flag }}}}
+          says: '{{ item.valeur }}'
+          also: '{{ item.cible }}'
+
+  - name: publish_draft → une seule version de plus, courante, carte de structure à jour, plus de brouillon
+    steps:
+      - use: call_tool
+        with:
+          kin: '{{ saved.kin }}'
+          mission: '{{ saved.mission }}'
+          tool: services_manager
+          args: '{"action": {"action": "publish_draft", "setup_id": "{{ saved.svc }}"}}'
+          says: '"success": true'
+      - kind: db
+        vars: { svc: '{{ saved.svc }}' }
+        query: '{{ vars.service_state }}'
+        expect:
+          - { path: '$[0].drafts', equals: 0 }
+          - { path: '$[0].pointer', equals: false }
+          - { path: '$[0].versions', length: 2 }
+          - { path: '$[0].current', not_equals: '1.0.0' }
+          - { path: '$[0].content.llm.temperature', equals: 0.7 }
+          - { path: '$[0].content.note', equals: texte publié }
+          - { path: "$[0].structure['llm.temperature']", equals: Température relevée par le test }
+          - { path: "$[0].structure['catalog.products']", equals: Produits du catalogue }
+teardown:
+  - { use: drop_service, with: { slug: dl } }

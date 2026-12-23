@@ -194,7 +194,7 @@ class TestSignalsThroughTheManager:
         loop = asyncio.get_running_loop()
 
         started = loop.time()
-        await stack.job_manager.shutdown("missions:m1", timeout=0.2)
+        await stack.job_manager.shutdown("missions:m1", grace_period=0.2)
         elapsed = loop.time() - started
         await stack.wait_task("t-drain")
 

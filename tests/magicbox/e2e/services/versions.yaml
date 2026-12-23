@@ -1,0 +1,114 @@
+# Écritures partielles sans brouillon : chaque écriture coupe une version, rien n'est jamais perdu.
+#
+# SDK : services/action.py — patch, append, remove (ServiceRevisionAction : la nouvelle version hérite de tout ce que
+#       l'appel ne change pas, carte de structure comprise), `set_as_current=false`, set_version.
+# Vu par l'utilisateur : ce que le service sert. Derrière : une ligne setup_versions par écriture, le pointeur courant.
+#
+# Les cas se suivent dans la même conversation.
+id: services.versions
+title: patch, append, remove et set_version — une version par écriture, retour arrière possible
+tags: [services, kin, db]
+requires:
+  identities: [member]
+  modules: ['repo:archetype-ada', 'repo:tool-rag-methods']
+setup:
+  - { use: kin, save: { kin: $.kin_id } }
+  - { use: service, with: { slug: ve }, save: { svc: $.setup_id, v1: $.version_id } }
+cases:
+  - name: append sur une liste → l'élément est ajouté à la fin, version suivante servie
+    steps:
+      - use: call_tool
+        with:
+          kin: '{{ saved.kin }}'
+          tool: services_manager
+          args: >-
+            {"action": {"action": "append", "setup_id": "{{ saved.svc }}", "path": "catalog.products",
+            "value": {"sku": "C3", "price": 30}, "structure": {"catalog.products[2]": "Produit C3"}}}
+          says: '"success": true'
+        save: { mission: $.mission_id }
+      - kind: db
+        vars: { svc: '{{ saved.svc }}' }
+        query: '{{ vars.service_state }}'
+        expect:
+          - { path: '$[0].versions', length: 2 }
+          - { path: '$[0].current', not_equals: '1.0.0' }
+          - { path: '$[0].content.catalog.products[*].sku', sequence: [A1, B2, C3], sequence_strict: true }
+          - { path: '$[0].content.llm.temperature', equals: 0.2 }
+          - { path: "$[0].structure['catalog.products']", equals: Produits du catalogue }
+          - { path: "$[0].structure['catalog.products[2]']", equals: Produit C3 }
+
+  - name: remove d'un élément de liste → les suivants remontent, le reste est intact
+    steps:
+      - use: call_tool
+        with:
+          kin: '{{ saved.kin }}'
+          mission: '{{ saved.mission }}'
+          tool: services_manager
+          args: '{"action": {"action": "remove", "setup_id": "{{ saved.svc }}", "path": "catalog.products[0]"}}'
+          says: '"success": true'
+      - kind: db
+        vars: { svc: '{{ saved.svc }}' }
+        query: '{{ vars.service_state }}'
+        expect:
+          - { path: '$[0].versions', length: 3 }
+          - { path: '$[0].content.catalog.products[*].sku', sequence: [B2, C3], sequence_strict: true }
+          - { path: '$[0].content.catalog.products', length: 2 }
+          - { path: "$[0].structure['catalog.products[1]']", equals: Produit C3 }
+
+  - name: patch avec set_as_current=false → version préparée, le service sert toujours la précédente
+    steps:
+      - use: call_tool
+        with:
+          kin: '{{ saved.kin }}'
+          mission: '{{ saved.mission }}'
+          tool: services_manager
+          args: >-
+            {"action": {"action": "patch", "setup_id": "{{ saved.svc }}", "path": "note", "value": "préparé",
+            "structure": {"note": "Note"}, "set_as_current": false}}
+          says: '"success": true'
+      - kind: db
+        vars: { svc: '{{ saved.svc }}' }
+        query: '{{ vars.service_state }}'
+        expect:
+          - { path: '$[0].versions', length: 4 }
+          - { path: '$[0].content.note', equals: texte publié }
+
+  - name: patch d'un chemin absent → refusé, aucune version créée
+    steps:
+      - use: call_tool
+        with:
+          kin: '{{ saved.kin }}'
+          mission: '{{ saved.mission }}'
+          tool: services_manager
+          args: >-
+            {"action": {"action": "patch", "setup_id": "{{ saved.svc }}", "path": "llm.absent", "value": 1,
+            "structure": {"llm.absent": "Clé absente"}}}
+          says: '"success": false'
+          also: llm.absent
+      - kind: db
+        vars: { svc: '{{ saved.svc }}' }
+        query: '{{ vars.service_state }}'
+        expect:
+          - { path: '$[0].versions', length: 4 }
+
+  - name: set_version sur la 1.0.0 → le service la sert de nouveau, aucune version supprimée
+    steps:
+      - use: call_tool
+        with:
+          kin: '{{ saved.kin }}'
+          mission: '{{ saved.mission }}'
+          tool: services_manager
+          args: >-
+            {"action": {"action": "set_version", "setup_id": "{{ saved.svc }}",
+            "setup_version_id": "{{ saved.v1 }}"}}
+          says: '"success": true'
+          also: 1.0.0
+      - kind: db
+        vars: { svc: '{{ saved.svc }}' }
+        query: '{{ vars.service_state }}'
+        expect:
+          - { path: '$[0].current', equals: '1.0.0' }
+          - { path: '$[0].versions', length: 4 }
+          - { path: '$[0].content.catalog.products[*].sku', sequence: [A1, B2], sequence_strict: true }
+teardown:
+  - { use: drop_service, with: { slug: ve } }

@@ -27,8 +27,13 @@ class ModuleSettings(BaseSettings):
         validation_alias="SERVICE_MODE",
         description="Whether service strategies run against local stubs or remote gRPC services.",
     )
-    timezone: str = Field(default="Europe/Paris", description="IANA timezone for module session timestamps.")
-    tool_resolve_timeout: float = Field(default=10.0, description="Per-tool resolution deadline in seconds.")
+    timezone: str = Field(
+        default="Europe/Paris",
+        description="IANA timezone for module session timestamps; an unknown name fails every task's context.",
+    )
+    tool_resolve_timeout: float = Field(
+        default=10.0, description="Per-tool resolution deadline in seconds; a tool past it is left out (logged)."
+    )
     file_history_flush_threshold: int = Field(
         default=10, description="Dirty-entry count that triggers a file-history flush."
     )

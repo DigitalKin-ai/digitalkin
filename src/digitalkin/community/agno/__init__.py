@@ -17,8 +17,8 @@ on top of the Agno agent framework. Exports:
 - :class:`ToolCallMetadata`, :class:`ToolOutputMetadata` — metadata models
   for module tool calls made through the toolkit.
 
-The modules below require the optional ``agno`` dependency at import time and are
-therefore NOT exported here; import them directly::
+The package requires the optional ``agno`` dependency at import time. The modules
+below are NOT exported here; import them directly::
 
     from digitalkin.community.agno.module_toolkit import ModuleToolkit
     from digitalkin.community.agno.agui_content import AgUiContent
@@ -47,7 +47,7 @@ therefore NOT exported here; import them directly::
 
 Default agent toolkits (``ChatHistoryTools``, ``UserProfileTools``, the registry
 managers, ``LoadManager``, ``DefaultToolkits``, ``ModuleToolkits``, ``MediaViewerTools``)
-live in :mod:`digitalkin.community.agno.toolkits` — imported separately for the same reason.
+live in :mod:`digitalkin.community.agno.toolkits`, imported separately.
 """
 
 from digitalkin.community.agno.agno_adapter import AgnoStreamAdapter
