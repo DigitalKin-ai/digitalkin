@@ -416,6 +416,10 @@ class GrpcSetup(SetupStrategy, GrpcClientWrapper):
         ):
             msg = "setup_id, name and content (object) are required"
             raise ValueError(msg)
+        if not setup_dict["content"]:
+            # Horizon reads an empty content as "no new version" and answers a plain rename: nothing is written.
+            msg = "the content cannot be empty: the setup service stores no empty configuration, keep at least one key"
+            raise ValueError(msg)
         draft = bool(setup_dict.get("draft"))
         asked_id = setup_dict.get("setup_version_id") or None
         mission_id = setup_dict.get("mission_id") or ""
@@ -653,7 +657,7 @@ class GrpcSetup(SetupStrategy, GrpcClientWrapper):
             return SetupVersionData(**ProtoUtils.proto_to_dict(response.result.version, with_defaults=True))
 
     async def delete_setup_version(self, setup_dict: dict[str, Any]) -> bool:
-        """Delete a setup version by its unique identifier. Horizon answers ``UNIMPLEMENTED`` until DEV-940.
+        """Delete a setup version by its unique identifier. The setup service deletes drafts only.
 
         Args:
             setup_dict: Dictionary with the 'setup_version_id'.
@@ -663,7 +667,8 @@ class GrpcSetup(SetupStrategy, GrpcClientWrapper):
 
         Raises:
             ValueError: If the setup_version_id is missing.
-            ServerError: If gRPC operation fails.
+            ServerError: If gRPC operation fails, the refusal to delete a published version included
+                (FAILED_PRECONDITION, its text kept).
             SetupNotFoundError: The version does not exist (the NOT_FOUND status).
             SetupServiceError: For any unexpected internal error, or the result holds an OperationError, its
                 code and message kept.

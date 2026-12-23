@@ -202,6 +202,44 @@ class RegistryActionCtx(BaseActionCtx):
         ]
         return ids[0] == ids[1]
 
+    def published_target(self, setup: SetupData) -> DraftTarget:
+        """Describe the published version as an action's target, without reading any draft.
+
+        Args:
+            setup: The setup as ``get_setup`` returned it, carrying its draft fields.
+
+        Returns:
+            The target, flagged as held with its expiry while another mission's draft locks the setup.
+        """
+        if not setup.draft_setup_version_id or self.owns_draft(setup):
+            return DraftTarget(target="published")
+        expires = setup.draft_expires_at
+        # An expired draft no longer locks the setup against another mission (its next write replaces it).
+        held = expires is None or expires.replace(tzinfo=expires.tzinfo or dt.UTC) > dt.datetime.now(dt.UTC)
+        return DraftTarget(target="published", draft_expires_at=expires if held else None, held_by_other_mission=held)
+
+    async def read_draft(self, setup_id: str, draft_id: str) -> SetupVersionData:
+        """Read a draft by the id the setup named, which may have closed since.
+
+        Args:
+            setup_id: The setup holding the draft.
+            draft_id: The draft's version id.
+
+        Returns:
+            The version: still a draft, or the published version it became (a draft keeps its id).
+
+        Raises:
+            SetupNotFoundError: The draft was discarded, or replaced after it expired.
+        """
+        try:
+            return await self.setup.get_setup_version({"setup_version_id": draft_id})
+        except SetupNotFoundError as error:
+            msg = (
+                f"the draft of {setup_id} no longer exists (discarded, or replaced after it expired): "
+                "read the service again with 'get'"
+            )
+            raise SetupNotFoundError(msg) from error
+
     async def base(self, setup: SetupData, *, published: bool = False) -> tuple[SetupVersionData, DraftTarget]:
         """Resolve the version an action reads and edits: this mission's draft, else the published one.
 
@@ -219,23 +257,14 @@ class RegistryActionCtx(BaseActionCtx):
         ids = None if self.context is None else self.context.session.current_ids()
         owned = self.owns_draft(setup)
         if owned and not published:
-            version = await self.setup.get_setup_version({"setup_version_id": setup.draft_setup_version_id})
+            version = await self.read_draft(setup.id, setup.draft_setup_version_id)
             target = DraftTarget(target="draft", draft_id=version.id, draft_expires_at=setup.draft_expires_at)
         else:
             if owned:
                 # TODO(validate): DRAFT-READ-PUBLISHED get/load published=true read the published version, draft open
                 logger.info("[VALIDATE DRAFT-READ-PUBLISHED] %s: published version read, own draft open", setup.id)
             version = setup.current_setup_version
-            expires = setup.draft_expires_at
-            # An expired draft no longer locks the setup against another mission (its next write replaces it).
-            held = not owned and (
-                expires is None or expires.replace(tzinfo=expires.tzinfo or dt.UTC) > dt.datetime.now(dt.UTC)
-            )
-            target = DraftTarget(
-                target="published",
-                draft_expires_at=setup.draft_expires_at if held else None,
-                held_by_other_mission=held,
-            )
+            target = self.published_target(setup)
         # TODO(validate): DRAFT-BASE the base of an action is this mission's draft, never another mission's
         logger.info(
             "[VALIDATE DRAFT-BASE] %s reads %s (draft %s, held_by_other_mission %s)",

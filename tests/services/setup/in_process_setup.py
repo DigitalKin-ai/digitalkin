@@ -39,6 +39,8 @@ class InProcessStub:
     def __init__(self, backend: MockSetupServicer, calls: list[tuple[str, Message]]) -> None:
         self._backend = backend
         self._calls = calls
+        # RPCs whose next answer is lost: the call is applied, then ends on UNAVAILABLE.
+        self.lose_answer: set[str] = set()
 
     def __getattr__(self, rpc: str) -> Any:
         handler = object.__getattribute__(self._backend, rpc)
@@ -52,6 +54,11 @@ class InProcessStub:
             if context.code is not None:
                 raise grpc.aio.AioRpcError(
                     context.code, grpc.aio.Metadata(), grpc.aio.Metadata(), details=context.details
+                )
+            if rpc in self.lose_answer:
+                self.lose_answer.discard(rpc)
+                raise grpc.aio.AioRpcError(
+                    grpc.StatusCode.UNAVAILABLE, grpc.aio.Metadata(), grpc.aio.Metadata(), details="connection lost"
                 )
             return type(answer).FromString(answer.SerializeToString())
 

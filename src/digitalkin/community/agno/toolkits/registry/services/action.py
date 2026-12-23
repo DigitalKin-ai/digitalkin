@@ -588,9 +588,9 @@ class UpdateServiceAction(UpdateAction, LiteralEscapes, DescribedContent):
     carries a new map, as create does; the stored one is replaced by it.
 
     Scope: rewrites the whole configuration and the whole structure map, and sets the name (required: send the
-    current one to keep it; while a draft is open only the current one is accepted, rename after
-    ``publish_draft``); the documentation changes only when given. Cuts a new version; visibility and
-    history are kept.
+    current one to keep it; while a draft is open only the current one is accepted, pass the new one to
+    ``publish_draft``); the documentation changes only when given. Writes into the open draft, else cuts a new
+    version; visibility and history are kept.
     """
 
     structure: dict[str, str] = Field(
@@ -614,19 +614,19 @@ class UpdateServiceAction(UpdateAction, LiteralEscapes, DescribedContent):
         async with ctx.lock(self.setup_id):
             setup = await ctx.ensure_kind(self.setup_id)
             await ctx.validate_content(setup.module_id, self.content, setup.current_setup_version.content)
-            base, self._target = await ctx.base(setup)
-            if self._target.target == "draft" and self.name != setup.name:
+            if self.name != setup.name and ctx.owns_draft(setup):
                 # TODO(validate): DRAFT-NO-RENAME an update renaming a service while its draft is open is refused
                 logger.info(
                     "[VALIDATE DRAFT-NO-RENAME] %s: rename refused while draft %s is open",
                     self.setup_id,
-                    self._target.draft_id,
+                    setup.draft_setup_version_id,
                 )
                 msg = (
                     f"a draft is open on {self.setup_id}: send its current name {setup.name!r}, "
                     "and pass the new name to publish_draft"
                 )
                 raise ValueError(msg)
+            base, self._target = await ctx.base(setup)
             write = await ctx.write(
                 self.setup_id,
                 self._target,
@@ -695,11 +695,11 @@ class ServiceRevisionAction(RegistryAction):
         """
         async with ctx.lock(self.setup_id):
             setup = await ctx.ensure_kind(self.setup_id)
+            if self.setup_version_id and ctx.owns_draft(setup):
+                msg = f"a draft is open on {self.setup_id}: edit the draft or publish/discard it first"
+                raise ValueError(msg)
             base, self._target = await ctx.base(setup)
             if self.setup_version_id:
-                if self._target.target == "draft":
-                    msg = f"a draft is open on {self.setup_id}: edit the draft or publish/discard it first"
-                    raise ValueError(msg)
                 base = await ctx.setup.get_setup_version({"setup_version_id": self.setup_version_id})
                 if base.setup_id != self.setup_id:
                     msg = f"{self.setup_version_id} is not a version of {self.setup_id}; refused"
@@ -1294,14 +1294,22 @@ class GenerateServiceAction(RegistryAction, LiteralEscapes):
             The receipt of the new version, each written section and each failed one.
 
         Raises:
-            ValueError: No writer model is bound, every section failed, or this mission's draft was published or
-                discarded while the sections were written.
+            ValueError: No writer model is bound, another mission holds a draft of the service, every section
+                failed, or this mission's draft was published or discarded while the sections were written.
         """
         setup = await ctx.ensure_kind(self.setup_id)
         # The draft this call writes into, seen before the sections: the save must land in that same draft.
         seen = setup.draft_setup_version_id if ctx.owns_draft(setup) else None
         if ctx.writer is None:
             msg = "generate needs a model to write the sections and none is bound; write the parts with append"
+            raise ValueError(msg)
+        target = ctx.published_target(setup)
+        if target.held_by_other_mission:
+            # Refused before the sections are written: the save could only fail.
+            msg = (
+                f"another mission holds a draft of {self.setup_id} (it expires in {target.draft_expires_in_minutes} "
+                "minutes): nothing was generated. Do not retry: wait or ask the user"
+            )
             raise ValueError(msg)
         loop = asyncio.get_running_loop()
         gate = self.gates.get(loop)
@@ -1370,8 +1378,11 @@ class SetServiceVersionAction(SetVersionAction):
         """
         # TODO(validate): SET-VERSION-LOCK a set_version during a write waits for it ([VALIDATE SERVICE-WRITE-LOCK])
         async with ctx.lock(self.setup_id):
-            saved = await super().execute(ctx)
-        self._target = DraftTarget(target="published")
+            self._target = ctx.published_target(await ctx.ensure_kind(self.setup_id))
+            saved = await ctx.setup.set_current_setup_version({
+                "setup_id": self.setup_id,
+                "setup_version_id": self.setup_version_id,
+            })
         # TODO(validate): SET-VERSION-RECEIPT a service set_version answers a receipt, not the version's content
         logger.info(
             "[VALIDATE SET-VERSION-RECEIPT] set_version: %s now serves %s", self.setup_id, self.setup_version_id
@@ -1388,7 +1399,8 @@ class OpenDraftServiceAction(RegistryAction):
     """Open a draft of a service: a working copy only this mission sees, edited by every other action.
 
     Until ``publish_draft`` the published service is untouched. Opening again resumes the open draft
-    as it is, without renewing its expiry; an expired one is renewed.
+    as it is; its hour is renewed only when under 10 minutes are left, or none. ``resumed`` is false for a new draft,
+    which starts from the published version: the edits of an earlier draft of yours that is gone are not in it.
 
     Scope: opens the draft; edits nothing.
     """
@@ -1402,7 +1414,7 @@ class OpenDraftServiceAction(RegistryAction):
         """Open this mission's draft, or resume it, from the version the mission reads.
 
         Returns:
-            The draft's id and when it expires.
+            The draft's id, whether it is the one this mission already held, and when it expires.
         """
         async with ctx.lock(self.setup_id):
             setup = await ctx.ensure_kind(self.setup_id)
@@ -1411,7 +1423,9 @@ class OpenDraftServiceAction(RegistryAction):
                 setup.draft_setup_version_id
                 and expires is not None
                 and ctx.owns_draft(setup)
-                and expires.replace(tzinfo=expires.tzinfo or dt.UTC) > dt.datetime.now(dt.UTC)
+                # Near its end the draft is written again as it is, which renews the hour.
+                and expires.replace(tzinfo=expires.tzinfo or dt.UTC)
+                > dt.datetime.now(dt.UTC) + dt.timedelta(minutes=10)
             ):
                 draft_id = setup.draft_setup_version_id
             else:
@@ -1427,11 +1441,12 @@ class OpenDraftServiceAction(RegistryAction):
                 })
                 draft_id, expires = write.setup_version_id, write.draft_expires_at
         self._target = DraftTarget(target="draft", draft_id=draft_id, draft_expires_at=expires)
-        # TODO(validate): DRAFT-OPEN open_draft opens one draft per service; called again it resumes it, writing nothing
+        # TODO(validate): DRAFT-OPEN open_draft opens one draft per service; called again it resumes it
         logger.info("[VALIDATE DRAFT-OPEN] %s: draft %s open, expires %s", self.setup_id, draft_id, expires)
         return {
             "setup_id": self.setup_id,
             "draft_id": draft_id,
+            "resumed": draft_id == setup.draft_setup_version_id,
             "expires_at": expires.isoformat() if expires else None,
             "expires_in_minutes": self._target.draft_expires_in_minutes,
         }
@@ -1460,7 +1475,10 @@ class ServiceDraftAction(RegistryAction):
             ValueError: This mission holds no draft of the setup.
         """
         if not setup.draft_setup_version_id or not ctx.owns_draft(setup):
-            msg = f"no draft of this mission is open on {self.setup_id}; open_draft first"
+            msg = (
+                f"no draft of this mission is open on {self.setup_id}; open_draft first (after a publish or "
+                "discard that failed, read the service with 'get' before: it may have been applied)"
+            )
             raise ValueError(msg)
         return setup.draft_setup_version_id
 
@@ -1490,23 +1508,38 @@ class PublishDraftServiceAction(ServiceDraftAction):
     async def execute(self, ctx: RegistryActionCtx) -> Any:
         """Cut the draft's content as a published version.
 
+        A publish whose answer was lost is sent again, and the second one finds no draft: the version the draft
+        became is then answered.
+
         Returns:
             The receipt of the published version.
+
+        Raises:
+            SetupNotFoundError: The draft was discarded, or replaced after it expired; nothing is published.
         """
         async with ctx.lock(self.setup_id):
             setup = await ctx.ensure_kind(self.setup_id)
-            draft = await ctx.setup.get_setup_version({"setup_version_id": self._held(ctx, setup)})
-            write = await ctx.setup.write_revision({
-                "setup_id": self.setup_id,
-                "name": self.name or setup.name,
-                "content": draft.content,
-                "documentation": draft.documentation,
-                "structure": draft.structure,
-                "set_as_current": self.set_as_current,
-                "draft": False,
-                "setup_version_id": draft.id,
-                "mission_id": ctx.mission_id(),
-            })
+            draft = await ctx.read_draft(self.setup_id, self._held(ctx, setup))
+            try:
+                write = await ctx.setup.write_revision({
+                    "setup_id": self.setup_id,
+                    "name": self.name or setup.name,
+                    "content": draft.content,
+                    "documentation": draft.documentation,
+                    "structure": draft.structure,
+                    "set_as_current": self.set_as_current,
+                    "draft": False,
+                    "setup_version_id": draft.id,
+                    "mission_id": ctx.mission_id(),
+                })
+            except SetupNotFoundError:
+                version = await ctx.read_draft(self.setup_id, draft.id)
+                if version.draft:
+                    raise
+                logger.info("%s: draft %s was already published as %s", self.setup_id, draft.id, version.version)
+                write = SetupWrite(
+                    setup_id=self.setup_id, setup_version_id=version.id, version=version.version, draft=False
+                )
         self._target = DraftTarget(target="published")
         # TODO(validate): DRAFT-PUBLISH publish_draft cuts exactly one version from the draft and closes it
         logger.info("[VALIDATE DRAFT-PUBLISH] %s: draft %s published as %s", self.setup_id, draft.id, write.version)
@@ -1526,7 +1559,7 @@ class DiscardDraftServiceAction(ServiceDraftAction):
     action: Literal["discard_draft"] = "discard_draft"
 
     async def execute(self, ctx: RegistryActionCtx) -> Any:
-        """Delete the draft.
+        """Delete the draft; one already gone counts as discarded (a delete whose answer was lost is sent again).
 
         Returns:
             The service id and the discarded draft's id.
@@ -1534,7 +1567,10 @@ class DiscardDraftServiceAction(ServiceDraftAction):
         async with ctx.lock(self.setup_id):
             setup = await ctx.ensure_kind(self.setup_id)
             draft_id = self._held(ctx, setup)
-            await ctx.setup.delete_setup_version({"setup_version_id": draft_id})
+            try:
+                await ctx.setup.delete_setup_version({"setup_version_id": draft_id})
+            except SetupNotFoundError:
+                logger.info("%s: draft %s was already gone", self.setup_id, draft_id)
         self._target = DraftTarget(target="published")
         # TODO(validate): DRAFT-DISCARD discard_draft removes the draft; the service reads as published again
         logger.info("[VALIDATE DRAFT-DISCARD] %s: draft %s discarded", self.setup_id, draft_id)

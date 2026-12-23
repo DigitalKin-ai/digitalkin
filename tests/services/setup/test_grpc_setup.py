@@ -1230,10 +1230,18 @@ class TestDraftsOnTheWire:
     async def test_a_refused_version_deletion_raises_its_text(self, wire: SetupWire) -> None:
         setup = await wire.client.create_setup({"name": "seeded", "content": {"v": 0}})
 
-        with pytest.raises(SetupServiceError, match="a published version cannot be deleted"):
+        with pytest.raises(ServerError, match="is published: only a draft can be deleted"):
             await wire.client.delete_setup_version({"setup_version_id": setup.current_setup_version.id})
         with pytest.raises(SetupNotFoundError, match="Setup version not found"):
             await wire.client.delete_setup_version({"setup_version_id": "setup_versions:gone"})
+
+    @pytest.mark.parametrize("fields", [{}, {"draft": True}, {"setup_version_id": "setup_versions:d"}])
+    async def test_an_empty_content_is_refused_before_any_call(self, wire: SetupWire, fields: dict[str, Any]) -> None:
+        """Horizon would answer a plain rename: a success that wrote no version."""
+        with pytest.raises(ValueError, match="keep at least one key"):
+            await wire.client.write_revision({**self.payload("setups:s1", **fields), "content": {}})
+
+        assert wire.peer.calls == []
 
     async def test_an_expired_draft_stays_its_holders_until_another_mission_writes(self, wire: SetupWire) -> None:
         setup = await wire.client.create_setup({"name": "seeded", "content": {"v": 0}})
@@ -1442,9 +1450,9 @@ class TestVersionWorkflow:
         assert len(wire.backend.versions[setup.id]) == 3
 
         # The backend deletes drafts only: neither the serving version nor a staged one goes.
-        with pytest.raises(SetupServiceError):
+        with pytest.raises(ServerError, match="only a draft can be deleted"):
             await wire.client.delete_setup_version({"setup_version_id": middle})
-        with pytest.raises(SetupServiceError):
+        with pytest.raises(ServerError, match="only a draft can be deleted"):
             await wire.client.delete_setup_version({"setup_version_id": cut.id})
         assert len(wire.backend.versions[setup.id]) == 3
 

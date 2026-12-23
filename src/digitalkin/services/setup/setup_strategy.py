@@ -392,8 +392,10 @@ class SetupStrategy(ABC):
             bool: True once deleted; a refusal is raised.
 
         Raises:
-            SetupServiceError: The version could not be deleted; the message is
-                the setup service's reason (``SetupNotFoundError`` for a missing version).
+            SetupNotFoundError: The version does not exist.
+            ServerError: The setup service refused by a gRPC status, as Horizon does for a published version
+                (``GrpcSetup``); its text is kept.
+            SetupServiceError: The deletion was refused in the answer (``GrpcSetup``) or by ``DefaultSetup``.
         """
 
     @abstractmethod

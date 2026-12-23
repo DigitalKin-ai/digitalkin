@@ -422,7 +422,7 @@ are not deprecated (source: `services/storage/default_storage.py` · `DefaultSto
 | Setup | name over 255 chars | `ValueError` | service refusal: `ServerError` | `services/setup/default_setup.py` · `DefaultSetup.create_setup`; `services/setup/grpc_setup.py` · `GrpcSetup.create_setup` |
 | Setup | version label outside 1-128 chars | `ValueError` | service refusal | `services/setup/default_setup.py` · `DefaultSetup.create_setup_version` |
 | Setup | negative page offset | `ValueError` | sent; the service decides | `services/setup/default_setup.py` · `DefaultSetup.list_setups` |
-| Setup | delete a version | refused: `SetupServiceError` (it holds no draft) | drafts only; a refusal raises `SetupServiceError` | `services/setup/default_setup.py` · `DefaultSetup.delete_setup_version` |
+| Setup | delete a version | refused: `SetupServiceError` (it holds no draft) | drafts only; a published version: `ServerError`, a missing one: `SetupNotFoundError` | `services/setup/default_setup.py` · `DefaultSetup.delete_setup_version` |
 | Setup | `ListSetups`, `CreateSetupVersion`, `UpdateSetupVersion`, `DeleteSetupVersion` | implemented | per their docstrings, the Horizon backend answers `UNIMPLEMENTED`: `ServerError` | `services/setup/grpc_setup.py` · `GrpcSetup.list_setups`, `GrpcSetup.create_setup_version` |
 | User profile | `check_resource_access` | always `True` | `NOT_FOUND`: `ResourceNotFoundError` | `services/user_profile/default_user_profile.py` · `DefaultUserProfile.check_resource_access`; `services/user_profile/grpc_user_profile.py` · `GrpcUserProfile.check_resource_access` |
 | User profile | mission cost | 0.0 | the service's value | `services/user_profile/default_user_profile.py` · `DefaultUserProfile.get_user_profile` |
