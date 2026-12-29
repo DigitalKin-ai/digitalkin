@@ -710,9 +710,9 @@ class TestMemberAcrossAHumanPause:
             ("tool_start", "call-delegate", None),
             ("subagent_start", "run-2", "analyst", None),
             ("tool_start", "call-load-0", "run-2"),
-            ("tool_end", "call-load-0", None, "run-2"),
             ("tool_start", "call-ask", None),
             ("tool_end", "call-ask", None, None),
+            ("tool_end", "call-load-0", None, "run-2"),
             ("tool_end", "call-delegate", "delegate_task_to_member(member_id=analyst, task=pricing?) completed", None),
             ("subagent_end", "run-2", None, "suspended"),
         ]

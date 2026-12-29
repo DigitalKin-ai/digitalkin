@@ -1,0 +1,126 @@
+# StartStream d'un module, vu de Redis : la prise d'une tâche (claim), son rejeu, et le consommateur injoignable.
+#
+# gRPC   : agentic_mesh_protocol.gateway.v1.GatewayService/StartStream — src/digitalkin/grpc_servers/gateway_servicer.py
+#          (StartStream, _dial_consumer, _emit_fatal_to_redis). L'adresse du consommateur vient de `x-client-address`.
+# Redis  : `idem:<task>` (claim `{process}|{mission}`), `task:<task>:stream` (entrées {pb, seq}, puis {eos: "true"}),
+#          TTL 600 s avant la fin, 360 s après — src/digitalkin/models/settings/gateway.py
+# Module : l'outil Storage — le module n'est jamais lancé (l'appel vers le consommateur échoue avant), aucun coût.
+#
+# `localhost:9` : port fermé dans le conteneur du module, donc un refus de connexion immédiat.
+id: gateway.start-stream-claim
+title: StartStream — consommateur injoignable, claim rendu, tâche rejouable
+tags: [gateway, redis, grpc]
+requires:
+  modules: ['repo:tool-storage']
+vars:
+  task_dead: 'e2e:{{ run.tag }}:dead'
+  task_bad: 'e2e:{{ run.tag }}:bad'
+  setup_id: 'setups:e2e_{{ run.tag }}_gw'
+  mission_id: 'missions:e2e_{{ run.tag }}_gw'
+cases:
+  - name: consommateur injoignable → stream.error puis fin dans le flux Redis, claim rendu
+    steps:
+      - kind: grpc
+        name: StartStream accepté (le rappel se fait ensuite)
+        target: module:repo:tool-storage
+        service: agentic_mesh_protocol.gateway.v1.GatewayService
+        method: StartStream
+        metadata: { x-client-address: 'localhost:9' }
+        request:
+          { task_id: '{{ vars.task_dead }}', setup_id: '{{ vars.setup_id }}', mission_id: '{{ vars.mission_id }}' }
+        expect:
+          - code: OK
+          - { path: '$.response.accepted', equals: true }
+          - { path: '$.response.task_id', equals: '{{ vars.task_dead }}' }
+      - kind: wait
+        name: le flux se termine (eos)
+        every_s: 1
+        timeout_s: 60
+        until:
+          kind: redis
+          command: XREVRANGE
+          key: 'task:{{ vars.task_dead }}:stream'
+          window: 1
+          expect: [{ path: '$[0].fields.eos', equals: 'true' }]
+      - kind: redis
+        name: stream.start (seq 0), une seule erreur (seq 1), une seule fin
+        command: XRANGE
+        key: 'task:{{ vars.task_dead }}:stream'
+        window: 10
+        expect:
+          - { path: '$', length: 3 }
+          - { path: '$[0].fields.seq', equals: '0' }
+          - { path: '$[1].fields.seq', equals: '1' }
+          - { path: '$[2].fields.eos', equals: 'true' }
+      - kind: redis
+        name: le flux garde un TTL (jamais une clé sans expiration)
+        command: TTL
+        key: 'task:{{ vars.task_dead }}:stream'
+        expect: [{ path: '$', gte: 1 }, { path: '$', lte: 360 }]
+      - kind: wait
+        name: le claim est rendu
+        every_s: 1
+        timeout_s: 20
+        until:
+          kind: redis
+          command: EXISTS
+          key: 'idem:{{ vars.task_dead }}'
+          expect: [{ path: '$', equals: 0 }]
+
+  - name: la même tâche se rejoue, sans l'erreur du premier essai
+    steps:
+      - kind: grpc
+        name: second StartStream accepté
+        target: module:repo:tool-storage
+        service: agentic_mesh_protocol.gateway.v1.GatewayService
+        method: StartStream
+        metadata: { x-client-address: 'localhost:9' }
+        request:
+          { task_id: '{{ vars.task_dead }}', setup_id: '{{ vars.setup_id }}', mission_id: '{{ vars.mission_id }}' }
+        expect:
+          - code: OK
+          - { path: '$.response.accepted', equals: true }
+      - kind: wait
+        name: un flux neuf — 3 entrées, pas 6
+        every_s: 1
+        timeout_s: 60
+        until:
+          kind: redis
+          command: XRANGE
+          key: 'task:{{ vars.task_dead }}:stream'
+          window: 10
+          expect:
+            - { path: '$', length: 3 }
+            - { path: '$[2].fields.eos', equals: 'true' }
+
+  - name: 'adresse de rappel {{ item.cas }} → refusée, rien dans Redis'
+    each:
+      - { cas: sans port, address: 'worker' }
+      - { cas: hors plage, address: 'worker:70000' }
+      - { cas: joker 0.0.0.0, address: '0.0.0.0:50051' }
+    steps:
+      - kind: grpc
+        target: module:repo:tool-storage
+        service: agentic_mesh_protocol.gateway.v1.GatewayService
+        method: StartStream
+        metadata: { x-client-address: '{{ item.address }}' }
+        request:
+          { task_id: '{{ vars.task_bad }}', setup_id: '{{ vars.setup_id }}', mission_id: '{{ vars.mission_id }}' }
+        expect:
+          - code: OK
+          - { path: '$.response.accepted', equals: false }
+      - kind: redis
+        name: aucun flux créé
+        command: EXISTS
+        key: 'task:{{ vars.task_bad }}:stream'
+        expect: [{ path: '$', equals: 0 }]
+      - kind: redis
+        name: aucun claim posé
+        command: EXISTS
+        key: 'idem:{{ vars.task_bad }}'
+        expect: [{ path: '$', equals: 0 }]
+teardown:
+  - kind: redis
+    name: flux de la tâche de test (clé créée par ce scénario)
+    command: DEL
+    key: 'task:{{ vars.task_dead }}:stream'

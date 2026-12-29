@@ -1,0 +1,42 @@
+# Seed direct : la création par un kin est testée dans services/create.yaml. Module de type SERVICE, setup READY, une
+# version publiée 1.0.0 courante, comme en laisse CreateSetup.
+description: Service publié en 1.0.0, avec sa carte de structure ; retiré par drop_service
+params:
+  slug: { description: suffixe unique dans le scénario }
+  as: { default: member }
+  visibility: { default: PRIVATE }
+outputs: [setup_id, version_id]
+steps:
+  - kind: db
+    name: seed du service
+    vars:
+      key: 'e2e_{{ run.tag }}_{{ params.slug }}'
+      owner: '{{ id[params.as].user_id }}'
+      org: '{{ id[params.as].org_id }}'
+      visibility: '{{ params.visibility }}'
+    query: |
+      LET $module = type::record(string::concat('modules:', $key));
+      LET $setup = type::record(string::concat('setups:', $key));
+      LET $version = type::record(string::concat('setup_versions:', $key, '_v1'));
+      CREATE $module SET name = $key, module_type = 'SERVICE', status = 'READY', version = '0.0.1',
+        visibility = 'PRIVATE', organization_id = type::record($org), owner_id = type::record($owner),
+        input_schema = '{}', output_schema = '{}', secret_schema = '{}', setup_config_schema = '{}',
+        setup_schema = '{}', cost_schema = '{}';
+      CREATE $setup SET name = $key, module_id = $module, status = 'READY', visibility = $visibility,
+        organization_id = type::record($org), owner_id = type::record($owner);
+      CREATE $version SET setup_id = $setup, version = '1.0.0', documentation = 'Service de test e2e',
+        content = {
+          llm: { model: 'petit', temperature: 0.2 },
+          catalog: { products: [{ sku: 'A1', price: 10 }, { sku: 'B2', price: 20 }] },
+          note: 'texte publié'
+        },
+        structure = {
+          'llm.temperature': 'Température du modèle',
+          'catalog.products': 'Produits du catalogue',
+          note: 'Note libre'
+        };
+      UPDATE $setup SET current_setup_version_id = $version;
+      RETURN { setup_id: <string> $setup, version_id: <string> $version };
+    save: { setup_id: '$[0].setup_id', version_id: '$[0].version_id' }
+    expect:
+      - { path: '$[0].setup_id', matches: '^setups:' }

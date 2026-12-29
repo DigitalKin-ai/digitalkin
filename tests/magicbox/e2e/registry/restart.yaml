@@ -1,0 +1,42 @@
+# Un module redémarré se réinscrit sous le même id : aucun doublon, et les kins existants continuent de marcher.
+#
+# SDK : ModuleServer (inscription à chaque démarrage, « Module registered successfully »), canaux gRPC du back rouverts.
+id: registry.restart
+title: Redémarrer un outil le réinscrit sans doublon, ses kins servent toujours
+tags: [registry, resilience, m2m, kin, db]
+requires:
+  identities: [member]
+  modules: ['repo:archetype-ada', 'repo:tool-rag-methods', 'repo:tool-storage']
+  disruptive: true
+setup:
+  - { use: kin_storage, save: { kin: $.kin_id, tool: $.tool } }
+cases:
+  - name: redémarrage → même id, ligne rafraîchie, appel d'outil servi
+    steps:
+      - kind: db
+        vars: { module: '{{ module("repo:tool-storage").module_id }}' }
+        query: |
+          LET $row = (SELECT name, updated_at FROM type::record($module))[0];
+          RETURN { at: <string> $row.updated_at, twins: array::len((SELECT id FROM modules WHERE name = $row.name)) };
+        save: { before: '$[0].at', twins: '$[0].twins' }
+      - { kind: service, service: 'repo:tool-storage', action: restart }
+      - kind: wait
+        name: la ligne du registre est réécrite
+        every_s: 2
+        timeout_s: 60
+        until:
+          kind: db
+          vars: { module: '{{ module("repo:tool-storage").module_id }}', before: '{{ saved.before }}' }
+          query: |
+            LET $row = (SELECT name, updated_at FROM type::record($module))[0];
+            RETURN { fresh: <string> $row.updated_at != $before,
+              twins: array::len((SELECT id FROM modules WHERE name = $row.name)) };
+          expect:
+            - { path: '$[0].fresh', equals: true }
+            - { path: '$[0].twins', same_as: '{{ saved.twins }}' }
+      - use: call_tool
+        with:
+          kin: '{{ saved.kin }}'
+          tool: '{{ saved.tool }}__write_json'
+          args: '{"collection": "e2e", "record_id": "reprise", "content": {"n": 1}}'
+          says: 'Record written: e2e/reprise'

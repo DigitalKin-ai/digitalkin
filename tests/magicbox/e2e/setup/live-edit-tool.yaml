@@ -1,0 +1,50 @@
+# Modifier un outil : le module de l'outil suit sa nouvelle configuration dès l'appel suivant, sans attendre son cache.
+#
+# SDK : le même cache de 600 s et le même retrait que pour un kin (setup/live-edit), mais dans le processus de l'outil :
+#       c'est lui qui applique ses droits, le kin n'est ni reconfiguré ni redémarré.
+# Back : PATCH /v1/tools/setups/:id/setup {config}, puis ConfigSetupModule.
+id: setup.live-edit-tool
+title: Les droits modifiés d'un outil s'appliquent dès l'appel suivant
+tags: [setup, m2m, kin, db]
+requires:
+  identities: [member]
+  modules: ['repo:archetype-ada', 'repo:tool-rag-methods', 'repo:tool-storage']
+setup:
+  - { use: kin_storage, save: { kin: $.kin_id, tool: $.tool, tool_id: $.tool_id } }
+cases:
+  - name: droits de l'outil élargis → l'appel refusé juste avant est accepté
+    steps:
+      - use: call_tool
+        with:
+          kin: '{{ saved.kin }}'
+          tool: '{{ saved.tool }}__write_json'
+          args: '{"collection": "ouverte", "record_id": "a", "content": {"n": 1}}'
+          says: "Write access denied for collection 'ouverte'"
+        save: { mission_tool: $.mission_id }
+      - kind: http
+        as: member
+        method: PATCH
+        path: '/v1/tools/setups/{{ saved.tool_id | urlencode }}/setup'
+        json:
+          config: { write_collections: [e2e, ouverte], read_collections: [tool_output, e2e, ouverte] }
+        expect:
+          - status: 200
+      - kind: wait
+        every_s: 2
+        timeout_s: 120
+        until:
+          kind: db
+          vars: { tool: '{{ saved.tool_id }}' }
+          query: |
+            SELECT status, current_setup_version_id.content.write_collections AS collections
+              FROM type::record($tool);
+          expect:
+            - { path: '$[0].status', equals: READY }
+            - { path: '$[0].collections', contains: ouverte }
+      - use: call_tool
+        with:
+          kin: '{{ saved.kin }}'
+          mission: '{{ saved.mission_tool }}'
+          tool: '{{ saved.tool }}__write_json'
+          args: '{"collection": "ouverte", "record_id": "b", "content": {"n": 2}}'
+          says: 'Record written: ouverte/b'

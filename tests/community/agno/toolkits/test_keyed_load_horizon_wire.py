@@ -99,7 +99,8 @@ class TestLoadByAMapKey:
     @pytest.mark.parametrize(
         ("key", "refusal"),
         [
-            ('["readme"]', "[gRPC-client:SetupService.GetSetup] [NOT_FOUND] Setup {} has no structure key readme"),
+            # Never Horizon's raw gRPC refusal (DEV-1154): the model reads the same "no path" either way.
+            ('["readme"]', 'setup_id = {}: no path ["readme"] in the configuration'),
             ('["readme.md"]', 'setup_id = {}: no path ["readme.md"] in the configuration'),
         ],
         ids=["sent-and-refused-by-horizon", "read-whole-and-refused-here"],
@@ -110,6 +111,14 @@ class TestLoadByAMapKey:
         refused = await stage.call(LoadServiceAction(setup_id=setup_id, key=key))
 
         assert refused["error"] == refusal.format(setup_id)
+
+    @pytest.mark.regression
+    async def test_a_dotted_list_index_loads(self, stage: Stage) -> None:
+        setup_id = await stage.service()
+
+        loaded = await stage.call(LoadServiceAction(setup_id=setup_id, key="items.1.title"))
+
+        assert list(loaded["output"].values()) == ["t1"]
 
     async def test_a_keyed_load_of_a_tool_answers_the_kind_refusal_whatever_its_keys(self, stage: Stage) -> None:
         stage.wire.backend.module_id = "modules:tool"

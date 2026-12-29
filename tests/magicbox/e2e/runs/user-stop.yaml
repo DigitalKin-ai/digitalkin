@@ -1,0 +1,83 @@
+# Arrêt par l'utilisateur au milieu d'une réponse : le run se termine proprement et la conversation n'oublie rien.
+#
+# SDK  : SendSignal(cancel) → pierre tombale `cancel:<task>` + pub/sub ; BaseModule.stop (messages ouverts fermés,
+#        RUN_FINISHED `cancelled`, puis stream.cancelled et stream.end) ; StorageDb.keep_request (la demande d'un run
+#        coupé reste dans l'historique du modèle).
+# Back : le statut `stopped` et l'historique sont couverts par sa suite (chat/stream-errors) ; ici, ce que fait le SDK.
+id: runs.user-stop
+title: Arrêter une réponse en cours, puis reprendre la conversation
+tags: [runs, cancel, redis, kin, db]
+requires:
+  identities: [member]
+  modules: ['repo:archetype-ada', 'repo:tool-rag-methods']
+setup:
+  - { use: kin, save: { kin: $.kin_id } }
+cases:
+  - name: arrêt pendant le texte → message fermé, fin « cancelled », aucun RUN_ERROR
+    steps:
+      - kind: kin_chat
+        as: member
+        kin: '{{ saved.kin }}'
+        message: >-
+          Le mot de code de cette conversation est ZEBRE{{ run.tag }}. Sans aucun outil, écris un texte d'environ
+          1500 mots sur l'histoire de l'imprimerie.
+        until: started
+        timeout_s: 120
+        save: { mission: '$.mission_id', run: '$.run_id' }
+      - kind: wait
+        name: le texte est en train d'arriver
+        every_s: 1
+        timeout_s: 90
+        until:
+          kind: redis
+          command: XLEN
+          key: 'task:{{ saved.run }}:stream'
+          expect: [{ path: '$', gte: 15 }]
+      - kind: http
+        as: member
+        method: POST
+        path: '/v1/kins/{{ saved.kin | urlencode }}/missions/{{ saved.mission | urlencode }}/stop'
+        expect:
+          - status: 200
+      - kind: kin_wait
+        run: '{{ saved.run }}'
+        timeout_s: 60
+        expect:
+          - status: terminé
+          - { path: '$.event_types', sequence: [TEXT_MESSAGE_START, TEXT_MESSAGE_END, RUN_FINISHED] }
+          - { path: '$.event_types', last: RUN_FINISHED }
+          - { path: "$.event_types[?(@=='RUN_ERROR')]", count: 0 }
+          - { path: "$.events[?(@.type=='RUN_FINISHED')].outcome.type", equals: cancelled }
+
+  - name: derrière — pierre tombale posée par la mission, flux clos, run « stopped »
+    steps:
+      - kind: redis
+        command: TTL
+        key: 'cancel:{{ saved.run }}'
+        expect: [{ path: '$', gte: 1 }, { path: '$', lte: 600 }]
+      - kind: redis
+        command: XREVRANGE
+        key: 'task:{{ saved.run }}:stream'
+        window: 1
+        expect: [{ path: '$[0].fields.eos', equals: 'true' }]
+      - kind: wait
+        every_s: 2
+        timeout_s: 30
+        until:
+          kind: db
+          vars: { run: '{{ saved.run }}' }
+          query: SELECT status, error_code FROM messages WHERE run_id = $run;
+          expect:
+            - { path: '$[0].status', equals: stopped }
+            - { path: '$[0].error_code', type: 'null' }
+
+  - name: message suivant → un nouveau run, et le kin se souvient de la demande arrêtée
+    steps:
+      - kind: kin_chat
+        as: member
+        kin: '{{ saved.kin }}'
+        mission: '{{ saved.mission }}'
+        message: Sans outil, redonne uniquement le mot de code que je t'ai donné au début de cette conversation.
+        expect:
+          - status: terminé
+          - { path: '$.text', contains: 'ZEBRE{{ run.tag }}' }

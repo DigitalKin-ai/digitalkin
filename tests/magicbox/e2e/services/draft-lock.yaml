@@ -1,0 +1,106 @@
+# Verrou d'édition : tant qu'une autre mission tient un brouillon, le kin ne peut rien écrire, et le sait.
+#
+# SDK  : base.py (`base` : le brouillon d'une autre mission n'est jamais lu, `held_by_other_mission` le signale ;
+#        `_guard` : le refus du back arrive au modèle comme résultat d'outil, jamais comme une erreur de run).
+# Back : UpdateSetup → FAILED_PRECONDITION tant que le brouillon n'est ni publié, ni supprimé, ni expiré (1 h).
+#
+# L'autre mission est une tâche seedée qui appelle le provider : pas de second modèle à piloter.
+id: services.draft-lock
+title: Un brouillon tenu par une autre mission bloque l'écriture d'un kin, et ne fuit pas
+tags: [services, drafts, kin, grpc, db]
+requires:
+  identities: [member]
+  modules: ['repo:archetype-ada', 'repo:tool-rag-methods']
+setup:
+  - { use: kin, save: { kin: $.kin_id } }
+  - { use: service, with: { slug: lk }, save: { svc: $.setup_id } }
+  - kind: task
+    name: l'autre mission
+    as: member
+    setup: '{{ saved.svc }}'
+    save: { other: '$.task_id' }
+  - kind: grpc
+    name: l'autre mission ouvre un brouillon
+    target: provider
+    service: agentic_mesh_protocol.setup.v1.SetupService
+    method: UpdateSetup
+    task: '{{ saved.other }}'
+    request:
+      setup_id: '{{ saved.svc }}'
+      revision: { content: { note: 'brouillon-secret-{{ run.tag }}' } }
+      draft: true
+    save: { draft: '$.response.setup_version_id' }
+    expect:
+      - code: OK
+cases:
+  - name: get → le kin lit la version publiée, avertie qu'une autre mission édite
+    steps:
+      - use: call_tool
+        with:
+          kin: '{{ saved.kin }}'
+          tool: services_manager
+          args: '{"action": {"action": "get", "setup_id": "{{ saved.svc }}"}}'
+          says: '"held_by_other_mission": true'
+          also: '"target": "published"'
+        save: { mission: $.mission_id }
+      - kind: db
+        name: rien du brouillon d'autrui n'est arrivé dans la conversation
+        vars: { mission: '{{ saved.mission }}', secret: 'brouillon-secret-{{ run.tag }}' }
+        query: |
+          SELECT status, string::contains(<string> events, $secret) AS leaked FROM messages
+            WHERE mission_id = type::record($mission);
+        expect:
+          - rows: 1
+          - { path: '$[0].leaked', equals: false }
+
+  - name: '{{ item.action }} → refusé avec la raison du back, rien n''est écrit'
+    each:
+      - { action: open_draft, reste: '' }
+      - { action: patch, reste: ', "path": "note", "value": "écrit par le kin", "structure": {"note": "Note"}' }
+      - { action: remove, reste: ', "path": "note"' }
+    steps:
+      - use: call_tool
+        with:
+          kin: '{{ saved.kin }}'
+          mission: '{{ saved.mission }}'
+          tool: services_manager
+          args: '{"action": {"action": "{{ item.action }}", "setup_id": "{{ saved.svc }}"{{ item.reste }}} }'
+          says: Une autre version de ce service
+          also: '"success": false'
+      - kind: db
+        vars: { svc: '{{ saved.svc }}' }
+        query: '{{ vars.service_state }}'
+        expect:
+          - { path: '$[0].versions', equals: ['1.0.0'] }
+          - { path: '$[0].content.note', equals: texte publié }
+          - { path: '$[0].drafts', equals: 1 }
+          - { path: '$[0].draft_content.note', equals: 'brouillon-secret-{{ run.tag }}' }
+
+  - name: l'autre mission supprime son brouillon → le même patch passe
+    steps:
+      - kind: grpc
+        target: provider
+        service: agentic_mesh_protocol.setup.v1.SetupVersionService
+        method: DeleteSetupVersion
+        task: '{{ saved.other }}'
+        request: { setup_version_id: '{{ saved.draft }}' }
+        expect:
+          - code: OK
+      - use: call_tool
+        with:
+          kin: '{{ saved.kin }}'
+          mission: '{{ saved.mission }}'
+          tool: services_manager
+          args: >-
+            {"action": {"action": "patch", "setup_id": "{{ saved.svc }}", "path": "note",
+            "value": "écrit par le kin", "structure": {"note": "Note"}}}
+          says: '"success": true'
+      - kind: db
+        vars: { svc: '{{ saved.svc }}' }
+        query: '{{ vars.service_state }}'
+        expect:
+          - { path: '$[0].versions', length: 2 }
+          - { path: '$[0].content.note', equals: écrit par le kin }
+          - { path: '$[0].drafts', equals: 0 }
+teardown:
+  - { use: drop_service, with: { slug: lk } }

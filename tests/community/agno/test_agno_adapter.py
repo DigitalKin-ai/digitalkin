@@ -13,6 +13,7 @@ import logging
 import re
 import sys
 from dataclasses import dataclass
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import Mock
 
@@ -1682,6 +1683,8 @@ class TestToolCalls:
             *adapter.to_digitalkin_events(
                 lead.paused([Speaker.tool("t3", name, tool_args=args, external_execution_required=True)])
             ),
+            # A load call closes later than its pause: here, at the end of the stream.
+            *adapter.flush(),
         ]
 
         assert [
@@ -1855,6 +1858,12 @@ class TestPause:
         ]
         assert trace.flush(adapter) == []
 
+    @staticmethod
+    def resolve_loads(adapter: AgnoStreamAdapter, *call_ids: str) -> None:
+        """What the runner does before it resumes: the loads have their results."""
+        tools = [Speaker.tool(i, "load_manager", result="{}", external_execution_required=True) for i in call_ids]
+        adapter.settle_loads(SimpleNamespace(tools=tools, requirements=[]))
+
     def test_a_pause_resolved_in_process_leaves_no_trace_and_the_delegation_reports_the_real_answer(self) -> None:
         """The runner continues the member itself: same delegation, closed with what the member returned."""
         team = Speaker("t1", name="Crew", ident="crew", team=True)
@@ -1871,6 +1880,7 @@ class TestPause:
             team.paused(),
         )
 
+        self.resolve_loads(adapter, "load-1")
         adapter.resume()
         rows = trace.feed(
             adapter,
@@ -1915,6 +1925,7 @@ class TestPause:
             team.paused(),
         )
 
+        self.resolve_loads(adapter, "load-1")
         adapter.resume()
         rows = trace.feed(adapter, second.continued(), second.completed("y-answer"), team.completed("both"))
 
@@ -1940,6 +1951,7 @@ class TestPause:
             team.paused(),
         )
 
+        self.resolve_loads(adapter, "load-1")
         adapter.resume()
         rows = trace.feed(
             adapter,
@@ -1983,6 +1995,7 @@ class TestPause:
             == []
         )
 
+        self.resolve_loads(adapter, "load-a", "load-b")
         adapter.resume()
         rows = trace.feed(
             adapter,

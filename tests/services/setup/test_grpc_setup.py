@@ -289,12 +289,6 @@ class TestRequestsOnTheWire:
                 id="update-version-clearing-values",
             ),
             pytest.param(
-                lambda client, ids: client.delete_setup_version({"setup_version_id": ids["staged"]}),
-                "DeleteSetupVersion",
-                lambda ids: setup_version_dto_pb2.DeleteSetupVersionRequest(setup_version_id=ids["staged"]),
-                id="delete-version",
-            ),
-            pytest.param(
                 # The proto floors limit at 1: an unset or zero limit must not reach the wire as 0.
                 lambda client, ids: client.list_setup_versions({"setup_id": ids["setup"], "limit": 0}),
                 "ListSetupVersions",
@@ -448,6 +442,7 @@ class TestResultsFromTheBackend:
                 "id": "setup_versions:0002",
                 "setup_id": "setups:0001",
                 "version": "1.0.0",
+                "draft": False,
                 "documentation": "the house voice",
                 "content": content,
                 "structure": {"llm.provider": "which backend routes the call"},
@@ -455,6 +450,9 @@ class TestResultsFromTheBackend:
             },
             "status": RegistrySetupStatus.READY,
             "visibility": Visibility.PRIVATE,
+            "draft_setup_version_id": None,
+            "draft_mission_id": None,
+            "draft_expires_at": None,
         }
 
     @pytest.mark.parametrize(
@@ -659,33 +657,27 @@ class TestResultsFromTheBackend:
         assert type(refused.value) is SetupServiceError
         assert str(refused.value) == f"records:r1: {code} {detail}"
 
-    @pytest.mark.parametrize(
-        ("method", "rpc", "payload"),
-        [
-            ("delete_setup", "DeleteSetup", {"setup_id": "setups:s1"}),
-            ("delete_setup_version", "DeleteSetupVersion", {"setup_version_id": "setup_versions:v1"}),
-        ],
-    )
     @pytest.mark.parametrize("code", ["NOT_FOUND", "FAILED_PRECONDITION", "PERMISSION_DENIED"])
-    async def test_a_refused_deletion_is_false_and_logged_with_its_reason(
-        self,
-        wire: SetupWire,
-        caplog: pytest.LogCaptureFixture,
-        method: str,
-        rpc: str,
-        payload: dict[str, Any],
-        code: str,
+    async def test_a_refused_setup_deletion_is_false_and_logged_with_its_reason(
+        self, wire: SetupWire, caplog: pytest.LogCaptureFixture, code: str
     ) -> None:
-        wire.peer.answer(rpc, SetupWire.RESPONSES[rpc](result=SetupWire.refusal("records:r1", code, "kept")))
+        wire.peer.answer("DeleteSetup", setup_dto_pb2.DeleteSetupResponse(result=SetupWire.refusal("r1", code, "kept")))
 
         with caplog.at_level(logging.WARNING, logger="digitalkin"):
-            deleted = await operator.methodcaller(method, payload)(wire.client)
+            deleted = await wire.client.delete_setup({"setup_id": "setups:s1"})
 
         assert deleted is False
-        (identifier,) = payload.values()
         assert [r.getMessage() for r in caplog.records if "deletion refused" in r.getMessage()] == [
-            f"Setup{' version' if 'version' in method else ''} '{identifier}' deletion refused: {code} kept"
+            f"Setup 'setups:s1' deletion refused: {code} kept"
         ]
+
+    @pytest.mark.parametrize("code", ["NOT_FOUND", "FAILED_PRECONDITION", "PERMISSION_DENIED"])
+    async def test_a_refused_version_deletion_raises_its_reason(self, wire: SetupWire, code: str) -> None:
+        refusal = SetupWire.refusal("setup_versions:v1", code, "kept")
+        wire.peer.answer("DeleteSetupVersion", setup_version_dto_pb2.DeleteSetupVersionResponse(result=refusal))
+
+        with pytest.raises(SetupServiceError, match=f"setup_versions:v1: {code} kept"):
+            await wire.client.delete_setup_version({"setup_version_id": "setup_versions:v1"})
 
     async def test_a_page_keeps_its_readable_setups_in_order_and_the_backend_total(
         self, wire: SetupWire, caplog: pytest.LogCaptureFixture
@@ -1039,6 +1031,237 @@ class TestGuardBoundaries:
         assert (version.content, version.documentation) == (content, "d" * 300)
 
 
+@pytest.mark.contract
+class TestDraftsOnTheWire:
+    """``write_revision`` sends the draft fields and the mission header, and reads no content back."""
+
+    @staticmethod
+    def payload(setup_id: str, **fields: Any) -> dict[str, Any]:
+        return {"setup_id": setup_id, "name": "n", "content": {"v": 1}, "mission_id": "missions:m1", **fields}
+
+    async def test_write_revision_sends_draft_fields_and_mission_header(self, wire: SetupWire) -> None:
+        setup = await wire.client.create_setup({"name": "seeded", "content": {"v": 0}})
+        wire.peer.calls.clear()
+        wire.peer.metadata.clear()
+
+        opened = await wire.client.write_revision(self.payload(setup.id, draft=True, documentation="doc"))
+        await wire.client.write_revision(
+            self.payload(setup.id, draft=True, setup_version_id=opened.setup_version_id, set_as_current=False)
+        )
+
+        revision = setup_messages_pb2.SetupRevision(content={"v": 1}, documentation="doc")
+        assert wire.peer.calls[0] == (
+            "UpdateSetup",
+            setup_dto_pb2.UpdateSetupRequest(
+                setup_id=setup.id, revision=revision, set_as_current=False, draft=True, return_content=False
+            ),
+        )
+        assert not wire.peer.calls[0][1].HasField("name")
+        assert wire.peer.calls[1][1].setup_version_id == opened.setup_version_id
+        assert [meta["x-mission-id"] for meta in wire.peer.metadata] == ["missions:m1", "missions:m1"]
+
+
+    async def test_draft_write_returns_the_expiry_it_set(self, wire: SetupWire) -> None:
+        setup = await wire.client.create_setup({"name": "seeded", "content": {"v": 0}})
+
+        written = await wire.client.write_revision(self.payload(setup.id, draft=True))
+        held = await wire.client.get_setup({"setup_id": setup.id})
+        published = await wire.client.write_revision(
+            self.payload(setup.id, setup_version_id=written.setup_version_id)
+        )
+
+        assert written.draft_expires_at is not None
+        assert written.draft_expires_at == held.draft_expires_at
+        assert published.draft_expires_at is None
+
+    async def test_non_draft_write_without_mission_sends_no_mission_header(self, wire: SetupWire) -> None:
+        setup = await wire.client.create_setup({"name": "seeded", "content": {"v": 0}})
+        wire.peer.metadata.clear()
+
+        await wire.client.write_revision(self.payload(setup.id, mission_id=""))
+
+        assert [meta.get("x-mission-id") for meta in wire.peer.metadata] == [None]
+
+    async def test_non_draft_write_keeps_set_as_current(self, wire: SetupWire) -> None:
+        setup = await wire.client.create_setup({"name": "seeded", "content": {"v": 0}})
+        wire.peer.calls.clear()
+
+        written = await wire.client.write_revision(self.payload(setup.id, mission_id=""))
+
+        request = wire.peer.calls[0][1]
+        assert (request.set_as_current, request.draft, request.return_content) == (True, False, False)
+        assert (
+            await wire.client.get_setup({"setup_id": setup.id})
+        ).current_setup_version.id == written.setup_version_id
+
+    async def test_write_revision_returns_written_id_without_content(self, wire: SetupWire, caplog: Any) -> None:
+        setup = await wire.client.create_setup({"name": "seeded", "content": {"v": 0}})
+
+        with caplog.at_level(logging.INFO):
+            opened = await wire.client.write_revision(self.payload(setup.id, draft=True))
+            published = await wire.client.write_revision(
+                self.payload(setup.id, setup_version_id=opened.setup_version_id, set_as_current=True)
+            )
+
+        assert (opened.setup_id, opened.version, opened.draft) == (setup.id, "", True)
+        assert opened.setup_version_id.startswith("setup_versions:")
+        assert (published.setup_version_id, published.version, published.draft) == (
+            opened.setup_version_id,
+            "1.0.1",
+            False,
+        )
+        served = await wire.client.get_setup({"setup_id": setup.id})
+        assert served.current_setup_version.id == published.setup_version_id
+        assert served.current_setup_version.content == {"v": 1}
+        assert caplog.text.count("[VALIDATE SETUP-WRITE-LEAN]") == 2
+
+    async def test_publish_without_set_as_current_keeps_the_serving_version(self, wire: SetupWire) -> None:
+        setup = await wire.client.create_setup({"name": "seeded", "content": {"v": 0}})
+        opened = await wire.client.write_revision(self.payload(setup.id, draft=True))
+
+        published = await wire.client.write_revision(
+            self.payload(setup.id, setup_version_id=opened.setup_version_id, set_as_current=False)
+        )
+
+        page = await wire.client.list_setup_versions({"setup_id": setup.id})
+        assert page.current_setup_version_id == setup.current_setup_version.id
+        # The label is read off the setup's current version, so a version published without
+        # set_as_current is answered with its id only.
+        assert (published.version, published.draft) == ("", False)
+        assert published.setup_version_id in [version.id for version in page.setup_versions]
+
+    async def test_get_setup_reads_draft_fields(self, wire: SetupWire) -> None:
+        setup = await wire.client.create_setup({"name": "seeded", "content": {"v": 0}})
+        assert (setup.draft_setup_version_id, setup.draft_mission_id, setup.draft_expires_at) == (None, None, None)
+        opened = await wire.client.write_revision(self.payload(setup.id, draft=True))
+
+        served = await wire.client.get_setup({"setup_id": setup.id})
+
+        assert served.current_setup_version.id == setup.current_setup_version.id
+        assert (served.draft_setup_version_id, served.draft_mission_id) == (opened.setup_version_id, "missions:m1")
+        assert served.draft_expires_at is not None
+        draft = await wire.client.get_setup_version({"setup_version_id": opened.setup_version_id})
+        assert (draft.draft, draft.version, draft.content) == (True, "", {"v": 1})
+        listed = await wire.client.list_setup_versions({"setup_id": setup.id})
+        assert [version.id for version in listed.setup_versions] == [setup.current_setup_version.id]
+
+    async def test_failed_precondition_text_reaches_caller(self, wire: SetupWire) -> None:
+        setup = await wire.client.create_setup({"name": "seeded", "content": {"v": 0}})
+        text = "another version of this setup is already being edited. Do not retry: ask the user"
+        wire.peer.answer("UpdateSetup", (grpc.StatusCode.FAILED_PRECONDITION, text))
+
+        with pytest.raises(ServerError) as refused:
+            await wire.client.write_revision(self.payload(setup.id, draft=True))
+
+        assert text in str(refused.value)
+
+    async def test_another_missions_draft_refuses_and_a_stale_id_is_not_found(self, wire: SetupWire) -> None:
+        setup = await wire.client.create_setup({"name": "seeded", "content": {"v": 0}})
+        opened = await wire.client.write_revision(self.payload(setup.id, draft=True))
+
+        with pytest.raises(ServerError, match="already being edited"):
+            await wire.client.write_revision(self.payload(setup.id, draft=True, mission_id="missions:m2"))
+        with pytest.raises(ServerError, match="already being edited"):
+            await wire.client.write_revision(self.payload(setup.id, mission_id="missions:m2"))
+        with pytest.raises(SetupNotFoundError):
+            await wire.client.write_revision(self.payload(setup.id, draft=True, setup_version_id="setup_versions:gone"))
+        assert await wire.client.delete_setup_version({"setup_version_id": opened.setup_version_id}) is True
+        assert (await wire.client.get_setup({"setup_id": setup.id})).draft_setup_version_id is None
+
+    async def test_a_draft_write_without_a_mission_never_reaches_the_wire(self, wire: SetupWire) -> None:
+        setup = await wire.client.create_setup({"name": "seeded", "content": {"v": 0}})
+        wire.peer.calls.clear()
+
+        with pytest.raises(ValueError, match="mission_id"):
+            await wire.client.write_revision(self.payload(setup.id, draft=True, mission_id=""))
+
+        assert wire.peer.calls == []
+
+    async def test_a_draft_write_never_renames_and_a_publish_does(self, wire: SetupWire) -> None:
+        setup = await wire.client.create_setup({"name": "seeded", "content": {"v": 0}})
+
+        opened = await wire.client.write_revision(self.payload(setup.id, draft=True, name="draft name"))
+        drafted = await wire.client.get_setup({"setup_id": setup.id})
+        await wire.client.write_revision(
+            self.payload(setup.id, setup_version_id=opened.setup_version_id, name="published name")
+        )
+
+        assert drafted.name == "seeded"
+        assert (await wire.client.get_setup({"setup_id": setup.id})).name == "published name"
+
+    @pytest.mark.parametrize("set_as_current", [True, False])
+    async def test_an_older_back_without_the_written_id_falls_back_to_the_current_version(
+        self, wire: SetupWire, caplog: Any, set_as_current: bool
+    ) -> None:
+        served = wire.setup_message(
+            "setups:s1",
+            current_setup_version=wire.version_message("setup_versions:v9", "setups:s1", version="1.0.9"),
+        )
+        wire.peer.answer(
+            "UpdateSetup",
+            setup_dto_pb2.UpdateSetupResponse(
+                result=setup_messages_pb2.SetupResult(identifier="setups:s1", setup=served)
+            ),
+        )
+
+        with caplog.at_level(logging.INFO):
+            written = await wire.client.write_revision(
+                self.payload("setups:s1", mission_id="", set_as_current=set_as_current)
+            )
+
+        if set_as_current:
+            assert (written.setup_version_id, written.version) == ("setup_versions:v9", "1.0.9")
+            assert "[VALIDATE SETUP-WRITE-ID-FALLBACK] setup setups:s1 answered no written id" in caplog.text
+            assert "setup_versions:v9" in caplog.text
+        else:
+            assert (written.setup_version_id, written.version) == ("", "")
+            assert "[VALIDATE SETUP-WRITE-ID-FALLBACK]" not in caplog.text
+
+    async def test_deleting_a_draft_sends_its_id_alone(self, wire: SetupWire) -> None:
+        setup = await wire.client.create_setup({"name": "seeded", "content": {"v": 0}})
+        opened = await wire.client.write_revision(self.payload(setup.id, draft=True))
+        wire.peer.calls.clear()
+
+        assert await wire.client.delete_setup_version({"setup_version_id": opened.setup_version_id}) is True
+
+        request = setup_version_dto_pb2.DeleteSetupVersionRequest(setup_version_id=opened.setup_version_id)
+        assert wire.peer.calls == [("DeleteSetupVersion", request)]
+
+    async def test_a_refused_version_deletion_raises_its_text(self, wire: SetupWire) -> None:
+        setup = await wire.client.create_setup({"name": "seeded", "content": {"v": 0}})
+
+        with pytest.raises(ServerError, match="is published: only a draft can be deleted"):
+            await wire.client.delete_setup_version({"setup_version_id": setup.current_setup_version.id})
+        with pytest.raises(SetupNotFoundError, match="Setup version not found"):
+            await wire.client.delete_setup_version({"setup_version_id": "setup_versions:gone"})
+
+    @pytest.mark.parametrize("fields", [{}, {"draft": True}, {"setup_version_id": "setup_versions:d"}])
+    async def test_an_empty_content_is_refused_before_any_call(self, wire: SetupWire, fields: dict[str, Any]) -> None:
+        """Horizon would answer a plain rename: a success that wrote no version."""
+        with pytest.raises(ValueError, match="keep at least one key"):
+            await wire.client.write_revision({**self.payload("setups:s1", **fields), "content": {}})
+
+        assert wire.peer.calls == []
+
+    async def test_an_expired_draft_stays_its_holders_until_another_mission_writes(self, wire: SetupWire) -> None:
+        setup = await wire.client.create_setup({"name": "seeded", "content": {"v": 0}})
+        opened = await wire.client.write_revision(self.payload(setup.id, draft=True))
+        opened_at = wire.backend.drafts[setup.id][2]
+
+        wire.backend.clock = lambda: opened_at + 3599
+        with pytest.raises(ServerError, match="already being edited"):
+            await wire.client.write_revision(self.payload(setup.id, draft=True, mission_id="missions:m2"))
+        wire.backend.clock = lambda: opened_at + 3600
+        kept = await wire.client.write_revision(self.payload(setup.id, draft=True))
+        wire.backend.clock = lambda: opened_at + 7200
+        replaced = await wire.client.write_revision(self.payload(setup.id, draft=True, mission_id="missions:m2"))
+
+        assert kept.setup_version_id == opened.setup_version_id
+        assert replaced.setup_version_id != opened.setup_version_id
+        with pytest.raises(SetupNotFoundError):
+            await wire.client.get_setup_version({"setup_version_id": opened.setup_version_id})
+
+
 @pytest.mark.security
 class TestPermissionDenied:
     """A ``PERMISSION_DENIED`` status is never masked, on any method."""
@@ -1226,11 +1449,12 @@ class TestVersionWorkflow:
         assert served.current_setup_version == edited
         assert len(wire.backend.versions[setup.id]) == 3
 
-        # The serving version cannot go; a staged one can, and only that one goes.
-        assert await wire.client.delete_setup_version({"setup_version_id": middle}) is False
-        assert await wire.client.delete_setup_version({"setup_version_id": cut.id}) is True
-        assert [v.id for v in wire.backend.versions[setup.id]] == [first, middle]
-        assert await wire.client.delete_setup_version({"setup_version_id": cut.id}) is False
+        # The backend deletes drafts only: neither the serving version nor a staged one goes.
+        with pytest.raises(ServerError, match="only a draft can be deleted"):
+            await wire.client.delete_setup_version({"setup_version_id": middle})
+        with pytest.raises(ServerError, match="only a draft can be deleted"):
+            await wire.client.delete_setup_version({"setup_version_id": cut.id})
+        assert len(wire.backend.versions[setup.id]) == 3
 
     async def test_a_rollback_keeps_the_history_order_and_moves_only_the_serving_id(self, wire: SetupWire) -> None:
         setup = await wire.client.create_setup({"name": "n", "content": {"v": 0}, "structure": {"v": "the v knob"}})

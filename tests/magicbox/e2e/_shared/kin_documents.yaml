@@ -1,0 +1,31 @@
+# Le nom vu par le modèle est `<setup>__<protocole>` : nom du setup en minuscules, chaque suite de caractères hors
+# [a-z0-9] devient `_` (src/digitalkin/models/module/tool_cache.py). Les noms du moteur n'ont que des tirets à changer.
+description: Kin Ada avec l'outil Document Manager
+params:
+  as: { default: member }
+outputs: [kin_id, tool_id, tool]
+steps:
+  - kind: kin
+    as: '{{ params.as }}'
+    module: repo:archetype-ada
+    tools:
+      rag: { module: 'repo:tool-rag-methods', setup: { llm: gemini-3.8-flash } }
+      documents: { module: 'repo:tool-document-manager', setup: { default_preamble: '' } }
+    setup:
+      agent_setup: '{{ vars.agent_setup }}'
+      knowledge:
+        file_tools_id: '{{ tools.rag.setup_id }}'
+        file_tools: [{ setupId: '{{ tools.rag.setup_id }}', triggers: '{{ vars.rag_triggers }}' }]
+      tools: { available_tools: [{ setupId: '{{ tools.documents.setup_id }}', triggers: {} }] }
+      price_multiplier: 1
+    save: { kin_id: '$.kin_id', tool_id: '$.tools.documents.setup_id' }
+    expect:
+      - status: READY
+  - kind: db
+    name: préfixe des fonctions de l'outil, comme le SDK le calcule
+    vars: { tool: '{{ saved.tool_id }}' }
+    query: RETURN string::replace(string::lowercase(type::record($tool).name), '-', '_');
+    save: { tool: '$[0]' }
+    expect:
+      - rows: 1
+      - { path: '$[0]', matches: '^[a-z0-9_]+$' }

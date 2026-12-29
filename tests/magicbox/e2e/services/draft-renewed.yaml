@@ -1,0 +1,67 @@
+# Rouvrir un brouillon à qui il reste moins de 10 minutes le prolonge : même brouillon, même contenu, durée pleine.
+#
+# SDK  : services/action.py (OpenDraftServiceAction : au-dessus de 10 minutes, rouvrir n'écrit rien ; en dessous, le
+#        brouillon est réécrit tel quel, ce qui relance sa durée).
+# Back : SETUP_DRAFT_TTL_SECONDS (3600 par défaut) lu au démarrage du provider ; relancé ici avec 11 minutes, pour
+#        passer sous les 10 minutes après une courte attente.
+id: services.draft-renewed
+title: Rouvrir un brouillon près de sa fin le prolonge
+tags: [services, drafts, kin, db, slow]
+requires:
+  identities: [member]
+  modules: ['repo:archetype-ada', 'repo:tool-rag-methods']
+  disruptive: true
+setup:
+  - { use: kin, save: { kin: $.kin_id } }
+  - { use: service, with: { slug: rn }, save: { svc: $.setup_id } }
+cases:
+  - name: durée de vie 11 min, rouvert après 70 s → de nouveau 10 min pleines, contenu gardé
+    steps:
+      - kind: service
+        service: node-service-provider
+        action: restart
+        env: { SETUP_DRAFT_TTL_SECONDS: '660' }
+      - use: call_tool
+        with:
+          kin: '{{ saved.kin }}'
+          tool: services_manager
+          args: '{"action": {"action": "open_draft", "setup_id": "{{ saved.svc }}"}}'
+          says: '"resumed": false'
+          also: '"expires_in_minutes": 10'
+        save: { mission: $.mission_id }
+      - use: call_tool
+        with:
+          kin: '{{ saved.kin }}'
+          mission: '{{ saved.mission }}'
+          tool: services_manager
+          args: >-
+            {"action": {"action": "patch", "setup_id": "{{ saved.svc }}", "path": "note", "value": "à garder",
+            "structure": {"note": "Note libre"}}}
+          says: '"success": true'
+      - { kind: wait, seconds: 70 }
+      - use: call_tool
+        name: sans écriture, il reste moins de 10 min
+        with:
+          kin: '{{ saved.kin }}'
+          mission: '{{ saved.mission }}'
+          tool: services_manager
+          args: '{"action": {"action": "get", "setup_id": "{{ saved.svc }}"}}'
+          says: '"draft_expires_in_minutes": 9'
+      - use: call_tool
+        name: la réouverture prolonge
+        with:
+          kin: '{{ saved.kin }}'
+          mission: '{{ saved.mission }}'
+          tool: services_manager
+          args: '{"action": {"action": "open_draft", "setup_id": "{{ saved.svc }}"}}'
+          says: '"resumed": true'
+          also: '"expires_in_minutes": 10'
+      - kind: db
+        vars: { svc: '{{ saved.svc }}' }
+        query: '{{ vars.service_state }}'
+        expect:
+          - { path: '$[0].versions', length: 1 }
+          - { path: '$[0].drafts', equals: 1 }
+          - { path: '$[0].draft_content.note', equals: à garder }
+teardown:
+  - { use: drop_service, with: { slug: rn } }

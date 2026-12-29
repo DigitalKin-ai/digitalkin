@@ -876,7 +876,7 @@ class AgnoHitlRunner:
             )
         return " ".join(texts)
 
-    async def _drive(
+    async def _drive(  # ruff: ignore[complex-structure] - one loop over the stream, its pause and its continues
         self,
         *,
         stream: Any,
@@ -933,7 +933,10 @@ class AgnoHitlRunner:
                 # Resolve any load_manager calls in-process; if the pause has nothing left for the
                 # front, auto-continue so discover -> load -> use reads as a single turn. Before the
                 # flush, which would tell the front every open delegation waits on the user.
-                if await self._load_paused_tools(paused_run) and not self._pending_external(paused_run):
+                loaded = await self._load_paused_tools(paused_run)
+                for event in adapter.settle_loads(paused_run):
+                    await send(event)
+                if loaded and not self._pending_external(paused_run):
                     # Agno caches the tools-factory output per run, so a continue would re-resolve
                     # from the stale pre-load cache and miss the just-loaded tool. Invalidate it.
                     from agno.utils.callables import aclear_callable_cache  # pyright: ignore[reportMissingImports]

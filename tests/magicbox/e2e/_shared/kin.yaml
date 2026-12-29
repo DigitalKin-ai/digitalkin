@@ -1,0 +1,21 @@
+# Configuration d'Ada (AdaSetup) : `knowledge.file_tools` exige exactement un setup RAG.
+description: Kin Ada minimal (RAG branché, aucun autre outil), archivé par le moteur
+params:
+  as: { default: member }
+outputs: [kin_id, rag_id]
+steps:
+  - kind: kin
+    as: '{{ params.as }}'
+    module: repo:archetype-ada
+    tools:
+      rag: { module: 'repo:tool-rag-methods', setup: { llm: gemini-3.8-flash } }
+    setup:
+      agent_setup: '{{ vars.agent_setup }}'
+      knowledge:
+        file_tools_id: '{{ tools.rag.setup_id }}'
+        file_tools: [{ setupId: '{{ tools.rag.setup_id }}', triggers: '{{ vars.rag_triggers }}' }]
+      tools: { available_tools: [] }
+      price_multiplier: 1
+    save: { kin_id: '$.kin_id', rag_id: '$.tools.rag.setup_id' }
+    expect:
+      - status: READY

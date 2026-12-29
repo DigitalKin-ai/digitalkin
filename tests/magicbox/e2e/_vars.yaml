@@ -1,0 +1,68 @@
+# Variables communes à la suite du SDK. Les kins sont des Ada : la configuration suit son modèle de setup
+# (AdaSetup). Les consignes poussent le modèle à faire exactement l'appel d'outil demandé, rien d'autre : les
+# vérifications portent sur l'appel, son résultat et la base, jamais sur la formulation d'une réponse.
+kin_model: claude-sonnet-5
+
+agent_setup:
+  context_size: SMALL
+  model_name: claude-sonnet-5
+  instructions:
+    examples: []
+    identity:
+      { domain: Tests de bout en bout, identity_type: guided, name: E2E, role: Assistant de test, seniority: mid }
+    mission:
+      {
+        dod: [L'appel d'outil demandé est fait une seule fois avec les arguments donnés],
+        mission_type: guided,
+        primary_goal: Exécuter à la lettre les consignes de test.,
+      }
+    non_negotiable_rules:
+      {
+        rules:
+          [
+            "Quand un message demande un appel d'outil, faire cet appel et aucun autre, avec exactement ces arguments",
+            "Quand un outil refuse, ne pas réessayer et ne pas contourner : rapporter son message",
+          ],
+      }
+    output_format_spec: Return final answers in plain text unless otherwise requested.
+    process: { extra_info: '', process_type: guided, steps: [Faire ce qui est demandé, Répondre en une phrase] }
+    writing_style:
+      additional_informations: ''
+      audience_level: Intermediate
+      language: User language
+      tone: Professional
+      verbosity: Concise
+      writing_style_type: guided
+
+rag_triggers:
+  {
+    add_documents: true,
+    clean_documents: true,
+    fs_delete: true,
+    fs_list: true,
+    fs_read: true,
+    fs_write: true,
+    read_document: true,
+    search_documents: true,
+  }
+
+# État d'un service en base, lu en une requête (`vars: { svc: <setups:…> }`) : version courante, versions publiées
+# dans l'ordre de création, brouillon éventuel.
+service_state: |
+  LET $s = (SELECT * FROM type::record($svc))[0];
+  LET $published = (SELECT version, created_at FROM setup_versions
+    WHERE setup_id = type::record($svc) AND is_draft != true ORDER BY created_at);
+  LET $drafts = (SELECT content, structure FROM setup_versions
+    WHERE setup_id = type::record($svc) AND is_draft = true);
+  RETURN {
+    name: $s.name,
+    status: $s.status,
+    visibility: $s.visibility,
+    current: $s.current_setup_version_id.version,
+    content: $s.current_setup_version_id.content,
+    structure: $s.current_setup_version_id.structure,
+    versions: $published.version,
+    pointer: $s.draft_setup_version_id != NONE,
+    drafts: array::len($drafts),
+    draft_content: $drafts[0].content
+  };
