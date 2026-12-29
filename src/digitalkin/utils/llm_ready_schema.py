@@ -29,12 +29,9 @@ class CustomOrderSchema(GenerateJsonSchema):
             The sorted schema value.
         """
         if isinstance(value, dict):
-            preferred = ["title", "description", "type", "examples", "properties"]
             if parent_key == "properties":
-                if not value.keys().isdisjoint(preferred):
-                    # TODO(validate): LLM-SCHEMA-FIELD-ORDER fields named like schema keywords keep their declared order
-                    logger.debug("[VALIDATE LLM-SCHEMA-FIELD-ORDER] llm schema: fields kept in order %s", list(value))
                 return {k: self.sort(v) for k, v in value.items()}
+            preferred = ["title", "description", "type", "examples", "properties"]
             keys = preferred + [k for k in value if k not in preferred]
             return {k: self.sort(value[k], k) for k in keys if k in value}
         if isinstance(value, list):
@@ -126,22 +123,10 @@ class LlmReadySchema:
                     msg = f"inlined definitions exceed {max_chars} characters"
                     raise ValueError(msg)
             if ref_key in seen:
-                # TODO(validate): LLM-SCHEMA-REF-CYCLE a self-referencing model gets a schema
-                logger.info(
-                    "[VALIDATE LLM-SCHEMA-REF-CYCLE] llm schema: %s not inlined inside itself, dropped %s",
-                    ref,
-                    defs[ref_key],
-                )
+                logger.debug("Schema definition %s refers to itself: not inlined again inside itself", ref_key)
                 return walked
             resolved = _resolve(defs[ref_key], seen | {ref_key})
             if walked:
-                # TODO(validate): LLM-SCHEMA-REF-SIBLINGS a field description/default by its $ref is kept
-                logger.debug(
-                    "[VALIDATE LLM-SCHEMA-REF-SIBLINGS] llm schema: %s inlined with %s, replacing %s",
-                    ref,
-                    walked,
-                    {k: resolved[k] for k in walked if k in resolved},
-                )
                 resolved.update(walked)
             return resolved
 

@@ -69,14 +69,20 @@ class TestOutbox:
         assert await outbox.entries("cost") == {"k2": "two"}
 
     async def test_a_buried_write_leaves_the_outbox_for_the_dead_letters_with_its_refusal(
-        self, client: RedisClient, monkeypatch: pytest.MonkeyPatch
+        self, client: RedisClient, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
     ) -> None:
         monkeypatch.setenv("DIGITALKIN_REDIS_OUTBOX_TTL", "300")
         get_redis_settings.cache_clear()
         outbox = RedisOutbox(client)
         await outbox.keep("cost", "k1", "one")
 
-        await outbox.bury("cost", "k1", "one", "[UNAUTHENTICATED] Invalid or inactive task")
+        with caplog.at_level(logging.DEBUG, logger="digitalkin"):
+            await outbox.bury("cost", "k1", "one", "[UNAUTHENTICATED] Invalid or inactive task")
+
+        # The strategy that gives the write up logs the loss: here, only where the write went.
+        assert [(r.levelno, r.getMessage()) for r in caplog.records] == [
+            (logging.DEBUG, "The cost write k1 will not be sent again, kept in outbox:dead:cost")
+        ]
 
         assert await outbox.entries("cost") == {}
         dead = await client.hgetall("outbox:dead:cost")
@@ -97,4 +103,28 @@ class TestOutbox:
             await outbox.bury("cost", "k1", "one", "refused")
             assert await outbox.entries("cost") == {}
 
-        assert any("[VALIDATE OUTBOX-UNAVAILABLE] cost write key=k1" in r.getMessage() for r in caplog.records)
+        kept = [r for r in caplog.records if r.getMessage().startswith("Unconfirmed cost write k1 not stored in Redis")]
+        assert len(kept) == 1
+        # True for a refused write and for an entry nobody could read.
+        assert [r.getMessage() for r in caplog.records if "outbox:dead:cost" in r.getMessage()][0].startswith(
+            "Abandoned cost write k1 not moved to outbox:dead:cost, it may be sent again at the next start: "
+        )
+
+    async def test_a_write_redis_refuses_is_told_without_the_entry_it_holds(
+        self, client: RedisClient, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """redis-py puts the start of the refused command, the entry included, in the text of its error."""
+        await client._client.set("outbox:cost", "not a hash")
+        await client._client.set("outbox:dead:cost", "not a hash")
+        outbox = RedisOutbox(client)
+
+        with caplog.at_level(logging.INFO, logger="digitalkin"):
+            assert await outbox.keep("cost", "k1", "PATIENT-NAME") is False
+            await outbox.bury("cost", "k1", "PATIENT-NAME", "refused")
+
+        assert "PATIENT-NAME" not in caplog.text
+        refusal = "ResponseError: WRONGTYPE Operation against a key holding the wrong kind of value"
+        assert caplog.messages == [
+            f"Unconfirmed cost write k1 not stored in Redis: {refusal}",
+            "Abandoned cost write k1 not moved to outbox:dead:cost, it may be sent again at the next start: " + refusal,
+        ]

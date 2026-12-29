@@ -218,8 +218,8 @@ sequenceDiagram
 - **Dispatch.** One `PSUBSCRIBE signal_ch:*` per process (`SharedRedisListener`, ref-counted, released by
   `SingleJobManager.stop()`). Its process id is a UUID, since `getpid()` is 1 in Docker. An identical consecutive
   payload for a task is dropped, and only the first cancel of a task lands (`pending_signal_action`). The loop
-  re-subscribes after an error with a backoff of 0.1 s doubling to 10 s. Cancel latency is logged at DEBUG as
-  `[perf] signal_dispatch: e2e_ms=` (source: `core/task_manager/redis/redis_signal.py` · `SharedRedisListener`).
+  re-subscribes after an error with a backoff of 0.1 s doubling to 10 s. The latency of a `SendSignal` cancel is logged at DEBUG as
+  `Signal cancel received … ms after it was sent` (source: `core/task_manager/redis/redis_signal.py` · `SharedRedisListener`).
 - **Ending.** The `CancelledError` reaches `BaseModule._run_lifecycle` (status `CANCELLED`); `start()`'s `finally`
   calls `stop()`, which writes `stream.cancelled` + `stream.end`. The later `TaskSession.cleanup()` → `stop()` is a
   no-op.
@@ -646,7 +646,7 @@ repository holds no record of them.
 
 What they show: in the 50-worker run the platform's share of a call is the first byte (86 ms p50) against 13.8 s
 before the model's first text: the model dominates. Behaviour at high concurrency on the hosted setup is not
-characterised. No cancel latency was measured; production logs it at DEBUG as `[perf] signal_dispatch: e2e_ms=`.
+characterised. No cancel latency was measured; production logs that of a `SendSignal` cancel at DEBUG as `Signal cancel received … ms after it was sent`.
 Figures reported for earlier designs (the v0.3.x loopback, the batch writer) measured code that no longer exists and
 are not carried over.
 

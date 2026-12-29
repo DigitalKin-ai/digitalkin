@@ -192,7 +192,6 @@ class BaseChannelSettings(BaseSettings):
         try:
             return SecurityMode(str(v).strip().lower())
         except ValueError:
-            # TODO(validate): SECURITY-FAIL-CLOSED an unknown SECURITY value refuses to start, not plaintext
-            logger.error("[VALIDATE SECURITY-FAIL-CLOSED] unknown security mode %r refused", v)
+            logger.error("Unknown security mode %r refused, expected 'secure' or 'insecure'", v)
             msg = f"Unknown security mode {v!r}: expected 'secure' or 'insecure'"
             raise ConfigurationError(msg) from None

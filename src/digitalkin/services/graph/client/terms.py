@@ -6,7 +6,6 @@ from typing import ClassVar, TypeAlias, overload
 
 from pydantic import BaseModel, ConfigDict
 
-from digitalkin.logger import logger
 from digitalkin.services.graph.errors import GraphInvalidRequestError
 
 LiteralValue: TypeAlias = str | bool | int | float | Decimal | dt.date | dt.datetime
@@ -46,8 +45,6 @@ class WireInt:
             return None
         if version and not 0 <= value < 2**53:
             msg = f"version {value} is outside 0..2**53 - 1 (the graph service holds versions as JS safe integers)"
-            # TODO(validate): GRAPH-VERSION-MAX-SAFE a version of 2**53 is refused before sending, as the service does
-            logger.info("[VALIDATE GRAPH-VERSION-MAX-SAFE] %s", msg)
             raise GraphInvalidRequestError(msg)
         if not version and not -(2**63) <= value < 2**63:
             msg = f"integer {value} does not fit 64 bits signed (the graph service refuses wider integers)"

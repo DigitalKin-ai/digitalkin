@@ -1,6 +1,7 @@
 """Module servicer implementation for DigitalKin."""
 
 import asyncio
+import contextlib
 import json
 import time
 from argparse import ArgumentParser, Namespace
@@ -19,8 +20,8 @@ from pydantic import ValidationError
 from digitalkin.core.job_manager.base_job_manager import BaseJobManager
 from digitalkin.core.job_manager.single_job_manager import SingleJobManager
 from digitalkin.core.task_manager.redis.redis_signal import SharedRedisListener
+from digitalkin.debug_value import DebugValue
 from digitalkin.grpc_servers.exceptions import PermissionDeniedError
-from digitalkin.grpc_servers.interceptors.request_ids import RequestContext
 from digitalkin.logger import logger
 from digitalkin.models.module.module import ModuleCodeModel
 from digitalkin.models.module.setup_types import SetupModel
@@ -81,6 +82,12 @@ class ModuleServicer(module_service_pb2_grpc.ModuleServiceServicer, ArgParser):
         super().__init__()
         module_class.discover()
         self.module_class = module_class
+        # The setups arrive as raw contents too: their marked fields are then known by name to the debug log.
+        # A module may leave a format undeclared.
+        with contextlib.suppress(AttributeError):
+            DebugValue.register(module_class.setup_format)
+        with contextlib.suppress(AttributeError):
+            DebugValue.register(module_class.secret_format, whole=True)
 
         redis_url = get_redis_settings().pool.url.get_secret_value()
         if not redis_url:
@@ -91,13 +98,14 @@ class ModuleServicer(module_service_pb2_grpc.ModuleServiceServicer, ArgParser):
         self._redis_client = RedisClient(redis_url)
         self.job_manager = SingleJobManager(module_class, self.args.services_mode, redis_client=self._redis_client)
 
-        logger.debug("ModuleServicer initialized with SingleJobManager")
         self.setup = GrpcSetup() if self.args.services_mode == ServicesMode.REMOTE else DefaultSetup()
         # Access-control client gating the setup cache. Always built, always called (fail-closed).
         if self.args.services_mode == ServicesMode.REMOTE:
             up_cfg = self.module_class.services_config_params.get("user_profile") or {}
             up_client_config = up_cfg.get("client_config") or EnvManager.client_config()
             self.user_profile = GrpcUserProfile("", "", "", up_client_config)
+            # The runner and ConfigSetupModule tell a failed access check themselves, with the task and the outcome.
+            self.user_profile.caller_logs_failure = True
         else:
             self.user_profile = DefaultUserProfile("", "", "")
         self._setup_cache: dict[str, tuple[float, SetupVersionData]] = {}
@@ -114,12 +122,12 @@ class ModuleServicer(module_service_pb2_grpc.ModuleServiceServicer, ArgParser):
             try:
                 await self.setup.close_channel()
             except Exception:
-                logger.exception("Error closing GrpcSetup channel")
+                logger.exception("Failed to close the setup channel")
         if isinstance(self.user_profile, GrpcUserProfile):
             try:
                 await self.user_profile.close_channel()
             except Exception:
-                logger.exception("Error closing GrpcUserProfile channel")
+                logger.exception("Failed to close the user profile channel")
         # M8: close the Redis connection pools (were leaked on every server stop).
         await self._redis_client.close()
 
@@ -127,7 +135,7 @@ class ModuleServicer(module_service_pb2_grpc.ModuleServiceServicer, ArgParser):
             try:
                 await self._registry_cache.close_channel()
             except Exception:
-                logger.exception("Error closing registry cache channel")
+                logger.exception("Failed to close the registry channel")
             self._registry_cache = None
 
         self._setup_cache.clear()
@@ -142,8 +150,8 @@ class ModuleServicer(module_service_pb2_grpc.ModuleServiceServicer, ArgParser):
     def invalidate_tool_cache(self) -> None:
         """Clear tool cache and drop in-flight builds. Next request re-resolves tool definitions."""
         if self._tool_cache_by_setup or self._tool_cache_inflight:
-            logger.info(
-                "tool cache invalidated, dropped setups: %s, in-flight builds: %s",
+            logger.debug(
+                "Tool cache cleared: tools of setups %s dropped, resolutions of setups %s not cached",
                 list(self._tool_cache_by_setup),
                 list(self._tool_cache_inflight),
             )
@@ -165,7 +173,7 @@ class ModuleServicer(module_service_pb2_grpc.ModuleServiceServicer, ArgParser):
         value, expires_at = entry
         if time.monotonic() >= expires_at:
             self._tool_cache_by_setup.pop(setup_id, None)
-            logger.debug("tool cache expired for setup '%s'", setup_id)
+            logger.debug("Cached tools of setup %s expired", setup_id)
             return None
         return value
 
@@ -180,13 +188,13 @@ class ModuleServicer(module_service_pb2_grpc.ModuleServiceServicer, ArgParser):
             oldest_key = next(iter(self._tool_cache_by_setup))
             del self._tool_cache_by_setup[oldest_key]
             logger.warning(
-                "tool cache full (%d), evicting setup '%s'",
+                "Tool cache full (%d setups): tools of setup %s dropped, resolved again at its next use",
                 get_module_servicer_settings().setup_cache_max,
                 oldest_key,
             )
         ttl_s = get_gateway_settings().queue.toolkit_cache_ttl_s
         self._tool_cache_by_setup[setup_id] = (value, time.monotonic() + ttl_s)
-        logger.debug("tool cache set for setup '%s' (ttl %.0fs)", setup_id, ttl_s)
+        logger.debug("Tools of setup %s cached for %g s", setup_id, ttl_s)
 
     async def get_or_build_tool_cache(
         self,
@@ -211,11 +219,11 @@ class ModuleServicer(module_service_pb2_grpc.ModuleServiceServicer, ArgParser):
         """
         cached = self.get_tool_cache(setup_id)
         if cached is not None:
-            logger.debug("tool cache hit for setup '%s'", setup_id)
+            logger.debug("Tools of setup %s read from the cache", setup_id)
             return cached
         inflight = self._tool_cache_inflight.get(setup_id)
         if inflight is not None:
-            logger.debug("tool cache build in flight for setup '%s', awaiting", setup_id)
+            logger.debug("Tools of setup %s already being resolved: waiting for them", setup_id)
             # Shielded: this caller's cancel must not cancel the build's future under the other callers.
             return await asyncio.shield(inflight)
         loop = asyncio.get_event_loop()
@@ -231,21 +239,15 @@ class ModuleServicer(module_service_pb2_grpc.ModuleServiceServicer, ArgParser):
             if value is not None:
                 if self._tool_cache_inflight.get(setup_id) is fut:
                     self.set_tool_cache(setup_id, value)
-                    logger.info("tool cache built for setup '%s'", setup_id)
                 else:
-                    # TODO(validate): TOOL-CACHE-STALE-BUILD a build started before an invalidation is never cached
-                    logger.info(
-                        "[VALIDATE TOOL-CACHE-STALE-BUILD] setup '%s' invalidated during its build; result not cached",
-                        setup_id,
-                    )
+                    logger.debug("Tools of setup %s not cached: invalidated while they were resolved", setup_id)
             fut.set_result(value)
         except Exception as exc:
             fut.set_exception(exc)
             raise
         except asyncio.CancelledError:
             fut.set_exception(RuntimeError(f"tool cache build for setup '{setup_id}' was cancelled"))
-            # TODO(validate): TOOL-CACHE-CANCEL-RELEASES a cancelled build fails its waiters instead of hanging them
-            logger.info("[VALIDATE TOOL-CACHE-CANCEL-RELEASES] setup '%s' build cancelled; waiters released", setup_id)
+            logger.debug("Resolution of the tools of setup %s cancelled: any call waiting for it fails", setup_id)
             raise
         else:
             return value
@@ -321,9 +323,9 @@ class ModuleServicer(module_service_pb2_grpc.ModuleServiceServicer, ArgParser):
             allowed = await self.user_profile.check_resource_access("setup_id", setup_id)
         except ResourceNotFoundError as error:
             raise SetupNotFoundError(str(error)) from error
-        ids = RequestContext.current()
         if not allowed:
-            logger.info("setup access DENIED: setup_id=%s", setup_id, extra=ids)
+            # The runner, the only caller of resolve_setup, warns with the ids of the refused run.
+            logger.debug("Access denied to setup %s", setup_id, extra={"setup_id": setup_id})
             msg = f"access denied to setup {setup_id}"
             raise PermissionDeniedError(msg)
 
@@ -349,27 +351,18 @@ class ModuleServicer(module_service_pb2_grpc.ModuleServiceServicer, ArgParser):
         # Fast path: cache hit within TTL
         if (cached := self._setup_cache.get(setup_id)) is not None:
             if time.monotonic() - cached[0] < get_module_servicer_settings().setup_cache_ttl:
-                logger.debug("debug:_resolve_setup cache hit setup_id=%s", setup_id)
+                logger.debug("Setup %s read from the cache", setup_id)
                 return cached[1]
             del self._setup_cache[setup_id]
-            logger.debug("debug:_resolve_setup cache expired setup_id=%s", setup_id)
+            logger.debug("Cached setup %s expired", setup_id)
 
         if (fetch := self._setup_inflight.get(setup_id)) is None:
             fetch = asyncio.create_task(self._fetch_setup(setup_id, mission_id))
             self._setup_inflight[setup_id] = fetch
         else:
-            logger.debug("debug:resolve_setup coalesced setup_id=%s", setup_id)
-        try:
-            # Shielded: one caller's cancel must not reach the fetch the other callers wait on.
-            return await asyncio.shield(fetch)
-        except asyncio.CancelledError:
-            if not fetch.done():
-                # TODO(validate): SETUP-FETCH-SHIELDED a cancelled caller never cancels the callers sharing its fetch
-                logger.info(
-                    "[VALIDATE SETUP-FETCH-SHIELDED] caller cancelled; fetch of %s left to the callers sharing it",
-                    setup_id,
-                )
-            raise
+            logger.debug("Setup %s already being fetched: waiting for it", setup_id)
+        # Shielded: one caller's cancel must not reach the fetch the other callers wait on.
+        return await asyncio.shield(fetch)
 
     async def _fetch_setup(self, setup_id: str, mission_id: str) -> SetupVersionData:
         """Fetch setup from remote service and cache it, unless the setup was invalidated meanwhile.
@@ -379,7 +372,7 @@ class ModuleServicer(module_service_pb2_grpc.ModuleServiceServicer, ArgParser):
         Returns:
             Resolved SetupVersionData.
         """
-        logger.debug("debug:resolve_setup cache miss setup_id=%s mission_id=%s", setup_id, mission_id)
+        logger.debug("Setup %s not cached: fetching it", setup_id)
         try:
             result = (
                 await self.setup.get_setup({"setup_id": setup_id, "mission_id": mission_id})
@@ -387,12 +380,7 @@ class ModuleServicer(module_service_pb2_grpc.ModuleServiceServicer, ArgParser):
             if self._setup_inflight.get(setup_id) is asyncio.current_task():
                 self._cache_setup(setup_id, result)
             else:
-                # TODO(validate): SETUP-FETCH-STALE a fetch started before an invalidation is never cached
-                logger.info(
-                    "[VALIDATE SETUP-FETCH-STALE] %s invalidated during its fetch; version %s not cached",
-                    setup_id,
-                    result.id,
-                )
+                logger.debug("Version %s of setup %s not cached: invalidated during its fetch", result.id, setup_id)
             return result
         finally:
             if self._setup_inflight.get(setup_id) is asyncio.current_task():
@@ -418,30 +406,41 @@ class ModuleServicer(module_service_pb2_grpc.ModuleServiceServicer, ArgParser):
         Returns:
             The configured setup version, identified by its ``setup_version.id``.
         """
-        logger.info(
-            "ConfigSetupVersion called for module '%s' setup_version=%s",
-            self.module_class.__name__,
-            request.setup_version.id,
-            extra={"mission_id": request.mission_id},
-        )
         setup_version = request.setup_version
+        ids = {
+            "setup_id": setup_version.setup_id,
+            "setup_version_id": setup_version.id,
+            "mission_id": request.mission_id,
+        }
+        logger.debug(
+            "Configuring setup %s, version %s, from %s with %s",
+            setup_version.setup_id,
+            setup_version.id,
+            DebugValue(setup_version.content),
+            DebugValue(request.content),
+            extra=ids,
+        )
         try:
             allowed = await self.user_profile.check_resource_access("setup_id", setup_version.setup_id)
-        except ResourceNotFoundError:
+        except ResourceNotFoundError as error:
+            logger.warning(
+                "Configuration refused: setup %s is unknown to the access check", setup_version.setup_id, extra=ids
+            )
+            DebugValue.tell_failure(error)
             await context.abort(grpc.StatusCode.NOT_FOUND, f"setup {setup_version.setup_id} not found")
         except UserProfileServiceError as error:
             # Escaping the servicer, the failure would read as UNKNOWN with a stack trace. The peer's text names
             # internal addresses: it stays in the log, the caller reads which check failed.
-            # TODO(validate): CONFIG-ACCESS-CHECK-FAILED a failed access check aborts INTERNAL, never UNKNOWN
             logger.error(
-                "[VALIDATE CONFIG-ACCESS-CHECK-FAILED] access check of setup %s failed: %s",
+                "Configuration refused: the access check of setup %s failed: %s",
                 setup_version.setup_id,
-                ToolError.redact(str(error)),
-                extra={"mission_id": request.mission_id},
+                DebugValue.visible(error),
+                extra=ids,
             )
+            DebugValue.tell_failure(error)
             await context.abort(grpc.StatusCode.INTERNAL, f"access check of setup {setup_version.setup_id} failed")
         if not allowed:
-            logger.info("setup config access DENIED: setup_id=%s", setup_version.setup_id)
+            logger.warning("Configuration refused: access denied to setup %s", setup_version.setup_id, extra=ids)
             await context.abort(grpc.StatusCode.PERMISSION_DENIED, f"access denied to setup {setup_version.setup_id}")
         # Invalidate cached setup so concurrent/subsequent starts refetch the reconfigured version
         self._setup_cache.pop(setup_version.setup_id, None)
@@ -459,12 +458,14 @@ class ModuleServicer(module_service_pb2_grpc.ModuleServiceServicer, ArgParser):
             msg = (
                 f"setup version {setup_version.id} does not match the module's setup model (missing/invalid: {fields})"
             )
-            logger.error(
-                "ConfigSetupModule rejected setup_version=%s: %s",
+            logger.warning(
+                "Configuration refused: version %s of setup %s does not match the setup model: %s",
                 setup_version.id,
-                error,
-                extra={"mission_id": request.mission_id},
+                setup_version.setup_id,
+                DebugValue.refusals(error),
+                extra=ids,
             )
+            DebugValue.tell_failure(error)
             await context.abort(grpc.StatusCode.INVALID_ARGUMENT, msg)
 
         request_metadata: dict[str, str] = {
@@ -480,22 +481,18 @@ class ModuleServicer(module_service_pb2_grpc.ModuleServiceServicer, ArgParser):
                 request_metadata=request_metadata,
             )
         except Exception as error:
-            logger.exception(
-                "config setup module failed to start: setup_version=%s",
+            logger.error(
+                "Failed to start the configuration of setup %s, version %s",
+                setup_version.setup_id,
                 setup_version.id,
-                extra={"mission_id": request.mission_id},
+                exc_info=ToolError.redact_exception(error),
+                extra=ids,
             )
-            message = ToolError.redact(f"module failed to start config setup: {error}")
-            # TODO(validate): CONFIG-START-FAILED-REDACT a config setup start failure reaches the caller redacted
-            logger.info(
-                "[VALIDATE CONFIG-START-FAILED-REDACT] config setup start failure reported to the caller: %s",
-                message,
-                extra={"mission_id": request.mission_id},
+            await context.abort(
+                grpc.StatusCode.INTERNAL, ToolError.redact(f"module failed to start config setup: {error}")
             )
-            await context.abort(grpc.StatusCode.INTERNAL, message)
 
         updated_setup_data = await self.job_manager.generate_config_setup_module_response(job_id)
-        logger.info("Setup response received", extra={"job_id": job_id})
 
         # The job manager answers ``SetupModelT | ModuleCodeModel``: only the latter is a failure, so a setup
         # model with a ``code`` field is configured. A bare dict answer keeps the older reading.
@@ -506,10 +503,6 @@ class ModuleServicer(module_service_pb2_grpc.ModuleServiceServicer, ArgParser):
             failure = updated_setup_data if "code" in updated_setup_data else None
         else:
             updated_setup_data = updated_setup_data.model_dump(mode="json")
-            # TODO(validate): CONFIG-ANSWER-TYPED a setup model with a code field is configured, not aborted
-            logger.info(
-                "[VALIDATE CONFIG-ANSWER-TYPED] configured setup answered as its model", extra={"job_id": job_id}
-            )
         if failure is not None:
             # The job manager and modules name the failure with a gRPC status (``DEADLINE_EXCEEDED``,
             # ``StatusCode.NOT_FOUND``) or a free code; only the latter is INTERNAL.
@@ -518,26 +511,26 @@ class ModuleServicer(module_service_pb2_grpc.ModuleServiceServicer, ArgParser):
             )
             if status is grpc.StatusCode.OK:
                 status = grpc.StatusCode.INTERNAL
+            # Without the message: it goes to the caller, and may quote a server's answer or the setup.
             logger.error(
-                "config setup failed: code=%s status=%s message=%s",
+                "Configuration of setup %s failed in job %s: [%s]",
+                setup_version.setup_id,
+                job_id,
                 failure["code"],
-                status.name,
-                failure.get("message"),
-                extra={"job_id": job_id},
+                extra=ids,
             )
+            logger.debug("Failure of configuration job %s: %s", job_id, DebugValue(failure), extra=ids)
             await context.abort(status, failure.get("message") or "Config setup failed")
-
-        logger.debug("Updated setup data", extra={"job_id": job_id})
 
         # A fetch or build still in flight read the setup before this configuration: it must not be cached over it.
         if (self._setup_inflight.pop(setup_version.setup_id, None) is not None) | (
             self._tool_cache_inflight.pop(setup_version.setup_id, None) is not None
         ):
-            # TODO(validate): CONFIG-DROPS-INFLIGHT a fetch in flight during a configuration never caches over it
-            logger.info(
-                "[VALIDATE CONFIG-DROPS-INFLIGHT] in-flight setup fetch / tool build of %s dropped by configuration",
+            logger.debug(
+                "Setup %s was being read during its configuration by job %s: that read is not cached",
                 setup_version.setup_id,
-                extra={"job_id": job_id},
+                job_id,
+                extra=ids,
             )
         self._cache_setup(
             setup_version.setup_id,
@@ -561,11 +554,11 @@ class ModuleServicer(module_service_pb2_grpc.ModuleServiceServicer, ArgParser):
                 await self._redis_client.publish("signal_ch:_global_", payload)
             except Exception:
                 logger.warning(
-                    "[gateway] cache-invalidate fan-out publish failed for action=%s "
-                    "setup_id=%s — peers may keep stale cache until TTL",
+                    "Failed to publish %s for setup %s: only this process applied it",
                     action,
                     setup_version.setup_id,
                     exc_info=True,
+                    extra=ids,
                 )
 
         setup_version.content = json_format.ParseDict(  # type: ignore[misc]
@@ -573,6 +566,10 @@ class ModuleServicer(module_service_pb2_grpc.ModuleServiceServicer, ArgParser):
             struct_pb2.Struct(),
             ignore_unknown_fields=True,
         )
+        logger.info(
+            "Setup %s configured: version %s, job %s", setup_version.setup_id, setup_version.id, job_id, extra=ids
+        )
+        logger.debug("Configured content: %s", DebugValue(updated_setup_data), extra=ids)
         return module_dto_pb2.ConfigSetupModuleResponse(
             result=module_messages_pb2.ModuleResult(identifier=setup_version.id, setup_version=setup_version)
         )
@@ -594,11 +591,10 @@ class ModuleServicer(module_service_pb2_grpc.ModuleServiceServicer, ArgParser):
         Returns:
             A response with the module's input schema.
         """
-        logger.debug("GetModuleInput called for module: '%s'", self.module_class.__name__)
         module_id = self.module_class.get_module_id()
         if request.module_id != module_id:
             logger.warning(
-                "GetModuleInput refused: requested module_id=%s, this module is %s",
+                "Input format refused: module %s was requested, this module is %s",
                 request.module_id,
                 module_id,
             )
@@ -616,10 +612,14 @@ class ModuleServicer(module_service_pb2_grpc.ModuleServiceServicer, ArgParser):
                 ignore_unknown_fields=True,
             )
         except NotImplementedError as e:
-            logger.warning(e)
+            logger.warning("Module %s has no input format: %s", self.module_class.__name__, DebugValue.visible(e))
             await context.abort(grpc.StatusCode.UNIMPLEMENTED, str(e))
         except Exception as e:
-            logger.exception("Failed to get input format for module '%s'", self.module_class.__name__)
+            logger.error(
+                "Failed to get the input format of module %s",
+                self.module_class.__name__,
+                exc_info=ToolError.redact_exception(e),
+            )
             await context.abort(grpc.StatusCode.INTERNAL, f"Failed to get input format: {e}")
 
         return module_dto_pb2.GetModuleInputResponse(
@@ -650,7 +650,11 @@ class ModuleServicer(module_service_pb2_grpc.ModuleServiceServicer, ArgParser):
                 ignore_unknown_fields=True,
             )
         except Exception as e:
-            logger.exception("Failed to get select input format for module '%s'", self.module_class.__name__)
+            logger.error(
+                "Failed to get the select input format of module %s",
+                self.module_class.__name__,
+                exc_info=ToolError.redact_exception(e),
+            )
             await context.abort(grpc.StatusCode.INTERNAL, f"Failed to get select input format: {e}")
 
         return module_dto_pb2.GetModuleSelectInputResponse(
@@ -675,8 +679,6 @@ class ModuleServicer(module_service_pb2_grpc.ModuleServiceServicer, ArgParser):
         Returns:
             A response with the module's output schema.
         """
-        logger.debug("GetModuleOutput called for module: '%s'", self.module_class.__name__)
-
         try:
             output_schema_proto = await self.module_class.get_output_format(
                 llm_format=request.llm_format,
@@ -687,10 +689,14 @@ class ModuleServicer(module_service_pb2_grpc.ModuleServiceServicer, ArgParser):
                 ignore_unknown_fields=True,
             )
         except NotImplementedError as e:
-            logger.warning(e)
+            logger.warning("Module %s has no output format: %s", self.module_class.__name__, DebugValue.visible(e))
             await context.abort(grpc.StatusCode.UNIMPLEMENTED, str(e))
         except Exception as e:
-            logger.exception("Failed to get output format for module '%s'", self.module_class.__name__)
+            logger.error(
+                "Failed to get the output format of module %s",
+                self.module_class.__name__,
+                exc_info=ToolError.redact_exception(e),
+            )
             await context.abort(grpc.StatusCode.INTERNAL, f"Failed to get output format: {e}")
 
         return module_dto_pb2.GetModuleOutputResponse(
@@ -713,8 +719,6 @@ class ModuleServicer(module_service_pb2_grpc.ModuleServiceServicer, ArgParser):
         Returns:
             A response with the module's setup information.
         """
-        logger.debug("GetModuleSetup called for module: '%s'", self.module_class.__name__)
-
         try:
             setup_schema_proto = await self.module_class.get_setup_format(llm_format=request.llm_format)
             setup_format_struct = json_format.Parse(
@@ -723,10 +727,14 @@ class ModuleServicer(module_service_pb2_grpc.ModuleServiceServicer, ArgParser):
                 ignore_unknown_fields=True,
             )
         except NotImplementedError as e:
-            logger.warning(e)
+            logger.warning("Module %s has no setup format: %s", self.module_class.__name__, DebugValue.visible(e))
             await context.abort(grpc.StatusCode.UNIMPLEMENTED, str(e))
         except Exception as e:
-            logger.exception("Failed to get setup format for module '%s'", self.module_class.__name__)
+            logger.error(
+                "Failed to get the setup format of module %s",
+                self.module_class.__name__,
+                exc_info=ToolError.redact_exception(e),
+            )
             await context.abort(grpc.StatusCode.INTERNAL, f"Failed to get setup format: {e}")
 
         return module_dto_pb2.GetModuleSetupResponse(
@@ -749,8 +757,6 @@ class ModuleServicer(module_service_pb2_grpc.ModuleServiceServicer, ArgParser):
         Returns:
             A response with the module's secret schema.
         """
-        logger.info("GetModuleSecret called for module: '%s'", self.module_class.__name__)
-
         try:
             secret_schema_proto = await self.module_class.get_secret_format(llm_format=request.llm_format)
             secret_format_struct = json_format.Parse(
@@ -759,10 +765,14 @@ class ModuleServicer(module_service_pb2_grpc.ModuleServiceServicer, ArgParser):
                 ignore_unknown_fields=True,
             )
         except NotImplementedError as e:
-            logger.warning(e)
+            logger.warning("Module %s has no secret format: %s", self.module_class.__name__, DebugValue.visible(e))
             await context.abort(grpc.StatusCode.UNIMPLEMENTED, str(e))
         except Exception as e:
-            logger.exception("Failed to get secret format for module '%s'", self.module_class.__name__)
+            logger.error(
+                "Failed to get the secret format of module %s",
+                self.module_class.__name__,
+                exc_info=ToolError.redact_exception(e),
+            )
             await context.abort(grpc.StatusCode.INTERNAL, f"Failed to get secret format: {e}")
 
         return module_dto_pb2.GetModuleSecretResponse(
@@ -785,8 +795,6 @@ class ModuleServicer(module_service_pb2_grpc.ModuleServiceServicer, ArgParser):
         Returns:
             A response with the module's setup information.
         """
-        logger.debug("GetConfigSetupModule called for module: '%s'", self.module_class.__name__)
-
         try:
             config_setup_schema_proto = await self.module_class.get_config_setup_format(llm_format=request.llm_format)
             config_setup_format_struct = json_format.Parse(
@@ -795,10 +803,16 @@ class ModuleServicer(module_service_pb2_grpc.ModuleServiceServicer, ArgParser):
                 ignore_unknown_fields=True,
             )
         except NotImplementedError as e:
-            logger.warning(e)
+            logger.warning(
+                "Module %s has no config setup format: %s", self.module_class.__name__, DebugValue.visible(e)
+            )
             await context.abort(grpc.StatusCode.UNIMPLEMENTED, str(e))
         except Exception as e:
-            logger.exception("Failed to get config setup format for module '%s'", self.module_class.__name__)
+            logger.error(
+                "Failed to get the config setup format of module %s",
+                self.module_class.__name__,
+                exc_info=ToolError.redact_exception(e),
+            )
             await context.abort(grpc.StatusCode.INTERNAL, f"Failed to get config setup format: {e}")
 
         return module_dto_pb2.GetConfigSetupModuleResponse(
@@ -825,8 +839,6 @@ class ModuleServicer(module_service_pb2_grpc.ModuleServiceServicer, ArgParser):
         Returns:
             A response with the module's cost schema.
         """
-        logger.debug("GetModuleCost called for module: '%s'", self.module_class.__name__)
-
         try:
             cost_schema_proto = await self.module_class.get_cost_format(llm_format=request.llm_format)
             cost_format_struct = json_format.Parse(
@@ -835,10 +847,14 @@ class ModuleServicer(module_service_pb2_grpc.ModuleServiceServicer, ArgParser):
                 ignore_unknown_fields=True,
             )
         except NotImplementedError as e:
-            logger.warning(e)
+            logger.warning("Module %s has no cost format: %s", self.module_class.__name__, DebugValue.visible(e))
             await context.abort(grpc.StatusCode.UNIMPLEMENTED, str(e))
         except Exception as e:
-            logger.exception("Failed to get cost format for module '%s'", self.module_class.__name__)
+            logger.error(
+                "Failed to get the cost format of module %s",
+                self.module_class.__name__,
+                exc_info=ToolError.redact_exception(e),
+            )
             await context.abort(grpc.StatusCode.INTERNAL, f"Failed to get cost format: {e}")
 
         return module_dto_pb2.GetModuleCostResponse(

@@ -52,7 +52,7 @@ class CancelGuard:
                 ``asyncio.CancelledError``.
         """
         if self._event.is_set():
-            logger.warning("Tool call refused after task cancellation: owner=%s tool=%s", self._owner, function_name)
+            logger.warning("Call of tool %s by agent %s refused: its task is cancelled", function_name, self._owner)
             msg = f"task cancelled before tool '{function_name}'"
             raise RunCancelledException(msg)
         result = function_call(**arguments)

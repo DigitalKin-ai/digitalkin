@@ -588,7 +588,7 @@ class TestDialBackRequestIds:
     async def test_the_dial_backs_logs_carry_the_tasks_ids_not_those_of_the_call_that_started_it(
         self, redis: RedisClient, consumer: tuple[_Consumer, str]
     ) -> None:
-        """A line logged without ``extra`` on the dial-back still names the task it serves."""
+        """A line of the dial-back that gives no setup or mission still names those of the task it serves."""
         _endpoint, address = consumer
         gateway = GatewayServicer(
             redis_client=redis,
@@ -597,7 +597,9 @@ class TestDialBackRequestIds:
         )
         captured = logging.handlers.BufferingHandler(capacity=10_000)
         captured.addFilter(RequestIdLogFilter())
+        level = logger.level
         logger.addHandler(captured)
+        logger.setLevel(logging.DEBUG)
         try:
             token = RequestContext.bind(task_id="caller-task", setup_id="setups:caller", mission_id="missions:caller")
             try:
@@ -611,10 +613,11 @@ class TestDialBackRequestIds:
             )
         finally:
             logger.removeHandler(captured)
+            logger.setLevel(level)
 
         assert accepted.accepted is True
-        # The reader's first-frame timing line is logged with no ``extra``: its IDs come from the bound context.
-        (first_frame,) = [r for r in captured.buffer if r.getMessage().startswith("Stream: cursor=")]
+        # The reader's first-frame timing line is logged with its task only: the other IDs come from the bound context.
+        (first_frame,) = [r for r in captured.buffer if r.getMessage().startswith("First stream entry")]
         assert (first_frame.task_id, first_frame.setup_id, first_frame.mission_id) == (
             "dial-logs",
             "setups:alpha",

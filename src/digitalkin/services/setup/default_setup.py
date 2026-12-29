@@ -75,8 +75,6 @@ class DefaultSetup(SetupStrategy):
             ValueError: The text is over ``cap`` characters.
         """
         if len(text) > cap:
-            # TODO(validate): SETUP-LOCAL-PROTOCOL-RULES local mode refuses what the backend refuses
-            logger.info("[VALIDATE SETUP-LOCAL-PROTOCOL-RULES] %s of %d characters refused", field, len(text))
             msg = f"{field} is {len(text)} characters; the protocol caps it at {cap}"
             raise ValueError(msg)
 
@@ -102,14 +100,10 @@ class DefaultSetup(SetupStrategy):
         carried = struct_pb2.Struct()
         try:
             carried.update(content)
-            stored = ProtoUtils.proto_to_dict(carried)
+            return ProtoUtils.proto_to_dict(carried)
         except (TypeError, ValueError, json_format.Error) as error:
-            logger.info("[VALIDATE SETUP-LOCAL-PROTOCOL-RULES] content no Struct carries refused: %s", error)
             msg = f"content is not JSON a Struct can carry: {error}"
             raise ValueError(msg) from error
-        # TODO(validate): SETUP-LOCAL-AS-CARRIED local content reads back as the wire serves it (2**53+1, tuples)
-        logger.debug("[VALIDATE SETUP-LOCAL-AS-CARRIED] content stored as a Struct carries it")
-        return stored
 
     def _cut(self, setup_id: str, label: str, setup_dict: dict[str, Any]) -> SetupVersionData:
         """Build a new version from a write's revision, as the backend stores it.
@@ -123,10 +117,6 @@ class DefaultSetup(SetupStrategy):
             The version, its map ``None`` when the write supplied none.
         """
         structure = setup_dict.get("structure")
-        # TODO(validate): SETUP-NO-MAP-NONE a version written without a map reads back structure None, not {}
-        logger.debug(
-            "[VALIDATE SETUP-NO-MAP-NONE] version %s cut %s a map", label, "without" if structure is None else "with"
-        )
         return SetupVersionData(
             id=self._new_id(),
             setup_id=setup_id,
@@ -154,7 +144,6 @@ class DefaultSetup(SetupStrategy):
         setup = self.setups.get(setup_id)
         if setup is None or (not archived and setup.status == RegistrySetupStatus.ARCHIVED):
             msg = f"setup_id = {setup_id}: DOESN'T EXIST"
-            logger.error(msg)
             raise SetupNotFoundError(msg)
         return setup
 
@@ -209,22 +198,15 @@ class DefaultSetup(SetupStrategy):
             else setup.current_setup_version
         )
         if version is None:
-            # TODO(validate): SETUP-LOCAL-VERSION-PIN a local read with a version label serves that version or refuses
-            logger.info(
-                "[VALIDATE SETUP-LOCAL-VERSION-PIN] unknown version refused: setup_id=%s version=%s", setup.id, label
-            )
             msg = f"setup_id = {setup.id}: no version {label}"
             raise SetupNotFoundError(msg)
         key = setup_dict.get("structure_key")
         if key:
             content = JsonStructure.resolve(version.content, [key])
             if not content:
-                logger.info("unresolved structure_key refused: setup_id=%s key=%s", setup.id, key)
                 msg = f"setup_id = {setup.id}: no path {key} in the configuration"
                 raise SetupNotFoundError(msg)
             version = version.model_copy(update={"content": content})
-        # TODO(validate): SETUP-LOCAL-COPIES a local answer is a copy: changing it leaves the store as is
-        logger.debug("[VALIDATE SETUP-LOCAL-COPIES] setup %s served as a copy", setup.id)
         return setup.model_copy(update={"current_setup_version": version.model_copy(deep=True)})
 
     async def list_setups(self, setup_dict: dict[str, Any]) -> SetupPage:
@@ -249,7 +231,6 @@ class DefaultSetup(SetupStrategy):
         limit = self.page_limit(setup_dict.get("limit"))
         offset = int(setup_dict.get("offset") or 0)
         if offset < 0:
-            logger.info("[VALIDATE SETUP-LOCAL-PROTOCOL-RULES] negative offset %d refused", offset)
             msg = f"offset is {offset}; the protocol starts a page at 0 or more"
             raise ValueError(msg)
         organization_id = setup_dict.get("organization_id")
@@ -300,7 +281,6 @@ class DefaultSetup(SetupStrategy):
             )
         except ValidationError as e:
             msg = f"Validation failed for SetupData: {e}"
-            logger.exception("Validation failed for model SetupData")
             raise ValueError(msg) from e
         if not setup.name:
             msg = "name is required"
@@ -308,7 +288,7 @@ class DefaultSetup(SetupStrategy):
         self._reject_over("name", setup.name, 255)
         self.setups[setup_id] = setup
         self.versions[setup_id] = [setup.current_setup_version]
-        logger.debug("CREATE SETUP DATA %s:%s successful", setup_id, setup)
+        logger.debug("Setup %s created", setup_id)
         return setup.model_copy(deep=True)
 
     async def update_setup(self, setup_dict: dict[str, Any]) -> SetupData:
@@ -343,10 +323,7 @@ class DefaultSetup(SetupStrategy):
         # built before the rename, so a refused revision leaves the setup as it was.
         history = self.versions.setdefault(setup.id, [setup.current_setup_version])
         version = self._cut(setup.id, f"1.0.{len(history)}", setup_dict)
-        # TODO(validate): SETUP-LOCAL-ATOMIC-WRITE a refused local update or edit leaves the setup as it was
-        logger.debug(
-            "[VALIDATE SETUP-LOCAL-ATOMIC-WRITE] setup %s renamed once its version %s is built", setup.id, version.id
-        )
+        logger.debug("Setup %s updated, version %s added", setup.id, version.id)
         setup.name = name
         history.append(version)
         if setup_dict.get("set_as_current", True):
@@ -367,8 +344,6 @@ class DefaultSetup(SetupStrategy):
             SetupServiceError: setup_id does not exist, or the write targets a draft.
         """
         if setup_dict.get("draft") or setup_dict.get("setup_version_id"):
-            # TODO(validate): SETUP-LOCAL-NO-DRAFT a draft write on the local store is refused, nothing stored
-            logger.info("[VALIDATE SETUP-LOCAL-NO-DRAFT] draft write refused on setup %s", setup_dict.get("setup_id"))
             msg = "DefaultSetup holds no draft; drafts need the setup service (GrpcSetup)"
             raise SetupServiceError(msg)
         setup = await self.update_setup(setup_dict)
@@ -389,11 +364,10 @@ class DefaultSetup(SetupStrategy):
         """
         setup = self.setups.get(setup_dict.get("setup_id", ""))
         if setup is None:
-            logger.debug("DELETE setup_id = %s: DOESN'T EXIST", setup_dict.get("setup_id", ""))
+            logger.debug("Setup %s not deleted: it does not exist", setup_dict.get("setup_id", ""))
             return False
         setup.status = RegistrySetupStatus.ARCHIVED
-        # TODO(validate): SETUP-LOCAL-DELETE-ARCHIVES a local delete archives the setup; deleting it again is True
-        logger.info("[VALIDATE SETUP-LOCAL-DELETE-ARCHIVES] setup %s archived", setup.id)
+        logger.debug("Setup %s archived", setup.id)
         return True
 
     async def change_visibility(self, setup_dict: dict[str, Any]) -> SetupData:
@@ -506,7 +480,6 @@ class DefaultSetup(SetupStrategy):
             **version.model_dump(),
             **{field: value for field, value in changes.items() if value is not None},
         })
-        logger.debug("[VALIDATE SETUP-LOCAL-ATOMIC-WRITE] version %s replaced once its edit is built", edited.id)
         history = self.versions[setup.id]
         history[history.index(version)] = edited
         if setup.current_setup_version.id == edited.id:
@@ -544,7 +517,6 @@ class DefaultSetup(SetupStrategy):
         limit = self.page_limit(setup_dict.get("limit"))
         offset = int(setup_dict.get("offset") or 0)
         if offset < 0:
-            logger.info("[VALIDATE SETUP-LOCAL-PROTOCOL-RULES] negative offset %d refused", offset)
             msg = f"offset is {offset}; the protocol starts a page at 0 or more"
             raise ValueError(msg)
         setup = self._get_or_raise(setup_dict.get("setup_id", ""))

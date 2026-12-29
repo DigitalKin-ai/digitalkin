@@ -359,7 +359,7 @@ class TestMissionTitleStorageFailures:
         assert _Mission.titles(wire) == []
         assert wire.types[-1] == "RUN_FINISHED"
         assert ctx.agui_run.state["run"]["status"] == "completed"
-        assert "Mission title failed" in sdk_log.messages(logging.ERROR)
+        assert "Titling the mission failed" in sdk_log.messages(logging.ERROR)
 
     async def test_a_title_that_cannot_be_recorded_is_still_sent_once_and_asked_again_next_run(
         self, ctx: ModuleContext, wire: Wire

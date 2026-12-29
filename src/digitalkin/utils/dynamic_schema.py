@@ -11,7 +11,6 @@ from __future__ import annotations
 import asyncio
 import inspect
 import time
-import types
 from collections.abc import Awaitable, Callable
 from itertools import starmap
 from typing import TYPE_CHECKING, Any, TypeVar
@@ -118,22 +117,8 @@ class DynamicSchemaResolver:
         return meta.fetchers
 
     @staticmethod
-    def _get_fetcher_info(fetcher: Fetcher[Any]) -> str:
-        """Get descriptive info about a fetcher for logging.
-
-        Args:
-            fetcher: The fetcher callable.
-
-        Returns:
-            ``module.qualname`` for functions/methods, ``repr`` otherwise.
-        """
-        if isinstance(fetcher, types.FunctionType | types.MethodType | types.BuiltinFunctionType):
-            return f"{fetcher.__module__}.{fetcher.__qualname__}"
-        return repr(fetcher)
-
-    @staticmethod
     async def _resolve_one(key: str, fetcher: Fetcher[Any]) -> tuple[str, Any]:
-        """Resolve a single fetcher.
+        """Resolve a single fetcher; its failure is the caller's to tell.
 
         Args:
             key: The fetcher key name.
@@ -145,38 +130,24 @@ class DynamicSchemaResolver:
         Raises:
             Exception: If the fetcher raises an exception.
         """
-        fetcher_info = DynamicSchemaResolver._get_fetcher_info(fetcher)
-        logger.debug("Resolving fetcher '%s' using %s", key, fetcher_info)
-
+        # Told before the call: a fetcher has no time bound, and one that hangs is found by this line alone.
+        logger.debug("Resolving dynamic value %s", key)
         start_time = time.perf_counter()
 
         try:
             result = fetcher()
             if inspect.isawaitable(result):
-                if not asyncio.iscoroutine(result):
-                    # TODO(validate): FETCHER-AWAITABLE-AWAITED a fetcher returning a Future/Task (run_in_executor)
-                    # resolves to the awaited value, never the awaitable object itself
-                    logger.info("[VALIDATE FETCHER-AWAITABLE-AWAITED] Fetcher '%s' returned %r, awaiting", key, result)
                 result = await result
         except Exception as e:
-            elapsed_ms = (time.perf_counter() - start_time) * 1000
-            logger.error(
-                "Fetcher '%s' (%s) failed after %.2fms: %s: %s",
+            logger.debug(
+                "Dynamic value %s not resolved: %s after %.0f ms",
                 key,
-                fetcher_info,
-                elapsed_ms,
                 type(e).__name__,
-                str(e) or "(no message)",
+                (time.perf_counter() - start_time) * 1000,
             )
             raise
 
-        elapsed_ms = (time.perf_counter() - start_time) * 1000
-        logger.debug(
-            "Fetcher '%s' resolved successfully in %.2fms, result type: %s",
-            key,
-            elapsed_ms,
-            type(result).__name__,
-        )
+        logger.debug("Dynamic value %s resolved in %.0f ms", key, (time.perf_counter() - start_time) * 1000)
         return key, result
 
     @staticmethod
@@ -196,25 +167,9 @@ class DynamicSchemaResolver:
             Exception: The first exception a fetcher raises, unchanged; the other fetchers are not cancelled.
         """
         if not fetchers:
-            logger.debug("resolve() called with empty fetchers, returning {}")
             return {}
 
-        fetcher_keys = list(fetchers.keys())
-        logger.info("resolve() starting parallel resolution of %d fetcher(s): %s", len(fetchers), fetcher_keys)
-
-        start_time = time.perf_counter()
-        tasks = list(starmap(DynamicSchemaResolver._resolve_one, fetchers.items()))
-
-        try:
-            results = await asyncio.gather(*tasks)
-        except asyncio.CancelledError:
-            elapsed_ms = (time.perf_counter() - start_time) * 1000
-            logger.error("resolve() cancelled after %.2fms (a caller timeout or a task cancel)", elapsed_ms)
-            raise
-
-        elapsed_ms = (time.perf_counter() - start_time) * 1000
-        logger.info("resolve() completed successfully in %.2fms, resolved %d fetcher(s)", elapsed_ms, len(results))
-        return dict(results)
+        return dict(await asyncio.gather(*starmap(DynamicSchemaResolver._resolve_one, fetchers.items())))
 
     @staticmethod
     async def resolve_safe(
@@ -237,13 +192,8 @@ class DynamicSchemaResolver:
             ResolveResult with values and any errors that occurred.
         """
         if not fetchers:
-            logger.debug("resolve_safe() called with empty fetchers, returning empty ResolveResult")
             return ResolveResult()
 
-        fetcher_keys = list(fetchers.keys())
-        logger.info("resolve_safe() starting parallel resolution of %d fetcher(s): %s", len(fetchers), fetcher_keys)
-
-        start_time = time.perf_counter()
         result = ResolveResult()
 
         async def safe_resolve_one(key: str, fetcher: Fetcher[Any]) -> None:
@@ -262,40 +212,10 @@ class DynamicSchemaResolver:
             else:
                 await asyncio.gather(*tasks)
         except TimeoutError as e:
-            elapsed_ms = (time.perf_counter() - start_time) * 1000
             resolved_keys = set(result.values.keys()) | set(result.errors.keys())
             timed_out_keys = [key for key in fetchers if key not in resolved_keys]
             for key in timed_out_keys:
                 result.errors[key] = e
-            logger.error(
-                "resolve_safe() timed out after %.2fms (budget=%.2fs), %d succeeded, %d failed, %d timed out",
-                elapsed_ms,
-                budget,
-                len(result.values),
-                len(result.errors) - len(timed_out_keys),
-                len(timed_out_keys),
-            )
-
-        elapsed_ms = (time.perf_counter() - start_time) * 1000
-
-        if result.success:
-            logger.info(
-                "resolve_safe() completed successfully in %.2fms, all %d fetcher(s) resolved",
-                elapsed_ms,
-                len(result.values),
-            )
-        elif result.partial:
-            logger.warning(
-                "resolve_safe() completed with partial success in %.2fms: %d succeeded, %d failed",
-                elapsed_ms,
-                len(result.values),
-                len(result.errors),
-            )
-        else:
-            logger.error(
-                "resolve_safe() completed with all failures in %.2fms: %d failed",
-                elapsed_ms,
-                len(result.errors),
-            )
+            logger.debug("Dynamic values not resolved within %s s: %s", budget, ", ".join(timed_out_keys))
 
         return result

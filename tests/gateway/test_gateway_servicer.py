@@ -372,12 +372,17 @@ class TestStreamRejections:
             pytest.param("bad/id", {"root": {"protocol": "stream.init"}}, id="checked-before-the-init-handshake"),
         ],
     )
-    async def test_invalid_task_id(self, redis: RedisClient, task_id: str, data: dict[str, Any]) -> None:
+    async def test_invalid_task_id(
+        self, redis: RedisClient, caplog: pytest.LogCaptureFixture, task_id: str, data: dict[str, Any]
+    ) -> None:
         servicer, _dial = Harness.gateway(redis)
         request = Harness.stream_request(task_id, from_seq=10**9, data=data)
 
-        responses = [r async for r in servicer.Stream(RequestStream([request]), FakeServicerContext())]
+        with caplog.at_level("WARNING"):
+            responses = [r async for r in servicer.Stream(RequestStream([request]), FakeServicerContext())]
 
+        # The id is the caller's: the log cuts it.
+        assert caplog.messages == [f"Stream read refused: invalid task id {task_id[:256]!r}"]
         assert Harness.sentinels(responses) == self._fatal("INVALID_ARGUMENT", "invalid task_id")
         assert [r.task_id for r in responses] == [task_id, task_id]
 
@@ -616,29 +621,27 @@ class TestClientUpstreamFrames:
         assert Harness.sentinels([first])[0][1]["protocol"] == "stream.start"
         assert reader.done()
 
-    async def test_dropped_input_is_logged_by_size_and_keys_never_by_content(
+    async def test_dropped_input_is_shown_at_debug_without_its_secrets(
         self, caplog: pytest.LogCaptureFixture
     ) -> None:
         secret = Harness.stream_request("up-log", data={"api_key": "sk-live-51Hxyz", "note": {"pin": "4921"}})
         empty = Harness.stream_request("up-log")
 
-        with caplog.at_level(logging.INFO, logger="digitalkin"):
+        with caplog.at_level(logging.DEBUG, logger="digitalkin"):
             await GatewayServicer._read_peer_upstream(
                 RequestStream([empty, secret]), "up-log", StreamSession(task_id="up-log")
             )
 
-        dropped = [r for r in caplog.records if "not used yet" in r.getMessage()]
-        expected = (
-            f"Stream follow-up input is not used yet; dropped bytes={secret.data.ByteSize()} "
-            f"keys={list(secret.data.fields)}"
-        )
-        assert [r.getMessage() for r in dropped] == [expected]
-        assert sorted(secret.data.fields) == ["api_key", "note"]
+        dropped = [r for r in caplog.records if "message" in r.getMessage() and "ignored" in r.getMessage()]
+        (line,) = [r.getMessage() for r in dropped]
+        assert line.startswith("Follow-up message of the client ignored: {")
+        assert "note" in line
+        assert '"api_key": <redacted>' in line
         assert dropped[0].task_id == "up-log"
         assert "sk-live-51Hxyz" not in caplog.text
-        assert "4921" not in caplog.text
+        assert dropped[0].levelno == logging.DEBUG
 
-    async def test_the_first_frame_of_a_live_task_is_logged_by_size_and_keys_never_by_content(
+    async def test_the_first_frame_of_a_live_task_is_shown_at_debug_without_its_secrets(
         self, redis: RedisClient, caplog: pytest.LogCaptureFixture
     ) -> None:
         servicer, _dial = Harness.gateway(redis)
@@ -648,19 +651,17 @@ class TestClientUpstreamFrames:
             "up-first", data={"root": {"protocol": "agui_stream", "token": "sk-live-51Hxyz"}, "pin": "pin-7731-xq"}
         )
 
-        with caplog.at_level(logging.INFO, logger="digitalkin"):
+        with caplog.at_level(logging.DEBUG, logger="digitalkin"):
             responses = [r async for r in servicer.Stream(RequestStream([first]), FakeServicerContext())]
 
         assert [root["protocol"] for _seq, root in Harness.sentinels(responses)] == ["stream.start", "stream.end"]
-        dropped = [r for r in caplog.records if "not used yet" in r.getMessage()]
-        expected = (
-            f"Stream first message data is not used yet; dropped bytes={first.data.ByteSize()} "
-            f"keys={list(first.data.fields)}"
-        )
-        assert [r.getMessage() for r in dropped] == [expected]
+        dropped = [r for r in caplog.records if "message" in r.getMessage() and "ignored" in r.getMessage()]
+        (line,) = [r.getMessage() for r in dropped]
+        assert line.startswith("Data of the client's first message ignored: {")
+        assert '"token": <redacted>' in line
+        assert dropped[0].levelno == logging.DEBUG
         assert dropped[0].task_id == "up-first"
         assert "sk-live-51Hxyz" not in caplog.text
-        assert "pin-7731-xq" not in caplog.text
 
     async def test_reader_stops_at_the_first_frame_after_the_session_is_stopped(self) -> None:
         session = StreamSession(task_id="up-stop")
@@ -679,7 +680,7 @@ class TestClientUpstreamFrames:
         with caplog.at_level(logging.ERROR, logger="digitalkin"):
             await GatewayServicer._read_peer_upstream(broken, "up-broken", StreamSession(task_id="up-broken"))
 
-        [record] = [r for r in caplog.records if "Peer upstream reader error" in r.getMessage()]
-        assert record.getMessage() == "Peer upstream reader error: task_id=up-broken"
+        [record] = [r for r in caplog.records if r.getMessage() == "Failed to read the client's messages"]
+        assert record.task_id == "up-broken"
         assert record.exc_info is not None
         assert record.exc_info[0] is ConnectionResetError

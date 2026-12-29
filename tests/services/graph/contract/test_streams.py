@@ -8,7 +8,6 @@ itself they would test the script.
 
 import asyncio
 import contextlib
-import logging
 from collections.abc import AsyncIterator
 from typing import Any, ClassVar
 
@@ -114,36 +113,20 @@ class TestScriptedFrames:
         assert got == script
         await asyncio.wait_for(local.released.wait(), 2)
 
-    async def test_a_stream_cut_before_its_trailer_is_malformed(
-        self, harness: Harness, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        caplog.set_level(logging.INFO, logger="digitalkin")
+    async def test_a_stream_cut_before_its_trailer_is_malformed(self, harness: Harness) -> None:
         local, strategy = await Scripted.play(harness, [Frames.header(), Frames.page(1)])
         got: list[Any] = []
         with pytest.raises(GraphTransportError) as info:
             await Frames.collect(strategy.query(Frames.request()), got)
         assert Frames.kinds(got) == ["header", "solutions"]
         assert (info.value.code, info.value.partial, info.value.retryable) == ("INTERNAL", True, False)
-        assert [m for m in caplog.messages if m.startswith("[VALIDATE GRPC-GRAPH-STREAM-NO-TRAILER]")] == [
-            (
-                "[VALIDATE GRPC-GRAPH-STREAM-NO-TRAILER] Query: the stream ended without its trailer "
-                "(frames received before: True)"
-            )
-        ]
         await asyncio.wait_for(local.released.wait(), 2)
 
-    async def test_an_empty_stream_is_malformed(self, harness: Harness, caplog: pytest.LogCaptureFixture) -> None:
-        caplog.set_level(logging.INFO, logger="digitalkin")
+    async def test_an_empty_stream_is_malformed(self, harness: Harness) -> None:
         local, strategy = await Scripted.play(harness, [])
         with pytest.raises(GraphTransportError) as info:
             _ = [f async for f in strategy.query(Frames.request())]
         assert (info.value.code, info.value.partial, info.value.retryable) == ("INTERNAL", False, True)
-        assert [m for m in caplog.messages if m.startswith("[VALIDATE GRPC-GRAPH-STREAM-NO-TRAILER]")] == [
-            (
-                "[VALIDATE GRPC-GRAPH-STREAM-NO-TRAILER] Query: the stream ended without its trailer "
-                "(frames received before: False)"
-            )
-        ]
         await asyncio.wait_for(local.released.wait(), 2)
 
 
@@ -179,10 +162,7 @@ class TestScriptedErrors:
         )
 
     @pytest.mark.parametrize("reason", ["SHARD_UNAVAILABLE", "GRAPH_SUSPECT"])
-    async def test_transport_failure_after_frames_keeps_its_reason(
-        self, harness: Harness, reason: str, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        caplog.set_level(logging.INFO, logger="digitalkin")
+    async def test_transport_failure_after_frames_keeps_its_reason(self, harness: Harness, reason: str) -> None:
         failure = GraphTransportError("UNAVAILABLE", "shard down", reason=reason, retryable=True)
         local, strategy = await Scripted.play(harness, [Frames.header(), failure])
         got: list[Any] = []
@@ -195,9 +175,6 @@ class TestScriptedErrors:
             True,
             True,
         )
-        assert [m for m in caplog.messages if m.startswith("[VALIDATE GRAPH-ERROR-MAP]")] == [
-            f"[VALIDATE GRAPH-ERROR-MAP] UNAVAILABLE -> GraphTransportError reason={reason!r} retryable=True"
-        ]
         await asyncio.wait_for(local.released.wait(), 2)
 
 

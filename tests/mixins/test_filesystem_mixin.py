@@ -200,10 +200,10 @@ class TestUploadFile:
     @pytest.mark.parametrize(
         ("failure", "logged", "stored"),
         [
-            ("down", "Failed to upload file", ["kept.txt"]),
-            ("refused", "Upload rejected for file", ["kept.txt"]),
-            ("empty", "Upload rejected for file", ["kept.txt"]),
-            ("counted-failed", "Upload rejected for file", ["kept.txt", "a.pdf"]),
+            ("down", "failed (FilesystemServiceError, application/pdf)", ["kept.txt"]),
+            ("refused", "refused by the filesystem service (application/pdf, 1 bytes)", ["kept.txt"]),
+            ("empty", "refused by the filesystem service (application/pdf, 1 bytes)", ["kept.txt"]),
+            ("counted-failed", "refused by the filesystem service (application/pdf, 1 bytes)", ["kept.txt", "a.pdf"]),
         ],
     )
     async def test_an_outage_or_a_refusal_answers_none_and_is_logged(
@@ -212,6 +212,7 @@ class TestUploadFile:
         """``The uploaded file, or None when the upload failed``; no failure propagates and each is logged.
 
         Failures: a raised error, a refusal (``([], 0, 1)``), a reply naming no file, one counting the file failed.
+        The line never holds the name: the user chose it.
         """
         await FilesystemMixin.upload_file(ctx, "kept.txt", b"kept", "text/plain")
         if failure == "down":
@@ -221,9 +222,8 @@ class TestUploadFile:
 
         assert await FilesystemMixin.upload_file(ctx, "a.pdf", b"x", "application/pdf") is None
 
-        assert [m for m in sdk_log.messages(logging.ERROR) if m.startswith(logged)] == [
-            f"{logged} 'a.pdf' (application/pdf)"
-        ]
+        [message] = sdk_log.messages(logging.ERROR)
+        assert message.startswith(f"Upload of a file {logged}")
         assert [record.name for record in service.db.values()] == stored
 
 
@@ -303,9 +303,9 @@ class TestResolveFiles:
         resolved = await FilesystemMixin.resolve_files(ctx, submitted)
 
         assert resolved == submitted
-        assert [m for m in sdk_log.messages(logging.WARNING) if m.startswith("Could not resolve file")] == [
-            "Could not resolve file 'files:1'; keeping it as submitted",
-            "Could not resolve file 'files:2'; keeping it as submitted",
+        assert sdk_log.messages(logging.WARNING) == [
+            "File files:1 could not be read, its entry is kept as submitted",
+            "File files:2 could not be read, its entry is kept as submitted",
         ]
 
     async def test_no_file_means_no_call(self, ctx: ModuleContext, service: _Service) -> None:
@@ -338,7 +338,31 @@ class TestGetFiles:
         service.down.add("get_files")
 
         assert await FilesystemMixin.get_files(ctx, FileFilter()) == []
-        assert "Failed to list files" in sdk_log.messages(logging.ERROR)
+        assert sdk_log.messages(logging.ERROR) == ["Files could not be listed, an empty list is returned"]
+
+    @pytest.mark.security
+    async def test_a_refused_name_stays_out_of_the_log(
+        self, ctx: ModuleContext, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """The service quotes the name it refuses, and the content may not even be bytes."""
+
+        async def refuses(*_: Any, **__: Any) -> Any:
+            msg = "UploadFiles failed: name 'pr1vate.pdf' is too long"
+            raise FilesystemServiceError(msg)
+
+        monkeypatch.setattr(ctx.filesystem, "upload_files", refuses)
+
+        with caplog.at_level("INFO", logger="digitalkin"):
+            assert await FilesystemMixin.upload_file(ctx, "pr1vate.pdf", b"x", "application/pdf") is None
+            assert await FilesystemMixin.upload_file(ctx, "pr1vate.pdf", None, "text/plain") is None  # type: ignore[arg-type]
+
+        line = refuses.__code__.co_firstlineno + 2
+        assert (
+            "Upload of a file failed (FilesystemServiceError, application/pdf), "
+            f"raised at {__file__}:{line} in {refuses.__qualname__}\n"
+        ) in caplog.text
+        assert "Upload of a file failed (ValidationError, text/plain), raised at " in caplog.text
+        assert "pr1vate" not in caplog.text
 
     @pytest.mark.parametrize(("count", "warned"), [(99, False), (100, False), (130, True)])
     async def test_a_listing_cut_at_one_page_says_so(
@@ -353,9 +377,10 @@ class TestGetFiles:
 
         assert [file.name for file in listed] == [f"f{index:03}.txt" for index in range(min(count, 100))]
         assert [operation for operation, _ in service.calls] == ["get_files"]
-        expected = "[VALIDATE FS-MIXIN-TRUNCATED] 100 of 130 matching files listed: read every one with context.filesystem.iter_files"
-        warnings = [line for line in sdk_log.messages(logging.WARNING) if "FS-MIXIN-TRUNCATED" in line]
-        assert warnings == ([expected] if warned else [])
+        expected = (
+            "Only the first 100 of 130 matching files are listed: use context.filesystem.iter_files to read them all"
+        )
+        assert sdk_log.messages(logging.WARNING) == ([expected] if warned else [])
 
 
 @pytest.mark.contract
@@ -520,7 +545,7 @@ class TestDeleteFile:
 
         assert await FilesystemMixin.delete_file(ctx, kept.id) is False
 
-        assert f"Failed to delete file '{kept.id}'" in sdk_log.messages(logging.ERROR)
+        assert f"File {kept.id} could not be deleted" in sdk_log.messages(logging.ERROR)
         assert service.db[kept.id].status == "FILE_STATUS_ACTIVE"
 
 

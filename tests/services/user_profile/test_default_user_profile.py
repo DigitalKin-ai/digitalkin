@@ -44,7 +44,7 @@ class TestDefaultUserProfile:
             assert await profile.get_user_profile() is None
 
         assert [call.args for call in log.warning.call_args_list] == [
-            ("No user profile found for mission_id: %s", "missions:alpha")
+            ("Mission %s has no user profile", "missions:alpha")
         ]
 
     async def test_the_stored_profile_is_read_back_whole(self) -> None:

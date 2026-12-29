@@ -1,9 +1,11 @@
 """HTTP client for tool modules: every failure becomes a ToolError the calling agent can act on."""
 
 import asyncio
+import contextlib
 import email.utils
 import http.cookiejar
 import ipaddress
+import logging
 import math
 import random
 import re
@@ -74,8 +76,6 @@ class PinnedTransport(httpx.AsyncHTTPTransport, httpcore.AnyIOBackend):
         if pinned is None or pinned[0] != host:
             msg = f"{host} was not vetted by the SSRF guard"
             raise httpcore.ConnectError(msg)
-        # TODO(validate): TOOL-HTTP-DNS-PIN guarded fetches connect to the vetted IP, TLS still verifies the hostname
-        logger.debug("[VALIDATE TOOL-HTTP-DNS-PIN] %s:%d connects to the vetted %s", host, port, pinned[1])
         return await super().connect_tcp(pinned[1], port, timeout, local_address, socket_options)
 
 
@@ -140,8 +140,7 @@ class ToolHttpClient:
         self.max_retry_wait_s = max_retry_wait_s
         self.ssrf_guard = ssrf_guard
         self.max_redirects = max_redirects
-        # TODO(validate): TOOL-HTTP-RAW-SIZE servers answer identity bodies; no tool sees the encoded-body refusal
-        # TODO(validate): TOOL-HTTP-NO-COOKIES a shared client never sends one task's cookies on another task's call
+        # The cookie jar refuses every domain: a shared client never sends one task's cookies on another's call.
         self._client = httpx.AsyncClient(
             base_url=base_url,
             headers={**(headers or {}), "Accept-Encoding": "identity"},
@@ -196,10 +195,12 @@ class ToolHttpClient:
         try:
             return response.json()
         except ValueError:
-            msg = f"{self._where(response.request.method, response.request.url)}: answered a non-JSON body"
-            # TODO(validate): TOOL-ERROR-REDACT a quoted non-JSON body carries no credential (ToolError.redact logs it)
-            msg_0 = f"{msg} ({ToolError.redact(response.text[:200])!r})"
-            raise ToolError(msg_0, retryable=True) from None
+            method, address = response.request.method, response.request.url
+            self._warn(method, address, f"a non-JSON body of {len(response.content)} bytes")
+            msg = (
+                f"{self._where(method, address)}: answered a non-JSON body ({ToolError.redact(response.text[:200])!r})"
+            )
+            raise ToolError(msg, retryable=True) from None
 
     async def request(
         self,
@@ -239,15 +240,16 @@ class ToolHttpClient:
             try:
                 response = await self._send(method, url, params, json, data, files, headers, timeout_s)
             except (httpx.RequestError, httpx.InvalidURL) as exc:
-                failure = self._transport_failure(method, url, exc, timeout_s)
-                if failure.retryable and attempt < self.retries and idempotent:
+                resendable = idempotent and attempt < self.retries
+                failure = self._transport_failure(method, url, exc, timeout_s, attempt + 1, resendable=resendable)
+                if failure.retryable and resendable:
                     attempt += 1
                     await self._wait(attempt, None, failure.message)
                     continue
                 raise failure from None
             elapsed_ms = (time.perf_counter() - started) * 1000
             logger.debug(
-                "%s -> %d in %.0f ms (attempt %d)",
+                "%s answered HTTP %d in %.0f ms (attempt %d)",
                 self._where(method, response.request.url),
                 response.status_code,
                 elapsed_ms,
@@ -263,8 +265,19 @@ class ToolHttpClient:
                 retry_after = self.retry_after(response)
                 if retry_after is None or retry_after <= self.max_retry_wait_s:
                     attempt += 1
-                    await self._wait(attempt, retry_after, f"HTTP {status}")
+                    await self._wait(
+                        attempt, retry_after, f"{self._where(method, response.request.url)}: HTTP {status}"
+                    )
                     continue
+            # Logged here, where it is final: the trigger may handle the ToolError. A 404 is an ordinary answer.
+            logger.log(
+                logging.DEBUG if status == HTTPStatus.NOT_FOUND else logging.WARNING,
+                "Request failed: %s: HTTP %d (attempt %d)",
+                self._where(method, response.request.url, with_host=True),
+                status,
+                attempt + 1,
+                extra=RequestContext.current(),
+            )
             raise self.status_failure(response)
 
     async def _send(  # One loop per hop # ruff: ignore[complex-structure, too-many-branches, too-many-locals]
@@ -305,12 +318,11 @@ class ToolHttpClient:
                 for name in dropped:
                     del request.headers[name]
                 if dropped:
-                    # TODO(validate): TOOL-HTTP-BASE-ORIGIN no hop off the home origin carries client credentials
-                    logger.info(
-                        "[VALIDATE TOOL-HTTP-BASE-ORIGIN] %s: %s is not the home origin: dropped headers %s",
+                    logger.debug(
+                        "Client headers %s of %s not sent to %s, which is another origin",
+                        dropped,
                         self.name,
                         request.url.host,
-                        dropped,
                         extra=RequestContext.current(),
                     )
             if bodiless:
@@ -319,12 +331,11 @@ class ToolHttpClient:
                 for name in described:
                     del request.headers[name]
                 if described:
-                    # TODO(validate): TOOL-HTTP-REDIRECT-GET a hop switched to GET carries no Content-* header
-                    logger.info(
-                        "[VALIDATE TOOL-HTTP-REDIRECT-GET] %s: hop to %s switched to GET: dropped headers %s",
+                    logger.debug(
+                        "Body headers %s of %s not sent to %s: the redirect switched to GET",
+                        described,
                         self.name,
                         request.url.host,
-                        described,
                         extra=RequestContext.current(),
                     )
             if self.ssrf_guard:
@@ -332,21 +343,12 @@ class ToolHttpClient:
             response = await self._client.send(request, stream=True)
             if "set-cookie" in response.headers:
                 logger.debug(
-                    "[VALIDATE TOOL-HTTP-NO-COOKIES] %s: Set-Cookie from %s not stored",
-                    self.name,
+                    "Cookies set by %s for %s not stored: the client is shared between tasks",
                     request.url.host,
+                    self.name,
                     extra=RequestContext.current(),
                 )
             if not response.has_redirect_location:
-                if response.is_redirect:
-                    # TODO(validate): TOOL-HTTP-3XX-NO-LOCATION a 3xx that is no redirect is a ToolError, not a KeyError
-                    logger.info(
-                        "[VALIDATE TOOL-HTTP-3XX-NO-LOCATION] %s: HTTP %d from %s is no redirect to follow",
-                        self.name,
-                        response.status_code,
-                        request.url.host,
-                        extra=RequestContext.current(),
-                    )
                 return await self._read(response)
             await response.aclose()
             if (response.status_code == HTTPStatus.SEE_OTHER and method != "HEAD") or (
@@ -359,13 +361,11 @@ class ToolHttpClient:
                 # ones stay, as for the client's.
                 dropped = sorted(name for name in headers if name.lower() not in self.NEUTRAL_HEADERS)
                 if dropped:
-                    # TODO(validate): TOOL-HTTP-REDIRECT-STRIP cross-origin hops keep only the caller's neutral headers
-                    logger.info(
-                        "[VALIDATE TOOL-HTTP-REDIRECT-STRIP] %s: HTTP %d to %s, another origin: dropped headers %s",
-                        self.name,
-                        response.status_code,
-                        target.host,
+                    logger.debug(
+                        "Request headers %s of %s not sent to %s: the redirect leaves the first origin",
                         dropped,
+                        self.name,
+                        target.host,
                         extra=RequestContext.current(),
                     )
                     headers = {name: value for name, value in headers.items() if name.lower() in self.NEUTRAL_HEADERS}
@@ -373,6 +373,7 @@ class ToolHttpClient:
                 method, target, json=json, data=data, files=files, headers=headers, timeout=timeout
             )
             request.headers["Accept-Encoding"] = "identity"
+        self._warn(method, request.url, f"more than {self.max_redirects} redirects")
         msg = f"{self._where(method, request.url)}: more than {self.max_redirects} redirects"
         raise ToolError(msg, retryable=False)
 
@@ -417,15 +418,11 @@ class ToolHttpClient:
             body = b"".join(chunks)[:limit] if encoding == "identity" else b""
             return httpx.Response(response.status_code, headers=headers, content=body, request=response.request)
         if size > self.max_bytes:
+            self._warn(response.request.method, response.request.url, f"an answer larger than {self.max_bytes} bytes")
             msg = f"{where}: the answer is larger than {self.max_bytes} bytes; narrow the request"
             raise ToolError(msg, retryable=False)
         if encoding != "identity":
-            logger.warning(
-                "[VALIDATE TOOL-HTTP-RAW-SIZE] %s answered a %s body to Accept-Encoding: identity",
-                where,
-                encoding,
-                extra=RequestContext.current(),
-            )
+            self._warn(response.request.method, response.request.url, "an encoded body although identity was asked")
             msg = f"{where}: the server answered a {encoding}-encoded body, which is not decoded"
             raise ToolError(msg, retryable=False)
         return httpx.Response(
@@ -443,19 +440,26 @@ class ToolHttpClient:
             non-public address.
         """
         if url.scheme not in {"http", "https"} or not url.host:
+            logger.warning(
+                "URL refused for %s: only http and https URLs with a host are fetched",
+                self.name,
+                extra=RequestContext.current(),
+            )
             msg = f"{self.name}: only http and https URLs with a host are fetched"
             raise ToolError(msg, retryable=False)
         try:
             infos = await asyncio.get_running_loop().getaddrinfo(url.host, url.port, type=socket.SOCK_STREAM)
         except socket.gaierror:
+            logger.warning(
+                "Host %s refused for %s: it does not resolve", url.host, self.name, extra=RequestContext.current()
+            )
             msg = f"{self.name}: the host {url.host} does not resolve"
             raise ToolError(msg, retryable=False) from None
         except UnicodeError:
-            # TODO(validate): TOOL-HTTP-UNENCODABLE-HOST a host with an empty or over-long label is a ToolError
             logger.warning(
-                "[VALIDATE TOOL-HTTP-UNENCODABLE-HOST] %s: refused %r, which the resolver cannot encode",
-                self.name,
+                "Host %s refused for %s: it cannot be encoded for DNS",
                 url.host,
+                self.name,
                 extra=RequestContext.current(),
             )
             msg = f"{self.name}: the host {url.host} cannot be encoded for DNS and is not fetched"
@@ -472,11 +476,10 @@ class ToolHttpClient:
                 or address.is_multicast
                 or (embedded is not None and (not embedded.is_global or embedded.is_multicast))
             ):
-                # TODO(validate): TOOL-HTTP-EMBEDDED-IPV4 NAT64 / IPv4-compatible / mapped hosts to private IPv4 refused
                 logger.warning(
-                    "[VALIDATE TOOL-HTTP-EMBEDDED-IPV4] %s: refused %s, which resolves to %s (embedded IPv4 %s)",
-                    self.name,
+                    "Host %s refused for %s: it resolves to the non-public address %s (embedded IPv4 %s)",
                     url.host,
+                    self.name,
                     address,
                     embedded,
                     extra=RequestContext.current(),
@@ -485,7 +488,13 @@ class ToolHttpClient:
                 raise ToolError(msg, retryable=False)
         return str(infos[0][4][0])
 
-    def _where(self, method: str, url: httpx.URL) -> str:
+    def _warn(self, method: str, url: httpx.URL, cause: str) -> None:
+        """Warn of an answer that cannot be used: the trigger may handle the ToolError that follows."""
+        logger.warning(
+            "Request failed: %s: %s", self._where(method, url, with_host=True), cause, extra=RequestContext.current()
+        )
+
+    def _where(self, method: str, url: httpx.URL, *, with_host: bool = False) -> str:
         """Name a request in messages and logs by the service, the method and the path, never the query string.
 
         A token in a path (a Telegram bot, a Slack or Discord webhook) would otherwise reach the model, the caller
@@ -496,6 +505,7 @@ class ToolHttpClient:
         Args:
             method: The HTTP method.
             url: The request URL.
+            with_host: Put the host before the path, for a log.
 
         Returns:
             ``<name> <METHOD> <path>``.
@@ -506,29 +516,18 @@ class ToolHttpClient:
             "<redacted>",
             url.path,
         )
-        if path != url.path:
-            # TODO(validate): TOOL-HTTP-PATH-TOKEN a token in a URL path reaches no message, failure or log
-            # TODO(validate): TOOL-HTTP-PATH-TOKEN-SHAPE an all-letter mixed-case token is masked while file names,
-            # UUIDs and camel-case method names stay whole
-            logger.debug(
-                "[VALIDATE TOOL-HTTP-PATH-TOKEN] [VALIDATE TOOL-HTTP-PATH-TOKEN-SHAPE] %s: token-like path run masked",
-                self.name,
-            )
-        return f"{self.name} {method} {path}"
+        return f"{self.name} {method} {url.host if with_host else ''}{path}"
 
     async def _wait(self, attempt: int, retry_after: float | None, reason: str) -> None:
         """Sleep before a resend: ``Retry-After`` or exponential backoff plus jitter, at most ``max_retry_wait_s``."""
         delay = retry_after if retry_after is not None else 0.5 * 2**attempt
         delay = min(self.max_retry_wait_s, delay + random.uniform(0, 0.25))  # ruff: ignore[suspicious-non-cryptographic-random-usage]  # jitter only
-        # TODO(validate): TOOL-HTTP-WAIT-CAP no resend waits longer than max_retry_wait_s, jitter included
-        logger.warning(
-            "[VALIDATE TOOL-HTTP-WAIT-CAP] %s: %s, resend %d/%d in %.2f s (max_retry_wait_s %.1f)",
-            self.name,
+        logger.debug(
+            "%s, resend %d/%d in %.2f s",
             reason,
             attempt,
             self.retries,
             delay,
-            self.max_retry_wait_s,
             extra=RequestContext.current(),
         )
         await asyncio.sleep(delay)
@@ -555,9 +554,7 @@ class ToolHttpClient:
                 when = email.utils.parsedate_to_datetime(value)
             except (TypeError, ValueError):
                 return None
-            # TODO(validate): TOOL-HTTP-RETRY-AFTER-DATE HTTP-date Retry-After values are waited for
             seconds = (when.replace(tzinfo=when.tzinfo or UTC) - datetime.now(UTC)).total_seconds()
-            logger.debug("[VALIDATE TOOL-HTTP-RETRY-AFTER-DATE] Retry-After %r is %.1f s from now", value, seconds)
         return None if math.isnan(seconds) else min(max(0.0, seconds), 86_400.0)
 
     def status_failure(self, response: httpx.Response) -> ToolError:
@@ -585,11 +582,12 @@ class ToolHttpClient:
         if retry_after is not None:
             message += f". Retry after {retry_after:.0f} s"
         retryable = status in {408, 425, 429} or status >= HTTPStatus.INTERNAL_SERVER_ERROR
-        (logger.warning if retryable else logger.info)("%s", message, extra=RequestContext.current())
         return ToolError(message, retryable=retryable)
 
-    def _transport_failure(self, method: str, url: str, exc: Exception, timeout_s: float | None) -> ToolError:
-        """Turn an httpx request error into a ToolError.
+    def _transport_failure(
+        self, method: str, url: str, exc: Exception, timeout_s: float | None, attempt: int, *, resendable: bool
+    ) -> ToolError:
+        """Turn an httpx request error into a ToolError; warn when no resend follows.
 
         Returns:
             The error, naming the path and the timeout, never the query string: retryable for a timeout or a network
@@ -597,9 +595,14 @@ class ToolHttpClient:
             redirect loop.
         """
         try:
-            where = self._where(method, self._client.build_request(method, url).url)
+            address = self._client.build_request(method, url).url
+            where, target = self._where(method, address), self._where(method, address, with_host=True)
         except httpx.InvalidURL:
-            where = f"{self.name} {method} <invalid URL>"
+            where = target = f"{self.name} {method} <invalid URL>"
+        if isinstance(exc, httpx.RequestError):
+            # After a redirect the log names the hop that failed. httpx raises when it set no request on the error.
+            with contextlib.suppress(RuntimeError):
+                target = self._where(exc.request.method, exc.request.url, with_host=True)
         retryable = not isinstance(
             exc,
             httpx.TooManyRedirects
@@ -615,6 +618,12 @@ class ToolHttpClient:
             message = f"{where}: connection failed ({type(exc).__name__})"
         else:
             message = f"{where}: the request cannot succeed ({type(exc).__name__})"
-        # TODO(validate): TOOL-HTTP-REQUEST-ERROR-MAP every httpx error is a ToolError, permanent ones not resent
-        logger.warning("[VALIDATE TOOL-HTTP-REQUEST-ERROR-MAP] %s", message, extra=RequestContext.current())
+        if not (retryable and resendable):
+            logger.warning(
+                "Request failed: %s: %s (attempt %d)",
+                target,
+                type(exc).__name__,
+                attempt,
+                extra=RequestContext.current(),
+            )
         return ToolError(message, retryable=retryable)

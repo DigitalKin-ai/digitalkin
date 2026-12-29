@@ -22,6 +22,7 @@ from digitalkin.logger import logger
 from digitalkin.models.module.base_types import InputModelT, OutputModelT, SetupModelT
 from digitalkin.models.module.module import ModuleCodeModel
 from digitalkin.models.settings.task_manager import get_job_manager_settings
+from digitalkin.modules.tool_error import ToolError
 from digitalkin.services.task_manager.redis_task_manager import RedisTaskManager
 
 if TYPE_CHECKING:
@@ -85,8 +86,11 @@ class SingleJobManager(BaseJobManager[InputModelT, OutputModelT, SetupModelT]):
                 await cost.recover()
             finally:
                 await cost.close()
-        except Exception:
-            logger.warning("Cost outbox recovery failed; what was not resent stays in the outbox", exc_info=True)
+        except Exception as error:
+            logger.warning(
+                "Cost outbox recovery failed; the costs not resent stay in the outbox",
+                exc_info=ToolError.redact_exception(error),
+            )
 
     async def stop(self) -> None:
         """Stop the outbox recovery, cancel every running task (10 s grace), then release the shared Redis listener."""
@@ -117,13 +121,11 @@ class SingleJobManager(BaseJobManager[InputModelT, OutputModelT, SetupModelT]):
                 message=f"Module {job_id} not found",
             )
 
-        logger.debug("Module %s found: %s", job_id, session.module)
         try:
             timeout = get_job_manager_settings().config_setup_timeout
             return await asyncio.wait_for(session.queue.get(), timeout=timeout)
         except TimeoutError:
             timeout = get_job_manager_settings().config_setup_timeout
-            logger.error("Timeout waiting for config setup response from module %s", job_id)
             return ModuleCodeModel(
                 code=str(grpc.StatusCode.DEADLINE_EXCEEDED),
                 message=f"Module {job_id} did not respond within {timeout} seconds",
@@ -132,8 +134,12 @@ class SingleJobManager(BaseJobManager[InputModelT, OutputModelT, SetupModelT]):
             self._config_sessions.pop(job_id, None)
             try:
                 await session.cleanup()
-            except Exception:
-                logger.exception("Config setup session cleanup failed", extra={"job_id": job_id})
+            except Exception as error:
+                logger.error(
+                    "Config setup session cleanup failed",
+                    exc_info=ToolError.redact_exception(error),
+                    extra={"task_id": job_id, "mission_id": session.mission_id},
+                )
 
     async def create_config_setup_instance_job(
         self,
@@ -159,39 +165,41 @@ class SingleJobManager(BaseJobManager[InputModelT, OutputModelT, SetupModelT]):
             Exception: If the module fails to start.
         """
         job_id = str(uuid.uuid4())
+        ids = {
+            "task_id": job_id,
+            "mission_id": mission_id,
+            "setup_id": setup_id,
+            "setup_version_id": setup_version_id,
+        }
         module = ModuleFactory.create_module_instance(
             self.module_class, job_id, mission_id, setup_id, setup_version_id, request_metadata=request_metadata
         )
         session = TaskSession(job_id, mission_id, module)
         self._config_sessions[job_id] = session
-        logger.info("config session tracked outside task slots", extra={"task_id": job_id})
 
         timeout = get_job_manager_settings().config_setup_timeout
         try:
             # The answer is queued as the module gives it: a ``ModuleCodeModel`` is a failure, a setup model never
             # is, whatever its fields (a dumped dict could not tell them apart).
             await asyncio.wait_for(module.start_config_setup(config_setup_data, session.queue.put), timeout=timeout)
-            logger.debug("Module %s (%s) started successfully", job_id, module.name)
+            logger.debug("Config setup of %s finished", module.name, extra=ids)
         except TimeoutError:  # not the builtin before Python 3.11
-            # TODO(validate): CONFIG-SETUP-TIMEOUT a module that does not answer is DEADLINE_EXCEEDED after the timeout
-            logger.warning(
-                "[VALIDATE CONFIG-SETUP-TIMEOUT] config setup did not answer within %ss",
-                timeout,
-                extra={"task_id": job_id},
-            )
             session.queue.put_nowait(
                 ModuleCodeModel(
                     code=str(grpc.StatusCode.DEADLINE_EXCEEDED),
                     message=f"Module {job_id} did not respond within {timeout} seconds",
                 )
             )
-        except BaseException:
+        except BaseException as error:
+            if isinstance(error, asyncio.CancelledError):
+                logger.debug("Config setup of %s cancelled", module.name, extra=ids)
             self._config_sessions.pop(job_id, None)
             try:
                 await session.cleanup()
-            except Exception:
-                logger.debug("Session cleanup failed during error handling", exc_info=True)
-            logger.exception("Failed to start module", extra={"task_id": job_id})
+            except Exception as error:
+                logger.error(
+                    "Config setup session cleanup failed", exc_info=ToolError.redact_exception(error), extra=ids
+                )
             raise
         return job_id
 
@@ -257,14 +265,13 @@ class SingleJobManager(BaseJobManager[InputModelT, OutputModelT, SetupModelT]):
             await module.prepare(setup_data, callback)
         except BaseException:
             # stop() is skipped: its stream.end would land before the caller's stream.error.
-            logger.warning("prepare failed; releasing instance", extra={"task_id": job_id})
             try:
                 await module.cleanup()
             finally:
                 await module.context.cleanup()
             raise
         timer.mark("prepare")
-        timer.log("preload_instance", task_id=job_id)
+        timer.log("module preload", task_id=job_id)
         return module, job_id, callback
 
     async def run_instance(
@@ -292,16 +299,12 @@ class SingleJobManager(BaseJobManager[InputModelT, OutputModelT, SetupModelT]):
         Returns:
             The ``job_id`` (echoed for caller convenience).
         """
-        timer = StepTimer()
         await self.create_task(
             job_id,
             mission_id,
             module,
             module.start(input_data, setup_data, callback, done_callback=None),
         )
-        timer.mark("create_task")
-        timer.log("run_instance", task_id=job_id)
-        logger.info("Managed task started: '%s'", job_id, extra={"task_id": job_id})
         return job_id
 
     async def list_modules(self) -> dict[str, dict[str, Any]]:

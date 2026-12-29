@@ -2,6 +2,7 @@
 
 from typing import Any, cast
 
+import grpc
 from agentic_mesh_protocol.common.v1 import common_enums_pb2
 from agentic_mesh_protocol.filesystem.v1 import (
     filesystem_dto_pb2,
@@ -12,8 +13,10 @@ from agentic_mesh_protocol.filesystem.v1 import (
 from agentic_mesh_protocol.pagination.v1 import pagination_pb2
 from google.protobuf import struct_pb2
 from google.protobuf.json_format import MessageToDict
+from pydantic import ValidationError
 
-from digitalkin.grpc_servers.exceptions import ServerError
+from digitalkin.debug_value import DebugValue
+from digitalkin.grpc_servers.exceptions import PermissionDeniedError, ServerError
 from digitalkin.grpc_servers.utils.grpc_client_wrapper import GrpcClientWrapper
 from digitalkin.grpc_servers.utils.grpc_error_handler import GrpcErrorHandlerMixin
 from digitalkin.logger import logger
@@ -91,8 +94,6 @@ class GrpcFilesystem(FilesystemStrategy, GrpcClientWrapper, GrpcErrorHandlerMixi
                     node[key] = int(value)  # type: ignore[index]
                 elif isinstance(value, dict | list):
                     stack.append(value)
-        # TODO(validate): FS-METADATA-INT-ROUNDTRIP whole numbers of a file's metadata read back as int, not float
-        logger.debug("[VALIDATE FS-METADATA-INT-ROUNDTRIP] file %s metadata read with whole numbers as int", file.id)
         return FilesystemRecord(
             id=file.id,
             context=file.context,
@@ -110,11 +111,12 @@ class GrpcFilesystem(FilesystemStrategy, GrpcClientWrapper, GrpcErrorHandlerMixi
         )
 
     @classmethod
-    def _file_of(cls, operation: str, result: filesystem_messages_pb2.FileResult) -> FilesystemRecord:
+    def _file_of(cls, operation: str, file_id: str, result: filesystem_messages_pb2.FileResult) -> FilesystemRecord:
         """Read the file a single-file result holds.
 
         Args:
             operation: RPC name, for the error.
+            file_id: The file asked for, for the error.
             result: The ``FileResult`` of a GetFile or UpdateFile answer.
 
         Returns:
@@ -125,9 +127,7 @@ class GrpcFilesystem(FilesystemStrategy, GrpcClientWrapper, GrpcErrorHandlerMixi
         """
         cls.raise_on_error(result, FilesystemServiceError)
         if result.WhichOneof("outcome") != "file":
-            # TODO(validate): FS-ANSWER-WITHOUT-FILE an answer with neither a file nor an error raises
-            logger.warning("[VALIDATE FS-ANSWER-WITHOUT-FILE] %s answered no file for %r", operation, result.identifier)
-            msg = f"{operation} answered no file for {result.identifier!r}"
+            msg = f"{operation} answered no file for {file_id!r}"
             raise FilesystemServiceError(msg)
         return cls._file_proto_to_data(result.file)
 
@@ -193,10 +193,6 @@ class GrpcFilesystem(FilesystemStrategy, GrpcClientWrapper, GrpcErrorHandlerMixi
         """
         status = self._file_status_to_enum(filters.status or "")
         if filters.status and not status:
-            # TODO(validate): FS-UNKNOWN-STATUS-FILTER an unknown status filter is refused, not read as any status
-            logger.warning(
-                "[VALIDATE FS-UNKNOWN-STATUS-FILTER] refused a filter on the unknown status %r", filters.status
-            )
             msg = f"Unknown file status in filter: {filters.status!r}"
             raise FilesystemServiceError(msg)
         return filesystem_messages_pb2.FileFilter(
@@ -228,11 +224,25 @@ class GrpcFilesystem(FilesystemStrategy, GrpcClientWrapper, GrpcErrorHandlerMixi
         self.service_name = "FilesystemService"
         self._init_channel(client_config)
         self.stub = self._get_or_create_stub(filesystem_service_pb2_grpc.FilesystemServiceStub)
-        logger.debug("Channel client 'Filesystem' initialized successfully")
 
     async def close(self) -> None:
         """Release this instance's pooled gRPC channel ref."""
         await self.close_channel()
+
+    @staticmethod
+    def _failure_of(error: ServerError) -> str:
+        """Name what ended a failed call, without the details the service wrote.
+
+        Args:
+            error: The error of ``exec_grpc_query``.
+
+        Returns:
+            The gRPC status name, or the type of the error when the call got no status (open circuit).
+        """
+        if isinstance(error, PermissionDeniedError):
+            return "PERMISSION_DENIED"
+        cause = error.__cause__
+        return cause.code().name if isinstance(cause, grpc.RpcError) else type(cause or error).__name__
 
     async def upload_files(
         self,
@@ -258,28 +268,39 @@ class GrpcFilesystem(FilesystemStrategy, GrpcClientWrapper, GrpcErrorHandlerMixi
                 name, or the first call fails; a later call's failure counts its files as failed.
         """  # ruff: ignore[docstring-missing-exception]
         self._check_names(files)
-        logger.debug("Uploading %d files", len(files))
         async with self.handle_grpc_errors("UploadFiles", FilesystemServiceError):
             upload_files: list[filesystem_messages_pb2.UploadFileData] = []
+            # The names are the user's: a line tells a file by its rank in the upload.
+            ranks = {file.name: rank for rank, file in enumerate(files, 1)}
             for file in files:
                 metadata_struct = struct_pb2.Struct()
                 try:
                     metadata_struct.update(self._validate_metadata(file))
-                except FilesystemServiceError:  # Per-file isolation, as DefaultFilesystem
+                except FilesystemServiceError as error:  # Per-file isolation, as DefaultFilesystem
                     if len(files) == 1:
                         raise
-                    # TODO(validate): FS-GRPC-BATCH-INVALID-METADATA invalid metadata fails its file only
+                    cause = error.__cause__
                     logger.warning(
-                        "[VALIDATE FS-GRPC-BATCH-INVALID-METADATA] UploadFiles dropped file %s (%d bytes): "
-                        "its metadata does not match the schema",
-                        file.name,
+                        "File %d of %d (%s, %d bytes) not uploaded, its metadata does not match the schema: %s",
+                        ranks[file.name],
+                        len(files),
+                        file.content_type or "no content type",
                         len(file.content),
+                        DebugValue.refusals(cause) if isinstance(cause, ValidationError) else type(cause).__name__,
+                        extra={"mission_id": self.mission_id},
                     )
+                    DebugValue.tell_failure(error)
                     continue
                 file_type = self._file_type_to_enum(file.type)
                 if not file_type:
-                    # TODO(validate): FS-UPLOAD-UNTYPED-OTHER a file uploaded without a type is stored as OTHER
-                    logger.info("[VALIDATE FS-UPLOAD-UNTYPED-OTHER] file %s has no type: sent as OTHER", file.name)
+                    logger.debug(
+                        "File %d of %d (%s, %d bytes) has no file type: sent as OTHER",
+                        ranks[file.name],
+                        len(files),
+                        file.content_type or "no content type",
+                        len(file.content),
+                        extra={"mission_id": self.mission_id},
+                    )
                     file_type = filesystem_enums_pb2.OTHER
                 upload_files.append(
                     filesystem_messages_pb2.UploadFileData(
@@ -300,36 +321,56 @@ class GrpcFilesystem(FilesystemStrategy, GrpcClientWrapper, GrpcErrorHandlerMixi
             timeout = get_client_settings().upload_timeout
             for start in range(0, len(upload_files), 100):
                 request = filesystem_dto_pb2.UploadFilesRequest(files=upload_files[start : start + 100])
-                # TODO(validate): FS-UPLOAD-ONCE UploadFiles is sent once per 100 files, under CLIENT_UPLOAD_TIMEOUT
-                logger.info(
-                    "[VALIDATE FS-UPLOAD-ONCE] UploadFiles of %d files sent once, deadline %.0f s",
-                    len(request.files),
-                    timeout,
-                )
                 try:
                     response: filesystem_dto_pb2.UploadFilesResponse = await self.exec_grpc_query(
                         "UploadFiles", request, timeout=timeout, retry=False
                     )
                 except ServerError as error:
                     if not start:
-                        raise
-                    # TODO(validate): FS-UPLOAD-CHUNK-FAILED a later call's failure fails its files only
-                    for sent in request.files:
                         logger.warning(
-                            "[VALIDATE FS-UPLOAD-CHUNK-FAILED] UploadFiles did not confirm file %s (%d bytes): %s",
-                            sent.name,
-                            len(sent.content),
-                            error,
+                            "Upload of %d files (%d bytes) not confirmed: [%s]",
+                            len(upload_files),
+                            sum(len(unsent.content) for unsent in upload_files),
+                            self._failure_of(error),
+                            extra={"mission_id": self.mission_id},
                         )
+                        raise
+                    # A file skipped for its metadata may stand between the first and the last one sent.
+                    logger.warning(
+                        "Upload of %d files (%d bytes) among files %d to %d of %d not confirmed, counted as failed",
+                        len(request.files),
+                        sum(len(sent.content) for sent in request.files),
+                        ranks[request.files[0].name],
+                        ranks[request.files[-1].name],
+                        len(files),
+                        extra={"mission_id": self.mission_id},
+                    )
                     failed += len(request.files)
                     continue
-                results.extend(
-                    self._file_proto_to_data(result.file)
-                    for result in self.successful_results("UploadFiles", response.results)
-                )
+                for result in response.results:
+                    if result.WhichOneof("outcome") != "error":
+                        results.append(self._file_proto_to_data(result.file))
+                        continue
+                    # A failed upload is identified by its file name, which its message quotes too: neither is logged.
+                    refused = next((sent for sent in request.files if sent.name == result.identifier), None)
+                    logger.warning(
+                        "File %s of %d (%s, %s bytes) not stored by UploadFiles: [%s]",
+                        "unknown" if refused is None else ranks[refused.name],
+                        len(files),
+                        "unknown content type" if refused is None else refused.content_type,
+                        "unknown" if refused is None else len(refused.content),
+                        result.error.code,
+                        extra={"mission_id": self.mission_id},
+                    )
                 uploaded += response.bulk.total_processed - response.bulk.total_failed
                 failed += response.bulk.total_failed
-            logger.debug("Uploaded %d files", len(results))
+            logger.debug(
+                "%d of %d files uploaded: %s",
+                len(results),
+                len(files),
+                ", ".join(record.id for record in results),
+                extra={"mission_id": self.mission_id},
+            )
             return results, uploaded, failed
 
     async def get_file(
@@ -352,15 +393,14 @@ class GrpcFilesystem(FilesystemStrategy, GrpcClientWrapper, GrpcErrorHandlerMixi
         Raises:
             FilesystemServiceError: If there is an error retrieving the file, or the backend refuses the context
         """
-        logger.debug("debug:get_file file_id=%s context=%s", file_id, context)
-        async with self.handle_grpc_errors("GetFile", FilesystemServiceError):
+        async with self.handle_grpc_errors("GetFile", FilesystemServiceError, file_id):
             request = filesystem_dto_pb2.GetFileRequest(
                 context=self._context_enum(context),
                 file_id=file_id,
                 include_content=include_content,
             )
             response: filesystem_dto_pb2.GetFileResponse = await self.exec_grpc_query("GetFile", request)
-            return self._file_of("GetFile", response.result)
+            return self._file_of("GetFile", file_id, response.result)
 
     async def update_file(
         self,
@@ -394,8 +434,8 @@ class GrpcFilesystem(FilesystemStrategy, GrpcClientWrapper, GrpcErrorHandlerMixi
 
         Raises:
             FilesystemServiceError: If there is an error during update
-        """
-        async with self.handle_grpc_errors("UpdateFile", FilesystemServiceError):
+        """  # ruff: ignore[docstring-missing-exception]
+        async with self.handle_grpc_errors("UpdateFile", FilesystemServiceError, file_id):
             request = filesystem_dto_pb2.UpdateFileRequest(
                 # update/delete now honour the caller's context instead of forcing MISSIONS
                 context=self._context_enum(context),
@@ -410,8 +450,17 @@ class GrpcFilesystem(FilesystemStrategy, GrpcClientWrapper, GrpcErrorHandlerMixi
             if metadata:
                 request.metadata.update(metadata)
 
-            response: filesystem_dto_pb2.UpdateFileResponse = await self.exec_grpc_query("UpdateFile", request)
-            return self._file_of("UpdateFile", response.result)
+            try:
+                response: filesystem_dto_pb2.UpdateFileResponse = await self.exec_grpc_query("UpdateFile", request)
+            except ServerError as error:
+                logger.warning(
+                    "Update of file %s not confirmed: [%s]",
+                    file_id,
+                    self._failure_of(error),
+                    extra={"mission_id": self.mission_id},
+                )
+                raise
+            return self._file_of("UpdateFile", file_id, response.result)
 
     async def delete_files(
         self,
@@ -439,20 +488,11 @@ class GrpcFilesystem(FilesystemStrategy, GrpcClientWrapper, GrpcErrorHandlerMixi
                 failure counts its ids as failed.
         """  # ruff: ignore[docstring-missing-exception]
         self._check_context(filters.context, listing=False)
-        logger.debug("debug:delete_files permanent=%s force=%s", permanent, force)
         ids = filters.file_ids or []
         results: dict[str, bool] = {}
         async with self.handle_grpc_errors("DeleteFiles", FilesystemServiceError):
             for start in range(0, max(len(ids), 1), 100):
                 chunk = ids[start : start + 100]
-                if start:
-                    # TODO(validate): FS-DELETE-ID-CHUNKS more than 100 ids are sent 100 per DeleteFiles call
-                    logger.info(
-                        "[VALIDATE FS-DELETE-ID-CHUNKS] DeleteFiles of ids %d to %d of %d",
-                        start + 1,
-                        start + len(chunk),
-                        len(ids),
-                    )
                 request = filesystem_dto_pb2.DeleteFilesRequest(
                     # update/delete now honour the caller's context instead of forcing MISSIONS
                     context=self._context_enum(filters.context),
@@ -460,24 +500,47 @@ class GrpcFilesystem(FilesystemStrategy, GrpcClientWrapper, GrpcErrorHandlerMixi
                     permanent=permanent,
                     force=force,
                 )
+                answered = 0
                 while True:
                     try:
                         response: filesystem_dto_pb2.DeleteFilesResponse = await self.exec_grpc_query(
                             "DeleteFiles", request
                         )
                     except ServerError as error:
-                        if not start:
-                            raise
-                        # TODO(validate): FS-DELETE-CHUNK-FAILED a later call's failure fails its ids, earlier ones kept
-                        for identifier in chunk:
+                        if not start and chunk:
                             logger.warning(
-                                "[VALIDATE FS-DELETE-CHUNK-FAILED] DeleteFiles did not confirm file %s: %s",
-                                identifier,
-                                error,
+                                "Deletion of %d files not confirmed: [%s], the first %d are %s",
+                                len(ids),
+                                self._failure_of(error),
+                                len(chunk),
+                                ", ".join(chunk),
+                                extra={"mission_id": self.mission_id},
                             )
+                            raise
+                        if not start:
+                            logger.warning(
+                                "Deletion of files by filter stopped after %d files deleted: [%s]",
+                                sum(results.values()),
+                                self._failure_of(error),
+                                extra={"mission_id": self.mission_id},
+                            )
+                            raise
+                        logger.warning(
+                            "Deletion of %d files not confirmed, counted as failed: %s",
+                            len(chunk),
+                            ", ".join(chunk),
+                            extra={"mission_id": self.mission_id},
+                        )
+                        for identifier in chunk:
                             results.setdefault(identifier, False)
                         break
-                    deleted = {r.identifier for r in self.successful_results("DeleteFiles", response.results)}
+                    deleted = {
+                        r.identifier
+                        for r in self.successful_results(
+                            "DeleteFiles", response.results, by_id=bool(chunk), offset=answered
+                        )
+                    }
+                    answered += len(response.results)
                     progress = any(not results.get(identifier) for identifier in deleted)
                     for result in response.results:
                         results[result.identifier] = results.get(result.identifier, False) or (
@@ -485,10 +548,10 @@ class GrpcFilesystem(FilesystemStrategy, GrpcClientWrapper, GrpcErrorHandlerMixi
                         )
                     if chunk or not progress:
                         break
-                    # TODO(validate): FS-DELETE-EVERY-MATCH a name/prefix deletion past 100 files deletes every match
-                    logger.info(
-                        "[VALIDATE FS-DELETE-EVERY-MATCH] DeleteFiles deleted %d files, sent again for the rest",
+                    logger.debug(
+                        "%d files deleted, sent again in case more of them match",
                         len(deleted),
+                        extra={"mission_id": self.mission_id},
                     )
             total = sum(results.values())
             return results, total, len(results) - total
@@ -523,7 +586,7 @@ class GrpcFilesystem(FilesystemStrategy, GrpcClientWrapper, GrpcErrorHandlerMixi
             first, _, dropped = (order or "").partition(",")
             if dropped:
                 # PaginationRequest sorts on a single key; extra keys are dropped.
-                logger.warning("ListFiles orders by %r only, dropped sort keys: %s", first, dropped)
+                logger.warning("Files sorted by %r only, sort keys ignored: %s", first, dropped)
             order_field, _, direction = first.partition(":")
             request = filesystem_dto_pb2.ListFilesRequest(
                 context=self._context_enum(filters.context),
@@ -539,5 +602,5 @@ class GrpcFilesystem(FilesystemStrategy, GrpcClientWrapper, GrpcErrorHandlerMixi
             response: filesystem_dto_pb2.ListFilesResponse = await self.exec_grpc_query("ListFiles", request)
             return [
                 self._file_proto_to_data(result.file)
-                for result in self.successful_results("ListFiles", response.results)
+                for result in self.successful_results("ListFiles", response.results, offset=offset)
             ], response.bulk.pagination.total_count

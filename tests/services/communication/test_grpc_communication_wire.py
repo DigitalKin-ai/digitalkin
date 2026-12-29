@@ -202,8 +202,8 @@ class TestStartStreamRequest:
             gc.collect()
             assert self.headers(callee, "x-ok") == [("x-ok", "kept")]
             assert self.headers(callee, name.lower()) == []
-            assert [r.getMessage() for r in caplog.records if "M2M-METADATA-DROPPED" in r.getMessage()] == [
-                f"[VALIDATE M2M-METADATA-DROPPED] header {name!r} dropped, gRPC cannot carry its {part} (value not logged)"
+            assert [r.getMessage() for r in caplog.records if "gRPC cannot carry" in r.getMessage()] == [
+                f"Header {name!r} not sent to 127.0.0.1:{callee.port}: gRPC cannot carry its {part}"
             ]
             if part == "value":
                 # The value (a token, a key) reaches no log line, whatever its level.

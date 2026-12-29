@@ -193,7 +193,7 @@ so they never reach the LLM.
 | `content.sources` | The **complete** list so far; each snapshot replaces the previous one (`replace` is always explicit `true`) |
 | `url` | http/https only; deduplicated without the fragment (`https://a.io` and `https://a.io/#x` are one source). Always present |
 | `title`, `description` | Optional plain text (render as text, never HTML), cut to `DIGITALKIN_AGUI_MAX_SOURCE_TITLE_CHARS` (300) / `DIGITALKIN_AGUI_MAX_SOURCE_DESCRIPTION_CHARS` (1000) characters. A later citation of a known URL only fills fields it lacked |
-| cap | `DIGITALKIN_AGUI_MAX_SOURCES` (50) per run, all owners counted; extra sources are dropped and logged by URL |
+| cap | `DIGITALKIN_AGUI_MAX_SOURCES` (50) per run, all owners counted; extra sources are dropped and logged by host |
 | `subagentRunId` | Present when a subagent cited them |
 
 Ordering: an activity message is created where it arrives, so a run's sources precede its answer. **Attach them to
@@ -257,17 +257,17 @@ afterwards (a manual rename is the back's business). The null inside `value` is 
 ## Events the SDK drops
 
 `AgUiMixin` drops an event rather than emit an AG-UI event a 1.x client would reject. Each drop is logged with the
-event's identity and size, never its content (source: `mixins/agui_mixin.py` · `AgUiMixin`, `AgUiRunState`):
+event's identity and size, its content at debug only (source: `mixins/agui_mixin.py` · `AgUiMixin`, `AgUiRunState`):
 
 | Event | Log |
 |---|---|
-| Any event whose required id (message, tool call, subagent run) is missing | `dropped <event> without id (subagent <id>, N bytes)` |
-| `TOOL_CALL_START` without a tool name | `dropped tool_call_started of tool call <id> without a tool name (N bytes)` |
-| End, result or error of a tool call this run never opened | `[VALIDATE AGUI-TOOL-NEVER-OPENED]` |
-| `subagentRunId` on `RUN_STARTED`, `RUN_FINISHED` or `RUN_ERROR` (the field is dropped, the event sent) | `[VALIDATE AGUI-RUN-UNATTRIBUTED]` |
-| A second terminal event of a closed run | `[VALIDATE AGUI-RUN-ONE-TERMINAL]` for `RUN_FINISHED`; `AG-UI run already closed` for an error or a cancel |
-| `RUN_FINISHED` without a thread or run id; a cancel without them | `[VALIDATE AGUI-RUN-FINISHED-ID]`; `[VALIDATE AGUI-CANCEL-NO-INVENTED-ID]` |
-| A source over the per-run cap, with no run open, or after the run ended | `dropped source over the per-run cap: <url> …`; `Dropped source citation <url>: no AG-UI run open`; `[VALIDATE AGUI-SOURCES-AFTER-END]` |
+| Any event whose required id (message, tool call, subagent run) is missing | warning `Event <event> dropped: it has no id (subagent run <id>, N bytes)` (the first of each event type in a run, the next ones at debug) |
+| `TOOL_CALL_START` without a tool name | warning `Event tool_call_started of tool call <id> dropped: it has no tool name (N bytes)` |
+| End, result or error of a tool call this run never opened | warning `Event <event> of tool call <id> dropped: AG-UI run <id> never opened that call (N bytes)` |
+| `subagentRunId` on `RUN_STARTED`, `RUN_FINISHED` or `RUN_ERROR` (the field is dropped, the event sent) | warning `Subagent run id <id> dropped from <event>: a run-level event has no subagent` |
+| A second terminal event of a closed run | debug `RUN_FINISHED dropped: AG-UI run <id> is already closed (…)`, `RUN_ERROR <code> dropped: …` or `Cancel dropped (<reason>): …` |
+| `RUN_FINISHED` without a thread or run id; a cancel without them | warning `RUN_FINISHED dropped: the thread or run id is missing (…)`; `Cancelled RUN_FINISHED dropped: …` |
+| A source over the per-run cap, with no run open, or after the run ended | warning `Source from <host> dropped: the AG-UI run already has N sources` (the first of a run, the next ones at debug); `Source citation from <host> dropped: no AG-UI run was started`; `Source from <host> dropped: AG-UI run <id> is already closed (…)` (the first of a run, the next ones at debug) |
 
 ## Attachments
 

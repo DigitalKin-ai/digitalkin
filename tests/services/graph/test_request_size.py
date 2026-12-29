@@ -1,6 +1,5 @@
 """Request size limit: ``max_request_bytes`` (at most 3.5 MiB, the proto) refused locally with ``REQUEST_TOO_LARGE``."""
 
-import logging
 from typing import ClassVar
 
 import pytest
@@ -19,7 +18,7 @@ pytestmark = [pytest.mark.service_knowledge_graph, pytest.mark.comp_services, py
 
 
 class Big:
-    """Requests of a chosen size and the ``[VALIDATE ...]`` lines they produce."""
+    """Requests of a chosen size."""
 
     KEY = "k" * 32
     CAP = 3_670_016
@@ -57,20 +56,6 @@ class Big:
             idempotency_key=cls.KEY if keyed else "",
         )
 
-    @staticmethod
-    def validate_lines(caplog: pytest.LogCaptureFixture) -> list[str]:
-        """The ``[VALIDATE ...]`` messages of the ``digitalkin`` logger.
-
-        Args:
-            caplog: The capture fixture.
-
-        Returns:
-            The messages, in order.
-        """
-        return [
-            r.getMessage() for r in caplog.records if r.name == "digitalkin" and r.getMessage().startswith("[VALIDATE ")
-        ]
-
 
 @pytest.mark.validation
 class TestLimitIsConfigurable:
@@ -107,10 +92,10 @@ class TestLimitIsConfigurable:
                 limits=graph_messages_pb2.GraphLimits(max_request_bytes=8_000_000),
             )
 
-    def test_validate_request_without_an_instance_uses_the_cap(self, logs: pytest.LogCaptureFixture) -> None:
+    def test_validate_request_without_an_instance_uses_the_cap(self) -> None:
         request = Big.patch(3_700_000)
         size = request.ByteSize()
-        with logs.at_level(logging.INFO, logger="digitalkin"), pytest.raises(QuotaExceededError) as info:
+        with pytest.raises(QuotaExceededError) as info:
             GraphStrategy.validate_request(request)
         assert info.value.reason == graph_enums_pb2.REQUEST_TOO_LARGE
         assert info.value.message == (
@@ -118,9 +103,6 @@ class TestLimitIsConfigurable:
             "split the write or send bulk data through import_graph"
         )
         assert info.value.hints == Big.HINTS
-        assert Big.validate_lines(logs) == [
-            f"[VALIDATE GRAPH-REQUEST-SIZE] ApplyPatchRequest of {size} bytes refused (limit {Big.CAP})"
-        ]
 
 
 @pytest.mark.edge_case
@@ -132,13 +114,11 @@ class TestLocalEngineEnforcesTheLimit:
         result = await graph.apply_patch(request)
         assert (result.version.version, result.triples_added, result.created) == (1, 1, True)
 
-    async def test_one_byte_over_the_limit_is_refused_and_nothing_is_written(
-        self, logs: pytest.LogCaptureFixture
-    ) -> None:
+    async def test_one_byte_over_the_limit_is_refused_and_nothing_is_written(self) -> None:
         request = Big.patch(1024)
         size = request.ByteSize()
         graph = make(EmbeddedGraphDb(), limits=graph_messages_pb2.GraphLimits(max_request_bytes=size - 1))
-        with logs.at_level(logging.INFO, logger="digitalkin"), pytest.raises(QuotaExceededError) as info:
+        with pytest.raises(QuotaExceededError) as info:
             await graph.apply_patch(request)
         assert info.value.reason == graph_enums_pb2.REQUEST_TOO_LARGE
         assert info.value.message == (
@@ -146,9 +126,6 @@ class TestLocalEngineEnforcesTheLimit:
             "split the write or send bulk data through import_graph"
         )
         assert info.value.hints == Big.HINTS
-        assert Big.validate_lines(logs) == [
-            f"[VALIDATE GRAPH-REQUEST-SIZE] ApplyPatchRequest of {size} bytes refused (limit {size - 1})"
-        ]
         with pytest.raises(GraphNotFoundError):
             await graph.get_graph(graph_dto_pb2.GetGraphRequest(ref=Build.ref("g", graph_enums_pb2.USERS)))
         assert graph.db.graphs == {}

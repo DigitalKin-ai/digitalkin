@@ -1,6 +1,7 @@
 """gRPC client strategy for the storage service."""
 
 import datetime as dt
+import logging
 from typing import Any
 
 import grpc
@@ -15,7 +16,13 @@ from agentic_mesh_protocol.storage.v1 import (
 from google.protobuf.struct_pb2 import Struct, Value
 from pydantic import BaseModel
 
-from digitalkin.grpc_servers.exceptions import CircuitOpenError, PermissionDeniedError, ServerError
+from digitalkin.debug_value import DebugValue
+from digitalkin.grpc_servers.exceptions import (
+    CircuitOpenError,
+    OperationRefusedError,
+    PermissionDeniedError,
+    ServerError,
+)
 from digitalkin.grpc_servers.utils.grpc_client_wrapper import GrpcClientWrapper
 from digitalkin.grpc_servers.utils.grpc_error_handler import GrpcErrorHandlerMixin
 from digitalkin.logger import logger
@@ -39,7 +46,7 @@ class GrpcStorage(StorageStrategy, GrpcClientWrapper, GrpcErrorHandlerMixin):
         """Whether ``error`` is a fast-fail from an open circuit breaker.
 
         An open breaker is an expected, already-logged condition (the
-        CLOSED -> OPEN transition is logged once), so per-call rejections are
+        CLOSED -> OPEN transition is logged once), so a deletion it rejects is
         logged quietly to avoid flooding logs during an outage window.
 
         Args:
@@ -142,14 +149,10 @@ class GrpcStorage(StorageStrategy, GrpcClientWrapper, GrpcErrorHandlerMixin):
         payload = (
             {k: self._from_struct_value(v) for k, v in proto.data.fields.items()} if proto.HasField("data") else {}
         )
-        # TODO(validate): STORAGE-INT-ROUNDTRIP whole numbers of a stored payload read back as int, not float
-        logger.debug("[VALIDATE STORAGE-INT-ROUNDTRIP] read %s:%s with whole numbers as int", coll, rid)
 
         # Timestamps are UTC instants: read them as aware datetimes, like DefaultStorage and the rest of the SDK
         creation_date = proto.created_at.ToDatetime(tzinfo=dt.UTC) if proto.HasField("created_at") else None
         update_date = proto.updated_at.ToDatetime(tzinfo=dt.UTC) if proto.HasField("updated_at") else None
-        # TODO(validate): STORAGE-UTC-DATES creation_date/update_date of a gRPC record are UTC-aware, not naive
-        logger.debug("[VALIDATE STORAGE-UTC-DATES] read %s:%s dates as UTC-aware", coll, rid)
 
         validated = self._validate_data(coll, payload)
         return StorageRecord(
@@ -191,19 +194,38 @@ class GrpcStorage(StorageStrategy, GrpcClientWrapper, GrpcErrorHandlerMixin):
             case _:
                 return None
 
-    def _raise_on_outcome_error(self, result: storage_messages_pb2.StorageResult) -> None:
-        """Raise when a single-item ``StorageResult`` holds an ``OperationError``.
+    def _raise_on_outcome_error(
+        self, method: str, collection: str, record_id: str, result: storage_messages_pb2.StorageResult
+    ) -> None:
+        """Log and raise when a single-item ``StorageResult`` holds an ``OperationError``.
+
+        The call itself succeeded, so no other layer logs the refusal. A denial is left to the caller, which logs the
+        gRPC status and this one alike.
 
         Args:
+            method: The RPC that answered.
+            collection: The collection of the record.
+            record_id: The id of the record.
             result: The result of a Create/Get/Update/Delete record RPC.
 
         Raises:
             PermissionDeniedError: If the error code is ``PERMISSION_DENIED``, like the gRPC status.
             StorageServiceError: For any other ``OperationError``.
         """
-        if result.WhichOneof("outcome") == "error" and result.error.code == "PERMISSION_DENIED":
-            msg = f"{result.identifier}: {result.error.code} {result.error.message}"
-            raise PermissionDeniedError(msg)
+        if result.WhichOneof("outcome") == "error":
+            if result.error.code == "PERMISSION_DENIED":
+                msg = f"{result.identifier}: {result.error.code} {result.error.message}"
+                raise PermissionDeniedError(msg) from OperationRefusedError(result.error.code, msg)
+            # A record not deleted loses nothing: a warning, as when the refusal is a gRPC status. The message may
+            # quote a user: only the code is logged.
+            logger.log(
+                logging.WARNING if method == "DeleteRecord" else logging.ERROR,
+                "Record %s:%s refused by %s: [%s]",
+                collection,
+                record_id,
+                method,
+                result.error.code,
+            )
         self.raise_on_error(result, StorageServiceError)
 
     def _build_record_or_skip(self, proto: storage_messages_pb2.StorageRecord) -> StorageRecord | None:
@@ -223,13 +245,13 @@ class GrpcStorage(StorageStrategy, GrpcClientWrapper, GrpcErrorHandlerMixin):
         except Exception as exc:
             # By id, size and reason: the record's data (an agno session holds the conversation) never reaches the log.
             logger.warning(
-                "Skipping invalid record %s:%s in ListRecords (%d bytes): %s: %s",
+                "Record %s:%s (%d bytes) left out of the listing, it cannot be read: %s",
                 proto.collection,
                 proto.record_id,
                 proto.ByteSize(),
-                type(exc).__name__,
-                exc,
+                exc if type(exc) is ValueError else type(exc).__name__,
             )
+            DebugValue.tell_failure(exc)
             return None
 
     async def _store(self, record: StorageRecord) -> StorageRecord:
@@ -245,15 +267,8 @@ class GrpcStorage(StorageStrategy, GrpcClientWrapper, GrpcErrorHandlerMixin):
             PermissionDeniedError: If the service rejects the call with PERMISSION_DENIED.
             StorageServiceError: If the call fails or its result holds an OperationError.
         """
-        logger.debug("debug:_store collection=%s id=%s", record.collection, record.record_id)
         data_struct = Struct()
-        # TODO(validate): FILE-HISTORY-SAVED a payload holding an enum (FileType) or datetime is stored, not rejected
-        # TODO(validate): STORAGE-ALIAS-PAYLOAD a model with an aliased field is stored by alias and reads back
         data_struct.update(record.data.model_dump(mode="json", by_alias=True))
-        logger.debug("[VALIDATE FILE-HISTORY-SAVED] %s:%s payload dumped as JSON", record.collection, record.record_id)
-        logger.debug(
-            "[VALIDATE STORAGE-ALIAS-PAYLOAD] %s:%s payload dumped by alias", record.collection, record.record_id
-        )
         req = storage_dto_pb2.CreateRecordRequest(
             data=data_struct,
             context=self._context_enum(record.context),
@@ -264,17 +279,41 @@ class GrpcStorage(StorageStrategy, GrpcClientWrapper, GrpcErrorHandlerMixin):
         )
         try:
             resp = await self.exec_grpc_query("CreateRecord", req)
-            self._raise_on_outcome_error(resp.result)
-            return self._build_record_from_proto(resp.result.record)
+            self._raise_on_outcome_error("CreateRecord", record.collection, record.record_id, resp.result)
         except PermissionDeniedError:
-            logger.warning("storage CreateRecord permission denied")
+            logger.warning(
+                "Record %s:%s refused by CreateRecord: [PERMISSION_DENIED]", record.collection, record.record_id
+            )
             raise
         except Exception as e:
-            if self._is_circuit_open(e):
-                logger.debug("gRPC CreateRecord skipped (circuit open) for %s:%s", record.collection, record.record_id)
-            else:
-                logger.exception("gRPC CreateRecord failed for %s:%s", record.collection, record.record_id)
-            raise StorageServiceError(str(e)) from e
+            # A failed or refused call is logged where it was answered.
+            if not isinstance(e, ServerError | StorageServiceError):
+                # Not at the top: digitalkin.modules imports the services.
+                from digitalkin.modules.tool_error import ToolError
+
+                logger.error(
+                    "The call to create record %s:%s failed on an unexpected error",
+                    record.collection,
+                    record.record_id,
+                    exc_info=ToolError.redact_exception(e),
+                )
+            msg = f"CreateRecord failed for {record.collection}:{record.record_id}: {e}"
+            raise StorageServiceError(msg) from e
+
+        try:
+            return self._build_record_from_proto(resp.result.record)
+        except Exception as e:
+            # Not at the top: digitalkin.modules imports the services.
+            from digitalkin.modules.tool_error import ToolError
+
+            logger.error(
+                "Record %s:%s created, but the record the service answered cannot be read",
+                record.collection,
+                record.record_id,
+                exc_info=ToolError.redact_exception(e),
+            )
+            msg = f"CreateRecord failed for {record.collection}:{record.record_id}: {e}"
+            raise StorageServiceError(msg) from e
 
     async def _read(self, collection: str, record_id: str, context: str, storage_id: str = "") -> StorageRecord | None:
         """Fetch a single document scoped to a specific context.
@@ -291,7 +330,6 @@ class GrpcStorage(StorageStrategy, GrpcClientWrapper, GrpcErrorHandlerMixin):
             StorageServiceError: If the call failed (timeout, open circuit, ...) or the stored
                 data is invalid.
         """
-        logger.debug("debug:_read context=%s collection=%s id=%s", context, collection, record_id)
         try:
             req = storage_dto_pb2.GetRecordRequest(
                 context=self._context_enum(context),
@@ -302,24 +340,23 @@ class GrpcStorage(StorageStrategy, GrpcClientWrapper, GrpcErrorHandlerMixin):
             resp = await self.exec_grpc_query("GetRecord", req)
             if self._is_not_found_outcome(resp.result):
                 return None
-            self._raise_on_outcome_error(resp.result)
+            self._raise_on_outcome_error("GetRecord", collection, record_id, resp.result)
         except PermissionDeniedError:
-            logger.warning("storage GetRecord permission denied")
+            logger.warning("Record %s:%s refused by GetRecord: [PERMISSION_DENIED]", collection, record_id)
             raise
         except Exception as e:
             if self._is_not_found(e):
                 return None
-            if self._is_circuit_open(e):
-                logger.debug("gRPC GetRecord rejected (circuit open) for %s:%s", collection, record_id)
-            else:
-                logger.error("gRPC GetRecord failed for %s:%s: %s", collection, record_id, e)
             msg = f"GetRecord failed for {collection}:{record_id}: {e}"
             raise StorageServiceError(msg) from e
 
         try:
             return self._build_record_from_proto(resp.result.record)
         except Exception as e:
-            logger.exception("Invalid record data for %s:%s in GetRecord", collection, record_id)
+            # Not at the top: digitalkin.modules imports the services.
+            from digitalkin.modules.tool_error import ToolError
+
+            logger.error("Record %s:%s cannot be read", collection, record_id, exc_info=ToolError.redact_exception(e))
             msg = f"Invalid record data for {collection}:{record_id}: {e}"
             raise StorageServiceError(msg) from e
 
@@ -340,13 +377,8 @@ class GrpcStorage(StorageStrategy, GrpcClientWrapper, GrpcErrorHandlerMixin):
             PermissionDeniedError: If the service rejects the call with PERMISSION_DENIED.
             StorageServiceError: If the call failed for any other reason (timeout, open circuit, ...).
         """
-        logger.debug("debug:_update context=%s collection=%s id=%s", context, collection, record_id)
         struct = Struct()
-        # TODO(validate): FILE-HISTORY-SAVED a payload holding an enum (FileType) or datetime is stored, not rejected
-        # TODO(validate): STORAGE-ALIAS-PAYLOAD a model with an aliased field is stored by alias and reads back
         struct.update(data.model_dump(mode="json", by_alias=True))
-        logger.debug("[VALIDATE FILE-HISTORY-SAVED] %s:%s payload dumped as JSON", collection, record_id)
-        logger.debug("[VALIDATE STORAGE-ALIAS-PAYLOAD] %s:%s payload dumped by alias", collection, record_id)
         req = storage_dto_pb2.UpdateRecordRequest(
             data=struct,
             context=self._context_enum(context),
@@ -358,18 +390,38 @@ class GrpcStorage(StorageStrategy, GrpcClientWrapper, GrpcErrorHandlerMixin):
             resp = await self.exec_grpc_query("UpdateRecord", req)
             if self._is_not_found_outcome(resp.result):
                 return None
-            self._raise_on_outcome_error(resp.result)
-            return self._build_record_from_proto(resp.result.record)
+            self._raise_on_outcome_error("UpdateRecord", collection, record_id, resp.result)
         except PermissionDeniedError:
-            logger.warning("storage UpdateRecord permission denied")
+            logger.warning("Record %s:%s refused by UpdateRecord: [PERMISSION_DENIED]", collection, record_id)
             raise
         except Exception as e:
             if self._is_not_found(e):
                 return None
-            if self._is_circuit_open(e):
-                logger.debug("gRPC UpdateRecord rejected (circuit open) for %s:%s", collection, record_id)
-            else:
-                logger.error("gRPC UpdateRecord failed for %s:%s: %s", collection, record_id, e)
+            if not isinstance(e, ServerError | StorageServiceError):
+                # Not at the top: digitalkin.modules imports the services.
+                from digitalkin.modules.tool_error import ToolError
+
+                logger.error(
+                    "The call to update record %s:%s failed on an unexpected error",
+                    collection,
+                    record_id,
+                    exc_info=ToolError.redact_exception(e),
+                )
+            msg = f"UpdateRecord failed for {collection}:{record_id}: {e}"
+            raise StorageServiceError(msg) from e
+
+        try:
+            return self._build_record_from_proto(resp.result.record)
+        except Exception as e:
+            # Not at the top: digitalkin.modules imports the services.
+            from digitalkin.modules.tool_error import ToolError
+
+            logger.error(
+                "Record %s:%s updated, but the record the service answered cannot be read",
+                collection,
+                record_id,
+                exc_info=ToolError.redact_exception(e),
+            )
             msg = f"UpdateRecord failed for {collection}:{record_id}: {e}"
             raise StorageServiceError(msg) from e
 
@@ -383,7 +435,6 @@ class GrpcStorage(StorageStrategy, GrpcClientWrapper, GrpcErrorHandlerMixin):
         Raises:
             PermissionDeniedError: If the service rejects the call with PERMISSION_DENIED.
         """
-        logger.debug("debug:_remove context=%s collection=%s id=%s", context, collection, record_id)
         try:
             req = storage_dto_pb2.DeleteRecordRequest(
                 context=self._context_enum(context),
@@ -393,18 +444,18 @@ class GrpcStorage(StorageStrategy, GrpcClientWrapper, GrpcErrorHandlerMixin):
             resp = await self.exec_grpc_query("DeleteRecord", req)
             if self._is_not_found_outcome(resp.result):
                 return False
-            self._raise_on_outcome_error(resp.result)
+            self._raise_on_outcome_error("DeleteRecord", collection, record_id, resp.result)
         except PermissionDeniedError:
-            logger.warning("storage DeleteRecord permission denied")
+            logger.warning("Record %s:%s refused by DeleteRecord: [PERMISSION_DENIED]", collection, record_id)
             raise
         except Exception as e:
-            # Deleting a record that is already gone is not a failure worth a warning.
-            if self._is_not_found(e):
-                logger.debug("gRPC DeleteRecord found nothing to delete for %s:%s", collection, record_id)
-            elif self._is_circuit_open(e):
-                logger.debug("gRPC DeleteRecord skipped (circuit open) for %s:%s", collection, record_id)
-            else:
-                logger.warning("gRPC DeleteRecord failed for %s:%s: %s", collection, record_id, e)
+            # The caller reads False, as for a record already gone: only the log tells them apart.
+            if self._is_circuit_open(e):
+                logger.warning(
+                    "Record %s:%s not deleted: the circuit of the storage service is open", collection, record_id
+                )
+            elif not self._is_not_found(e) and not isinstance(e, StorageServiceError):
+                logger.warning("Record %s:%s not deleted: %s", collection, record_id, DebugValue.visible(e))
             return False
         return True
 
@@ -448,7 +499,6 @@ class GrpcStorage(StorageStrategy, GrpcClientWrapper, GrpcErrorHandlerMixin):
             PermissionDeniedError: If the service rejects the call with PERMISSION_DENIED.
             StorageServiceError: If the call failed (timeout, open circuit, ...).
         """
-        logger.debug("debug:_list context=%s collection=%s", context, collection)
         req = storage_dto_pb2.ListRecordsRequest(
             context=self._context_enum(context),
             collection=collection,
@@ -459,38 +509,27 @@ class GrpcStorage(StorageStrategy, GrpcClientWrapper, GrpcErrorHandlerMixin):
         try:
             resp = await self.exec_grpc_query("ListRecords", req)
         except PermissionDeniedError:
-            logger.warning("storage ListRecords permission denied")
             raise
         except Exception as e:
-            if self._is_circuit_open(e):
-                logger.debug("gRPC ListRecords rejected (circuit open) for %s", collection)
-            else:
-                logger.error("gRPC ListRecords failed for %s: %s", collection, e)
             msg = f"ListRecords failed for {collection}: {e}"
             raise StorageServiceError(msg) from e
 
         records = [
             record
-            for r in self.successful_results("ListRecords", resp.results)
+            for r in self.successful_results("ListRecords", resp.results, by_id=True)
             if (record := self._build_record_or_skip(r.record)) is not None
         ]
         end = offset + len(resp.results)
         total = resp.bulk.pagination.total_count
-        # TODO(validate): STORAGE-LIST-PAGE-END a page whose records were all left out does not end the listing
         logger.debug(
-            "[VALIDATE STORAGE-LIST-PAGE-END] ListRecords %s: %d of %d result(s) read at offset %d, %d in total",
-            collection,
+            "%d of the %d results of collection %s read at offset %d, the service counts %d records",
             len(records),
             len(resp.results),
+            collection,
             offset,
             total,
         )
         # An empty page ends the listing whatever the total says: the next offset would be this one again.
-        if resp.results and not total:
-            # TODO(validate): STORAGE-LIST-NO-TOTAL a listing without total_count reads on while pages are full
-            logger.debug(
-                "[VALIDATE STORAGE-LIST-NO-TOTAL] ListRecords %s at offset %d has no total", collection, offset
-            )
         return records, (
             end if resp.results and (end < total or (not total and len(resp.results) == (limit or 20))) else None
         )
@@ -511,20 +550,20 @@ class GrpcStorage(StorageStrategy, GrpcClientWrapper, GrpcErrorHandlerMixin):
             )
             resp = await self.exec_grpc_query("DeleteCollection", req)
         except PermissionDeniedError:
-            logger.warning("storage DeleteCollection permission denied")
+            logger.warning("Collection %s not deleted: [PERMISSION_DENIED]", collection)
             raise
         except Exception as e:
             if self._is_circuit_open(e):
-                logger.debug("gRPC DeleteCollection skipped (circuit open) for %s", collection)
+                logger.warning("Collection %s not deleted: the circuit of the storage service is open", collection)
             else:
-                logger.warning("gRPC DeleteCollection failed for %s: %s", collection, e)
+                logger.warning("Collection %s not deleted: %s", collection, DebugValue.visible(e))
             return False
         if resp.bulk.total_failed:
             logger.warning(
-                "gRPC DeleteCollection for %s: %d of %d records failed",
-                collection,
+                "%d of the %d records of collection %s not deleted",
                 resp.bulk.total_failed,
                 resp.bulk.total_processed,
+                collection,
             )
             return False
         return True
@@ -542,7 +581,6 @@ class GrpcStorage(StorageStrategy, GrpcClientWrapper, GrpcErrorHandlerMixin):
 
         self._init_channel(client_config)
         self.stub = self._get_or_create_stub(storage_service_pb2_grpc.StorageServiceStub)
-        logger.debug("Channel client 'storage' initialized successfully")
 
     async def close(self) -> None:
         """Release this instance's pooled gRPC channel ref."""

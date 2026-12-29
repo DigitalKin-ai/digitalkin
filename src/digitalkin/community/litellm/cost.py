@@ -10,6 +10,7 @@ resolves the mission's cost service and price multiplier through :class:`CostReg
 
 from __future__ import annotations
 
+import asyncio
 import time
 from datetime import datetime
 from decimal import Decimal
@@ -22,10 +23,13 @@ from litellm.types.utils import ModelResponseBase
 from pydantic import BaseModel
 
 from digitalkin.community.litellm.registry import LiteLLMRegistry
+from digitalkin.grpc_servers.exceptions import ServerError
 from digitalkin.grpc_servers.interceptors.request_ids import RequestContext
 from digitalkin.logger import logger
 from digitalkin.mixins.agui_mixin import AgUiRunState
+from digitalkin.modules.tool_error import ToolError
 from digitalkin.services.cost.cost_strategy import CostConfig
+from digitalkin.services.cost.exceptions import CostServiceError
 
 if TYPE_CHECKING:
     from digitalkin.community.litellm.model_specs import ModelSpec
@@ -92,7 +96,11 @@ class CostRegistry:
         """
         multiplier = price_multiplier if isinstance(price_multiplier, Decimal) else Decimal(str(price_multiplier))
         if multiplier < 1:
-            logger.warning("Price multiplier %s < 1.0, using 1.0 instead", multiplier, extra={"mission_id": mission_id})
+            logger.warning(
+                "Price multiplier %s of the mission is below 1: its LLM costs are billed with 1",
+                multiplier,
+                extra={"mission_id": mission_id},
+            )
             multiplier = Decimal("1.0")
         cls._entries.setdefault(mission_id, []).append((cost, multiplier))
 
@@ -165,31 +173,44 @@ class CostTrackingLogger(CustomLogger):
             start_time: Call start time (``datetime``), to tell a late report from a call made after the run.
             end_time: Call end time (unused).
         """
-        try:
-            await self._track(kwargs, response_obj, start_time)
-        except Exception:
-            logger.exception("Cost tracking failed")
-
-    async def _track(self, kwargs: dict[str, Any], response_obj: Any, start_time: Any) -> None:
-        """Resolve the call's mission and model, then book its usage and count it toward the task's run.
-
-        Args:
-            kwargs: LiteLLM call details.
-            response_obj: The completed response carrying ``usage``.
-            start_time: Call start time.
-        """
         mission_id: str | None = None
         standard = kwargs.get("standard_logging_object")
-        for container in (kwargs.get("litellm_params"), kwargs, standard if isinstance(standard, dict) else None):
+        for container in (kwargs.get("litellm_params"), kwargs, standard):
             metadata = container.get("metadata") if isinstance(container, dict) else None
             if isinstance(metadata, dict) and metadata.get(self.MISSION_METADATA_KEY):
                 mission_id = str(metadata[self.MISSION_METADATA_KEY])
                 break
         if mission_id is None:
             return
-        usage = response_obj.usage if response_obj is not None else None
+        try:
+            await self._track(kwargs, response_obj, start_time, mission_id)
+        except Exception as error:
+            logger.error(
+                "Cost tracking of an LLM call to model %s stopped on an unexpected error: its cost may not be booked",
+                kwargs.get("model"),
+                exc_info=ToolError.bare_exception(error),
+                extra={"mission_id": mission_id},
+            )
+
+    async def _track(self, kwargs: dict[str, Any], response_obj: Any, start_time: Any, mission_id: str) -> None:
+        """Resolve the call's model, then book its usage and count it toward the task's run.
+
+        Args:
+            kwargs: LiteLLM call details.
+            response_obj: The completed response carrying ``usage``.
+            start_time: Call start time.
+            mission_id: The mission that made the call.
+        """
+        try:
+            usage = response_obj.usage
+        except AttributeError:  # No answer, or one LiteLLM built without the field.
+            usage = None
         if usage is None:
-            logger.debug("No usage on response; cost not tracked", extra={"mission_id": mission_id})
+            logger.warning(
+                "LLM call to model %s not billed: its answer carries no token usage",
+                kwargs.get("model"),
+                extra={"mission_id": mission_id},
+            )
             return
         model = kwargs.get("model")
         requested = model.removeprefix("litellm_proxy/") if isinstance(model, str) else None
@@ -198,20 +219,18 @@ class CostTrackingLogger(CustomLogger):
         spec = registry.try_get(served) if served else None
         if spec is None:
             spec = registry.try_get(requested) if requested else None
-        elif served != requested:
-            # TODO(validate): COST-SERVED-MODEL a fallback call is billed at the served model's price
-            logger.warning(
-                "[VALIDATE COST-SERVED-MODEL] Billing on the served model %s instead of the requested %s",
-                served,
-                requested,
-                extra={"mission_id": mission_id},
-            )
         self.count_toward_run(usage, served or requested, spec, start_time)
         entry = CostRegistry.get(mission_id)
         if entry is None:
             logger.warning(
-                "LLM call of mission %s not billed: no cost service registered",
+                "LLM call to model %s not billed, mission %s has no cost service registered (its run already ended, or "
+                "its module registers none): "
+                "%d prompt and %d completion tokens",
+                served or requested,
                 mission_id,
+                usage.prompt_tokens or 0,
+                usage.completion_tokens or 0,
+                extra={"mission_id": mission_id},
             )
             return
         # ``_hidden_params``, not the ``hidden_params`` property: litellm before 1.10x has no property.
@@ -220,19 +239,23 @@ class CostTrackingLogger(CustomLogger):
         headers = headers if isinstance(headers, dict) else {}
         cache_key = headers.get("llm_provider-x-litellm-cache-key")
         if cache_key:
-            # TODO(validate): COST-PROXY-CACHE-HIT an answer the proxy replays from its response cache is not billed
-            logger.info(
-                "[VALIDATE COST-PROXY-CACHE-HIT] Answer replayed from the LiteLLM cache (%s, model %s): not billed",
-                cache_key,
+            logger.debug(
+                "LLM call to model %s not billed, the proxy replayed a cached answer: "
+                "%d prompt and %d completion tokens",
                 served or requested,
+                usage.prompt_tokens or 0,
+                usage.completion_tokens or 0,
                 extra={"mission_id": mission_id},
             )
             return
         if spec is None:
             logger.warning(
-                "No pricing for model %s (served %s); cost not tracked",
+                "LLM call to model %s (requested %s) not billed, no price is known for it: "
+                "%d prompt and %d completion tokens",
+                served or requested,
                 requested,
-                served,
+                usage.prompt_tokens or 0,
+                usage.completion_tokens or 0,
                 extra={"mission_id": mission_id},
             )
             return
@@ -244,6 +267,8 @@ class CostTrackingLogger(CustomLogger):
             mission_id,
             deployment,
             headers.get("llm_provider-x-litellm-response-cost"),
+            requested=requested,
+            served=served,
         )
 
     @classmethod
@@ -267,8 +292,13 @@ class CostTrackingLogger(CustomLogger):
                 cls.token_usage(usage, model, spec),
                 start_time.timestamp() if isinstance(start_time, datetime) else time.time(),
             )
-        except Exception:
-            logger.exception("Run usage not recorded; the call is still billed", extra={"task_id": task_id})
+        except Exception as error:
+            logger.error(
+                "Token usage of a call to model %s not counted in its AG-UI run",
+                model,
+                exc_info=ToolError.bare_exception(error),
+                extra={"task_id": task_id},
+            )
 
     @staticmethod
     def token_usage(usage: Any, model: str | None, spec: ModelSpec | None) -> TokenUsage:
@@ -319,7 +349,7 @@ class CostTrackingLogger(CustomLogger):
         return details.model_dump() if isinstance(details, BaseModel) else {}
 
     @staticmethod
-    async def _book(
+    async def _book(  # ruff: ignore[too-many-locals]
         usage: Any,
         spec: ModelSpec,
         cost: CostStrategy,
@@ -327,6 +357,9 @@ class CostTrackingLogger(CustomLogger):
         mission_id: str,
         deployment: str | None = None,
         header_cost: str | None = None,
+        *,
+        requested: str | None = None,
+        served: str | None = None,
     ) -> None:
         """Split usage into cost categories and add each to the cost service.
 
@@ -344,6 +377,11 @@ class CostTrackingLogger(CustomLogger):
             deployment: Proxy deployment that answered (``x-litellm-model-id``), for logging.
             header_cost: The proxy's price of a non-streamed call (``x-litellm-response-cost``); a stream
                 carries it in ``usage.cost``. Checked against the computed price, never booked.
+            requested: The model the call asked for, for logging.
+            served: The model that answered, when the response names it, for logging.
+
+        Raises:
+            CancelledError: LiteLLM or the server interrupted the booking.
         """
         prompt_details = CostTrackingLogger._as_dict(usage.prompt_tokens_details)
         completion_details = CostTrackingLogger._as_dict(usage.completion_tokens_details)
@@ -354,73 +392,116 @@ class CostTrackingLogger(CustomLogger):
         non_reasoning_output = max((usage.completion_tokens or 0) - reasoning, 0)
 
         costs = spec.costs
-        read_price = costs.cache_read_input_token_cost or costs.input_cost_per_token
-        write_price = costs.cache_creation_input_token_cost or costs.input_cost_per_token
-        credit = CostTrackingLogger.token_to_dk_credit
-        if non_cached_input:
-            await cost.add(
-                "llm_input_tokens", "chatbot_input", credit(non_cached_input, costs.input_cost_per_token, multiplier)
-            )
-        if non_reasoning_output:
-            await cost.add(
-                "llm_output_tokens",
-                "chatbot_output",
-                credit(non_reasoning_output, costs.output_cost_per_token, multiplier),
-            )
-        if reasoning:
-            await cost.add(
-                "llm_reasoning_tokens", "chatbot_reasoning", credit(reasoning, costs.output_cost_per_token, multiplier)
-            )
-        if cached_read:
-            await cost.add(
+        categories = (
+            ("llm_input_tokens", "chatbot_input", non_cached_input, costs.input_cost_per_token),
+            ("llm_output_tokens", "chatbot_output", non_reasoning_output, costs.output_cost_per_token),
+            ("llm_reasoning_tokens", "chatbot_reasoning", reasoning, costs.output_cost_per_token),
+            (
                 "llm_cached_tokens",
                 "chatbot_cached_input",
-                credit(cached_read, read_price, multiplier),
-            )
-        if cache_creation:
-            # TODO(validate): COST-CACHE-WRITE a cache write is billed once, at the cache-write price, and not
-            # again inside chatbot_input
-            logger.info(
-                "[VALIDATE COST-CACHE-WRITE] %d cache-write tokens billed once; prompt=%d cache_read=%d input=%d",
-                cache_creation,
-                usage.prompt_tokens or 0,
                 cached_read,
-                non_cached_input,
-                extra={"mission_id": mission_id},
-            )
-            await cost.add(
+                costs.cache_read_input_token_cost or costs.input_cost_per_token,
+            ),
+            (
                 "llm_cache_creation_tokens",
                 "chatbot_cache_creation_input",
-                credit(cache_creation, write_price, multiplier),
-            )
-        logger.info(
-            "LLM cost tracked: model=%s deployment=%s input=%d output=%d reasoning=%d cache_read=%d cache_write=%d "
-            "multiplier=%s",
-            spec.name,
-            deployment,
-            non_cached_input,
-            non_reasoning_output,
-            reasoning,
-            cached_read,
-            cache_creation,
-            multiplier,
-            extra={"mission_id": mission_id},
+                cache_creation,
+                costs.cache_creation_input_token_cost or costs.input_cost_per_token,
+            ),
         )
+        tokens = (non_cached_input, non_reasoning_output, reasoning, cached_read, cache_creation)
+        words = ("input", "output", "reasoning", "cache read", "cache write")
+        counts = ", ".join(f"{count} {word}" for count, word in zip(tokens, words, strict=True) if count) + " tokens"
+        for name, config_name, count, price in categories:
+            if not count:
+                continue
+            try:
+                await cost.add(name, config_name, CostTrackingLogger.token_to_dk_credit(count, price, multiplier))
+            except asyncio.CancelledError:
+                # LiteLLM cancels a success callback that lasts too long.
+                logger.error(
+                    "LLM cost of model %s not fully booked, interrupted: category %s may not be booked and the ones "
+                    "after it were not sent: %s",
+                    spec.name,
+                    name,
+                    counts,
+                    extra={"mission_id": mission_id},
+                )
+                raise
+            except Exception as error:
+                # The cost service tells its own errors, with their frames.
+                told = isinstance(error, (CostServiceError, ServerError))
+                logger.error(
+                    "LLM cost of model %s not fully booked, category %s failed on %s and the ones after it were not "
+                    "sent: %s",
+                    spec.name,
+                    name,
+                    type(error).__name__,
+                    counts,
+                    exc_info=None if told else ToolError.bare_exception(error),
+                    extra={"mission_id": mission_id},
+                )
+                return
+        computed = sum((count * price for _, _, count, price in categories), Decimal(0)) / Decimal(1_000_000)
         # The proxy prices the call too; a gap means a price this computation does not know (litellm
         # deletes an unset ``usage.cost``, hence the dict).
-        proxy_cost = CostTrackingLogger._as_dict(usage).get("cost") or header_cost
-        computed = (
-            non_cached_input * costs.input_cost_per_token
-            + (non_reasoning_output + reasoning) * costs.output_cost_per_token
-            + cached_read * read_price
-            + cache_creation * write_price
-        ) / Decimal(1_000_000)
-        if proxy_cost is not None and abs(computed - Decimal(str(proxy_cost))) > Decimal(str(proxy_cost)) / 100:
+        proxy_cost, gap = None, False
+        # Without the zeros the arithmetic leaves at the end; the multiplier matters only when it changes the price.
+        amount = f"${computed.normalize():f}" + ("" if multiplier == 1 else f" times {multiplier}")
+        try:
+            stated = Decimal(str(CostTrackingLogger._as_dict(usage).get("cost") or header_cost))
+            if stated.is_finite():
+                gap = abs(computed - stated) > stated / 100
+                proxy_cost = stated
+        except ArithmeticError:
+            pass  # No price, or not a number: unknown.
+        logger.debug(
+            "Price of the call to model %s: $%s times %s, deployment %s",
+            spec.name,
+            computed,
+            multiplier,
+            deployment,
+            extra={"mission_id": mission_id},
+        )
+        if not any(tokens):
+            # LiteLLM replaces a usage the provider did not send by zeros.
             logger.warning(
-                "LLM cost differs from the proxy's by more than 1%%: model=%s deployment=%s computed=$%s proxy=$%s",
+                "LLM call to model %s not billed: its answer carries no token usage, the proxy's price is %s",
+                served or requested or spec.name,
+                "unknown" if proxy_cost is None else "$" + str(proxy_cost),
+                extra={"mission_id": mission_id},
+            )
+        elif served is not None and served != spec.name:
+            logger.warning(
+                "LLM cost of model %s estimated at the price of model %s, its own is not known: %s, "
+                "the proxy's price is %s, "
+                "%s",
+                served,
                 spec.name,
-                deployment,
+                amount,
+                "unknown" if proxy_cost is None else "$" + str(proxy_cost),
+                counts,
+                extra={"mission_id": mission_id},
+            )
+        elif gap:
+            logger.warning(
+                "LLM cost of model %s (requested %s) differs from the proxy's by more than 1%%, $%s against $%s: "
+                "billed %s, "
+                "%s",
+                spec.name,
+                requested or spec.name,
                 computed,
                 proxy_cost,
+                amount,
+                counts,
+                extra={"mission_id": mission_id},
+            )
+        else:
+            logger.info(
+                "LLM cost of model %s (requested %s) handed to the cost service: %s, %s",
+                spec.name,
+                requested or spec.name,
+                amount,
+                counts,
                 extra={"mission_id": mission_id},
             )

@@ -17,7 +17,9 @@ from redis.exceptions import TimeoutError as RedisTimeoutError
 
 from digitalkin.grpc_servers.stream_session import StreamSession
 from digitalkin.models.grpc_servers.stream_error_codes import StreamErrorCode
+from digitalkin.modules.tool_error import ToolError
 from tests.gateway.gateway_stream_support import FakeServicerContext, Harness, Raising, RequestStream
+from tests.written_log import WrittenLog
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -138,11 +140,8 @@ class TestStreamReadOutage:
             ),
             (0, {"protocol": "stream.end"}),
         ]
-        [record] = [r for r in caplog.records if "redis unavailable during stream read" in r.getMessage()]
-        assert (
-            record.getMessage()
-            == f"[VALIDATE STREAM-READ-REDIS-TEXT] Gateway: redis unavailable during stream read: {detail}"
-        )
+        [record] = [r for r in caplog.records if r.getMessage().startswith("Stream read stopped")]
+        assert record.getMessage() == f"Stream read stopped by a Redis error: {detail}"
         assert record.exc_info is not None
         assert record.exc_info[1] is error
         assert record.task_id == "cut-1"
@@ -254,6 +253,21 @@ class TestStartStreamOutage:
         assert retried.accepted is True
         assert [call["task_id"] for call in dial.calls] == ["out-seed"]
 
+    async def test_a_seed_redis_refuses_is_told_without_the_refused_command(
+        self, redis: RedisClient, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        servicer, _ = Harness.gateway(redis)
+        await redis._client.rpush("cancel:out-type", "not a string")
+
+        with caplog.at_level(logging.ERROR, logger="digitalkin"):
+            response = await servicer.StartStream(Harness.start_request("out-type"), FakeServicerContext(ADDRESS))
+
+        assert response.accepted is False
+        assert caplog.messages == [
+            "Task refused, its stream could not be created in Redis: "
+            "ResponseError: WRONGTYPE Operation against a key holding the wrong kind of value"
+        ]
+
     async def test_a_release_that_fails_too_still_refuses_and_frees_the_session(
         self, redis: RedisClient, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -295,7 +309,7 @@ class TestStartStreamOutage:
                 raise AssertionError  # pragma: no cover
 
         monkeypatch.setattr(redis, "pipeline", _StalledPipeline)
-        with caplog.at_level(logging.WARNING, logger="digitalkin"):
+        with caplog.at_level(logging.DEBUG, logger="digitalkin"):
             call = asyncio.create_task(
                 servicer.StartStream(Harness.start_request("cut-start"), FakeServicerContext(ADDRESS))
             )
@@ -312,12 +326,14 @@ class TestStartStreamOutage:
         assert servicer._registry.get("cut-start") is None
         assert servicer._registry.active_count == 0
         assert dial.calls == []
-        kind = "ValueError" if cut == "unexpected-error" else "CancelledError"
-        assert [r.getMessage() for r in caplog.records if "START-STREAM-CUT-RELEASES" in r.getMessage()] == [
-            (
-                f"[VALIDATE START-STREAM-CUT-RELEASES] StartStream ended before the dial-back ({kind}); claim and "
-                "session released"
-            )
+        # A caller that leaves is normal life; anything else that cuts the start is not.
+        level, error = (
+            (logging.WARNING, "ValueError('bad reply')")
+            if cut == "unexpected-error"
+            else (logging.DEBUG, "CancelledError()")
+        )
+        assert [(r.levelno, r.getMessage()) for r in caplog.records if "interrupted" in r.getMessage()] == [
+            (level, f"Task start interrupted before the consumer was dialed: {error}")
         ]
 
 
@@ -339,10 +355,51 @@ class TestFatalEmitOutage:
                 log_extra={"task_id": "out-fatal", "setup_id": "setups:alpha", "mission_id": "missions:owner"},
             )
 
-        [record] = [r for r in caplog.records if "Could not emit stream.error" in r.getMessage()]
+        [record] = [r for r in caplog.records if r.getMessage().startswith("Task failed")]
         assert record.getMessage() == (
-            "Could not emit stream.error to Redis (Redis is also down): "
-            "code=DIAL_BACK_UNREACHABLE message=consumer 10.0.0.5:50080 unreachable"
+            "Task failed, and the error that ends its stream could not be written to Redis: "
+            "[DIAL_BACK_UNREACHABLE] consumer 10.0.0.5:50080 unreachable"
         )
         assert (record.task_id, record.mission_id) == ("out-fatal", "missions:owner")
         assert await Harness.keys(redis) == set()
+
+    @pytest.mark.security
+    @pytest.mark.parametrize(
+        ("state", "line"),
+        [
+            ("written", "Task failed: [MODULE_RUNTIME_ERROR]"),
+            ("ended", "Error not sent, the stream already ended: [MODULE_RUNTIME_ERROR]"),
+            (
+                "outage",
+                "Task failed, and the error that ends its stream could not be written to Redis: [MODULE_RUNTIME_ERROR]",
+            ),
+        ],
+    )
+    async def test_a_failure_the_runner_logged_is_told_by_its_code_only(
+        self,
+        redis: RedisClient,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+        state: str,
+        line: str,
+    ) -> None:
+        """Its text quotes the module, and so does the error the Redis failure is raised under."""
+        servicer, _dial = Harness.gateway(redis)
+        if state == "ended":
+            await redis.xadd("task:out-quote:stream", {"eos": "true"})
+        elif state == "outage":
+            monkeypatch.setattr(redis, "eval", Raising(RedisConnectionError("connection refused")))
+
+        with caplog.at_level(logging.DEBUG, logger="digitalkin"):
+            try:
+                msg = "Server says: pr1vate"
+                raise ToolError(msg)
+            except ToolError as error:
+                await servicer._emit_fatal_to_redis(
+                    "out-quote", StreamErrorCode.MODULE_RUNTIME_ERROR, str(error), log_extra={}, logged=True
+                )
+
+        assert line in caplog.messages
+        shown = [r for r in caplog.records if WrittenLog.hides_content(r)]
+        assert "pr1vate" not in "".join(caplog.handler.format(r) for r in shown)
+        assert ("pr1vate" in str(await Harness.entries(redis, "out-quote"))) == (state == "written")

@@ -22,6 +22,7 @@ import pytest
 from agentic_mesh_protocol.cost.v1 import cost_dto_pb2, cost_enums_pb2, cost_messages_pb2
 from agentic_mesh_protocol.pagination.v1 import bulk_pb2
 from tests.core.redis.redis_harness import RedisHarness
+from tests.mixins.agui_harness import Contexts
 from tests.services.cost.cost_backend import CostBackend
 
 from digitalkin.core.task_manager.redis.redis_outbox import RedisOutbox
@@ -29,6 +30,7 @@ from digitalkin.grpc_servers.exceptions import PermissionDeniedError, ServerErro
 from digitalkin.grpc_servers.interceptors.request_ids import RequestContext
 from digitalkin.grpc_servers.utils.circuit_breaker import CircuitBreaker
 from digitalkin.grpc_servers.utils.grpc_client_wrapper import GrpcClientWrapper
+from digitalkin.mixins.cost_mixin import CostMixin
 from digitalkin.models.services.cost import CostType, CostTypeEnum, QuantityLimit
 from digitalkin.models.settings.client.client import get_client_settings
 from digitalkin.services.cost.cost_strategy import CostConfig, CostData
@@ -255,7 +257,7 @@ class TestWriteContract:
 
         assert stored is False
         assert [call.args for call in log.warning.call_args_list] == [
-            ("%s dropped result %s: %s %s", "SetCostConfig", "blob", "FAILED_PRECONDITION", "locked")
+            ("Result %s of %s dropped: [%s]", "#2", "SetCostConfig", "FAILED_PRECONDITION")
         ]
 
     async def test_an_error_result_makes_the_call_false_even_when_the_bulk_summary_counts_none(
@@ -325,6 +327,49 @@ class TestRefusals:
         assert violations <= set(str(refusal.value).removeprefix(prefix).split("; "))
         assert len(backend.named("CreateCost")) == 1
         assert backend.costs(World.MISSION) == []
+
+    @pytest.mark.parametrize("through_the_mixin", [False, True], ids=["strategy", "mixin"])
+    @pytest.mark.parametrize("case", ["status", "in-band", "unknown-config"])
+    async def test_a_cost_refused_on_its_first_send_is_named_once(
+        self,
+        cost: GrpcCost,
+        backend: CostBackend,
+        caplog: pytest.LogCaptureFixture,
+        case: str,
+        through_the_mixin: bool,
+    ) -> None:
+        config = "gone" if case == "unknown-config" else "search"
+        if case == "status":
+            backend.faults["CreateCost"] = [(grpc.StatusCode.INVALID_ARGUMENT, "bad cost", False)]
+        elif case == "in-band":
+            refusal = cost_messages_pb2.CostResult(
+                identifier="lookup", error=bulk_pb2.OperationError(code="INTERNAL", message="pr1vate")
+            )
+            backend.answers["CreateCost"] = [cost_dto_pb2.CreateCostResponse(result=refusal)]
+        token = RequestContext.bind(task_id="tasks:t-1", setup_id=World.SETUP, mission_id=World.MISSION)
+        try:
+            with caplog.at_level(logging.INFO, logger="digitalkin"):
+                if through_the_mixin:
+                    context = Contexts.build()
+                    context.cost = cost
+                    await CostMixin.add_cost(context, "lookup", config, 3.0)
+                else:
+                    with pytest.raises((CostServiceError, ServerError)):
+                        await cost.add("lookup", config, 3.0)
+        finally:
+            RequestContext.reset(token)
+
+        (told,) = [r for r in caplog.records if r.levelno >= logging.WARNING and "gRPC call" not in r.getMessage()]
+        assert told.levelno == logging.ERROR
+        assert told.getMessage().startswith(f"Cost lookup x3.0 (config {config}) not recorded, key ")
+        if case != "unknown-config":
+            assert told.getMessage().endswith(backend.headers[0]["x-idempotency-key"])
+        assert (told.task_id, told.mission_id, told.setup_version_id) == (  # type: ignore[attr-defined]
+            "tasks:t-1",
+            World.MISSION,
+            World.VERSION,
+        )
+        assert "pr1vate" not in caplog.text
 
     async def test_a_zero_quantity_is_a_valid_free_usage(self, cost: GrpcCost, backend: CostBackend) -> None:
         await cost.add("warmup", "gpu", 0.0)
@@ -536,7 +581,7 @@ class TestCreateCostIdempotency:
 
         assert [recorded.name for recorded in backend.costs(World.MISSION)] == ["prompt", "answer"]
 
-    async def test_a_cost_still_unconfirmed_at_close_is_logged_with_its_key_and_content(
+    async def test_a_cost_still_unconfirmed_at_close_is_logged_with_its_key_name_and_quantity(
         self, cost: GrpcCost, backend: CostBackend, caplog: pytest.LogCaptureFixture
     ) -> None:
         backend.faults["CreateCost"] = [(grpc.StatusCode.UNAVAILABLE, "restarting", False)] * 6
@@ -545,12 +590,12 @@ class TestCreateCostIdempotency:
         with caplog.at_level(logging.ERROR, logger="digitalkin"):
             await cost.close()
 
-        lost = [record.getMessage() for record in caplog.records if "[VALIDATE COST-LOST]" in record.getMessage()]
-        assert len(lost) == 1
-        assert f"key={self.keys(backend)[0]}:" in lost[0]
-        assert "'name': 'prompt'" in lost[0]
-        assert "'quantity': 10.0" in lost[0]
-        assert "'mission_id': 'missions:alpha'" in lost[0]
+        (lost,) = [record for record in caplog.records if record.getMessage().startswith("Cost ")]
+        assert lost.levelno == logging.ERROR
+        assert lost.getMessage() == (
+            f"Cost prompt x10.0 lost: still unconfirmed at close, key {self.keys(backend)[0]}"
+        )
+        assert (lost.mission_id, lost.setup_version_id) == (World.MISSION, World.VERSION)  # type: ignore[attr-defined]
         assert backend.costs(World.MISSION) == []
 
     async def test_flush_resends_the_parked_costs_while_the_run_is_live(
@@ -592,9 +637,9 @@ class TestCreateCostIdempotency:
             elapsed = loop.time() - started
 
         assert elapsed < 1.0
-        assert [
-            record.getMessage() for record in caplog.records if "[VALIDATE COST-FLUSH-BUDGET]" in record.getMessage()
-        ] == ["[VALIDATE COST-FLUSH-BUDGET] flush budget spent, 1 costs still parked"]
+        assert [message for message in caplog.messages if not message.startswith("gRPC call ")] == [
+            "Resend of the parked costs stopped after 0.2 s: 1 still parked, tried again at close"
+        ]
         backend.gate.set()
         await cost.close()
 
@@ -608,7 +653,7 @@ class TestCreateCostIdempotency:
         backend: CostBackend,
         caplog: pytest.LogCaptureFixture,
     ) -> None:
-        """A hanging cost service cannot hold the task's cleanup: the cost is logged with its content instead."""
+        """A hanging cost service cannot hold the task's cleanup: the cost is logged as lost instead."""
         monkeypatch.setenv("CLIENT_COST_FLUSH_TIMEOUT", "0.2")
         get_client_settings.cache_clear()
         backend.faults["CreateCost"] = [(grpc.StatusCode.UNAVAILABLE, "restarting", False)] * 3
@@ -623,10 +668,9 @@ class TestCreateCostIdempotency:
         backend.gate.set()
 
         assert elapsed < 1.0
-        lost = [record.getMessage() for record in caplog.records if "[VALIDATE COST-LOST]" in record.getMessage()]
-        assert len(lost) == 1
-        assert self.keys(backend)[0] in lost[0]
-        assert "'name': 'prompt'" in lost[0]
+        assert [message for message in caplog.messages if not message.startswith("gRPC call ")] == [
+            f"Cost prompt x10.0 lost: still unconfirmed at close, key {self.keys(backend)[0]}"
+        ]
 
     async def test_a_resend_where_no_task_is_bound_names_the_task_of_the_first_send(
         self, cost: GrpcCost, backend: CostBackend
@@ -837,15 +881,15 @@ class TestListings:
             ),
         )
 
-        with patch("digitalkin.grpc_servers.utils.grpc_error_handler.logger") as log:
+        with patch("digitalkin.services.cost.grpc_cost.logger") as log:
             costs = await cost.get_filtered()
 
         assert [found.name for found in costs] == ["c000", "c001", "c002"]
         assert [call.args for call in log.warning.call_args_list] == [
-            ("%s dropped result %s: %s %s", "ListCosts", "costs:broken", "DATA_LOSS", "corrupted row")
+            ("Result #%d of %s dropped: [%s]", 2, "ListCosts", "DATA_LOSS")
         ]
 
-    async def test_rows_without_a_cost_type_are_dropped_with_their_content_logged(
+    async def test_rows_without_a_cost_type_are_dropped_with_their_rank_logged(
         self, cost: GrpcCost, backend: CostBackend
     ) -> None:
         """``COST_TYPE_UNSPECIFIED`` and a result with no outcome at all have no SDK ``CostType``."""
@@ -862,8 +906,8 @@ class TestListings:
 
         assert [found.name for found in costs] == ["c000", "c001"]
         assert [call.args for call in log.warning.call_args_list] == [
-            ("%s dropped result with an unspecified cost type: %s", "ListCosts", untyped),
-            ("%s dropped result with an unspecified cost type: %s", "ListCosts", empty),
+            ("Result #%d of %s dropped: its cost type %d is not one the SDK knows", 2, "ListCosts", 0),
+            ("Result #%d of %s dropped: its cost type %d is not one the SDK knows", 3, "ListCosts", 0),
         ]
 
     async def test_a_cost_type_added_by_a_newer_backend_does_not_fail_the_listing(
@@ -913,7 +957,8 @@ class TestListings:
             CostConfig(cost_name="search", cost_type="API_CALL", description=None, unit="calls", rate=5e-3)
         ]
         assert [call.args for call in log.warning.call_args_list] == [
-            ("%s dropped result with an unspecified cost type: %s", "ListCostConfigs", untyped)
+            ("Result #%d of %s dropped: its cost type %d is not one the SDK knows", 1, "ListCostConfigs", 0),
+            ("Result #%d of %s dropped: [%s]", 2, "ListCostConfigs", "DATA_LOSS"),
         ]
 
 
@@ -1010,7 +1055,7 @@ class TestPagination:
         assert [found.name for found in costs] == names[:100]
         assert World.windows(backend, "ListCosts") == [(100, 0), (100, 100)]
         assert [call.args for call in log.warning.call_args_list] == [
-            ("%s ignored offset %d (page repeated), listing stopped", "ListCosts", 100)
+            ("%s stopped after %d results: the cost service answers the same page again", "ListCosts", 100)
         ]
 
     async def test_costs_sharing_one_name_are_all_read_across_pages(self, cost: GrpcCost, backend: CostBackend) -> None:
@@ -1300,27 +1345,55 @@ class TestCostOutbox:
         assert (entry["request"]["name"], entry["request"]["quantity"]) == ("prompt", 10.0)
         assert ["x-task-id", "tasks:t-1"] in entry["metadata"]
         assert await outbox._redis._client.ttl("outbox:dead:cost") > 0
-        (unbillable,) = [record for record in caplog.records if "[VALIDATE COST-UNBILLABLE]" in record.getMessage()]
-        assert unbillable.getMessage().startswith(
-            "[VALIDATE COST-UNBILLABLE] cost prompt x10.0 refused on resend, its task is no longer live: unbillable"
+        # One visible line for the cost, whoever moves it to the dead letters.
+        (key,) = [key.decode() for key in dead]
+        (unbillable,) = [record for record in caplog.records if key in record.getMessage()]
+        assert unbillable.levelno == logging.ERROR
+        assert unbillable.getMessage() == (
+            f"Cost prompt x10.0 unbillable: refused on resend, its task is no longer live, key {key}"
         )
         assert (unbillable.task_id, unbillable.mission_id) == ("tasks:t-1", World.MISSION)  # type: ignore[attr-defined]
-        assert not [record for record in caplog.records if "[VALIDATE COST-LOST]" in record.getMessage()]
 
     async def test_an_unreadable_entry_moves_to_the_dead_letters_and_the_others_are_resent(
-        self, backend: CostBackend, outbox: RedisOutbox
+        self, backend: CostBackend, outbox: RedisOutbox, caplog: pytest.LogCaptureFixture
     ) -> None:
         backend.faults["CreateCost"] = [(grpc.StatusCode.UNAVAILABLE, "restarting", False)] * 3
         await self.process(backend, outbox).add("prompt", "llm_in", 10.0)
         await outbox.keep("cost", "garbled", "{not json")
 
         restarted = self.process(backend, outbox)
-        await restarted.recover()
+        with caplog.at_level(logging.WARNING, logger="digitalkin"):
+            await restarted.recover()
+        assert [(r.levelno, r.getMessage()) for r in caplog.records if "garbled" in r.getMessage()] == [
+            (
+                logging.ERROR,
+                "Cost under key garbled lost: its outbox entry (9 characters) cannot be read: JSONDecodeError",
+            )
+        ]
         await restarted.close()
 
         assert [recorded.name for recorded in backend.costs(World.MISSION)] == ["prompt"]
         assert await outbox.entries("cost") == {}
         assert list(await outbox._redis.hgetall("outbox:dead:cost")) == [b"garbled"]
+
+    async def test_costs_still_unconfirmed_after_the_recovery_are_counted_in_one_warning(
+        self, backend: CostBackend, outbox: RedisOutbox, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        crashed = self.process(backend, outbox)
+        backend.faults["CreateCost"] = [(grpc.StatusCode.UNAVAILABLE, "restarting", False)] * 30
+        await crashed.add("prompt", "llm_in", 10.0)
+        await crashed.add("answer", "llm_out", 5.0)
+
+        restarted = self.process(backend, outbox)
+        with caplog.at_level(logging.WARNING, logger="digitalkin"):
+            caplog.clear()
+            await restarted.recover()
+        await restarted.close()
+
+        assert [(r.levelno, r.getMessage()) for r in caplog.records if "osts" in r.getMessage()] == [
+            (logging.WARNING, "2 costs of a stopped process still unconfirmed: kept in Redis for the next start")
+        ]
+        assert len(await outbox.entries("cost")) == 2
 
     async def test_a_cost_unconfirmed_at_close_is_handed_off_not_lost(
         self, backend: CostBackend, outbox: RedisOutbox, caplog: pytest.LogCaptureFixture
@@ -1332,7 +1405,12 @@ class TestCostOutbox:
         with caplog.at_level(logging.WARNING, logger="digitalkin"):
             await cost.close()
 
-        messages = [record.getMessage() for record in caplog.records]
-        assert any("[VALIDATE COST-HANDED-OFF]" in message and "'name': 'prompt'" in message for message in messages)
-        assert not any("[VALIDATE COST-LOST]" in message for message in messages)
+        (key,) = await outbox.entries("cost")
+        assert [(r.levelno, r.getMessage()) for r in caplog.records if r.getMessage().startswith("Cost ")] == [
+            (
+                logging.WARNING,
+                "Cost prompt x10.0 still unconfirmed at close: left in the outbox for the next server start, "
+                f"key {key}",
+            )
+        ]
         assert len(await outbox.entries("cost")) == 1

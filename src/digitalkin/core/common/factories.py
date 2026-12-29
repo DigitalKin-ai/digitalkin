@@ -62,10 +62,14 @@ class ModuleFactory:
             raise ValueError(msg)
 
         logger.debug(
-            "Creating module instance: %s (setup_version_id=%s)",
+            "Creating an instance of %s",
             module_class.__name__,
-            setup_version_id,
-            extra={"job_id": job_id, "mission_id": mission_id, "setup_id": setup_id},
+            extra={
+                "task_id": job_id,
+                "mission_id": mission_id,
+                "setup_id": setup_id,
+                "setup_version_id": setup_version_id,
+            },
         )
 
         return module_class(

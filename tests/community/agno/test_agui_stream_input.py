@@ -156,8 +156,8 @@ class TestLegacyBinaryParts:
             ("document", "https://files.example/last"),
         ]
         assert [record.getMessage() for record in caplog.records] == [
-            "message u1: binary part dropped, no url or data (id=f1, filename=a.pdf, mime=application/pdf)",
-            "message u1: binary part dropped, no url or data (id=None, filename=None, mime=text/csv)",
+            "Attachment f1 (application/pdf) dropped from message u1: it has neither a url nor data",
+            "Attachment None (text/csv) dropped from message u1: it has neither a url nor data",
         ]
 
 

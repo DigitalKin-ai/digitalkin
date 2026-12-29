@@ -28,6 +28,7 @@ from digitalkin.grpc_servers.interceptors.request_ids import RequestContext
 from digitalkin.models.grpc_servers.stream_error_codes import StreamErrorCode
 from digitalkin.models.module.ag_ui import AgUiOutput
 from digitalkin.models.module.module import ModuleStatus
+from digitalkin.modules.tool_error import ToolError
 from digitalkin.services.user_profile.default_user_profile import DefaultUserProfile
 from digitalkin.services.user_profile.exceptions import UserProfileServiceError
 from tests.core.runner_harness import Credentials, RunnerStack, StrictSetup
@@ -141,6 +142,55 @@ class TestFailureMapping:
         assert [code for code, _ in stack.fatals] == [StreamErrorCode.MODULE_RUNTIME_ERROR]
         assert stack.fatals[0][1].startswith("module execution failed: ValidationError: ")
 
+    @pytest.mark.parametrize("where", ["initialize", "handle"])
+    async def test_an_output_redis_refuses_is_told_without_its_content(
+        self, stack: RunnerStack, caplog: pytest.LogCaptureFixture, where: str
+    ) -> None:
+        """redis-py puts the start of the refused command, the output included, in the text of its error."""
+        setup = await stack.create_setup("s", {})
+        name = "PATIENT-NAME"  # not on the lines that raise: a traceback shows them
+        await stack.redis.raw.set("task:t-type:stream", "not a stream")
+
+        async def on_initialize(_module: Any, context: Any, _setup: Any) -> None:
+            if where == "initialize":
+                await stack.emit(context, name)
+
+        async def script(_input: Any, _setup: Any, context: Any) -> None:
+            await stack.emit(context, name)
+
+        stack.on_initialize = on_initialize  # type: ignore[method-assign]
+        stack.script = script
+        with caplog.at_level("DEBUG"):
+            await stack.run("t-type", setup.id)
+            if where == "handle":
+                await stack.wait_task("t-type")
+
+        told = [r.getMessage() for r in caplog.records if r.getMessage().startswith("Redis error in the runner")]
+        refusal = "ResponseError: WRONGTYPE Operation against a key holding the wrong kind of value"
+        assert told == ([f"Redis error in the runner: {refusal}"] if where == "initialize" else [])
+        assert refusal in caplog.text
+        assert name not in caplog.text
+        assert "Command #" not in caplog.text
+
+    async def test_a_denial_raised_by_the_modules_initialize_is_told_once_with_its_task(
+        self, stack: RunnerStack, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """No other layer logs that denial: the runner's line is the only trace of the refused run."""
+        setup = await stack.create_setup("s", {})
+
+        async def on_initialize(_module: Any, _context: Any, _setup: Any) -> None:  # ruff: ignore[unused-async]
+            msg = "the user may not use this module"
+            raise PermissionDeniedError(msg)
+
+        stack.on_initialize = on_initialize  # type: ignore[method-assign]
+        with caplog.at_level("WARNING"):
+            await stack.run("t-module-denies", setup.id)
+
+        assert stack.fatals == [(StreamErrorCode.SETUP_ACCESS_DENIED, "the user may not use this module")]
+        assert [(r.levelname, r.getMessage(), r.task_id) for r in caplog.records] == [  # type: ignore[attr-defined]
+            ("WARNING", "Access denied before the task started: the user may not use this module", "t-module-denies")
+        ]
+
     async def test_unknown_setup_ends_the_run_as_not_found_naming_the_id_without_a_traceback(
         self, stack: RunnerStack, caplog: pytest.LogCaptureFixture
     ) -> None:
@@ -155,12 +205,9 @@ class TestFailureMapping:
         await _assert_fatal_stream(stack, "t-unknown", StreamErrorCode.NOT_FOUND, message)
         assert stack.modules == []
         assert [r for r in caplog.records if r.exc_info is not None] == []
-        warned = [r for r in caplog.records if r.getMessage().startswith("[VALIDATE RUNNER-SETUP-NOT-FOUND]")]
+        warned = [r for r in caplog.records if r.levelname == "WARNING"]
         assert [r.getMessage() for r in warned] == [
-            (
-                "[VALIDATE RUNNER-SETUP-NOT-FOUND] setup setups:never-created not found: "
-                "setup_id = setups:never-created: DOESN'T EXIST"
-            )
+            "Setup setups:never-created not found: setup_id = setups:never-created: DOESN'T EXIST"
         ]
         assert warned[0].task_id == "t-unknown"  # type: ignore[attr-defined]
 
@@ -186,14 +233,17 @@ class TestFailureMapping:
         assert stack.modules == []
         assert [r for r in caplog.records if r.exc_info is not None] == []
         assert "sk-live-99" not in caplog.text
-        assert [r.getMessage() for r in caplog.records if "RUNNER-ACCESS-CHECK-FAILED" in r.getMessage()] == [
+        assert [r.getMessage() for r in caplog.records if r.levelname in {"WARNING", "ERROR"}] == [
             (
-                f"[VALIDATE RUNNER-ACCESS-CHECK-FAILED] access check of setup {setup.id} failed: "
+                f"Task refused: the access check of setup {setup.id} failed: "
                 "UserProfileServiceError in CheckResourceAccess: upstream said token=<redacted> is stale"
             )
         ]
+        assert [r.levelname for r in caplog.records if r.getMessage().startswith("Task refused: ")] == ["ERROR"]
 
-    async def test_setup_denied_by_the_access_backend_is_never_fetched(self, stack: RunnerStack) -> None:
+    async def test_setup_denied_by_the_access_backend_is_never_fetched(
+        self, stack: RunnerStack, caplog: pytest.LogCaptureFixture
+    ) -> None:
         allowed = await stack.create_setup("allowed", {})
         denied = await stack.create_setup("denied", {})
         fetched: list[tuple[str, str]] = []
@@ -207,9 +257,10 @@ class TestFailureMapping:
         profile = _DenyingProfile({denied.id})
         stack.servicer.user_profile = profile
 
-        await stack.run("t-denied", denied.id, mission_id="missions:denied")
-        await stack.run("t-allowed", allowed.id, mission_id="missions:allowed")
-        await stack.wait_task("t-allowed")
+        with caplog.at_level("WARNING"):
+            await stack.run("t-denied", denied.id, mission_id="missions:denied")
+            await stack.run("t-allowed", allowed.id, mission_id="missions:allowed")
+            await stack.wait_task("t-allowed")
 
         assert stack.fatals == [(StreamErrorCode.SETUP_ACCESS_DENIED, f"access denied to setup {denied.id}")]
         await _assert_fatal_stream(
@@ -218,6 +269,10 @@ class TestFailureMapping:
         assert profile.checked == [("setup_id", denied.id), ("setup_id", allowed.id)]
         # The backend read is scoped to the run's mission.
         assert fetched == [(allowed.id, "missions:allowed")]
+        # One denial, one line, with the ids of the refused run.
+        [record] = [r for r in caplog.records if r.levelname in {"WARNING", "ERROR"}]
+        assert record.getMessage() == f"Access denied before the task started: access denied to setup {denied.id}"
+        assert (record.task_id, record.setup_id, record.mission_id) == ("t-denied", denied.id, "missions:denied")  # type: ignore[attr-defined]
         assert await stack.redis.protocols("t-allowed") == ["<eos>"]
         assert len(stack.modules) == 1
 
@@ -256,9 +311,9 @@ class TestSetupValidation:
             entries = await stack.redis.entries("t-setup")
             assert _SECRET not in str(entries)
             # The operator still gets the detail, tied to the task.
-            record = next(r for r in caplog.records if r.getMessage().startswith("ValidationError on setup model"))
-            assert "missing=[]" in record.getMessage()
-            assert '"loc": ["retries"]' in record.getMessage()
+            record = next(r for r in caplog.records if r.getMessage().startswith("Setup content refused by "))
+            assert "missing fields []" in record.getMessage()
+            assert "retries: Input should be a valid integer" in record.getMessage()
             # A setup can hold credentials: the log names the field, never its value.
             assert _SECRET not in caplog.text
             assert (record.task_id, record.setup_id, record.mission_id) == ("t-setup", setup.id, "missions:m1")  # type: ignore[attr-defined]
@@ -304,8 +359,11 @@ class TestInputValidation:
         assert matched.group(3) == suffix
         assert _SECRET not in str(await stack.redis.entries("t-input"))
         # The input is the user's content: the log carries its keys, sizes and error paths, never a value.
-        record = next(r for r in caplog.records if r.getMessage().startswith("ValidationError on input model"))
-        assert f"wire_bytes={record.args[3]}" in record.getMessage()  # type: ignore[index]
+        record = next(r for r in caplog.records if r.getMessage().startswith("Run input refused by "))
+        assert record.levelname == "WARNING", "a payload the module cannot read is the caller's error"
+        assert re.search(r", [1-9]\d* bytes, ", record.getMessage())
+        # The tag a union refuses is the client's: pydantic's message says it, its context would say it again.
+        assert record.getMessage().count("not-a-protocol") == (1 if "not-a-protocol" in str(query) else 0)
         assert _SECRET not in caplog.text
         # Not an AG-UI module: no RUN_ERROR, the stream is the fatal pair alone.
         await _assert_fatal_stream(stack, "t-input", StreamErrorCode.INPUT_VALIDATION_ERROR, message)
@@ -576,12 +634,38 @@ class TestFailureMessageRedaction:
         assert _SECRET not in message
         assert _SECRET not in str(await stack.redis.entries("t-redact"))
 
+    @pytest.mark.parametrize("wrapped", [False, True], ids=["raised", "cause"])
+    async def test_a_tool_error_of_initialize_stays_out_of_the_log(
+        self, stack: RunnerStack, caplog: pytest.LogCaptureFixture, wrapped: bool
+    ) -> None:
+        """Its message, which can quote a server's answer, goes to the caller only."""
+        setup = await stack.create_setup("s", {})
+
+        async def on_initialize(_module: Any, _context: Any, _setup: Any) -> None:  # ruff: ignore[unused-async]
+            error = ToolError("Server says: pr1vate")
+            if wrapped:
+                msg = "index not loaded"
+                raise RuntimeError(msg) from error
+            raise error
+
+        stack.on_initialize = on_initialize  # type: ignore[method-assign]
+        with caplog.at_level("INFO", logger="digitalkin"):
+            await stack.run("t-tool-error", setup.id)
+
+        assert len(stack.fatals) == 1
+        assert "Unexpected error in the runner" in caplog.text
+        assert ", in on_initialize\n" in caplog.text
+        assert "ToolError" in caplog.text
+        assert "pr1vate" not in caplog.text
+
 
 @pytest.mark.concurrency
 class TestRunnerCancelled:
     """The gateway cancelling the runner coroutine itself (consumer gone, shutdown)."""
 
-    async def test_cancel_during_initialize_writes_fatal_releases_and_reraises(self, stack: RunnerStack) -> None:
+    async def test_cancel_during_initialize_writes_fatal_releases_and_reraises(
+        self, stack: RunnerStack, caplog: pytest.LogCaptureFixture
+    ) -> None:
         setup = await stack.create_setup("s", {})
         entered = asyncio.Event()
 
@@ -594,9 +678,13 @@ class TestRunnerCancelled:
         runner = asyncio.create_task(stack.run("t-cancel-init", setup.id))
         await entered.wait()
         runner.cancel()
-        with pytest.raises(asyncio.CancelledError):
+        with caplog.at_level("INFO"), pytest.raises(asyncio.CancelledError):
             await runner
 
+        # No task ever exists: the runner writes the run's end line itself, as for a cancel by signal.
+        assert [(r.levelname, r.getMessage()) for r in caplog.records if r.getMessage().startswith("Task done")] == [
+            ("INFO", "Task done: cancelled before it started")
+        ]
         message = "module runner cancelled before the task started"
         assert stack.fatals == [(StreamErrorCode.MODULE_RUNTIME_ERROR, message)]
         await _assert_fatal_stream(stack, "t-cancel-init", StreamErrorCode.MODULE_RUNTIME_ERROR, message)

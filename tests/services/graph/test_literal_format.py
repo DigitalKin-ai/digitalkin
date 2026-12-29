@@ -1,7 +1,5 @@
 """``LITERAL_FORMAT``: DefaultGraph refuses an ill-typed or out-of-range literal on every write path, nothing written."""
 
-import logging
-
 import pyoxigraph as ox
 import pytest
 from agentic_mesh_protocol.graph.v1 import graph_dto_pb2, graph_enums_pb2, graph_messages_pb2
@@ -158,8 +156,7 @@ class TestRefusedOnEveryWritePath:
         assert ((await Build.get(alice)).graph.version, await Build.content(alice)) == (2, content)
 
     @pytest.mark.parametrize(("lexical", "name", "message"), BAD)
-    async def test_apply_patch_add(self, alice, kept, caplog, lexical, name, message) -> None:
-        caplog.set_level(logging.INFO, logger="digitalkin")
+    async def test_apply_patch_add(self, alice, kept, lexical, name, message) -> None:
         with pytest.raises(GateViolationError) as refused:
             await alice.apply_patch(
                 graph_dto_pb2.ApplyPatchRequest(ref=Build.ref(), patch=Lit.add(lexical, name), expected_version=2)
@@ -169,7 +166,6 @@ class TestRefusedOnEveryWritePath:
             message,
             None,
         )
-        assert Build.logged(caplog, "GRAPH-LITERAL-FORMAT") == [f"[VALIDATE GRAPH-LITERAL-FORMAT] {message}"]
         await self.intact(alice, kept)
 
     async def test_apply_patch_replace_values(self, alice, kept) -> None:
@@ -419,8 +415,7 @@ class TestLiteralLength:
         ],
         ids=["ntriples", "turtle"],
     )
-    async def test_import_past_the_bound(self, alice, kept, caplog, char, fmt, wrap) -> None:
-        caplog.set_level(logging.INFO, logger="digitalkin")
+    async def test_import_past_the_bound(self, alice, kept, char, fmt, wrap) -> None:
         header = graph_dto_pb2.ImportHeader(ref=Build.ref(), mode=graph_enums_pb2.MERGE, format=fmt)
         with pytest.raises(GateViolationError) as refused:
             await alice.import_graph(header, [wrap(char * 65537).encode()])
@@ -429,7 +424,6 @@ class TestLiteralLength:
             self.TOO_LONG,
             None,
         )
-        assert Build.logged(caplog, "GRAPH-LITERAL-TOO-LONG") == [f"[VALIDATE GRAPH-LITERAL-TOO-LONG] {self.TOO_LONG}"]
         await self.intact(alice, kept)
 
     async def test_sparql_update_at_the_bound(self, alice, kept, char) -> None:

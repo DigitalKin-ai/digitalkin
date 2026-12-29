@@ -523,11 +523,15 @@ class TestOutputDeadline:
             backend = await net.backend()
             callee = await net.callee([A, Step.HANG, END])
 
-            with caplog.at_level(logging.INFO, logger="digitalkin"), pytest.raises(M2MCallTimeout):
+            with caplog.at_level(logging.WARNING, logger="digitalkin"), pytest.raises(M2MCallTimeout):
                 await net.drain(net.comm(backend), callee)
 
             assert [signal.cancel.task_id for signal in callee.signals] == ["child-1"]
-            assert any("M2M-TIMEOUT-CANCELS-TARGET" in r.getMessage() for r in caplog.records)
+            # One line for the failed call: where, how far it went and why.
+            (failed,) = caplog.messages
+            assert failed.startswith(f"Call to 127.0.0.1:{callee.port} failed after ")
+            assert " ms (last step done: first_output, 1 outputs received, circuit CLOSED): " in failed
+            assert "): call_module timed out" in failed
             assert net.is_clean()
 
     async def test_a_dial_back_arriving_after_the_timeout_is_refused(self, monkeypatch: pytest.MonkeyPatch) -> None:

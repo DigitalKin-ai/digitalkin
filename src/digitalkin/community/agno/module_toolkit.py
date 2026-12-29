@@ -10,8 +10,7 @@ Requires the optional ``agno`` dependency (``pip install digitalkin[agno]``).
 
 import asyncio
 import json
-import logging
-import sys
+import re
 import time
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from typing import Any
@@ -20,13 +19,13 @@ from ag_ui.core.events import ActivitySnapshotEvent
 from ag_ui.core.events import CustomEvent as AgUiCustomEvent
 from agno.media import Image
 from agno.tools.function import Function, ToolResult
-from agno.utils.log import agent_logger, team_logger, workflow_logger
 from pydantic import ValidationError
-from typing_extensions import override
 
+from digitalkin.community.agno.log_filter import ReportedToolCallError
 from digitalkin.community.agno.models import ToolCallMetadata, ToolOutputMetadata
 from digitalkin.community.agno.toolkits.base import DkToolkit
 from digitalkin.core.profiling.step_timer import StepTimer
+from digitalkin.debug_value import DebugValue
 from digitalkin.logger import logger
 from digitalkin.models.events import SourceCitation, ToolInfo
 from digitalkin.models.module import ModuleContext
@@ -34,6 +33,7 @@ from digitalkin.models.module.ag_ui import AgUiActivitySnapshotOutput, AgUiCusto
 from digitalkin.models.module.module import ModuleCodeModel
 from digitalkin.models.module.tool_cache import ToolDefinition, ToolModuleInfo
 from digitalkin.models.module.utility import StreamCancelledOutput, StreamErrorOutput, StreamFrame, UtilityProtocol
+from digitalkin.modules.tool_error import ToolError
 from digitalkin.services.communication.exceptions import ToolCallError
 
 # A ceiling for a tool still alive but stuck, as on an await that never returns. A dead tool is
@@ -48,35 +48,6 @@ TOOL_CONTENT_PROTOCOL = "tool_content"
 # Protocol of an AG-UI custom event. A called tool streams its events on its own
 # job, which the frontend never reads; we relay these onto the agent's stream.
 AGUI_CUSTOM_PROTOCOL = "agui_custom"
-
-
-class ReportedToolFailureFilter(logging.Filter):
-    """Drop agno's traceback of a tool failure the toolkit already logged and returned to the model.
-
-    agno logs any exception a tool raises as unexpected: a one-line warning, then an error with its traceback. A
-    ``ToolCallError`` is the toolkit's own report of a failed call, logged once by ``_handle_failure``.
-    """
-
-    @override
-    def filter(self, record: logging.LogRecord) -> bool:
-        """Keep every record but an error record of a ``ToolCallError``.
-
-        The error is the record's ``exc_info``, else the exception being handled while it is logged.
-
-        Args:
-            record: A record of an agno logger.
-
-        Returns:
-            False for an ERROR or higher record of a ``ToolCallError``.
-        """
-        if record.levelno < logging.ERROR:
-            return True
-        error = record.exc_info[1] if record.exc_info else sys.exc_info()[1]
-        if not isinstance(error, ToolCallError):
-            return True
-        # TODO(validate): TOOL-FAILURE-ONE-LOG a failed tool call logs agno's warning and no agno error
-        logger.debug("[VALIDATE TOOL-FAILURE-ONE-LOG] agno error record of a reported tool failure dropped: %s", error)
-        return False
 
 
 class ModuleToolkit(DkToolkit):
@@ -128,33 +99,11 @@ class ModuleToolkit(DkToolkit):
         self._context = context
         self._tool_module_info = tool_module_info
         self._timeout = timeout_seconds
-        for agno_logger in (agent_logger, team_logger, workflow_logger):
-            if not any(isinstance(f, ReportedToolFailureFilter) for f in agno_logger.filters):
-                agno_logger.addFilter(ReportedToolFailureFilter())
-
-        sdk_tool_names = sorted(t.name for t in tool_module_info.tools)
-        logger.info(
-            "Creating ModuleToolkit: setup_id='%s' slug='%s' module_name='%s' sdk_tools_count=%d sdk_tool_names=%s",
-            tool_module_info.setup_id,
-            tool_module_info.slug,
-            tool_module_info.module_name,
-            len(tool_module_info.tools),
-            sdk_tool_names,
-        )
 
         tool_functions = context.create_tool_functions(tool_module_info.setup_id)
 
         if allowed_tools is not None:
             tool_functions = [(td, fn) for td, fn in tool_functions if td.name in allowed_tools]
-
-        fn_names = sorted(td.name for td, _ in tool_functions)
-        logger.info(
-            "Built tool_functions: setup_id='%s' slug='%s' fn_count=%d fn_names=%s",
-            tool_module_info.setup_id,
-            tool_module_info.slug,
-            len(tool_functions),
-            fn_names,
-        )
 
         # Function objects with explicit JSON schema + skip_entrypoint_processing=True
         # bypass Agno's inspect.signature() introspection, which sees **kwargs: Any and
@@ -174,22 +123,20 @@ class ModuleToolkit(DkToolkit):
                 )
             )
 
-        if not agno_functions:
-            if not tool_module_info.tools:
-                reason = "sdk_returned_zero_tools"
-            elif not tool_functions:
-                reason = "create_tool_functions_returned_empty"
-            else:
-                reason = "wrapper_pipeline_dropped_all"
-            logger.warning(
-                "ModuleToolkit empty: setup_id='%s' slug='%s' reason=%s "
-                "sdk_tools_count=%d sdk_tool_names=%s fn_count=%d",
+        if agno_functions:
+            logger.debug(
+                "Toolkit of setup %s (%s) offers %s",
                 tool_module_info.setup_id,
                 tool_module_info.slug,
-                reason,
-                len(tool_module_info.tools),
-                sdk_tool_names,
-                len(tool_functions),
+                [tool_def.name for tool_def, _ in tool_functions],
+            )
+        else:
+            logger.warning(
+                "Toolkit of setup %s (%s) offers no tool: its module declares %s, the agent allows %s",
+                tool_module_info.setup_id,
+                tool_module_info.slug,
+                [tool_def.name for tool_def in tool_module_info.tools],
+                "all of them" if allowed_tools is None else sorted(allowed_tools),
             )
 
         toolkit_name = (
@@ -269,7 +216,7 @@ class ModuleToolkit(DkToolkit):
         return {**output, "root": {**root, "content": remaining}}, image_urls
 
     @staticmethod
-    async def _relay_custom_event(context: ModuleContext, response: dict[str, Any]) -> None:
+    async def _relay_custom_event(context: ModuleContext, response: dict[str, Any], setup_id: str) -> None:
         """Relay a tool's AG-UI custom events and sources onto the agent's own output stream.
 
         A called tool streams its AG-UI events on its own gRPC job. The frontend only
@@ -288,6 +235,7 @@ class ModuleToolkit(DkToolkit):
         Args:
             context: The agent's module context, whose callbacks feed the frontend stream.
             response: One streamed message from the tool, as yielded by `call_module`.
+            setup_id: The called tool's setup, named in the log.
         """
         root = response.get("root", {})
         protocol = root.get("protocol") if isinstance(root, dict) else None
@@ -295,7 +243,7 @@ class ModuleToolkit(DkToolkit):
         if not isinstance(event, dict):
             return
         if protocol == "agui_activity_snapshot":
-            await ModuleToolkit._relay_sources(context, event)
+            await ModuleToolkit._relay_sources(context, event, setup_id)
             return
         if not event.get("name"):
             return
@@ -303,19 +251,9 @@ class ModuleToolkit(DkToolkit):
         # callbacks is a dict-driven SimpleNamespace (module_context.py:168);
         # send_message may legitimately be absent outside a running job.
         send_message = vars(context.callbacks).get("send_message")
-        value = event.get("value")
-        url = value.get("url") if isinstance(value, dict) else None
         if send_message is None:
-            logger.warning(
-                "Dropped custom event '%s' url=%s: no send_message on the agent context",
-                event["name"],
-                url,
-            )
+            logger.debug("Custom event %s of setup %s dropped: the agent has no output stream", event["name"], setup_id)
             return
-        if "subagentRunId" in event:
-            logger.info(
-                "Relaying custom event '%s' without the tool's subagentRunId=%s", event["name"], event["subagentRunId"]
-            )
 
         try:
             # Rebuilt from name/value rather than model_validate: the dict comes from
@@ -324,20 +262,23 @@ class ModuleToolkit(DkToolkit):
             await send_message(
                 AgUiOutput(
                     root=AgUiCustomEventOutput(
-                        event=AgUiCustomEvent(name=event["name"], value=value, metadata=event.get("metadata") or None),
+                        event=AgUiCustomEvent(
+                            name=event["name"], value=event.get("value"), metadata=event.get("metadata") or None
+                        ),
                     )
                 )
             )
-            logger.info(
-                "Relayed custom event '%s' url=%s to the agent stream",
+        except Exception as error:
+            # Without its text, which can quote the event.
+            logger.error(
+                "Custom event %s of setup %s not relayed to the agent's stream",
                 event["name"],
-                url,
+                setup_id,
+                exc_info=ToolError.bare_exception(error),
             )
-        except Exception:
-            logger.exception("Failed to relay custom event '%s' to the agent stream", event["name"])
 
     @staticmethod
-    async def _relay_sources(context: ModuleContext, event: dict[str, Any]) -> None:
+    async def _relay_sources(context: ModuleContext, event: dict[str, Any], setup_id: str) -> None:
         """Merge a tool's ``sources`` activity into the agent run's own sources list.
 
         The agent run's list has a single writer, so the tool's snapshot is never forwarded as
@@ -347,25 +288,53 @@ class ModuleToolkit(DkToolkit):
         Args:
             context: The agent's module context.
             event: The tool's ``ACTIVITY_SNAPSHOT`` event, camelCase as streamed.
+            setup_id: The called tool's setup, named in the log.
         """
         content = event.get("content")
         sources = content.get("sources") if isinstance(content, dict) else None
         if event.get("activityType") != "sources" or not isinstance(content, dict) or not isinstance(sources, list):
-            logger.info("Dropped relayed activity %.2000r: only sources activities are relayed", event)
+            logger.debug(
+                "Activity %s (type %s) of setup %s not relayed: it is not a list of sources",
+                event.get("messageId"),
+                event.get("activityType"),
+                setup_id,
+            )
             return
         run = context.agui_run
         if run is not None:
-            for source in sources:
+            invalid: list[tuple[int, list[str]]] = []
+            failed: list[int] = []
+            failure: Exception | None = None
+            for index, source in enumerate(sources):
                 try:
                     await run.cite(context, SourceCitation.model_validate(source), None)
                 except ValidationError as exc:
-                    logger.warning("Dropped relayed source %.2000r: %s", source, exc)
-                except Exception:
-                    logger.exception("Failed to merge relayed source %.2000r", source)
+                    invalid.append((index, [e["type"] for e in exc.errors(include_input=False, include_url=False)]))
+                    DebugValue.tell_failure(exc)
+                except Exception as exc:
+                    failed.append(index)
+                    failure = failure or ToolError.bare_exception(exc)
+            if invalid:
+                logger.warning(
+                    "%d of %d sources of setup %s dropped, invalid (position, errors): %s",
+                    len(invalid),
+                    len(sources),
+                    setup_id,
+                    invalid,
+                )
+            if failed:
+                logger.error(
+                    "%d of %d sources of setup %s not sent to the agent's stream (positions %s)",
+                    len(failed),
+                    len(sources),
+                    setup_id,
+                    failed,
+                    exc_info=failure,
+                )
             return
         send_message = vars(context.callbacks).get("send_message")
         if send_message is None:
-            logger.warning("Dropped relayed sources %.2000r: no send_message on the context", sources)
+            logger.debug("%d sources of setup %s dropped: the caller has no output stream", len(sources), setup_id)
             return
         try:
             await send_message(
@@ -380,8 +349,13 @@ class ModuleToolkit(DkToolkit):
                     )
                 )
             )
-        except Exception:
-            logger.exception("Failed to forward sources %.2000r", sources)
+        except Exception as error:
+            logger.error(
+                "%d sources of setup %s not relayed to the caller's stream",
+                len(sources),
+                setup_id,
+                exc_info=ToolError.bare_exception(error),
+            )
 
     def _handle_success(
         self,
@@ -407,17 +381,24 @@ class ModuleToolkit(DkToolkit):
 
         payload, image_urls = ModuleToolkit._extract_images(output)
 
-        cost_info = ""
+        notes = [f"{len(image_urls)} images"] if image_urls else []
         if tool_metadata and tool_metadata.cost_estimate_usd is not None:
-            cost_info = f", cost=${tool_metadata.cost_estimate_usd:.4f}"
+            notes.append(f"estimated cost ${tool_metadata.cost_estimate_usd:.4f}")
+        noted = f" ({', '.join(notes)})" if notes else ""
         logger.info(
-            "Tool '%s' completed in %.2fms (success=True%s, images=%d) setup_id=%s task_id=%s",
+            "Tool %s of setup %s done in %.0f ms%s",
             tool_name,
-            duration_ms,
-            cost_info,
-            len(image_urls),
             self._tool_module_info.setup_id,
-            self._context.session.job_id,
+            duration_ms,
+            noted,
+            extra={"task_id": self._context.session.job_id},
+        )
+        logger.debug(
+            "Result of tool %s of setup %s: %s",
+            tool_name,
+            self._tool_module_info.setup_id,
+            DebugValue(payload),
+            extra={"task_id": self._context.session.job_id},
         )
 
         body = json.dumps({"output": payload, "metadata": metadata.to_success_dict()})
@@ -430,8 +411,17 @@ class ModuleToolkit(DkToolkit):
         tool_name: str,
         error_msg: str,
         duration_ms: float,
+        failure: str | Exception,
     ) -> str:
         """Handle failed tool execution.
+
+        The log tells the failure by its code or its type: its text is the tool's, and can quote the conversation.
+
+        Args:
+            tool_name: Name of the tool called.
+            error_msg: The error the model reads.
+            duration_ms: Duration of the call.
+            failure: The exception raised by the call, or the text of the failure the tool streamed.
 
         Returns:
             JSON string with error and ToolCallMetadata.
@@ -441,16 +431,29 @@ class ModuleToolkit(DkToolkit):
             success=False,
             duration_ms=duration_ms,
         )
+        reported = isinstance(failure, str | ToolCallError)
+        code = re.match(r"\[[A-Z][A-Z0-9_]*\]", str(failure)) if reported else None
         logger.warning(
-            "Tool '%s' failed in %.2fms: %s setup_id=%s task_id=%s",
+            "Tool %s of setup %s failed after %.0f ms: %s",
             tool_name,
-            duration_ms,
-            error_msg,
             self._tool_module_info.setup_id,
-            self._context.session.job_id,
+            duration_ms,
+            (code[0] if code else "no error code") if reported else type(failure).__name__,
+            exc_info=None
+            if isinstance(failure, str | ToolCallError | TimeoutError)
+            else ToolError.bare_exception(failure),
+            extra={"task_id": self._context.session.job_id},
         )
-        # TODO(validate): TOOL-ERROR-ONCE a failed tool's answer carries its error once, outside the metadata
-        logger.debug("[VALIDATE TOOL-ERROR-ONCE] Tool '%s' error answered without a metadata copy", tool_name)
+        if isinstance(failure, ToolCallError):
+            DebugValue.tell_failure(failure)
+        elif isinstance(failure, str):
+            logger.debug(
+                "Failure told by tool %s of setup %s: %s",
+                tool_name,
+                self._tool_module_info.setup_id,
+                DebugValue(failure),
+                extra={"task_id": self._context.session.job_id},
+            )
         return json.dumps({"error": error_msg, "metadata": metadata.to_error_dict()})
 
     @staticmethod
@@ -470,12 +473,7 @@ class ModuleToolkit(DkToolkit):
         if frame is None:
             return default_error
         kind = StreamFrame.classify(frame)
-        if isinstance(kind, ModuleCodeModel):
-            failure = kind.failure_text()
-            # TODO(validate): TOOL-FAILURE-TEXT the calling agent reads a raising tool's message, not the default
-            logger.info("[VALIDATE TOOL-FAILURE-TEXT] tool failure reaches the agent: %s", failure)
-            return failure
-        if isinstance(kind, (StreamErrorOutput, StreamCancelledOutput)):
+        if isinstance(kind, (ModuleCodeModel, StreamErrorOutput, StreamCancelledOutput)):
             return kind.failure_text()
         root = frame.get("root")
         if isinstance(root, dict) and root.get("error"):
@@ -486,6 +484,7 @@ class ModuleToolkit(DkToolkit):
     async def _drain(
         context: ModuleContext,
         stream: AsyncGenerator[dict[str, Any], None],
+        setup_id: str,
     ) -> tuple[dict[str, Any] | None, dict[str, Any] | None, int]:
         """Drain a tool stream, keeping only the last domain frame and the last error frame.
 
@@ -498,6 +497,7 @@ class ModuleToolkit(DkToolkit):
         Args:
             context: The agent's module context, for relaying custom events.
             stream: The tool's output stream.
+            setup_id: The called tool's setup, named in the log.
 
         Returns:
             ``(last_success, last_error, frame_count)``.
@@ -509,7 +509,7 @@ class ModuleToolkit(DkToolkit):
         frames = 0
         async for response in stream:
             frames += 1
-            await ModuleToolkit._relay_custom_event(context, response)
+            await ModuleToolkit._relay_custom_event(context, response, setup_id)
             kind = StreamFrame.classify(response)
             root = response.get("root")
             if isinstance(kind, (StreamErrorOutput, StreamCancelledOutput, ModuleCodeModel)):
@@ -526,12 +526,6 @@ class ModuleToolkit(DkToolkit):
                 isinstance(response.get("error"), str) or (isinstance(root, dict) and root.get("error"))
             ):
                 last_error = response
-        if relayed is not None and (last_success is not None or last_error is not None):
-            # TODO(validate): RELAYED-NOT-RESULT a tool's output or error reaches the agent, not its relayed event
-            logger.info(
-                "[VALIDATE RELAYED-NOT-RESULT] Relayed %s kept out of the tool result",
-                relayed["root"].get("protocol"),
-            )
         return last_success or (relayed if last_error is None else None), last_error, frames
 
     @staticmethod
@@ -555,17 +549,13 @@ class ModuleToolkit(DkToolkit):
             The unwrapped kwargs dict ready for the SDK call.
         """
         if "kwargs" in kwargs and isinstance(kwargs["kwargs"], dict) and len(kwargs) == 1:
-            logger.warning("Unwrapping Agno 'kwargs' wrapper: %s", list(kwargs["kwargs"].keys()))
+            logger.debug("Arguments of a call of tool %s taken out of a kwargs object", tool_name)
             kwargs = kwargs["kwargs"]
 
         if tool_name in kwargs and isinstance(kwargs[tool_name], dict):
             nested = kwargs[tool_name]
             if any(key in expected_params for key in nested):
-                logger.warning(
-                    "Unwrapping nested parameters from '%s' key: %s",
-                    tool_name,
-                    list[Any](nested.keys()),
-                )
+                logger.debug("Arguments of a call of tool %s taken out of an object named after it", tool_name)
                 kwargs = {k: v for k, v in kwargs.items() if k != tool_name}
                 kwargs.update(nested)
 
@@ -609,32 +599,30 @@ class ModuleToolkit(DkToolkit):
 
             kwargs = ModuleToolkit._unwrap_kwargs(kwargs, tool_name, expected_params)
 
-            logger.info(
-                "Calling tool '%s' with kwargs: %s setup_id=%s task_id=%s",
+            logger.debug(
+                "Calling tool %s of setup %s with %s",
                 tool_name,
-                list(kwargs.keys()),
                 setup_id,
-                task_id,
+                DebugValue(kwargs),
+                extra={"task_id": task_id},
             )
 
             try:
                 successful_resp, error_frame, _frames = await asyncio.wait_for(
-                    ModuleToolkit._drain(context, fn(**kwargs)),
+                    ModuleToolkit._drain(context, fn(**kwargs), setup_id),
                     timeout=timeout,
                 )
-            except TimeoutError:  # not the builtin before Python 3.11
+            except TimeoutError as e:  # not the builtin before Python 3.11
                 outcome = "timeout"
                 duration_ms = round((time.perf_counter() - start_time) * 1000, 2)
                 error_msg = f"Tool '{tool_name}' timed out after {timeout}s"
-                raise ToolCallError(handle_failure(tool_name, error_msg, duration_ms)) from None
+                raise ReportedToolCallError(handle_failure(tool_name, error_msg, duration_ms, e)) from None
 
             except Exception as e:
                 outcome = "error"
                 duration_ms = round((time.perf_counter() - start_time) * 1000, 2)
                 error_msg = f"Failed to call tool '{tool_name}': {e!s}"
-                if not isinstance(e, ToolCallError):
-                    logger.warning("%s task_id=%s", error_msg, task_id, exc_info=True)
-                raise ToolCallError(handle_failure(tool_name, error_msg, duration_ms)) from None
+                raise ReportedToolCallError(handle_failure(tool_name, error_msg, duration_ms, e)) from None
 
             else:
                 call_timer.mark("gen_consume")
@@ -644,7 +632,7 @@ class ModuleToolkit(DkToolkit):
 
                 outcome = "no_success"
                 error_msg = ModuleToolkit._extract_error_message(error_frame)
-                raise ToolCallError(handle_failure(tool_name, error_msg, duration_ms))
+                raise ReportedToolCallError(handle_failure(tool_name, error_msg, duration_ms, error_msg))
 
             finally:
                 call_timer.mark("respond")

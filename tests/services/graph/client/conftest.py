@@ -10,7 +10,7 @@ import asyncio
 import contextlib
 import hashlib
 import logging
-from collections.abc import AsyncIterator, Generator, Iterable, Iterator
+from collections.abc import AsyncIterator, Generator, Iterable
 from typing import TYPE_CHECKING, Any, ClassVar
 
 import protovalidate
@@ -105,19 +105,6 @@ class Logs:
                 yield caplog
         finally:
             digitalkin_logger.removeHandler(caplog.handler)
-
-    @staticmethod
-    def validated(caplog: pytest.LogCaptureFixture, marker: str) -> list[str]:
-        """The captured messages of one ``[VALIDATE <marker>]`` log.
-
-        Args:
-            caplog: The pytest fixture.
-            marker: The validation id.
-
-        Returns:
-            The messages, in order.
-        """
-        return [r.getMessage() for r in caplog.records if r.getMessage().startswith(f"[VALIDATE {marker}]")]
 
 
 class RecordingGraph(DefaultGraph):  # ruff: ignore[too-many-public-methods]  # one method per GraphService RPC

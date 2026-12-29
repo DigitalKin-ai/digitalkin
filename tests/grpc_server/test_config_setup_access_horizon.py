@@ -75,10 +75,20 @@ async def stage(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[Stage]:
 
 @pytest.mark.security
 class TestConfigAccessCheck:
-    async def test_a_setup_the_access_check_does_not_hold_is_not_found(self, stage: Stage) -> None:
+    async def test_a_setup_the_access_check_does_not_hold_is_not_found_and_logged_once(
+        self, stage: Stage, caplog: pytest.LogCaptureFixture
+    ) -> None:
         stage.access.absent = {("setup_id", "setups:9")}
 
-        assert await stage.refused("setups:9") == (grpc.StatusCode.NOT_FOUND, "setup setups:9 not found")
+        with caplog.at_level(logging.INFO, logger="digitalkin"):
+            refused = await stage.refused("setups:9")
+
+        assert refused == (grpc.StatusCode.NOT_FOUND, "setup setups:9 not found")
+        (record,) = [r for r in caplog.records if "setups:9" in r.getMessage()]
+        assert (record.levelno, record.getMessage()) == (
+            logging.WARNING,
+            "Configuration refused: setup setups:9 is unknown to the access check",
+        )
         assert stage.served.redis.published == []
 
     async def test_a_setup_not_granted_is_denied(self, stage: Stage) -> None:
@@ -102,7 +112,7 @@ class TestConfigAccessCheck:
             refused = await stage.refused("setups:9")
 
         assert refused == (grpc.StatusCode.INTERNAL, "access check of setup setups:9 failed")
-        logged = [r.getMessage() for r in caplog.records if "CONFIG-ACCESS-CHECK-FAILED" in r.getMessage()]
+        logged = [r.getMessage() for r in caplog.records if r.getMessage().startswith("Configuration refused")]
         assert len(logged) == 1
         assert f"[{status.name}]" in logged[0]
         assert stage.served.redis.published == []

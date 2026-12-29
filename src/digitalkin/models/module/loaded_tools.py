@@ -104,20 +104,24 @@ class LoadedToolStore:
         try:
             if self.COLLECTION not in self._storage.config:
                 logger.warning(
-                    "LoadedToolStore: collection '%s' is not registered on this module "
-                    "(add LOADED_TOOLS_STORAGE_CONFIG to services_config_params); "
-                    "'%s' will not survive the current turn",
-                    self.COLLECTION,
+                    "Load of %s will not survive this turn: the module does not register the %s collection "
+                    "(add LOADED_TOOLS_STORAGE_CONFIG to services_config_params)",
                     record_id,
+                    self.COLLECTION,
                 )
                 return False
             await self._storage.upsert(collection=self.COLLECTION, record_id=record_id, data=record.model_dump())
-        except Exception:
+        except Exception as error:
+            # Not at the top: digitalkin.modules imports the models.
+            from digitalkin.modules.tool_error import ToolError
+
             logger.warning(
-                "LoadedToolStore: could not persist '%s'; it will not survive this turn", record_id, exc_info=True
+                "Load of %s could not be saved, it will not survive this turn",
+                record_id,
+                exc_info=ToolError.redact_exception(error),
             )
             return False
-        logger.info("LoadedToolStore: persisted '%s'", record_id)
+        logger.debug("Load of %s saved for the next turns of the mission", record_id)
         return True
 
     async def list_ids(self) -> tuple[list[str], list[str]]:
@@ -128,10 +132,10 @@ class LoadedToolStore:
             collection is not registered.
         """
         records = await self._records()
-        setup_ids = [record.setup_id for record in records if record.setup_id]
-        if setup_ids:
-            logger.info("LoadedToolStore: %d loaded tool(s) to rehydrate: %s", len(setup_ids), setup_ids)
-        return setup_ids, [record.connection_id for record in records if record.connection_id]
+        return (
+            [record.setup_id for record in records if record.setup_id],
+            [record.connection_id for record in records if record.connection_id],
+        )
 
     async def list_setup_ids(self) -> list[str]:
         """List the tool setup ids loaded so far in this mission.
@@ -159,22 +163,26 @@ class LoadedToolStore:
         Returns:
             The records, or an empty list if the collection is not registered or storage failed.
         """
-        try:  # Any failure, the config check included, skips this turn only # ruff: ignore[too-many-statements-in-try-clause]
+        try:  # Any failure, the config check included, skips this turn only
             # Checked first so a module that never opted into runtime tool loading pays no
             # storage round-trip on every turn.
             if self.COLLECTION not in self._storage.config:
                 return []
             records, offset = await self._storage.list_page(collection=self.COLLECTION, limit=_LIST_LIMIT)
             while offset is not None:
-                # TODO(validate): LOADED-TOOLS-PAGED a mission with more than 100 loaded tools rehydrates every one
-                logger.info("[VALIDATE LOADED-TOOLS-PAGED] LoadedToolStore: listing from offset %d", offset)
                 page, offset = await self._storage.list_page(
                     collection=self.COLLECTION, limit=_LIST_LIMIT, offset=offset
                 )
                 records += page
-        except Exception:
+        except Exception as error:
             # The ids stay in storage; only this turn runs without them.
-            logger.warning("LoadedToolStore: could not list loaded tools", exc_info=True)
+            # Not at the top: digitalkin.modules imports the models.
+            from digitalkin.modules.tool_error import ToolError
+
+            logger.warning(
+                "Tools and connections loaded earlier in the mission could not be listed, this turn runs without them",
+                exc_info=ToolError.redact_exception(error),
+            )
             return []
         # ``StorageRecord.data`` holds the instance the strategy validated against the
         # registered model, so this is a narrowing, not a parse. Anything else in the
@@ -191,5 +199,12 @@ class LoadedToolStore:
             if self.COLLECTION not in self._storage.config:
                 return
             await self._storage.remove(collection=self.COLLECTION, record_id=record_id)
-        except Exception:
-            logger.debug("LoadedToolStore: could not forget '%s'", record_id, exc_info=True)
+        except Exception as error:
+            # Not at the top: digitalkin.modules imports the models.
+            from digitalkin.modules.tool_error import ToolError
+
+            logger.warning(
+                "Load of %s could not be removed from the mission, it comes back at the next turn",
+                record_id,
+                exc_info=ToolError.redact_exception(error),
+            )

@@ -63,7 +63,7 @@ class TestToolHook:
 
         assert calls == [{"x": 1}]
         assert [record.getMessage() for record in caplog.records] == [
-            "Tool call refused after task cancellation: owner=analyst tool=delete_file"
+            "Call of tool delete_file by agent analyst refused: its task is cancelled"
         ]
         event.clear()
         assert await guard.tool_hook("write_json", link, {"x": 3}) == 2

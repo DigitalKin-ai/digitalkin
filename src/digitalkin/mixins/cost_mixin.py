@@ -2,9 +2,11 @@
 
 from typing import Literal
 
+from digitalkin.grpc_servers.exceptions import ServerError
 from digitalkin.logger import logger
 from digitalkin.models.module.module_context import ModuleContext
 from digitalkin.services.cost.cost_strategy import CostData
+from digitalkin.services.cost.exceptions import CostServiceError
 
 
 class CostMixin:
@@ -27,8 +29,21 @@ class CostMixin:
         """
         try:
             await context.cost.add(name, cost_config_name, quantity)
-        except Exception:
-            logger.exception("Failed to add cost '%s' (config=%s), continuing", name, cost_config_name)
+        except (CostServiceError, ServerError) as error:
+            # The strategy logged the cost it did not record, with its key and its reason.
+            logger.debug("Cost %r not recorded: %s", name, type(error).__name__, extra=context.session.current_ids())
+        except Exception as error:
+            # Not at the top: digitalkin.modules imports the mixins.
+            from digitalkin.modules.tool_error import ToolError
+
+            logger.error(
+                "Cost %r (config %r, quantity %s) could not be recorded",
+                name,
+                cost_config_name,
+                quantity,
+                exc_info=ToolError.redact_exception(error),
+                extra=context.session.current_ids(),
+            )
 
     @staticmethod
     async def get_cost(context: ModuleContext, name: str) -> list[CostData]:
@@ -43,8 +58,16 @@ class CostMixin:
         """
         try:
             return await context.cost.get(name)
-        except Exception:
-            logger.warning("Failed to get cost '%s', returning empty", name, exc_info=True)
+        except Exception as error:
+            # Not at the top: digitalkin.modules imports the mixins.
+            from digitalkin.modules.tool_error import ToolError
+
+            logger.warning(
+                "Cost %r could not be read, an empty list is returned",
+                name,
+                exc_info=ToolError.redact_exception(error),
+                extra=context.session.current_ids(),
+            )
             return []
 
     @staticmethod
@@ -75,6 +98,15 @@ class CostMixin:
         """
         try:
             return await context.cost.get_filtered(names, cost_types)
-        except Exception:
-            logger.warning("Failed to get filtered costs, returning empty", exc_info=True)
+        except Exception as error:
+            # Not at the top: digitalkin.modules imports the mixins.
+            from digitalkin.modules.tool_error import ToolError
+
+            logger.warning(
+                "Costs could not be read (names %s, types %s), an empty list is returned",
+                names,
+                cost_types,
+                exc_info=ToolError.redact_exception(error),
+                extra=context.session.current_ids(),
+            )
             return []

@@ -31,7 +31,9 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import re
+import time
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from http import HTTPStatus
@@ -52,6 +54,7 @@ from digitalkin.community.agno.stream_progress import StreamProgress
 from digitalkin.community.litellm.cost import CostTrackingLogger
 from digitalkin.community.litellm.registry import LiteLLMRegistry
 from digitalkin.community.litellm.settings import get_litellm_settings
+from digitalkin.debug_value import DebugValue
 from digitalkin.exceptions import DigitalKinError
 from digitalkin.logger import logger
 from digitalkin.models.events import ModelInfo, RunErrorCode
@@ -71,7 +74,13 @@ class ModelCallError(DigitalKinError):
 
     agno's ``error_type_of`` reads ``type``, so the code reaches ``RUN_ERROR`` as the event's
     ``error_type``.
+
+    Attributes:
+        told: Whether the model logged the failure: agno's line is then dropped where the SDK also tells its
+            consequence.
     """
+
+    told: bool = False
 
     def __init__(self, code: RunErrorCode, message: str) -> None:
         """Keep the code next to the provider's message.
@@ -132,6 +141,8 @@ class SafeLiteLLM(LiteLLM):
     compactor: HistoryCompactor | None = None
     cache_control: dict[str, str] = field(default_factory=lambda: {"type": "ephemeral"})
     input_tokens: int | None = None
+    # What a request lost and was already told: each request of a run formats the same history again.
+    _told: set[tuple[str, object]] = field(default_factory=set, init=False, repr=False, compare=False)
 
     # Image parts of the request the current asyncio task is sending. One model can serve two calls
     # at once (parallel delegations to the same member); each task keeps its own count between
@@ -195,11 +206,8 @@ class SafeLiteLLM(LiteLLM):
             request_params["thinking"] = {"type": "adaptive", "display": "summarized"}
         send_temperature = cls.supports_temperature(model_spec.name) and not summarized_thinking
         enable_prompt_caching = prompt_caching and cls.uses_cache_markers(model_spec.name)
-        if enable_prompt_caching and model_spec.name.startswith("gemini-"):
-            # TODO(validate): GEMINI-CACHE-MARKERS a Gemini 3 run reads its system prompt and tools from the cache
-            logger.info("[VALIDATE GEMINI-CACHE-MARKERS] model=%s: cache breakpoints sent", model_spec.name)
-        logger.info(
-            "model=%s send_temperature=%s enable_prompt_caching=%s summarized_thinking=%s",
+        logger.debug(
+            "Model %s set up (temperature sent: %s, prompt caching: %s, summarized thinking: %s)",
             model_spec.name,
             send_temperature,
             enable_prompt_caching,
@@ -277,7 +285,7 @@ class SafeLiteLLM(LiteLLM):
                 unlike ``asyncio.CancelledError``.
         """
         if self.cancel_event is not None and self.cancel_event.is_set():
-            logger.warning("Model request refused after task cancellation (model=%s)", self.id)
+            logger.warning("Request to model %s not sent: its task is cancelled", self.id)
             msg = "task cancelled before model request"
             raise RunCancelledException(msg)
 
@@ -377,24 +385,81 @@ class SafeLiteLLM(LiteLLM):
             )
         )
 
-    def _raise_classified(self, exc: Exception) -> NoReturn:
-        """Re-raise a provider failure as a :class:`ModelCallError`, anything else unchanged.
+    @staticmethod
+    def _failure_name(exc: Exception) -> str:
+        """Name a provider failure for the log, without its text: a provider quotes the request in it.
 
         Args:
             exc: The exception a request raised.
+
+        Returns:
+            The type, with the HTTP status when the provider or the proxy answered one.
+        """
+        name = type(exc).__name__
+        if isinstance(exc, MidStreamFallbackError):
+            # litellm gives a dropped stream a 503 nobody answered: only an error frame has a status.
+            _, status = SafeLiteLLM._error_frame(exc)
+            return f"{name} (status {status})" if status else name
+        if isinstance(exc, APIStatusError | litellm.exceptions.APIError):
+            return f"{name} (status {exc.status_code})"
+        return name
+
+    @staticmethod
+    def _error_frame(exc: MidStreamFallbackError) -> tuple[APIError | None, int]:
+        """Find the SSE error frame that ended a stream.
+
+        Args:
+            exc: The drop litellm raised.
+
+        Returns:
+            The frame and its status; ``(None, 0)`` for a plain drop, status 0 for a frame without one.
+        """
+        # The frame's code sits on the first APIError of the chain that is not another drop wrapper:
+        # litellm may wrap the drop twice, and a wrapper carries no code.
+        frame = exc.__context__
+        while frame is not None and (not isinstance(frame, APIError) or isinstance(frame, MidStreamFallbackError)):
+            frame = frame.__context__
+        if not isinstance(frame, APIError):
+            return None, 0
+        return frame, int(frame.code) if frame.code and frame.code.isdigit() else 0
+
+    def _raise_classified(self, exc: Exception, progress: StreamProgress | None = None) -> NoReturn:
+        """Re-raise a provider failure as a :class:`ModelCallError`, anything else unchanged.
+
+        Logs the failure once, at debug when it has no code: the caller of the model names that one. For a
+        stream the line says what was received: the proxy cuts a call silent for 120 s, and it tells whether the
+        call was silent from the start or writing text, reasoning or tool-call arguments. A cancel and a refusal
+        have a line of their own.
+
+        Args:
+            exc: The exception a request raised.
+            progress: What the stream received; None for a completion.
 
         Raises:
             ModelCallError: When :meth:`error_code` classifies ``exc``.
             Exception: ``exc`` itself otherwise.
         """
         code = self.error_code(exc)
+        if progress is not None and not isinstance(exc, RunCancelledException | OutputCheckError):
+            logger.log(
+                # Without a code the caller tells it: a warning here would be a second one.
+                logging.DEBUG if code is None else logging.WARNING,
+                "Stream of model %s failed on %s: %s (%d messages, %d characters sent; %s)",
+                self.id,
+                self._failure_name(exc),
+                "no error code" if code is None else code.value,
+                len(progress.request),
+                sum(len(str(message.content or "")) for message in progress.request),
+                progress.summary(),
+            )
         if code is None:
             raise exc
-        # TODO(validate): RUN-ERROR-CODE-MODEL provider failures reach RUN_ERROR as MODEL_* codes
-        logger.warning(
-            "[VALIDATE RUN-ERROR-CODE-MODEL] %s -> %s (model=%s): %s", type(exc).__name__, code.value, self.id, exc
-        )
-        raise ModelCallError(code, f"{self.id}: {exc}") from exc
+        if progress is None:
+            logger.warning("Request to model %s failed on %s: %s", self.id, self._failure_name(exc), code.value)
+        DebugValue.tell_failure(exc)
+        failure = ModelCallError(code, f"{self.id}: {exc}")
+        failure.told = True
+        raise failure from exc
 
     def _parse_provider_response(self, response: Any, **kwargs: Any) -> ModelResponse:
         """Parse a completion, raising on a refusal and keeping the URL citations.
@@ -548,7 +613,7 @@ class SafeLiteLLM(LiteLLM):
             if not self._is_empty_reply(first.content, first.tool_calls):
                 return first
 
-            logger.warning("Empty model reply, retrying with a continuation prompt (model=%s)", self.id)
+            logger.warning("Model %s sent an empty reply: asking it to continue", self.id)
             sent = await self._compacted(messages, kwargs)
             retry = await self._ainvoke_once(self._with_continuation(sent), assistant_message, kwargs)
         except Exception as exc:
@@ -560,7 +625,7 @@ class SafeLiteLLM(LiteLLM):
         if not self._is_empty_reply(retry.content, retry.tool_calls):
             return retry
 
-        logger.error("Model reply still empty after continuation retry (model=%s)", self.id)
+        logger.error("Model %s sent an empty reply again after being asked to continue", self.id)
         if self._should_notify_empty(response_format):
             retry.content = self.empty_response_notice
         return retry
@@ -597,15 +662,17 @@ class SafeLiteLLM(LiteLLM):
             "run_response": run_response,
             "compress_tool_results": compress_tool_results,
         }
+        progress = StreamProgress(received=[] if DebugValue.enabled() else None)
         try:  # ruff: ignore[too-many-statements-in-try-clause] - both attempts' failures are classified
             for attempt in range(2):
                 if attempt:
-                    logger.warning("Empty model reply, retrying with a continuation prompt (model=%s)", self.id)
-                    stream = self._ainvoke_stream_once(
-                        self._with_continuation(await self._compacted(messages, kwargs)), assistant_message, kwargs
-                    )
+                    self._tell_answer(progress)
+                    progress = StreamProgress(received=[] if DebugValue.enabled() else None)
+                    logger.warning("Model %s sent an empty reply: asking it to continue", self.id)
+                    sent = self._with_continuation(await self._compacted(messages, kwargs))
+                    stream = self._ainvoke_stream_once(sent, assistant_message, kwargs, progress)
                 else:
-                    stream = self._ainvoke_stream_fitting(messages, assistant_message, kwargs)
+                    stream = self._ainvoke_stream_fitting(messages, assistant_message, kwargs, progress)
                 text: list[str] = []
                 has_tool_calls = False
                 async for chunk in stream:
@@ -616,11 +683,28 @@ class SafeLiteLLM(LiteLLM):
                 if not self._is_empty_reply("".join(text), has_tool_calls):
                     return
         except Exception as exc:
-            self._raise_classified(exc)
+            self._raise_classified(exc, progress)
+        finally:
+            # Here, so that a stream cut, cancelled or left by its reader also tells what it received.
+            self._tell_answer(progress)
 
-        logger.error("Model reply still empty after continuation retry (model=%s)", self.id)
+        logger.error("Model %s sent an empty reply again after being asked to continue", self.id)
         if self._should_notify_empty(response_format):
             yield ModelResponse(role="assistant", content=self.empty_response_notice)
+
+    def _tell_answer(self, progress: StreamProgress) -> None:
+        """Log at debug what a stream received, assembled, whatever ended it.
+
+        Args:
+            progress: What the stream received.
+        """
+        if progress.received is not None:
+            logger.debug(
+                "Received from model %s: %s (%s)",
+                self.id,
+                DebugValue(lambda: progress.answer(progress.received or [])),
+                progress.summary(),
+            )
 
     async def _compacted(self, messages: list[Message], kwargs: dict[str, Any]) -> list[Message]:
         """Return the request's messages with the replayed history compacted, when a compactor is set.
@@ -651,8 +735,10 @@ class SafeLiteLLM(LiteLLM):
         """
         if self.compactor is None or not self._is_overflow(exc):
             return None
-        logger.warning("Request exceeded the context window, compacting the history and retrying (model=%s)", self.id)
-        return await self.compactor.force_fold(messages, kwargs.get("tools"), kwargs.get("run_response"))
+        refit = await self.compactor.force_fold(messages, kwargs.get("tools"), kwargs.get("run_response"))
+        if refit is not None:
+            logger.warning("Request over the context window of model %s: history folded, resending it", self.id)
+        return refit
 
     async def _ainvoke_fitting(
         self, messages: list[Message], assistant_message: Message, kwargs: dict[str, Any]
@@ -683,7 +769,7 @@ class SafeLiteLLM(LiteLLM):
         return response
 
     async def _ainvoke_stream_fitting(
-        self, messages: list[Message], assistant_message: Message, kwargs: dict[str, Any]
+        self, messages: list[Message], assistant_message: Message, kwargs: dict[str, Any], progress: StreamProgress
     ) -> AsyncIterator[ModelResponse]:
         """Stream the compacted request, folding and resending it once if it overflows before output.
 
@@ -691,6 +777,7 @@ class SafeLiteLLM(LiteLLM):
             messages: Agno's messages for this call.
             assistant_message: The message agno fills with the reply and metrics.
             kwargs: The remaining ``ainvoke_stream`` arguments.
+            progress: Filled with what the stream receives.
 
         Yields:
             Streamed responses.
@@ -704,7 +791,7 @@ class SafeLiteLLM(LiteLLM):
         provider_data: dict[str, Any] | None = None
         streamed = False
         try:
-            async for chunk in self._ainvoke_stream_once(sent, assistant_message, kwargs):
+            async for chunk in self._ainvoke_stream_once(sent, assistant_message, kwargs, progress):
                 streamed = True
                 usage = chunk.response_usage or usage
                 provider_data = chunk.provider_data or provider_data
@@ -714,7 +801,7 @@ class SafeLiteLLM(LiteLLM):
             if refit is None:
                 raise
             sent = refit
-            async for chunk in self._ainvoke_stream_once(sent, assistant_message, kwargs):
+            async for chunk in self._ainvoke_stream_once(sent, assistant_message, kwargs, progress):
                 usage = chunk.response_usage or usage
                 provider_data = chunk.provider_data or provider_data
                 yield chunk
@@ -761,16 +848,26 @@ class SafeLiteLLM(LiteLLM):
             APIError: Likewise, for a status litellm has no class for (402, 403, 520).
         """
         self._raise_if_cancelled()
+        started = time.perf_counter()
         try:
-            return await super().ainvoke(messages, assistant_message, **kwargs)
+            response = await super().ainvoke(messages, assistant_message, **kwargs)
         except (APIConnectionError, APIStatusError, litellm.exceptions.APIError) as exc:
             if not await self._resend(exc):
                 raise
-        self._raise_if_cancelled()
-        return await super().ainvoke(messages, assistant_message, **kwargs)
+            self._raise_if_cancelled()
+            started = time.perf_counter()
+            response = await super().ainvoke(messages, assistant_message, **kwargs)
+        if DebugValue.enabled():
+            logger.debug(
+                "Received from model %s: %s (%.2f s)",
+                self.id,
+                DebugValue(lambda: StreamProgress.answer([response])),
+                time.perf_counter() - started,
+            )
+        return response
 
-    async def _ainvoke_stream_once(  # ruff: ignore[complex-structure, too-many-branches] - both attempts and the frame classification
-        self, messages: list[Message], assistant_message: Message, kwargs: dict[str, Any]
+    async def _ainvoke_stream_once(  # ruff: ignore[complex-structure] - both attempts and the frame classification
+        self, messages: list[Message], assistant_message: Message, kwargs: dict[str, Any], progress: StreamProgress
     ) -> AsyncIterator[ModelResponse]:
         """Stream one request, resending it once if it fails before any output.
 
@@ -780,14 +877,14 @@ class SafeLiteLLM(LiteLLM):
         like an HTTP status: a timeout (408, 504) or a rejection (4xx but 429) is not resent, except a
         rejection blaming the images, resent without them; a 400 worded as an overflow is raised as a
         ``ContextWindowExceededError``, which the caller folds; a 429 or 5xx is resent after
-        ``delay_between_retries``. A call that fails, or ends after a minute, logs
-        what it received (:class:`StreamProgress`): the proxy cuts a call silent for 120 s, and the log
-        tells whether it was silent from the start or writing text, reasoning or tool-call arguments.
+        ``delay_between_retries``. What the call received (:class:`StreamProgress`) is logged by
+        :meth:`_raise_classified` when it fails, and at debug whatever its end.
 
         Args:
             messages: Agno messages to send.
             assistant_message: The message agno fills with the reply and metrics.
             kwargs: The remaining ``ainvoke_stream`` arguments.
+            progress: Filled with what the stream receives.
 
         Yields:
             Streamed responses.
@@ -802,95 +899,51 @@ class SafeLiteLLM(LiteLLM):
                 timeout or rejection error frame.
         """
         self._raise_if_cancelled()
-        progress = StreamProgress()
+        progress.request = messages
         self._stream_refusal.set(None)
-        try:  # ruff: ignore[too-many-statements-in-try-clause] - both attempts' failures are diagnosed
-            resend = False
-            try:
-                async for chunk in super().ainvoke_stream(messages, assistant_message, **kwargs):
-                    progress.see(chunk)
-                    yield chunk
-            except MidStreamFallbackError as exc:
-                if progress.chunks or not exc.is_pre_first_chunk:
-                    raise
-                # The frame's code sits on the first APIError of the chain that is not another drop wrapper:
-                # litellm may wrap the drop twice, and a wrapper carries no code.
-                frame = exc.__context__
-                while frame is not None and (
-                    not isinstance(frame, APIError) or isinstance(frame, MidStreamFallbackError)
-                ):
-                    frame = frame.__context__
-                status = int(frame.code) if isinstance(frame, APIError) and frame.code and frame.code.isdigit() else 0
-                if status in {HTTPStatus.REQUEST_TIMEOUT, HTTPStatus.GATEWAY_TIMEOUT} or (
-                    HTTPStatus.BAD_REQUEST <= status < HTTPStatus.INTERNAL_SERVER_ERROR
-                    and status != HTTPStatus.TOO_MANY_REQUESTS
-                    and not self._should_retry_without_images(exc)
-                ):
-                    if isinstance(frame, APIError) and status == HTTPStatus.BAD_REQUEST and self._is_overflow(frame):
-                        # TODO(validate): STREAM-OVERFLOW-FRAME an overflow frame after a keepalive is folded and resent
-                        logger.warning(
-                            "[VALIDATE STREAM-OVERFLOW-FRAME] Overflow frame after a keepalive, raised as an overflow "
-                            "(model=%s): %s",
-                            self.id,
-                            frame,
-                        )
-                        raise ContextWindowExceededError(str(frame), exc.model, exc.llm_provider) from exc
-                    # TODO(validate): STREAM-ERROR-FRAME a timeout or rejection frame after a keepalive fails once
-                    logger.warning(
-                        "[VALIDATE STREAM-ERROR-FRAME] Error frame %d after a keepalive, not resent (model=%s): %s",
-                        status,
-                        self.id,
-                        exc,
-                    )
-                    raise
-                # TODO(validate): STREAM-DROP-RETRY a stream dropped before its first chunk is resent once
+        resend = False
+        try:
+            async for chunk in super().ainvoke_stream(messages, assistant_message, **kwargs):
+                progress.see(chunk)
+                yield chunk
+        except MidStreamFallbackError as exc:
+            if progress.chunks or not exc.is_pre_first_chunk:
+                raise
+            frame, status = self._error_frame(exc)
+            if status in {HTTPStatus.REQUEST_TIMEOUT, HTTPStatus.GATEWAY_TIMEOUT} or (
+                HTTPStatus.BAD_REQUEST <= status < HTTPStatus.INTERNAL_SERVER_ERROR
+                and status != HTTPStatus.TOO_MANY_REQUESTS
+                and not self._should_retry_without_images(exc)
+            ):
+                if frame is not None and status == HTTPStatus.BAD_REQUEST and self._is_overflow(frame):
+                    raise ContextWindowExceededError(str(frame), exc.model, exc.llm_provider) from exc
+                raise
+            if status == HTTPStatus.TOO_MANY_REQUESTS or status >= HTTPStatus.INTERNAL_SERVER_ERROR:
                 logger.warning(
-                    "[VALIDATE STREAM-DROP-RETRY] Stream dropped before its first chunk, resending once (model=%s): %s",
+                    "Stream of model %s ended on an error %d before any output: resending the request in %s s",
                     self.id,
-                    exc,
+                    status,
+                    self.delay_between_retries,
                 )
-                if status == HTTPStatus.TOO_MANY_REQUESTS or status >= HTTPStatus.INTERNAL_SERVER_ERROR:
-                    # TODO(validate): STREAM-FRAME-BACKOFF a 429/5xx frame is resent after delay_between_retries
-                    logger.info(
-                        "[VALIDATE STREAM-FRAME-BACKOFF] Error frame %d, resending in %ss (model=%s)",
-                        status,
-                        self.delay_between_retries,
-                        self.id,
-                    )
-                    await asyncio.sleep(self.delay_between_retries)
-                resend = True
-            except (APIConnectionError, APIStatusError, litellm.exceptions.APIError) as exc:
-                if progress.chunks or not await self._resend(exc):
-                    raise
-                resend = True
-            if resend:
-                self._raise_if_cancelled()
-                async for chunk in super().ainvoke_stream(messages, assistant_message, **kwargs):
-                    progress.see(chunk)
-                    yield chunk
-        except Exception:
-            logger.warning(
-                "Model stream failed (model=%s, %d messages, %d characters sent): %s",
-                self.id,
-                len(messages),
-                sum(len(str(message.content or "")) for message in messages),
-                progress.summary(),
-            )
-            raise
+                await asyncio.sleep(self.delay_between_retries)
+            elif status < HTTPStatus.BAD_REQUEST:
+                logger.warning("Stream of model %s dropped before any output: resending the request", self.id)
+            DebugValue.tell_failure(exc)
+            resend = True
+        except (APIConnectionError, APIStatusError, litellm.exceptions.APIError) as exc:
+            if progress.chunks or not await self._resend(exc):
+                raise
+            resend = True
+        if resend:
+            self._raise_if_cancelled()
+            async for chunk in super().ainvoke_stream(messages, assistant_message, **kwargs):
+                progress.see(chunk)
+                yield chunk
         refusal = self._stream_refusal.get()
         if refusal is not None:
             self._stream_refusal.set(None)
-            # TODO(validate): STREAM-REFUSAL-CLOSED a refused stream is read to its end: no "Unclosed client session"
-            logger.warning("[VALIDATE STREAM-REFUSAL-CLOSED] Refused stream read to its end (model=%s)", self.id)
+            logger.warning("Reply of model %s stopped by the provider's content filter", self.id)
             raise refusal
-        if progress.elapsed() >= 60:  # ruff: ignore[magic-value-comparison] - a near miss of the proxy's 120 s
-            logger.info(
-                "Slow model stream (model=%s, %d messages, %d characters sent): %s",
-                self.id,
-                len(messages),
-                sum(len(str(message.content or "")) for message in messages),
-                progress.summary(),
-            )
 
     async def _resend(self, exc: APIConnectionError | APIStatusError | litellm.exceptions.APIError) -> bool:
         """Decide whether a failed request is resent once, pausing first when the failure is transient.
@@ -907,17 +960,10 @@ class SafeLiteLLM(LiteLLM):
             True when the request is to be sent once more.
         """
         if isinstance(exc, APITimeoutError):
-            # TODO(validate): NO-TIMEOUT-RESEND a request cut by the proxy timeout fails once, not 3 times in 6 min
-            logger.warning(
-                "[VALIDATE NO-TIMEOUT-RESEND] Request cut by the timeout, not resent (model=%s): %s", self.id, exc
-            )
             return False
         if self._should_retry_without_images(exc):
             return True
-        code = self.error_code(exc)
-        if code in {RunErrorCode.MODEL_BUDGET_EXCEEDED, RunErrorCode.MODEL_PERMISSION_DENIED}:
-            # TODO(validate): PROXY-REFUSAL-CODE a proxy 402/403 or spent budget (even a 429) is sent once, as its code
-            logger.warning("[VALIDATE PROXY-REFUSAL-CODE] %s, not resent (model=%s): %s", code.value, self.id, exc)
+        if self.error_code(exc) in {RunErrorCode.MODEL_BUDGET_EXCEEDED, RunErrorCode.MODEL_PERMISSION_DENIED}:
             return False
         if (
             not isinstance(exc, APIConnectionError)
@@ -925,16 +971,13 @@ class SafeLiteLLM(LiteLLM):
             and exc.status_code < HTTPStatus.INTERNAL_SERVER_ERROR
         ):
             return False
-        if isinstance(exc, litellm.exceptions.APIError):
-            # TODO(validate): UNCLASSED-5XX-RESEND a 5xx litellm has no class for (520) is resent once like a 500
-            logger.warning(
-                "[VALIDATE UNCLASSED-5XX-RESEND] Status %d without a litellm class, resent like a 5xx (model=%s)",
-                exc.status_code,
-                self.id,
-            )
         logger.warning(
-            "Transient model failure, resending once in %ss (model=%s): %s", self.delay_between_retries, self.id, exc
+            "Request to model %s failed on %s: resending it in %s s",
+            self.id,
+            self._failure_name(exc),
+            self.delay_between_retries,
         )
+        DebugValue.tell_failure(exc)
         await asyncio.sleep(self.delay_between_retries)
         return True
 
@@ -957,13 +1000,14 @@ class SafeLiteLLM(LiteLLM):
             return False
         unfetchable = url_parts and any(marker in text for marker in ("fetch", "blocked address", "download"))
         logger.warning(
-            "Provider rejected the request's images, retrying without %s (images=%d, by url=%d, model=%s): %s",
-            "the URL images" if unfetchable else "them",
+            "Request to model %s failed over its images (%s): resending it without %s (%d images, %d of them by url)",
+            self.id,
+            self._failure_name(exc),
+            "the ones sent by url" if unfetchable else "them",
             image_parts,
             url_parts,
-            self.id,
-            exc,
         )
+        DebugValue.tell_failure(exc)
         if unfetchable:
             self.drop_image_urls = True
         else:
@@ -1015,7 +1059,7 @@ class SafeLiteLLM(LiteLLM):
         return self.empty_response_notice is not None and response_format is None
 
     @staticmethod
-    def _portable_schema(node: Any, tool: str | None) -> Any:
+    def _portable_schema(node: Any) -> Any:
         """Rewrite a tool's JSON schema into the subset every provider accepts.
 
         ``oneOf`` becomes ``anyOf`` (Kimi on Bedrock rejects ``oneOf``) and the OpenAPI ``discriminator``
@@ -1026,35 +1070,30 @@ class SafeLiteLLM(LiteLLM):
 
         Args:
             node: Schema node.
-            tool: Tool name, for the log of dropped keys.
 
         Returns:
             The rewritten copy.
         """
         if isinstance(node, list):
-            return [SafeLiteLLM._portable_schema(item, tool) for item in node]
+            return [SafeLiteLLM._portable_schema(item) for item in node]
         if not isinstance(node, dict):
             return node
         out: dict[str, Any] = {}
         for key, value in node.items():
             if key == "discriminator":
-                logger.debug("[VALIDATE TOOL-SCHEMA-PORTABLE] Tool %s: dropped discriminator=%r", tool, value)
-            elif key in {"properties", "patternProperties", "$defs", "definitions"} and isinstance(value, dict):
-                out[key] = {name: SafeLiteLLM._portable_schema(sub, tool) for name, sub in value.items()}
+                continue
+            if key in {"properties", "patternProperties", "$defs", "definitions"} and isinstance(value, dict):
+                out[key] = {name: SafeLiteLLM._portable_schema(sub) for name, sub in value.items()}
             elif key in {"default", "const", "enum", "examples"}:
                 out[key] = value
             elif key == "oneOf" and "anyOf" in node:
-                # TODO(validate): TOOL-SCHEMA-ONEOF-ALLOF a oneOf beside an anyOf reaches Kimi as an allOf member
-                logger.debug(
-                    "[VALIDATE TOOL-SCHEMA-ONEOF-ALLOF] Tool %s: oneOf beside an anyOf sent in allOf: %r", tool, value
-                )
-                out.setdefault("allOf", []).append({"anyOf": SafeLiteLLM._portable_schema(value, tool)})
+                out.setdefault("allOf", []).append({"anyOf": SafeLiteLLM._portable_schema(value)})
             elif key == "allOf":
                 # A third-party schema may hold one member without its list: the oneOf above needs the list.
                 members = value if isinstance(value, list) else [value]
-                out.setdefault("allOf", []).extend(SafeLiteLLM._portable_schema(members, tool))
+                out.setdefault("allOf", []).extend(SafeLiteLLM._portable_schema(members))
             else:
-                out["anyOf" if key == "oneOf" else key] = SafeLiteLLM._portable_schema(value, tool)
+                out["anyOf" if key == "oneOf" else key] = SafeLiteLLM._portable_schema(value)
         return out
 
     @staticmethod
@@ -1077,7 +1116,6 @@ class SafeLiteLLM(LiteLLM):
             return [SafeLiteLLM._gemini_schema(item, tool) for item in node]
         if not isinstance(node, dict):
             return node
-        # TODO(validate): TOOL-SCHEMA-GEMINI a Gemini kin fills the fields of a tool with a nested union or allOf
         dropped: list[str] = []
         merged = {key: value for key, value in node.items() if key != "allOf"}
         members = list(node.get("allOf", ()))
@@ -1122,7 +1160,7 @@ class SafeLiteLLM(LiteLLM):
             if not known:
                 del merged["required"]
         if dropped:
-            logger.debug("[VALIDATE TOOL-SCHEMA-GEMINI] Tool %s: dropped %s", tool, dropped)
+            logger.debug("Schema of tool %s sent to Gemini without %s", tool, dropped)
         return {
             key: {name: SafeLiteLLM._gemini_schema(sub, tool) for name, sub in value.items()}
             if key in {"properties", "patternProperties", "$defs", "definitions"} and isinstance(value, dict)
@@ -1162,7 +1200,7 @@ class SafeLiteLLM(LiteLLM):
             name: known[0] if len(known) == 1 else {"anyOf": known} for name, known in variants.items()
         }
         root["required"] = [name for name in variants if all(name in branch.get("required", ()) for branch in branches)]
-        logger.debug("[VALIDATE TOOL-SCHEMA-GEMINI] Tool %s: %d root branches merged", tool, len(branches))
+        logger.debug("Schema of tool %s sent to Gemini with its %d root branches merged", tool, len(branches))
         return root
 
     def get_request_params(
@@ -1187,22 +1225,14 @@ class SafeLiteLLM(LiteLLM):
                 if tool.get("type") != "function" or not isinstance(function, dict):
                     portable.append(tool)
                     continue
-                # TODO(validate): TOOL-SCHEMA-PORTABLE Mistral and Kimi kins answer themselves, not via a fallback
                 kept: dict[str, Any] = {}
                 for key, value in function.items():
                     if key == "parameters":
-                        kept[key] = self._portable_schema(value, function.get("name"))
+                        kept[key] = self._portable_schema(value)
                         if self.id.startswith("gemini-") and isinstance(kept[key], dict):
                             kept[key] = self._gemini_parameters(kept[key], function.get("name"))
                     elif key in {"name", "description", "strict"}:
                         kept[key] = value
-                    else:
-                        logger.debug(
-                            "[VALIDATE TOOL-SCHEMA-PORTABLE] Tool %s: dropped %s=%r from the model request",
-                            function.get("name"),
-                            key,
-                            value,
-                        )
                 portable.append({**tool, "function": kept})
             tools = portable
         params = super().get_request_params(tools=tools, response_format=response_format)
@@ -1211,6 +1241,21 @@ class SafeLiteLLM(LiteLLM):
         if self.enable_prompt_caching and tools:
             params["tools"] = [*tools[:-1], {**tools[-1], "cache_control": self.cache_control}]
         return params
+
+    def _level_once(self, loss: str, what: object) -> int:
+        """Level of the log of a loss: a warning the first time, debug when the next requests repeat it.
+
+        Args:
+            loss: Kind of loss.
+            what: What was lost, so a later, different loss is a warning too.
+
+        Returns:
+            The logging level.
+        """
+        if (loss, what) in self._told:
+            return logging.DEBUG
+        self._told.add((loss, what))
+        return logging.WARNING
 
     def _format_messages(
         self,
@@ -1235,19 +1280,22 @@ class SafeLiteLLM(LiteLLM):
             messages[start].role != "user"
             or messages[start].content == "The tool call above generated the attached media."
         ):
-            note = "[Earlier messages of this conversation were omitted; the history below starts mid-exchange.]"
             lead = start
             while lead < len(messages) and messages[lead].role == "tool":
-                # TODO(validate): HISTORY-ORPHAN-RESULT a history opening on tool results is sent without them
-                logger.warning(
-                    "[VALIDATE HISTORY-ORPHAN-RESULT] History tool result dropped, its call is not in the request: "
-                    "tool_call_id=%s chars=%d (model=%s)",
-                    messages[lead].tool_call_id,
-                    len(str(messages[lead].content or "")),
-                    self.id,
-                )
                 lead += 1
-            messages = [*messages[:start], Message(role="user", content=note), *messages[lead:]]
+            if lead > start:
+                logger.log(
+                    self._level_once("orphans", tuple(msg.tool_call_id for msg in messages[start:lead])),
+                    "Tool results left out of the requests to model %s, their calls are no longer in the history "
+                    "(call, characters): %s",
+                    self.id,
+                    [(msg.tool_call_id, len(str(msg.content or ""))) for msg in messages[start:lead]],
+                )
+            note = Message(
+                role="user",
+                content="[Earlier messages of this conversation were omitted; the history below starts mid-exchange.]",
+            )
+            messages = [*messages[:start], note, *messages[lead:]]
         formatted = super()._format_messages(messages, compress_tool_results=compress_tool_results)
         sent = [part for msg in formatted for part in self._image_parts(msg) if not self._dropped(part)]
         self._request_image_parts.set((len(sent), sum(1 for part in sent if self._image_url(part) is not None)))
@@ -1272,19 +1320,19 @@ class SafeLiteLLM(LiteLLM):
             )
             cleaned = self._strip_empty_content(kept)
             if cleaned is None:
-                logger.info(
-                    "Empty %s message dropped from the request (model=%s): %.100r", kept.get("role"), self.id, kept
-                )
+                logger.debug("Empty %s message left out of a request to model %s", kept.get("role"), self.id)
                 continue
             content = cleaned.get("content")
             cap = self.max_tool_result_chars
             if cleaned.get("role") == "tool" and isinstance(content, str) and len(content) > cap:
                 # Applies to history too, so a mission whose stored run holds an oversized result recovers.
-                logger.warning(
-                    "Tool result truncated to %d of %d characters (tool_call_id=%s, model=%s)",
+                call_id = str(cleaned.get("tool_call_id"))
+                logger.log(
+                    self._level_once("cut", call_id),
+                    "Result of tool call %s cut to %d of %d characters in the requests to model %s",
+                    call_id,
                     cap,
                     len(content),
-                    cleaned.get("tool_call_id"),
                     self.id,
                 )
                 cleaned = {
@@ -1300,6 +1348,10 @@ class SafeLiteLLM(LiteLLM):
         budget = self.input_tokens or spec.get("max_input_tokens") or spec.get("max_tokens")
         if budget:
             bounded = self._fit(bounded, int(budget * 0.95))
+        if DebugValue.enabled():
+            logger.debug(
+                "Request to model %s: %d messages, the last ones %s", self.id, len(bounded), DebugValue(bounded[-3:])
+            )
         return self._mark_cache_breakpoints(bounded) if self.enable_prompt_caching else bounded
 
     def _fit(self, messages: list[dict[str, Any]], budget: int) -> list[dict[str, Any]]:
@@ -1341,30 +1393,30 @@ class SafeLiteLLM(LiteLLM):
             cut += 1
         if not cut:
             return messages
-        for turn in turns[:cut]:
-            for message in turn:
-                logger.warning(
-                    "Message dropped to fit the context window (model=%s): %s call_ids=%s chars=%d",
-                    self.id,
-                    message.get("role"),
-                    message.get("tool_call_id") or [call["id"] for call in message.get("tool_calls") or []],
-                    len(str(message.get("content") or "")),
-                )
         kept = [message for turn in turns[cut:] for message in turn]
         if kept[0].get("role") != "user":
             kept.insert(0, note)
             total += spare
-        # TODO(validate): TRIM-WHOLE-TURNS an over-window request drops whole turns: no tool result without its call
-        logger.warning(
-            "[VALIDATE TRIM-WHOLE-TURNS] Context window trim applied: %d -> %d messages, %d oldest turns dropped, "
-            "about %d of %d tokens (model=%s)",
-            len(messages),
-            head + len(kept),
-            cut,
-            total,
-            budget,
-            self.id,
-        )
+        level = self._level_once("trim", cut)
+        if logger.isEnabledFor(level):
+            logger.log(
+                level,
+                "Request over the context window of model %s: its %d oldest turns are left out, about %d of %d tokens "
+                "remain (role, calls, characters): %s",
+                self.id,
+                cut,
+                total,
+                budget,
+                [
+                    (
+                        message.get("role"),
+                        message.get("tool_call_id") or [call["id"] for call in message.get("tool_calls") or []],
+                        len(str(message.get("content") or "")),
+                    )
+                    for turn in turns[:cut]
+                    for message in turn
+                ],
+            )
         return [*messages[:head], *kept]
 
     @staticmethod

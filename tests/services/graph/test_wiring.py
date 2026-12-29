@@ -119,14 +119,10 @@ class TestServicesConfig:
 
 @pytest.mark.lifecycle
 class TestModuleContext:
-    async def test_the_context_wraps_the_strategy(self, caplog: pytest.LogCaptureFixture) -> None:
+    async def test_the_context_wraps_the_strategy(self) -> None:
         graph = ClosingGraph([])
-        with Logs.capture(caplog):
-            ctx = Context.build(graph, [])
+        ctx = Context.build(graph, [])
         assert (type(ctx.graph), ctx.graph.port) == (KnowledgeGraph, graph)
-        assert Logs.validated(caplog, "GRAPH-CONTEXT-TYPED") == [
-            "[VALIDATE GRAPH-CONTEXT-TYPED] context.graph wraps ClosingGraph in a KnowledgeGraph"
-        ]
 
     async def test_the_wrapped_graph_works(self) -> None:
         ctx = Context.build(ClosingGraph([]), [])
@@ -150,6 +146,6 @@ class TestModuleContext:
             await context.cleanup()
         assert journal == list(Context.ORDER)
         [record] = [r for r in caplog.records if r.levelno == logging.ERROR]
-        assert record.getMessage() == "Error closing ClosingGraph"
+        assert record.getMessage() == "Failed to close service graph (ClosingGraph)"
         assert record.exc_info is not None
-        assert str(record.exc_info[1]) == "socket gone"
+        assert str(record.exc_info[1]) == "RuntimeError: socket gone"

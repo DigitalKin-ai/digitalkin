@@ -42,7 +42,6 @@ class GrpcUserProfile(UserProfileStrategy, GrpcClientWrapper, GrpcErrorHandlerMi
         super().__init__(mission_id=mission_id, setup_id=setup_id, setup_version_id=setup_version_id)
         self._init_channel(client_config)
         self.stub = self._get_or_create_stub(user_profile_service_pb2_grpc.UserProfileServiceStub)
-        logger.debug("Channel client 'UserProfile' initialized successfully")
 
     async def close(self) -> None:
         """Release this instance's pooled gRPC channel ref."""
@@ -59,7 +58,7 @@ class GrpcUserProfile(UserProfileStrategy, GrpcClientWrapper, GrpcErrorHandlerMi
             PermissionDeniedError: If the service rejects the call with PERMISSION_DENIED.
             UserProfileServiceError: If the gRPC operation fails, or the answer holds another error or no profile.
         """  # ruff: ignore[docstring-missing-exception]
-        async with self.handle_grpc_errors("GetUserProfile", UserProfileServiceError):
+        async with self.handle_grpc_errors("GetUserProfile", UserProfileServiceError, self.mission_id):
             request = user_profile_dto_pb2.GetUserProfileRequest(mission_id=self.mission_id)
             try:
                 response = await self.exec_grpc_query("GetUserProfile", request)
@@ -68,30 +67,14 @@ class GrpcUserProfile(UserProfileStrategy, GrpcClientWrapper, GrpcErrorHandlerMi
                 cause = e.__cause__
                 if not isinstance(cause, grpc.aio.AioRpcError) or cause.code() != grpc.StatusCode.NOT_FOUND:
                     raise
-                # TODO(validate): USER-PROFILE-NOT-FOUND-STATUS a mission without profile (NOT_FOUND status) is None
-                logger.warning(
-                    "[VALIDATE USER-PROFILE-NOT-FOUND-STATUS] No user profile found for mission_id: %s (status %s)",
-                    self.mission_id,
-                    cause.details(),
-                )
+                logger.warning("Mission %s has no user profile", self.mission_id, extra={"mission_id": self.mission_id})
                 return None
 
             outcome = response.result.WhichOneof("outcome")
             if outcome == "error" and response.result.error.code == "NOT_FOUND":
-                logger.warning(
-                    "No user profile found for mission_id: %s (%s %s)",
-                    self.mission_id,
-                    response.result.error.code,
-                    response.result.error.message,
-                )
+                logger.warning("Mission %s has no user profile", self.mission_id, extra={"mission_id": self.mission_id})
                 return None
             if outcome != "profile":
-                # TODO(validate): USER-PROFILE-OUTCOME-RAISED an error other than NOT_FOUND, or no profile, raises
-                logger.warning(
-                    "[VALIDATE USER-PROFILE-OUTCOME-RAISED] GetUserProfile for %s answered %s, not a profile",
-                    self.mission_id,
-                    outcome,
-                )
                 self.raise_on_error(response.result, UserProfileServiceError)
                 msg = f"GetUserProfile answered {outcome} for {self.mission_id}, not a profile"
                 raise UserProfileServiceError(msg)
@@ -101,7 +84,7 @@ class GrpcUserProfile(UserProfileStrategy, GrpcClientWrapper, GrpcErrorHandlerMi
             # mission has spent so far. Folded in here so callers keep a single dict to read.
             user_profile_dict["mission_cost"] = response.mission_cost
 
-            logger.debug("Retrieved user profile for mission_id: %s", self.mission_id)
+            logger.debug("User profile of mission %s read", self.mission_id, extra={"mission_id": self.mission_id})
             return user_profile_dict
 
     async def check_resource_access(
@@ -123,7 +106,7 @@ class GrpcUserProfile(UserProfileStrategy, GrpcClientWrapper, GrpcErrorHandlerMi
                 the id is not a plain ``table:id``. Raised past the handler, which would re-raise it as its base.
             UserProfileServiceError: If the gRPC operation fails.
         """  # ruff: ignore[docstring-missing-exception]
-        async with self.handle_grpc_errors("CheckResourceAccess", UserProfileServiceError):
+        async with self.handle_grpc_errors("CheckResourceAccess", UserProfileServiceError, resource_id):
             request = user_profile_dto_pb2.CheckResourceAccessRequest(**{resource: resource_id})
             try:
                 return (await self.exec_grpc_query("CheckResourceAccess", request)).allowed
@@ -132,9 +115,6 @@ class GrpcUserProfile(UserProfileStrategy, GrpcClientWrapper, GrpcErrorHandlerMi
                 if not isinstance(cause, grpc.aio.AioRpcError) or cause.code() != grpc.StatusCode.NOT_FOUND:
                     raise
                 details = cause.details()
-        # TODO(validate): ACCESS-CHECK-NOT-FOUND a setup unknown to the access check ends as not found, not denied
-        logger.info(
-            "[VALIDATE ACCESS-CHECK-NOT-FOUND] %s %s unknown to the access check: %s", resource, resource_id, details
-        )
+        # Not logged here: the servicer or the runner that refuses the request tells it once, with its ids.
         msg = f"{resource} {resource_id} not found: {details}"
         raise ResourceNotFoundError(msg)

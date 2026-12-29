@@ -25,6 +25,7 @@ from digitalkin.services.graph import (
 )
 from digitalkin.services.graph.embedded.db import EngineSlot
 from digitalkin.services.graph.embedded.gates import EmbeddedGates
+from tests.written_log import WrittenLog
 
 pytestmark = [pytest.mark.service_knowledge_graph, pytest.mark.comp_services, pytest.mark.timeout(30)]
 
@@ -104,19 +105,6 @@ class Probe:
             The IRIs.
         """
         return sorted(f"http://example.org/s{i}" for i in range(count))
-
-    @staticmethod
-    def lines(caplog: pytest.LogCaptureFixture, ident: str) -> list[str]:
-        """The ``[VALIDATE <ident>]`` messages of the ``digitalkin`` logger, in order.
-
-        Args:
-            caplog: The capture fixture.
-            ident: The validation id.
-
-        Returns:
-            The messages.
-        """
-        return [r.getMessage() for r in caplog.records if r.getMessage().startswith(f"[VALIDATE {ident}]")]
 
 
 class FrozenClock:
@@ -345,7 +333,7 @@ class TestAQueryHoldsNoLockWhileItEvaluates:
         try:
             reader = asyncio.create_task(Probe.ask(g, timeout_ms=1000))
             await stuck.entered()
-            with logs.at_level(logging.INFO, logger="digitalkin"):
+            with logs.at_level(logging.DEBUG, logger="digitalkin"):
                 await loop_clock.advance(1.0)
                 with pytest.raises(QueryRefusedError) as info:
                     await reader
@@ -353,11 +341,12 @@ class TestAQueryHoldsNoLockWhileItEvaluates:
                 graph_enums_pb2.QUERY_TIMEOUT,
                 "the query exceeded its deadline",
             )
-            assert Probe.lines(logs, "GRAPH-QUERY-SLOTS") == [
-                "[VALIDATE GRAPH-QUERY-SLOTS] slot held past the deadline for 300 s"
-            ]
-            assert Probe.lines(logs, "GRAPH-QUERY-DEADLINE") == [
-                "[VALIDATE GRAPH-QUERY-DEADLINE] _query_run exceeded its deadline"
+            assert [(r.levelno, r.getMessage().split(" (")[0]) for r in filter(WrittenLog.hides_content, logs.records)] == [
+                (
+                    logging.DEBUG,
+                    "Query still running after its caller left: its engine slot is freed when it ends, or in 300 s",
+                ),
+                (logging.WARNING, "Query of graph g not completed: [QUERY_TIMEOUT]"),
             ]
             assert (db.running, db.overdue) == (1, 1)
             written = await g.apply_patch(Build.patch("g", Probe.USERS, ("late", "p", 1)))
@@ -464,14 +453,14 @@ class TestNoDirtyRead:
         g = make(db)
         await Probe.seed(g, 3)
         overlap = Overlap(monkeypatch, 1)
-        with logs.at_level(logging.INFO, logger="digitalkin"):
+        with logs.at_level(logging.DEBUG, logger="digitalkin"):
             reader = asyncio.create_task(Probe.ask(g))
             await overlap.refused_write(g, 0)
             frames = await reader
         assert Probe.subjects(frames) == Probe.iris(3)
         assert overlap.attempts == [Probe.ROWS, Probe.ROWS]
-        assert Probe.lines(logs, "GRAPH-QUERY-UNLOCKED") == [
-            "[VALIDATE GRAPH-QUERY-UNLOCKED] a write was staging on the dataset: attempt 1 discarded"
+        assert Build.starting(logs, "Query attempt") == [
+            "Query attempt 1 of 2 discarded: a write was in progress on one of its graphs"
         ]
         assert len(db.store) == 3
 
@@ -482,7 +471,7 @@ class TestNoDirtyRead:
         g = make(db)
         await Probe.seed(g, 3)
         overlap = Overlap(monkeypatch, 2)
-        with logs.at_level(logging.INFO, logger="digitalkin"):
+        with logs.at_level(logging.DEBUG, logger="digitalkin"):
             reader = asyncio.create_task(Probe.ask(g))
             await overlap.refused_write(g, 0)
             await overlap.refused_write(g, 1)
@@ -495,10 +484,7 @@ class TestNoDirtyRead:
             "UNAVAILABLE: a write was staging on the graph while the query started",
         )
         assert len(overlap.attempts) == 2
-        assert Probe.lines(logs, "GRAPH-QUERY-UNLOCKED") == [
-            "[VALIDATE GRAPH-QUERY-UNLOCKED] a write was staging on the dataset: attempt 1 discarded",
-            "[VALIDATE GRAPH-QUERY-UNLOCKED] a write was staging on the dataset: attempt 2 discarded",
-        ]
+        assert len(Build.starting(logs, "Query of graph g not completed: [UNAVAILABLE] ")) == 1
         assert len(db.store) == 3
 
     async def test_a_past_version_is_read_from_a_private_store_and_needs_no_retry(
@@ -509,14 +495,14 @@ class TestNoDirtyRead:
         await Probe.seed(g, 3)
         await g.apply_patch(Build.patch("g", Probe.USERS, ("later", "p", 1)))
         overlap = Overlap(monkeypatch, 1)
-        with logs.at_level(logging.INFO, logger="digitalkin"):
+        with logs.at_level(logging.DEBUG, logger="digitalkin"):
             reader = asyncio.create_task(Probe.ask(g, at_version=1))
             await overlap.refused_write(g, 0)
             frames = await reader
         assert Probe.subjects(frames) == Probe.iris(3)
         assert frames[0].header.graphs_read[0].past_version
         assert len(overlap.attempts) == 1
-        assert Probe.lines(logs, "GRAPH-QUERY-UNLOCKED") == []
+        assert Build.starting(logs, "Query attempt") == []
 
     async def test_readers_never_see_half_of_a_write(self) -> None:
         """Each patch swaps a pair of triples (remove, then add): every count a reader gets is the pair."""

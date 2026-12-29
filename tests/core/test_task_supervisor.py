@@ -8,6 +8,7 @@ import logging
 import pytest
 
 from digitalkin.core.resilience.task_supervisor import log_unhandled
+from digitalkin.modules.tool_error import ToolError
 
 pytestmark = [pytest.mark.timeout(10), pytest.mark.comp_core, pytest.mark.unit]
 
@@ -56,12 +57,30 @@ async def test_a_failed_task_is_logged_once_with_its_name_type_text_and_tracebac
     records = [record for record in caplog.records if "Background task" in record.getMessage()]
     assert [(record.levelno, record.getMessage()) for record in records] == [
         (logging.ERROR, "Background task 'loud_daemon' failed with RuntimeError: kaboom"),
-        (logging.ERROR, "Background task 'bare_daemon' failed with KeyError: "),
+        (logging.ERROR, "Background task 'bare_daemon' failed with KeyError"),
     ]
     # The traceback of the task's own exception is attached, not the (empty) one of the callback.
-    assert records[0].exc_info[1] is loud.exception()
+    assert str(records[0].exc_info[1]) == "RuntimeError: kaboom"
     assert records[0].exc_info[2] is not None
     assert records[0].exc_info[2].tb_frame.f_code.co_name == "crash"
+
+
+@pytest.mark.security
+async def test_the_message_of_a_tool_error_stays_out_of_the_log(caplog: pytest.LogCaptureFixture) -> None:
+    async def fails() -> None:
+        await asyncio.sleep(0)
+        msg = "Server says: pr1vate"
+        raise ToolError(msg)
+
+    with caplog.at_level(logging.INFO, logger="digitalkin"):
+        task = asyncio.create_task(fails(), name="quoting_daemon")
+        task.add_done_callback(log_unhandled)
+        await asyncio.gather(task, return_exceptions=True)
+        await asyncio.sleep(0)
+
+    assert "Background task 'quoting_daemon' failed with ToolError" in caplog.text
+    assert ", in fails\n" in caplog.text
+    assert "pr1vate" not in caplog.text
 
 
 @pytest.mark.parametrize("ending", ["cancelled-from-outside", "cancelled-itself", "returned"])

@@ -65,6 +65,7 @@ def _ctx(
             knowledge=strategy,
             persist_loaded_connection=AsyncMock(return_value=True),
             forget_loaded_connection=AsyncMock(),
+            session=SimpleNamespace(current_ids=dict),
         ),
         base_tools=[] if base_tools is None else base_tools,
         notify=AsyncMock(),

@@ -66,7 +66,7 @@ class StreamRegistry:
 
         self._local_cache[session.task_id] = session
         self._local_cache.move_to_end(session.task_id)
-        logger.debug("StreamRegistry.register: task_id=%s local=%d", session.task_id, len(self._local_cache))
+        logger.debug("Stream session opened, %d open", len(self._local_cache), extra={"task_id": session.task_id})
         return True
 
     def get(self, task_id: str) -> StreamSession | None:
@@ -98,7 +98,7 @@ class StreamRegistry:
             return None
         session = self._local_cache.pop(task_id, None)
         if session is not None:
-            logger.debug("StreamRegistry.unregister: task_id=%s local=%d", task_id, len(self._local_cache))
+            logger.debug("Stream session closed, %d open", len(self._local_cache), extra={"task_id": task_id})
         return session
 
     def monitor_task(self, task: asyncio.Task[Any]) -> None:
@@ -154,10 +154,7 @@ class StreamRegistry:
         """Force-unregister a session whose dial-back finished without cleanup; a newer one is kept."""
         task_id = session.task_id
         if await self.unregister(task_id, session) is not None:
-            logger.warning(
-                "Reaping local zombie: dial-back finished without unregister, task_id=%s",
-                task_id,
-            )
+            logger.warning("Stream session left open by its dial-back: closed now", extra={"task_id": task_id})
             await session.teardown()
 
     async def shutdown(self) -> None:

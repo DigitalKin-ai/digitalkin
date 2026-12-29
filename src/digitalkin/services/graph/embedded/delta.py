@@ -5,7 +5,6 @@ from typing import cast
 import pyoxigraph as ox
 from agentic_mesh_protocol.graph.v1 import graph_enums_pb2, graph_messages_pb2
 
-from digitalkin.logger import logger
 from digitalkin.services.graph.checks import GraphChecks
 from digitalkin.services.graph.embedded.limits import EmbeddedLimits
 from digitalkin.services.graph.embedded.rdf import GraphTerms
@@ -52,8 +51,6 @@ class DeltaBuilder:
         cap = EmbeddedLimits.max_delta_triples
         if size <= cap and text <= EmbeddedLimits.max_delta_bytes:
             return
-        # TODO(validate): GRAPH-DELTA-CAPS a delta past 50 000 triples or 64 MiB of text is PATCH_TOO_LARGE
-        logger.info("[VALIDATE GRAPH-DELTA-CAPS] delta of %d triples, %d bytes refused", size, text)
         if size > cap:
             raise GraphServiceError.of(
                 graph_enums_pb2.PATCH_TOO_LARGE,
@@ -79,8 +76,6 @@ class DeltaBuilder:
         if isinstance(out, ox.BlankNode):
             fresh = self.blanks.get(out.value)
             if fresh is None:
-                # TODO(validate): GRAPH-BLANK-LABEL-SCOPE a patch blank node label is a fresh node, never a stored one
-                logger.info("[VALIDATE GRAPH-BLANK-LABEL-SCOPE] label _:%s is scoped to this patch", out.value)
                 fresh = self.blanks[out.value] = ox.BlankNode()
             return fresh
         return out

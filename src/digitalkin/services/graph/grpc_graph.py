@@ -1,7 +1,8 @@
 """gRPC client implementation of the graph service."""
 
+import asyncio
 import contextlib
-from collections.abc import AsyncIterable, AsyncIterator, Callable, Iterable
+from collections.abc import AsyncIterable, AsyncIterator, Callable, Generator, Iterable
 from typing import ClassVar, TypeVar
 
 import grpc
@@ -10,10 +11,14 @@ from agentic_mesh_protocol.graph.v1 import graph_dto_pb2, graph_messages_pb2, gr
 from google.protobuf.message import DecodeError, Message
 from google.rpc import error_details_pb2, status_pb2
 
-from digitalkin.grpc_servers.exceptions import CircuitOpenError, PermissionDeniedError, ServerError
+from digitalkin.grpc_servers.exceptions import (
+    CircuitOpenError,
+    OperationRefusedError,
+    PermissionDeniedError,
+    ServerError,
+)
 from digitalkin.grpc_servers.utils.circuit_breaker import CircuitBreaker
 from digitalkin.grpc_servers.utils.grpc_client_wrapper import GrpcClientWrapper
-from digitalkin.logger import logger
 from digitalkin.models.grpc_servers.models import ClientConfig
 from digitalkin.services.graph.errors import (
     GraphInvalidRequestError,
@@ -54,6 +59,7 @@ class GrpcGraph(GraphStrategy, GrpcClientWrapper):  # ruff: ignore[too-many-publ
     """
 
     service_name: str = "GraphService"
+    caller_logs_open_circuit = True
 
     _SHARED_DEADLINE: ClassVar[bool] = True
     _RETRYABLE_CODES: ClassVar[set[grpc.StatusCode]] = {grpc.StatusCode.UNAVAILABLE}
@@ -92,7 +98,6 @@ class GrpcGraph(GraphStrategy, GrpcClientWrapper):  # ruff: ignore[too-many-publ
         self.stream_timeout = stream_timeout
         if max_request_bytes is not None:
             self.max_request_bytes = max_request_bytes
-        logger.debug("Channel client 'Graph' initialized successfully")
 
     @staticmethod
     def _transport_error(error: ServerError) -> KnowledgeGraphError:
@@ -106,24 +111,16 @@ class GrpcGraph(GraphStrategy, GrpcClientWrapper):  # ruff: ignore[too-many-publ
             ``GraphTransportError`` carrying the status name, the ``ErrorInfo.reason`` and ``retryable``.
         """
         cause = error.__cause__
-        # TODO(validate): GRAPH-ERROR-MAP a transport failure surfaces as its typed graph exception
         if isinstance(error, PermissionDeniedError):
-            logger.info("[VALIDATE GRAPH-ERROR-MAP] PERMISSION_DENIED -> GraphTransportError")
             return GraphTransportError("PERMISSION_DENIED", str(error))
         if isinstance(cause, CircuitOpenError):
-            logger.info("[VALIDATE GRAPH-ERROR-MAP] open circuit -> GraphTransportError UNAVAILABLE/CIRCUIT_OPEN")
             return GraphTransportError("UNAVAILABLE", str(cause), reason="CIRCUIT_OPEN", retryable=True)
         if not isinstance(cause, grpc.aio.AioRpcError):
-            logger.info(
-                "[VALIDATE GRAPH-ERROR-MAP] %s without a gRPC status -> GraphTransportError INTERNAL", type(cause)
-            )
             return GraphTransportError("INTERNAL", str(error))
         code, details = cause.code(), cause.details() or ""
         if code == grpc.StatusCode.INVALID_ARGUMENT:
-            logger.info("[VALIDATE GRAPH-ERROR-MAP] INVALID_ARGUMENT -> GraphInvalidRequestError")
             return GraphInvalidRequestError(details)
         if code == grpc.StatusCode.UNIMPLEMENTED:
-            logger.info("[VALIDATE GRAPH-ERROR-MAP] UNIMPLEMENTED -> GraphUnsupportedError")
             return GraphUnsupportedError(details)
         reason = ""
         for key, value in cause.trailing_metadata() or ():
@@ -140,9 +137,6 @@ class GrpcGraph(GraphStrategy, GrpcClientWrapper):  # ruff: ignore[too-many-publ
             grpc.StatusCode.RESOURCE_EXHAUSTED,
             grpc.StatusCode.ABORTED,
         }
-        logger.info(
-            "[VALIDATE GRAPH-ERROR-MAP] %s -> GraphTransportError reason=%r retryable=%s", code.name, reason, retryable
-        )
         return GraphTransportError(code.name, details, reason=reason, retryable=retryable)
 
     @staticmethod
@@ -158,14 +152,30 @@ class GrpcGraph(GraphStrategy, GrpcClientWrapper):  # ruff: ignore[too-many-publ
         """
         if message.WhichOneof(oneof) != "error":
             return None
-        return next(
-            (
-                GraphServiceError.from_proto(v)
-                for _, v in message.ListFields()
-                if isinstance(v, graph_messages_pb2.GraphError)
-            ),
-            None,
-        )
+        for _, value in message.ListFields():
+            if isinstance(value, graph_messages_pb2.GraphError):
+                refusal = GraphServiceError.from_proto(value)
+                # Lets a redacted traceback show the code in place of the service's words.
+                refusal.__cause__ = OperationRefusedError(refusal.reason_name, value.message or str(refusal))
+                return refusal
+        return None
+
+    @contextlib.contextmanager
+    def _failure_logged(self, request: Message, size: Callable[[], int] | None = None) -> Generator[None, None, None]:
+        """Log a call that raises, whatever it raises (see ``GraphStrategy._log_failure``).
+
+        Args:
+            request: The request sent (an ``ImportHeader`` for an import).
+            size: Tells the bytes of the document sent so far, for an import.
+
+        Yields:
+            Once, for the call.
+        """
+        try:
+            yield
+        except Exception as e:
+            self._log_failure(request, e, None if size is None else size())
+            raise
 
     async def _unary(self, endpoint: str, request: _Q, result: type[_R]) -> _R:
         """Send a unary request and unwrap the success branch of its ``outcome``.
@@ -184,20 +194,21 @@ class GrpcGraph(GraphStrategy, GrpcClientWrapper):  # ruff: ignore[too-many-publ
             KnowledgeGraphError: The request is invalid or the call failed (see the class docstring).
         """
         prepared = self.prepare(request)
-        try:
-            response: Message = await self.exec_grpc_query(endpoint, prepared, timeout=self.timeout)
-        except ServerError as e:
-            raise self._transport_error(e) from e
-        refusal = self._refusal(response, "outcome")
-        if refusal is not None:
-            raise refusal
-        which = response.WhichOneof("outcome")
-        for field, value in response.ListFields():
-            if field.name == which and isinstance(value, result):
-                return value
-        msg = f"{endpoint}: response outcome is {which!r}, expected a {result.__name__}"
-        code = "INTERNAL"
-        raise GraphTransportError(code, msg)
+        with self._failure_logged(prepared):
+            try:
+                response: Message = await self.exec_grpc_query(endpoint, prepared, timeout=self.timeout)
+            except ServerError as e:
+                raise self._transport_error(e) from e
+            refusal = self._refusal(response, "outcome")
+            if refusal is not None:
+                raise refusal
+            which = response.WhichOneof("outcome")
+            for field, value in response.ListFields():
+                if field.name == which and isinstance(value, result):
+                    return value
+            msg = f"{endpoint}: response outcome is {which!r}, expected a {result.__name__}"
+            code = "INTERNAL"
+            raise GraphTransportError(code, msg)
 
     async def _frames(
         self, endpoint: str, rpc_method: Callable[..., AsyncIterator[_R]], request: _Q, frame_type: type[_R]
@@ -224,38 +235,35 @@ class GrpcGraph(GraphStrategy, GrpcClientWrapper):  # ruff: ignore[too-many-publ
         prepared = self.prepare(request)
         yielded = False
         trailed = False
-        try:  # ruff: ignore[too-many-statements-in-try-clause]
-            async with contextlib.aclosing(
-                self.exec_grpc_stream(endpoint, rpc_method, prepared, timeout=self.stream_timeout)
-            ) as frames:
-                async for frame in frames:
-                    if not isinstance(frame, frame_type):
-                        msg = f"{endpoint}: frame of type {type(frame).__name__}, expected {frame_type.__name__}"
-                        code = "INTERNAL"
-                        raise GraphTransportError(code, msg)
-                    refusal = self._refusal(frame, "frame")
-                    if refusal is not None:
-                        refusal.partial = yielded
-                        raise refusal
-                    yielded = True
-                    trailed = frame.WhichOneof("frame") == "trailer"
-                    yield frame  # ruff: ignore[yield-in-context-manager-in-async-generator]
-                if not trailed:
-                    msg = f"{endpoint}: the stream ended without its trailer"
-                    # TODO(validate): GRPC-GRAPH-STREAM-NO-TRAILER a stream closed OK before its trailer is an error
-                    logger.info("[VALIDATE GRPC-GRAPH-STREAM-NO-TRAILER] %s (frames received before: %s)", msg, yielded)
-                    # TODO(validate): GRPC-GRAPH-STREAM-CUT-BREAKER a stream cut before its trailer is a failure
-                    logger.info("[VALIDATE GRPC-GRAPH-STREAM-CUT-BREAKER] %s counted in the breaker", endpoint)
-                    CircuitBreaker.get_or_create(self.service_name).record_failure()
-                    cut = GraphTransportError("INTERNAL", msg, retryable=not yielded)
-                    cut.partial = yielded
-                    raise cut
-        except ServerError as e:
-            mapped = self._transport_error(e)
-            mapped.partial = yielded
-            raise mapped from e
+        with self._failure_logged(prepared):
+            try:  # ruff: ignore[too-many-statements-in-try-clause]
+                async with contextlib.aclosing(
+                    self.exec_grpc_stream(endpoint, rpc_method, prepared, timeout=self.stream_timeout)
+                ) as frames:
+                    async for frame in frames:
+                        if not isinstance(frame, frame_type):
+                            msg = f"{endpoint}: frame of type {type(frame).__name__}, expected {frame_type.__name__}"
+                            code = "INTERNAL"
+                            raise GraphTransportError(code, msg)
+                        refusal = self._refusal(frame, "frame")
+                        if refusal is not None:
+                            refusal.partial = yielded
+                            raise refusal
+                        yielded = True
+                        trailed = frame.WhichOneof("frame") == "trailer"
+                        yield frame  # ruff: ignore[yield-in-context-manager-in-async-generator]
+                    if not trailed:
+                        msg = f"{endpoint}: the stream ended without its trailer"
+                        CircuitBreaker.get_or_create(self.service_name).record_failure()
+                        cut = GraphTransportError("INTERNAL", msg, retryable=not yielded)
+                        cut.partial = yielded
+                        raise cut
+            except ServerError as e:
+                mapped = self._transport_error(e)
+                mapped.partial = yielded
+                raise mapped from e
 
-    async def import_graph(
+    async def import_graph(  # ruff: ignore[complex-structure]
         self,
         header: graph_dto_pb2.ImportHeader,
         chunks: AsyncIterable[bytes] | Iterable[bytes],
@@ -276,36 +284,57 @@ class GrpcGraph(GraphStrategy, GrpcClientWrapper):  # ruff: ignore[too-many-publ
             GraphServiceError: The import is refused.
             GraphTransportError: The transport failed or the response is malformed.
             KnowledgeGraphError: The header is invalid or the call failed (see the class docstring).
+            CancelledError: The task is cancelled, or iterating ``chunks`` raised (gRPC then cancels the call).
         """
         prepared = self.prepare(header)
+        sent = 0
+        broken: Exception | None = None
+        ended = False
 
         async def frames() -> AsyncIterator[graph_dto_pb2.ImportRequest]:
+            nonlocal sent, broken
             yield graph_dto_pb2.ImportRequest(header=prepared)
             total = 0
-            if isinstance(chunks, AsyncIterable):
-                async for data in chunks:
-                    for chunk in self.split_chunks([data], first_seq=total):
+            try:  # ruff: ignore[too-many-statements-in-try-clause]
+                if isinstance(chunks, AsyncIterable):
+                    async for data in chunks:
+                        for chunk in self.split_chunks([data], first_seq=total):
+                            total += 1
+                            sent += len(chunk.data)
+                            yield graph_dto_pb2.ImportRequest(chunk=chunk)
+                else:
+                    for chunk in self.split_chunks([chunks] if isinstance(chunks, bytes) else chunks):
                         total += 1
+                        sent += len(chunk.data)
                         yield graph_dto_pb2.ImportRequest(chunk=chunk)
-            else:
-                for chunk in self.split_chunks([chunks] if isinstance(chunks, bytes) else chunks):
-                    total += 1
-                    yield graph_dto_pb2.ImportRequest(chunk=chunk)
+            except Exception as e:
+                if not ended:  # nothing reads it later, and it would stay in a cycle with its own traceback
+                    broken = e
+                raise
             yield graph_dto_pb2.ImportRequest(commit=graph_dto_pb2.ImportCommit(total_chunks=total))
 
-        try:
-            response: graph_dto_pb2.ImportResponse = await self.exec_grpc_client_stream(
-                "Import", self.stub.Import, frames(), timeout=self.stream_timeout
-            )
-        except ServerError as e:
-            raise self._transport_error(e) from e
-        refusal = self._refusal(response, "outcome")
-        if refusal is not None:
-            raise refusal
-        if response.WhichOneof("outcome") != "result":
-            code = "INTERNAL"
-            raise GraphTransportError(code, "Import: response outcome is unset")
-        return response.result
+        with self._failure_logged(prepared, lambda: sent):
+            try:
+                response: graph_dto_pb2.ImportResponse = await self.exec_grpc_client_stream(
+                    "Import", self.stub.Import, frames(), timeout=self.stream_timeout
+                )
+            except ServerError as e:
+                raise self._transport_error(e) from e
+            except asyncio.CancelledError:
+                # gRPC cancels a call whose source raises, and only tells the cancellation.
+                if broken is not None:
+                    self._log_failure(prepared, broken, sent, from_source=True)
+                raise
+            finally:
+                ended = True
+                broken = None  # its traceback holds the frame of the source
+            refusal = self._refusal(response, "outcome")
+            if refusal is not None:
+                raise refusal
+            if response.WhichOneof("outcome") != "result":
+                code = "INTERNAL"
+                raise GraphTransportError(code, "Import: response outcome is unset")
+            return response.result
 
     async def create_graph(self, request: graph_dto_pb2.CreateGraphRequest) -> graph_dto_pb2.CreateGraphResult:
         """Call ``CreateGraph``.

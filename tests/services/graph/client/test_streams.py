@@ -12,7 +12,7 @@ from typing import Any
 
 import pytest
 from agentic_mesh_protocol.graph.v1 import graph_dto_pb2, graph_enums_pb2, graph_messages_pb2
-from tests.services.graph.client.conftest import Ex, Logs, RecordingGraph, ScriptedFrames
+from tests.services.graph.client.conftest import Ex, RecordingGraph, ScriptedFrames
 
 from digitalkin.services.graph import GraphServiceError, GraphTransportError, QueryRefusedError
 from digitalkin.services.graph.client import (
@@ -662,12 +662,11 @@ class TestAStreamEndsWithItsTrailer:
         pages: list[list[Any]],
         delivered: int,
         partial: bool,
-        caplog: pytest.LogCaptureFixture,
     ) -> None:
         script = ScriptedFrames(*pages)
         stream = make(script)
         got: list[Any] = []
-        with Logs.capture(caplog), pytest.raises(GraphTransportError) as caught:
+        with pytest.raises(GraphTransportError) as caught:
             await T.drain(stream, got)
         msg = f"{type(stream).__name__}: the stream ended without its trailer"
         assert (str(caught.value), caught.value.retryable, caught.value.partial) == (
@@ -676,6 +675,3 @@ class TestAStreamEndsWithItsTrailer:
             partial,
         )
         assert (len(got), stream.trailer, script.closed) == (delivered, None, len(pages))
-        assert Logs.validated(caplog, "GRAPH-STREAM-NO-TRAILER") == [
-            f"[VALIDATE GRAPH-STREAM-NO-TRAILER] {msg} (frames received before: {partial})"
-        ]

@@ -14,6 +14,7 @@ import logging
 from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
 import pytest
+from pydantic import ValidationError
 
 from digitalkin.mixins.file_history_mixin import FileHistoryMixin
 from digitalkin.models.services.filesystem import FileMetadata, FileType
@@ -141,7 +142,27 @@ class TestLoad:
 
         assert failed.files == []
         assert _Files.view(recovered) == ["old"]
-        assert any("[VALIDATE FILE-HISTORY-LOAD-FAILED]" in message for message in sdk_log.messages(logging.WARNING))
+        assert any(f"File history {KEY} could not be read" in line for line in sdk_log.messages(logging.WARNING))
+
+    @pytest.mark.security
+    @pytest.mark.parametrize("step", ["load", "flush"])
+    async def test_a_stored_value_the_model_refuses_stays_out_of_the_log(
+        self, ctx: ModuleContext, caplog: pytest.LogCaptureFixture, step: str
+    ) -> None:
+        mixin = _History()
+        if step == "flush":
+            await mixin.append_files_history(ctx, _Files.of("a"))
+        stored = {"files": [{"id": ["pr1vate"]}]}
+        with pytest.raises(ValidationError) as refused:
+            FileHistory.model_validate(stored)
+        ctx.storage.failing["read"] = refused.value
+
+        with caplog.at_level("INFO", logger="digitalkin"):
+            await (mixin.load_file_history(ctx) if step == "load" else mixin.flush_file_history(ctx))
+
+        assert KEY in caplog.text
+        assert "ValidationError" in caplog.text
+        assert "pr1vate" not in caplog.text
 
     async def test_a_mission_without_history_is_empty_and_not_asked_twice(self, ctx: ModuleContext) -> None:
         mixin = _History()
@@ -197,7 +218,7 @@ class TestQuota:
 
         assert _Files.view(later) == [f"f{index}" for index in range(12)]
         assert [key for key in storage.rows if key[1] == "file_history"] == [("missions:m1", "file_history", KEY)]
-        assert not any("Failed to flush" in message for message in sdk_log.messages(logging.WARNING))
+        assert not any("Flush of file history" in message for message in sdk_log.messages(logging.WARNING))
 
 
 @pytest.mark.contract
@@ -221,9 +242,7 @@ class TestFlush:
         assert _Files.calls(ctx) == ["read", "read", "update", "store", "read", "update"]
         # One entry per file id: appending "a" again replaces it where it stood.
         assert _Files.stored(ctx) == ["a", "b", "c", "d"]
-        assert f"[VALIDATE FILE-HISTORY-MISSION-RECORD] {KEY}: 2 stored and 4 own entries written as 4" in (
-            sdk_log.messages(logging.INFO)
-        )
+        assert f"Writing file history {KEY}: 2 stored and 4 own entries merged into 4" in sdk_log.messages()
 
     async def test_a_file_written_again_keeps_one_entry_holding_the_later_write_in_record_and_view(
         self, ctx: ModuleContext
@@ -370,7 +389,7 @@ class TestFlushFailure:
         await mixin.flush_file_history(ctx)
 
         assert _Files.stored(ctx) is None
-        assert f"Failed to flush file history for {KEY}, continuing" in sdk_log.messages(logging.WARNING)
+        assert f"Flush of file history {KEY} failed with 1 files pending" in sdk_log.messages(logging.WARNING)
 
         await mixin.append_files_history(ctx, _Files.of("b"))
         del ctx.storage.failing[operation]
@@ -504,6 +523,22 @@ class TestClear:
 
         assert _Files.stored(ctx) == ["a", "b", "c"]
 
+    async def test_a_mission_cleared_during_a_failing_flush_is_logged(self, ctx: ModuleContext, sdk_log: Any) -> None:
+        """The log of the failure must not raise on the pending count the clear removed."""
+        mixin = _History()
+        await mixin.append_files_history(ctx, _Files.of("a1"))
+        ctx.storage.gates["read"] = asyncio.Event()
+        ctx.storage.arrived.clear()
+        ctx.storage.failing["read"] = StorageServiceError("GetRecord failed: UNAVAILABLE")
+        flush = asyncio.create_task(mixin.flush_file_history(ctx))
+        await ctx.storage.arrived.wait()
+
+        mixin.clear_fh_mission_cache(ctx)
+        ctx.storage.gates["read"].set()
+        await flush
+
+        assert f"Flush of file history {KEY} failed with 0 files pending" in sdk_log.messages(logging.WARNING)
+
     async def test_a_record_removed_while_the_mission_was_cleared_is_created_again(self, ctx: ModuleContext) -> None:
         mixin = _History()
         await mixin.append_files_history(ctx, _Files.of("a1"))
@@ -613,7 +648,7 @@ class TestConcurrency:
         await mixin.flush_file_history(ctx)  # the one ``stop()`` runs
 
         assert _Files.calls(ctx) == ["read"]
-        assert not [line for line in sdk_log.messages(logging.WARNING) if "FILE-HISTORY-REWRITTEN" in line]
+        assert sdk_log.messages(logging.WARNING) == []
 
     async def test_the_stop_flush_writes_again_the_files_a_crossing_flush_dropped(self, sdk_log: Any) -> None:
         """Two tasks end at once (``_base_module.py`` flushes after ``handle``), then each ``stop()`` flushes.
@@ -641,11 +676,8 @@ class TestConcurrency:
 
         assert sorted(_Files.stored(resume) or []) == ["from-message", "from-resume", "old"]
         assert [operation for operation, _ in storage.calls] == ["read", "update", "read"]
-        assert [line for line in sdk_log.messages(logging.WARNING) if "FILE-HISTORY-REWRITTEN" in line] == [
-            (
-                f"[VALIDATE FILE-HISTORY-REWRITTEN] {KEY}: own entries ['from-resume'] missing from the stored"
-                " record, written again"
-            )
+        assert sdk_log.messages(logging.WARNING) == [
+            f"File history {KEY} no longer holds files ['from-resume'] of this task, writing them again"
         ]
         assert sorted(_Files.view(await _History().load_file_history(_Files.task(storage, 3)))) == [
             "from-message",

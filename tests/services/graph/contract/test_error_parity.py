@@ -52,7 +52,6 @@ class Refusal:
         item: int | None = None,
         failing: list[str] | None = None,
         head: tuple[GraphStrategy, graph_messages_pb2.GraphRef, int | None] | None = None,
-        log: str = "",
     ) -> None:
         """Describe the refusal.
 
@@ -64,7 +63,6 @@ class Refusal:
             item: ``batch_item_index`` of a batch refusal.
             failing: The gate ids whose verdict is ``FAIL`` in the receipt of a gate refusal.
             head: ``(caller, ref, version)``: the head the graph keeps after the refusal (``None``: still absent).
-            log: The ``[VALIDATE ...]`` line the in-process engine logs once for the refusal.
         """
         self.call = call
         self.cls = cls
@@ -73,14 +71,13 @@ class Refusal:
         self.item = item
         self.failing = failing
         self.head = head
-        self.log = log
 
     async def check(self, h: Harness, caplog: pytest.LogCaptureFixture) -> None:
-        """Make the call and assert the refusal, its ``[VALIDATE]`` line, then that nothing was written.
+        """Make the call and assert the refusal, its line in the log, then that nothing was written.
 
         Args:
             h: The harness.
-            caplog: The log capture, ``digitalkin`` at INFO.
+            caplog: The log capture, ``digitalkin`` at DEBUG.
         """
         with pytest.raises(KnowledgeGraphError) as info:
             await self.call()
@@ -96,8 +93,12 @@ class Refusal:
             assert error.gate_report is not None
             got = [v.gate_id for v in error.gate_report.verdicts if v.status == graph_enums_pb2.FAIL]
             assert (got, error.gate_report.passed) == (self.failing, False)
-        if self.log and not h.live:
-            assert caplog.messages.count(self.log) == 1, [m for m in caplog.messages if m.startswith("[VALIDATE")]
+        # one line on each side that sees the refusal: a request refused before it is sent has the client's only
+        told = [m for m in caplog.messages if f": [{self.reason}" in m]
+        if h.kind == "default":
+            assert len(told) == 1, caplog.messages
+        else:
+            assert told, caplog.messages
         if self.head is not None:
             caller, ref, version = self.head
             if version is None:
@@ -344,7 +345,6 @@ class Scenarios:  # ruff: ignore[too-many-public-methods]
             lambda: alice.pin_ontology(big),
             QuotaExceededError,
             "REQUEST_TOO_LARGE",
-            log=f"[VALIDATE GRAPH-REQUEST-SIZE] PinOntologyRequest of {big.ByteSize()} bytes refused (limit 3670016)",
         )
 
     @staticmethod
@@ -362,7 +362,6 @@ class Scenarios:  # ruff: ignore[too-many-public-methods]
             GraphPermissionError,
             "ROLE_DENIED",
             head=(alice, Build.ref("org", Scenarios.ORGS), 1),
-            log="[VALIDATE GRAPH-ACL-MATRIX] EDIT refused on graph org",
         )
 
     @staticmethod
@@ -378,7 +377,6 @@ class Scenarios:  # ruff: ignore[too-many-public-methods]
             GraphPermissionError,
             "NOT_RESPONSIBLE",
             head=(alice, Build.ref("org", Scenarios.ORGS), 1),
-            log="[VALIDATE GRAPH-ACL-MATRIX] ARCHIVE refused on graph org",
         )
 
     @staticmethod
@@ -474,7 +472,6 @@ class Scenarios:  # ruff: ignore[too-many-public-methods]
             VersionConflictError,
             "VERSION_CONFLICT",
             head=(alice, Build.ref("g"), 3),
-            log="[VALIDATE GRAPH-VERSION-AHEAD-CONFLICT] version 99 asked, head is 3",
         )
 
     @staticmethod
@@ -486,7 +483,6 @@ class Scenarios:  # ruff: ignore[too-many-public-methods]
             lambda: Scenarios.drain(alice.diff_versions(request)),
             VersionConflictError,
             "VERSION_CONFLICT",
-            log="[VALIDATE GRAPH-VERSION-AHEAD-CONFLICT] version 4 asked, head is 3",
         )
 
     @staticmethod
@@ -508,8 +504,6 @@ class Scenarios:  # ruff: ignore[too-many-public-methods]
             lambda: alice.pin_ontology(Req.pin(Req.CLASS_ONLY)),
             DefinitionInvalidError,
             "ONTOLOGY_PROFILE_VIOLATION",
-            log=f"[VALIDATE GRAPH-ONTOLOGY-CLASS-AND-PROPERTY] ontology {Req.sha(Req.CLASS_ONLY)} refused: "
-            "no property is declared (owl:ObjectProperty / owl:DatatypeProperty)",
         )
 
     @classmethod
@@ -523,7 +517,7 @@ class TestRefusals:
     async def test_refused_as_the_proto_says(
         self, name: str, harness: Harness, caplog: pytest.LogCaptureFixture
     ) -> None:
-        caplog.set_level(logging.INFO, logger="digitalkin")
+        caplog.set_level(logging.DEBUG, logger="digitalkin")
         refusal = await vars(Scenarios)[name].__func__(harness)
         await refusal.check(harness, caplog)
 
@@ -568,19 +562,11 @@ class TestWireLosesNothing:
         assert expected[0] != "ok"
         assert got == expected
 
-    async def test_an_unsupported_feature_is_unimplemented(
-        self, pair: tuple[Harness, Harness], caplog: pytest.LogCaptureFixture
-    ) -> None:
+    async def test_an_unsupported_feature_is_unimplemented(self, pair: tuple[Harness, Harness]) -> None:
         """DefaultGraph has no Filesystem: ``UNIMPLEMENTED`` on the wire, ``GraphUnsupportedError`` on both sides."""
-        caplog.set_level(logging.INFO, logger="digitalkin")
         for h in pair:
             alice = await h.caller("alice")
             with pytest.raises(GraphUnsupportedError):
                 await alice.import_graph(Req.header(file_id="files:x"), [])
             with pytest.raises(GraphNotFoundError):
                 await alice.get_graph(Req.get())
-        assert [m for m in caplog.messages if m.startswith("[VALIDATE GRAPH-")] == [
-            "[VALIDATE GRAPH-UNSUPPORTED-TYPED] DefaultGraph has no Filesystem: send the document as chunks",
-            "[VALIDATE GRAPH-UNSUPPORTED-TYPED] DefaultGraph has no Filesystem: send the document as chunks",
-            "[VALIDATE GRAPH-ERROR-MAP] UNIMPLEMENTED -> GraphUnsupportedError",
-        ]

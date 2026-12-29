@@ -13,7 +13,7 @@ register is rejected ``UNAUTHENTICATED "Invalid or inactive task"`` — the
 regression test reproduces the prod bug that motivated the backend mint.
 
 The mint and the setup-access grant are asserted on the stateful backend; a denial is also
-asserted on its ``setup access DENIED`` log line.
+asserted on the runner's ``Access denied before the task started`` log line.
 """
 
 from __future__ import annotations
@@ -152,10 +152,6 @@ def digitalkin_records() -> Generator[list[logging.LogRecord]]:
     lg.removeHandler(handler)
 
 
-def _marker_lines(records: list[logging.LogRecord], marker: str) -> list[str]:
-    return [r.getMessage() for r in records if marker in r.getMessage()]
-
-
 # ---------------------------------------------------------------------------
 # Stateful backend: GatewayService (AssociateTask) + UserProfileService
 # (CheckResourceAccess) sharing one task registry, exactly like prod.
@@ -270,6 +266,7 @@ class _TargetStack:
         servicer.module_class = _E2EModule
         servicer.job_manager = SingleJobManager(_E2EModule, ServicesMode.LOCAL, self.redis)
         servicer.user_profile = GrpcUserProfile("", "", "", _client("127.0.0.1", backend_port))
+        servicer.user_profile.caller_logs_failure = True  # as ModuleServicer sets it
         setup_strategy = Mock()
         setup_data = Mock()
         setup_data.current_setup_version = Mock()
@@ -497,7 +494,7 @@ class TestM2MEndToEnd:
         start_backend: Any,
         start_target: Any,
         caller: tuple[GatewayServicer, int],
-        digitalkin_records: list[logging.LogRecord],
+        caplog: pytest.LogCaptureFixture,
     ) -> None:
         """Regression: a child the backend does NOT know is rejected exactly like prod.
 
@@ -510,7 +507,8 @@ class TestM2MEndToEnd:
         target = await start_target(backend_port)
         caller_gw, _ = caller
 
-        outputs = await _call_tool(caller_gw, target, backend_port)
+        with caplog.at_level(logging.DEBUG, logger="digitalkin"):
+            outputs = await _call_tool(caller_gw, target, backend_port)
 
         assert state.access_task_ids == ["child-1"]  # target authenticated as the child…
         errors = _stream_errors(outputs)
@@ -519,9 +517,17 @@ class TestM2MEndToEnd:
         # The access check itself failed: neither a denial nor a module failure. The status stays in the log.
         assert code == "SETUP_ACCESS_CHECK_FAILED"
         assert message == f"access check of setup {SETUP_ID} failed"
-        warned = [r.getMessage() for r in digitalkin_records if "RUNNER-ACCESS-CHECK-FAILED" in r.getMessage()]
-        assert len(warned) == 1
-        assert "[UNAUTHENTICATED] Invalid or inactive task" in warned[0]
+        # Two layers know the failure: the runner's line alone is visible, with the task and what it costs it.
+        [told] = [r for r in caplog.records if r.levelno > logging.DEBUG and "Invalid or inactive" in r.getMessage()]
+        assert told.levelno == logging.ERROR
+        assert told.getMessage().startswith(f"Task refused: the access check of setup {SETUP_ID} failed: ")
+        assert "[UNAUTHENTICATED] Invalid or inactive task" in told.getMessage()
+        assert told.task_id == "child-1"  # type: ignore[attr-defined]
+        # The tool's task is tied to its caller's by the caller's own line.
+        [tied] = [r for r in caplog.records if r.getMessage().startswith("Call of task ")]
+        assert tied.getMessage() == f"Call of task {PARENT_TASK_ID} to 127.0.0.1:{target.port} accepted"
+        assert tied.levelno == logging.INFO  # production prints it: parallel calls are not told apart by their time
+        assert tied.task_id == "child-1"  # type: ignore[attr-defined]
         assert _after_start(outputs) == ["stream.error"]  # the module never produced output
         assert not caller_gw._m2m.entries
         assert caller_gw._m2m.breaker_for(f"127.0.0.1:{target.port}")._failure_count == 1
@@ -547,8 +553,9 @@ class TestM2MEndToEnd:
         code, message = errors[0]
         assert code == "SETUP_ACCESS_DENIED"
         assert SETUP_ID in message
-        ac1 = _marker_lines(digitalkin_records, "setup access DENIED")
-        assert any("setup access DENIED" in line and SETUP_ID in line for line in ac1)
+        [denial] = [r for r in digitalkin_records if "ccess denied" in r.getMessage()]
+        assert denial.getMessage() == f"Access denied before the task started: access denied to setup {SETUP_ID}"
+        assert (denial.levelname, denial.task_id) == ("WARNING", "child-1")  # type: ignore[attr-defined]
         assert state.access_task_ids == ["child-1"]
         assert _after_start(outputs) == ["stream.error"]
         assert not caller_gw._m2m.entries

@@ -6,7 +6,6 @@ from typing import TYPE_CHECKING, Any
 
 from digitalkin.community.agno.toolkits.base import DkToolkit
 from digitalkin.grpc_servers.exceptions import ServerError
-from digitalkin.logger import logger
 from digitalkin.services.user_profile.exceptions import UserProfileServiceError
 
 if TYPE_CHECKING:
@@ -57,11 +56,9 @@ class UserProfileTools(DkToolkit):
             try:
                 self._profile = await self._user_profile.get_user_profile()
                 self._loaded = True
-            except (UserProfileServiceError, ServerError) as error:
-                # TODO(validate): USER-PROFILE-TOOL-NO-RAISE a gRPC status failure is an envelope, retried next call
-                logger.warning(
-                    "[VALIDATE USER-PROFILE-TOOL-NO-RAISE] UserProfileTools: failed to fetch profile: %s", error
-                )
+            except (UserProfileServiceError, ServerError):
+                # Told by the service; the next call tries again.
+                pass
         if not self._profile:
             return self._fail("user profile is not available", tool="get_user_profile")
         return self._ok(self._profile, tool="get_user_profile")

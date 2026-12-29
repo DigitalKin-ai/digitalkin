@@ -6,6 +6,7 @@ record that merely claims a path proves nothing.
 """
 
 import contextlib
+import logging
 import tempfile
 from pathlib import Path
 
@@ -16,6 +17,7 @@ from pydantic import BaseModel
 from digitalkin.models.services.filesystem import FileType
 from digitalkin.services.filesystem import DefaultFilesystem, FileFilter, UploadFileData
 from digitalkin.services.filesystem.exceptions import FilesystemServiceError
+from tests.services.storage.storage_backend import SdkLogTap
 
 pytestmark = [pytest.mark.comp_services]
 
@@ -42,6 +44,26 @@ class Disk:
 def filesystem(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> DefaultFilesystem:
     monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
     return DefaultFilesystem("missions:m1", "setups:s1", "setup_versions:sv1")
+
+
+@pytest.mark.security
+class TestLogs:
+    async def test_a_file_lost_by_a_batch_is_told_once_without_its_name_or_metadata(
+        self, filesystem: DefaultFilesystem
+    ) -> None:
+        filesystem.config = {"metadata_model": StrictMeta}
+        lost = UploadFileData(content=b"lost", name="pr1vate.txt", type=FileType.DOCUMENT, metadata={"ssn": "1-85-07"})
+        kept = UploadFileData(content=b"ok", name="pr1vate2.txt", type=FileType.DOCUMENT, metadata={"author": "ada"})
+
+        with SdkLogTap() as log:
+            _records, uploaded, failed = await filesystem.upload_files([lost, kept])
+            await filesystem.get_files(FileFilter(names=["pr1vate2.txt"]))
+
+        assert (uploaded, failed) == (1, 1)
+        assert log.messages(logging.WARNING) == [
+            "File 1 of 2 not stored (no content type, 4 bytes): FilesystemServiceError"
+        ]
+        assert not [message for _level, message in log.entries if "pr1vate" in message or "1-85-07" in message]
 
 
 @pytest.mark.regression

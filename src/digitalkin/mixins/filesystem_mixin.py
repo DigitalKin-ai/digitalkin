@@ -1,5 +1,8 @@
 """Filesystem Mixin to ease filesystem use."""
 
+import traceback
+
+from digitalkin.debug_value import DebugValue
 from digitalkin.logger import logger
 from digitalkin.models.module.module_context import ModuleContext
 from digitalkin.models.services.filesystem import FileMetadata, FileType, FileUploadMetadata
@@ -70,11 +73,27 @@ class FilesystemMixin:
                     visibility=visibility,
                 )
             ])
-        except Exception:
-            logger.exception("Failed to upload file '%s' (%s)", name, content_type, extra=context.session.current_ids())
+        except Exception as error:
+            # No traceback: the text of the error can quote the file name, which the user chose.
+            *_, (frame, line) = traceback.walk_tb(error.__traceback__)
+            logger.error(
+                "Upload of a file failed (%s, %s), raised at %s:%d in %s",
+                error.__class__.__name__,  # ``type`` is a parameter here
+                content_type,
+                frame.f_code.co_filename,
+                line,
+                frame.f_code.co_qualname,
+                extra=context.session.current_ids(),
+            )
+            DebugValue.tell_failure(error)
             return None
         if failed or not records:
-            logger.error("Upload rejected for file '%s' (%s)", name, content_type, extra=context.session.current_ids())
+            logger.error(
+                "Upload of a file refused by the filesystem service (%s, %d bytes)",
+                content_type,
+                len(content),
+                extra=context.session.current_ids(),
+            )
             return None
         return records[0]
 
@@ -125,14 +144,19 @@ class FilesystemMixin:
         """
         try:
             records, total = await context.filesystem.get_files(filters, include_content=include_content)
-        except Exception:
-            logger.exception("Failed to list files", extra=context.session.current_ids())
+        except Exception as error:
+            # Not at the top: digitalkin.modules imports the mixins.
+            from digitalkin.modules.tool_error import ToolError
+
+            logger.error(
+                "Files could not be listed, an empty list is returned",
+                exc_info=ToolError.redact_exception(error),
+                extra=context.session.current_ids(),
+            )
             return []
         if total > len(records):
-            # TODO(validate): FS-MIXIN-TRUNCATED a listing cut at one page says so instead of passing for complete
             logger.warning(
-                "[VALIDATE FS-MIXIN-TRUNCATED] %d of %d matching files listed: read every one with "
-                "context.filesystem.iter_files",
+                "Only the first %d of %d matching files are listed: use context.filesystem.iter_files to read them all",
                 len(records),
                 total,
                 extra=context.session.current_ids(),
@@ -163,8 +187,16 @@ class FilesystemMixin:
                 FileFilter(context=file_context, file_ids=[file_id]),
                 permanent=permanent,
             )
-        except Exception:
-            logger.exception("Failed to delete file '%s'", file_id, extra=context.session.current_ids())
+        except Exception as error:
+            # Not at the top: digitalkin.modules imports the mixins.
+            from digitalkin.modules.tool_error import ToolError
+
+            logger.error(
+                "File %s could not be deleted",
+                file_id,
+                exc_info=ToolError.redact_exception(error),
+                extra=context.session.current_ids(),
+            )
             return False
         return results.get(file_id, False)
 
@@ -193,11 +225,14 @@ class FilesystemMixin:
         for file in files:
             try:
                 record = await context.filesystem.get_file(file.id, context=file_context, include_content=False)
-            except Exception:
+            except Exception as error:
+                # Not at the top: digitalkin.modules imports the mixins.
+                from digitalkin.modules.tool_error import ToolError
+
                 logger.warning(
-                    "Could not resolve file '%s'; keeping it as submitted",
+                    "File %s could not be read, its entry is kept as submitted",
                     file.id,
-                    exc_info=True,
+                    exc_info=ToolError.redact_exception(error),
                     extra=context.session.current_ids(),
                 )
                 resolved.append(file)

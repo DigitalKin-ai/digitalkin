@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import time
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Literal
@@ -27,6 +28,7 @@ from digitalkin.grpc_servers.exceptions import PermissionDeniedError
 from digitalkin.models.module.module import ModuleCodeModel
 from digitalkin.models.settings.server.servicer import get_module_servicer_settings
 from digitalkin.models.settings.task_manager import get_job_manager_settings
+from digitalkin.modules.tool_error import ToolError
 from digitalkin.services.setup.exceptions import SetupNotFoundError
 from digitalkin.services.setup.setup_strategy import SetupVersionData
 from digitalkin.services.user_profile.user_profile_strategy import UserProfileStrategy
@@ -76,8 +78,9 @@ class BrokenSchemaModule(ProbeModule):
 
     @classmethod
     async def _fail(cls, **_kwargs: Any) -> str:
+        error = ToolError("Server says: pr1vate")
         msg = "schema build failed"
-        raise RuntimeError(msg)
+        raise RuntimeError(msg) from error
 
     get_input_format = get_output_format = get_setup_format = get_secret_format = _fail
     get_config_setup_format = get_cost_format = get_select_input_format = _fail
@@ -327,13 +330,24 @@ class TestSchemaRpcRefusals:
 
     @pytest.mark.parametrize(("rpc", "request_name", "_field", "_builder", "label"), SCHEMA_RPCS)
     async def test_failing_schema_builder_is_internal_and_names_the_schema(
-        self, monkeypatch: pytest.MonkeyPatch, rpc: str, request_name: str, _field: str, _builder: str, label: str
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+        rpc: str,
+        request_name: str,
+        _field: str,
+        _builder: str,
+        label: str,
     ) -> None:
-        async with ServedModule(BrokenSchemaModule, monkeypatch) as broken:
-            code, details = await _Call.failure(broken.stub.__dict__[rpc](_Call.schema_request(request_name)))
+        with caplog.at_level("INFO", logger="digitalkin"):
+            async with ServedModule(BrokenSchemaModule, monkeypatch) as broken:
+                code, details = await _Call.failure(broken.stub.__dict__[rpc](_Call.schema_request(request_name)))
 
         assert code == grpc.StatusCode.INTERNAL
         assert details == f"Failed to get {label}: schema build failed"
+        assert f"Failed to get the {label} of module BrokenSchemaModule" in caplog.text
+        assert "RuntimeError: schema build failed" in caplog.text
+        assert "pr1vate" not in caplog.text
 
 
 @pytest.mark.lifecycle
@@ -530,7 +544,9 @@ class TestConfigSetupFailureText:
         assert "sk-live-4242" not in details
         assert "tok-9f8e7d" not in details
 
-    async def test_start_failure_text_carries_no_credential(self, served: ServedModule) -> None:
+    async def test_start_failure_text_carries_no_credential(
+        self, served: ServedModule, caplog: pytest.LogCaptureFixture
+    ) -> None:
         served.servicer.job_manager = _ScriptedJobs(
             start_error=RuntimeError(
                 "cannot reach redis://default:s3cr3t-pass@cache.internal:6379/0 (Authorization: Bearer tok-9f8e7d)"
@@ -541,8 +557,43 @@ class TestConfigSetupFailureText:
 
         assert code == grpc.StatusCode.INTERNAL
         assert details.startswith("module failed to start config setup: cannot reach redis://")
-        assert "s3cr3t-pass" not in details
-        assert "tok-9f8e7d" not in details
+        assert "Failed to start the configuration of setup" in caplog.text
+        for text in (details, caplog.text):
+            assert "s3cr3t-pass" not in text
+            assert "tok-9f8e7d" not in text
+
+
+@pytest.mark.regression
+class TestConfigSetupFailureLog:
+    """A failed configuration is one error line with its setup and job, never the module's message."""
+
+    async def test_a_module_that_raises_also_logs_its_traceback(
+        self, served: ServedModule, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        with caplog.at_level("DEBUG", logger="digitalkin"):
+            await _Call.failure(served.stub.ConfigSetupModule(_Call.config_request({"model_name": "leak"})))
+
+        raised, answered = [record for record in caplog.records if record.levelno >= logging.WARNING]
+        assert raised.getMessage().startswith("Configuration of a setup by module ")
+        assert raised.exc_info is not None
+        assert answered.getMessage().startswith("Configuration of setup setups:")
+        assert answered.getMessage().endswith(": [INTERNAL]")
+        assert answered.exc_info is None
+        assert "tok-9f8e7d" not in caplog.text
+
+    @pytest.mark.parametrize("code", ["DEADLINE_EXCEEDED", "INTERNAL"])
+    async def test_a_failure_answered_without_raising_is_logged_by_the_servicer(
+        self, served: ServedModule, caplog: pytest.LogCaptureFixture, code: str
+    ) -> None:
+        served.servicer.job_manager = _ScriptedJobs(ModuleCodeModel(code=code, message="Server says: pr1vate"))
+
+        with caplog.at_level("INFO", logger="digitalkin"):
+            await _Call.failure(served.stub.ConfigSetupModule(_Call.config_request({"model_name": "gpt"})))
+
+        (record,) = [record for record in caplog.records if record.levelno >= logging.WARNING]
+        assert record.levelno == logging.ERROR
+        assert record.getMessage() == f"Configuration of setup setups:9 failed in job job-1: [{code}]"
+        assert "pr1vate" not in caplog.text
 
 
 class _ScriptedJobs:

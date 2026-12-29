@@ -82,11 +82,17 @@ class SearchTrigger(TriggerHandler):
 A tool trigger that fails raises `ToolError("what failed and what to do", retryable=True|False)`. The calling agent
 gets `[MODULE_FAILED] <message>` and the retry hint, and the tool call is `failed`. A returned output is always a
 success, even one with an `error` field. Any other exception reaches the agent as `<Type>: <text>`. The SDK masks URL
-query strings and credential values in both, but write the `ToolError` message without them.
+query strings and credential values in both, but write the `ToolError` message without them. The message goes to the
+agent only: the SDK's log gives the exception type, the retry hint, the type of its cause and the file, line and
+function that raised it. Any other exception is logged with its text: a `ToolError` text or a user's text that you put
+into its message shows in the traceback.
 
 Call external APIs through `ToolHttpClient("Service", base_url=..., headers=...)`, created in `initialize` and closed
-(`aclose`) in `cleanup`. Every failure is a `ToolError`. Put credentials in `headers`, never in `params`. Set
-`ssrf_guard=True` when the URL comes from the user or the model.
+(`aclose`) in `cleanup`. Every failure is a `ToolError`, and one warning `Request failed: <service> <METHOD>
+<host><path>: <status or cause>` (a 404 and the resends are debug), also when your trigger handles the error. What the
+SSRF guard refuses has its own warning: `URL refused for <service>: <reason>` or `Host <host> refused for <service>:
+<reason>`. Put credentials in `headers`, never in `params`. Set `ssrf_guard=True` when the URL comes from the user or
+the model.
 
 | `ToolHttpClient` argument | Default | Behaviour | Source |
 | --- | --- | --- | --- |
@@ -542,6 +548,187 @@ What the SDK trims already:
 | `ChatHistoryTools.outline_chat_history` | At most 50 rows by default; `first` / `last` capped at 200. With `last` the whole thread is still loaded and `total` is null. | `community/agno/toolkits/chat_history.py` · `ChatHistoryTools` |
 | `ChatHistoryTools.read_chat_messages` | At most 50 ids (extra ids dropped and logged by id); `max_content_chars` 4000 by default, capped at 20 000. Capped results carry a `note`. | `community/agno/toolkits/chat_history.py` · `ChatHistoryTools` |
 
+## Logging
+
+A module needs one line:
+
+```python
+from digitalkin.logger import setup_logger
+
+logger = setup_logger("archetype_x")
+```
+
+Log through this logger or a child of it (`logging.getLogger("archetype_x.tools")`). Any other logger keeps the root's
+level (`WARNING` by default), so its `info` and `debug` records stay hidden. In a trigger handler, `log_debug`,
+`log_info`, `log_warning` and `log_error` also work and report the handler's line. These helpers and
+`context.callbacks.logger` use the SDK logger: their records follow `DIGITALKIN_LOG_MODULE_LEVEL`, else the SDK level,
+never the `level` given to `setup_logger`.
+
+The level of a record follows where it comes from, its `source`:
+
+| `source` | Records | Console level, first set wins |
+| --- | --- | --- |
+| `sdk` | logged by the `digitalkin` package | `DIGITALKIN_LOG_LEVEL`, `INFO` |
+| `module` | logged by your code | `DIGITALKIN_LOG_MODULE_LEVEL`, the `level` given to `setup_logger` (your loggers only, not `log_*` or `callbacks.logger`), the SDK level |
+| `lib` | logged by third-party libraries | `DIGITALKIN_LOG_LIBS_LEVEL`, the `additional_loggers` entry of `setup_logger`, `WARNING` |
+
+`setup_logger` takes a level, `additional_loggers` included, as a number or as a name in any case; an unknown name raises
+a `ValueError`.
+
+`DIGITALKIN_LOG_FORMAT` chooses `json`, `text` or `auto` (text on a terminal, JSON otherwise). `DIGITALKIN_LOG_DIR`,
+`DIGITALKIN_LOG_FILE` and `DIGITALKIN_LOG_FILE_LEVEL` set the file log. All of them are described in
+[environment_variables.md](environment_variables.md).
+
+Libraries:
+
+- `DIGITALKIN_LOG_LIBS_LEVEL` controls LiteLLM output, not `LITELLM_LOG`. At `DEBUG`, libraries can print full
+  requests, prompts included: local use only.
+- Importing `digitalkin.community.litellm` sets `litellm.suppress_debug_info = True` for the whole process: LiteLLM no
+  longer prints its "Give Feedback / Get Help" and "Provider List" notices on stdout when a call fails, outside any
+  logger. Set it back to `False` after the import to see them.
+- agno's `debug_mode=True` prints only when the library level lets `DEBUG` through (`DIGITALKIN_LOG_LIBS_LEVEL=DEBUG`,
+  or an `agno` entry at `DEBUG` with the variable unset). Those lines report `agno/utils/log.py` as their location.
+- agno writes the text of the errors it handles, tool arguments, search queries and response bodies at `WARNING` and
+  `ERROR`. Importing `digitalkin.community.agno` rewrites those records: a line that is a constant of agno's code stays
+  whole; any other keeps its fixed start, the error's type, its status or `RunErrorCode`, its frames and the place in
+  agno, and says that the rest is left out. agno's configuration warnings lose the names they quote too: "Duplicate tool
+  name 'x' already registered on agent" is printed as "Duplicate tool name (the rest is left out: …)", and a line that
+  starts with a value as "agno reports a problem in `<function>`".
+- agno's lines are dropped when the SDK already tells the failure: a module tool's (`ModuleToolkit` logged it), a model's
+  (`SafeLiteLLM` logged it at `WARNING`; agno's lines stay if `DIGITALKIN_LOG_LEVEL` hides that) and a cancel. Lines a
+  module writes itself through `agno.utils.log` are not changed.
+- A run that ends on an error always writes a line at `ERROR`: "Agno run `<id>` failed on `<type>`, reported as
+  `<code>`" from `AgnoStreamAdapter`, "Error in Agent run: …" (or "Team") from agno for a run read without the adapter.
+  A module that feeds the adapter from a loop of its own gets both, and so does a failure that is not the model's;
+  through `AgnoHitlRunner`, a model failure gives the first only. A member's failure that its team survives is a
+  `WARNING`.
+- LiteLLM does the same, a failing callback's error included. Importing `digitalkin.community.litellm` keeps its
+  `WARNING` and `ERROR` lines and replaces in them an error's text by its type, and a tool call's arguments or a text of
+  several lines (the request and the answer of a call with `litellm_request_debug=True`) by their length; tracebacks
+  keep types and frames.
+- Only `DIGITALKIN_LOG_LIBS_LEVEL=DEBUG` prints the warnings and errors of agno and LiteLLM as they were written:
+  prompts, tool arguments and provider texts included. Never set it in production. A `DEBUG` entry in
+  `additional_loggers` does not.
+- Their `INFO` and `DEBUG` records are never changed and can print content too, such as the documents added to an agno
+  knowledge base, the arguments of a tool or a whole LiteLLM request. An `additional_loggers` entry at `INFO` or `DEBUG`
+  shows them with no variable set: neither level is for production.
+- A model failure inside a step of an agno workflow gives the SDK's `warning`, then agno's "Step … failed" or "Error in
+  Agent run" line without its traceback. agno carries on with the error text as the content of the step.
+- Not covered: a custom logger given to agno's `configure_agno_logging`, and the loggers `agno.os.*` and `agno.authz.*`,
+  print the text of errors as they are.
+- When the host configures the root logger before importing the SDK, the host's handler prints library lines. The
+  library loggers named in `additional_loggers` still get their level from `DIGITALKIN_LOG_LIBS_LEVEL`, else from that
+  entry.
+- `logging.config.dictConfig` called after the SDK is imported silences its loggers and yours unless it is given
+  `"disable_existing_loggers": False`, and a `root` key replaces the handler that prints the library lines.
+
+Choose the level of a record by what happened:
+
+| Level | Use |
+| --- | --- |
+| `error` / `exception` | Something that had to be done failed. `exception` only for an unexpected error, where the trace helps |
+| `warning` | Degraded but continuing, or data dropped unexpectedly |
+| `info` | The story of a run in a few lines: started, finished (status, duration), paused, resumed, cancelled, tool call finished (duration, outcome), model cost |
+| `debug` | Everything else: handshake steps, cache content, settings, expected drops, timings |
+
+Pass values as `%s` arguments, keep `extra` for `task_id`, `setup_id`, `setup_version_id` and `mission_id`
+(`context.session.current_ids()`; its `job_id` is printed as `task_id`). What a line may hold depends on its level only:
+
+| Level | Content: messages, prompts, tool arguments and results, setups, provider texts | Secrets |
+| --- | --- | --- |
+| `info` and above | never: an item is named by its id, type and size, an error by its type and code | never |
+| `debug` | shown, when it helps to understand a run | never |
+
+In a `debug` line, wrap the content: `logger.debug("Page read: %s", DebugValue(page))`, with `DebugValue` from
+`digitalkin.debug_value`. It bounds the value, masks its secrets and costs nothing while debug is off.
+`DebugValue.tell_failure(error)` logs a failure at debug with its text and its causes.
+
+The SDK follows the same rule, with one limit. When a service refuses an item inside its answer (`OperationError`), the
+SDK logs the operation, the id and the error code, and the service's message at `debug` only; an exception you log with
+`exc_info=True` or `%s` still carries it, `ToolError.redact_exception(error)` does not. When the gRPC call itself fails,
+"gRPC call … failed" prints the details of the status, without the credentials it recognises: they are the only diagnosis
+of the failure, so a service must not quote a user's data there (source: `grpc_servers/utils/grpc_client_wrapper.py` ·
+`GrpcClientWrapper`).
+
+### Follow a run in production
+
+At `INFO`, search the logs of every module for one id. Each line of a run carries `task_id`, `mission_id` and `setup_id`.
+
+| Question | Line |
+| --- | --- |
+| Which versions run? | "Module … starting with digitalkin …", the first line of a server |
+| Is the module reachable? | "Server started on …", "Module … registered at … in version …" |
+| What happened in a conversation? | every line with its `mission_id`, in the agent and in its tools |
+| Which tool task did an agent's task start? | "Call of task … to … accepted": the agent's task is in the text, the tool's in `task_id` |
+| How did a task end, and how long did it take? | "Task done: …" |
+| Which tool failed? | "Tool … of setup … failed after …" in the agent, "Module … failed: …" in the tool |
+| What did it cost? | "LLM cost of model … handed to the cost service: …" |
+
+### Debug a run
+
+Set `DIGITALKIN_LOG_LEVEL=DEBUG` and nothing else. **Not for production**: the log then holds the content of the runs, and
+a warning says so at startup.
+
+| Question | Line |
+| --- | --- |
+| What did the module receive, with which setup? | "Trigger … dispatched to handler … with input", "Version … of setup …" |
+| What was sent to the model, what did it answer? | "Request to model …" (number of messages, the last ones), "Received from model …" (text, tool calls, tokens, timings) |
+| Which tool ran, with what? | "Calling tool … with", "Result of tool …" |
+| Which service was called? | "gRPC call … done in … ms: sent …, received …" |
+| What did the client get? | "Output N sent to the client"; a streamed text is told once, when it ends |
+| Where did the time go? | "Timings of …" |
+| Why did it stop? | "Task done: …", and "Failure in full, with its causes" under a warning or an error |
+
+An extract, without the times and the ids:
+
+```text
+DEBUG Version sv1 of setup s1: {"label": "Library", "model": "gpt-5", "provider_api_key": <redacted>}
+DEBUG Trigger script dispatched to handler ScriptHandler with input {"protocol": "script", "text": "Where do herons nest?"}
+DEBUG Request to model gpt-5: 2 messages, the last ones [{"role": "system", "content": "You are a librarian."}, {"role": "user", "content": "Where do herons nest?"}]
+DEBUG Received from model gpt-5: {"tool_calls": [{"name": "document_search__search_documents", "arguments": {"query": "heron nests"}}]} (0.51 s, first chunk at 0.48 s, …)
+DEBUG Calling tool search_documents of setup setups:rag with {"query": "heron nests"}
+INFO  Tool search_documents of setup setups:rag done in 12 ms
+DEBUG Result of tool search_documents of setup setups:rag: {"hits": ["The heron nests in reeds"]}
+DEBUG Received from model gpt-5: {"text": "Herons nest in reeds."} (0.01 s, …)
+INFO  Task done: completed in 0.58 s
+```
+
+A value is cut at 4000 characters, with its whole length; bytes are told by their size.
+
+What the SDK masks, in its lines and in the tracebacks of every source, at every level (source: `debug_value.py` ·
+`DebugValue`):
+
+- a field named like a credential, wherever the word is in its name: `api_key`, `OPENAI_API_KEY_PROD`, `token_github`,
+  `password`, `ssh_key`, `authorization`, `cookie`… A count or a description is shown: `max_tokens`, `token_type`;
+- a field that the setup or secret model of the module marks, nested models, lists and aliases included: `SecretStr`,
+  `Secret[...]`, `"ui:widget": "password"`, `"format": "password"`, `"writeOnly": true`. Its name is then masked in raw
+  contents too, whatever object it is in;
+- an instance of the module's secret model, whole. In a raw content its fields are masked by name, except the ordinary
+  ones (`url`, `name`, `model`, `text`…), which would blank the inputs of every run: mark those that are secret;
+- in any text, long or cut: the names above in JSON, in a quoted `dict` and in `name=value`, the usual forms of a key or
+  a token (`sk-…`, `ghp_…`, `AKIA…`, a JWT), a PEM private key, `Authorization` headers, `Basic …`, `Bearer …` and the
+  credentials of a URL.
+
+What it does not see, for want of a rule that would not blank ordinary text:
+
+- a secret written in a sentence, with no recognisable form;
+- a field with an ordinary name that no model marks: `pin`, `key`, `pat`, `dsn`, `signature`, `session_id`,
+  `webhook_url`, a name in another language. A URL whose path is the secret, as a Slack webhook, is one of them;
+- a marked field in a model that is neither the setup nor the secrets of the module, until an instance of it is logged.
+
+What it masks or shortens too much: the counts of `{"tokens": {"input": 1}}` when they come in a text that is not whole
+JSON, a value a line of code gives to such a name in a traceback, and, in a stream told in one line, a piece repeated
+from start to end (`ha`, `ha`, `ha` reads `ha`).
+
+Mark the field that holds the secret, and never log one yourself: the lines of a module are not masked unless they go
+through `DebugValue`. Its tracebacks are, when a formatter of the SDK prints them.
+
+A failure never needs `DEBUG` to be seen: a gRPC error, a crash, a failed tool or model always writes a `warning` or an
+`error` with its type, its code and the ids. `DEBUG` adds its whole text and the traceback with its causes.
+`DIGITALKIN_LOG_LIBS_LEVEL=DEBUG` is another switch: it prints the libraries' own lines, which the SDK does not mask.
+The log file of `DIGITALKIN_LOG_DIR` holds what the console shows. `DIGITALKIN_LOG_FILE_LEVEL` gives it a level of its
+own: at `DEBUG` it holds the content of the runs, and a warning says so at startup.
+
 ## Running locally vs remote
 
 | | Local | Remote (default) |
@@ -568,6 +755,7 @@ Deployment and tuning: [operations.md](operations.md). All variables: [environme
 | `input_format = MyInput` (the `DataModel`) on a handler | Set the `DataTrigger` class; dispatch uses `isinstance` on `root`. |
 | `protocol: str = "search"` on a trigger | Declare it `Literal["search"]`; `discover()` raises `PydanticUserError` otherwise. |
 | Trigger file not named `*_trigger.py` | Discovery skips it; the protocol has no handler. |
+| Trigger file that fails to import | Discovery skips it with the error "Trigger file … could not be imported: …". Settings built at import are named by their field (`api_key missing`), without the prefix of the environment variable. |
 | `TypeError: <Module>: trigger(s) without display_name: …` | Add `display_name = "…"` (no annotation) to each listed trigger of the tool's input union. |
 | No `cost` `config` in `services_config_params` | Module construction raises `TypeError` (missing `config`): add `"cost": {"config": {}}`. |
 | No `description` on the module | Remote registration raises `ValueError`. |

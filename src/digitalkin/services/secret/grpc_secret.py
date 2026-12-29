@@ -42,7 +42,6 @@ class GrpcSecret(SecretStrategy, GrpcClientWrapper, GrpcErrorHandlerMixin):
         super().__init__(mission_id=mission_id, setup_id=setup_id, setup_version_id=setup_version_id)
         self._init_channel(client_config)
         self.stub = self._get_or_create_stub(user_profile_service_pb2_grpc.UserProfileServiceStub)
-        logger.debug("Channel client 'Secret' initialized successfully")
 
     async def close(self) -> None:
         """Release this instance's pooled gRPC channel ref."""
@@ -63,7 +62,7 @@ class GrpcSecret(SecretStrategy, GrpcClientWrapper, GrpcErrorHandlerMixin):
             SecretServiceError: If a required key has no binding (FAILED_PRECONDITION), the gRPC
                 operation fails, or the answer holds another error or no secret.
         """  # ruff: ignore[docstring-missing-exception]
-        async with self.handle_grpc_errors("GetSetupSecret", SecretServiceError):
+        async with self.handle_grpc_errors("GetSetupSecret", SecretServiceError, self.setup_id):
             request = user_profile_dto_pb2.GetSetupSecretRequest(setup_id=self.setup_id, mission_id=self.mission_id)
             try:
                 response = await self.exec_grpc_query("GetSetupSecret", request)
@@ -73,13 +72,6 @@ class GrpcSecret(SecretStrategy, GrpcClientWrapper, GrpcErrorHandlerMixin):
                 if not isinstance(cause, grpc.aio.AioRpcError):
                     raise
                 if cause.code() == grpc.StatusCode.FAILED_PRECONDITION:
-                    # TODO(validate): SECRET-UNBOUND-KEY a required key without binding raises naming the keys
-                    logger.warning(
-                        "[VALIDATE SECRET-UNBOUND-KEY] GetSetupSecret setup_id=%s mission_id=%s: %s",
-                        self.setup_id,
-                        self.mission_id,
-                        cause.details(),
-                    )
                     msg = (
                         f"Setup {self.setup_id} declares a required secret key the user of {self.mission_id} "
                         f"has not bound: {cause.details()}"
@@ -87,31 +79,16 @@ class GrpcSecret(SecretStrategy, GrpcClientWrapper, GrpcErrorHandlerMixin):
                     raise SecretServiceError(msg) from e
                 if cause.code() != grpc.StatusCode.NOT_FOUND:
                     raise
-                # TODO(validate): SECRET-NOT-FOUND-STATUS an unknown mission or setup (NOT_FOUND status) reads as None
-                logger.info(
-                    "[VALIDATE SECRET-NOT-FOUND-STATUS] secret fetch: setup_id=%s mission_id=%s status=NOT_FOUND %s",
-                    self.setup_id,
-                    self.mission_id,
-                    cause.details(),
-                )
                 return None
             outcome = response.result.WhichOneof("outcome")
             if outcome == "error" and response.result.error.code == "NOT_FOUND":
-                logger.info(
-                    "secret fetch: setup_id=%s mission_id=%s error=%s %s",
+                logger.debug(
+                    "Setup %s has no secret",
                     self.setup_id,
-                    self.mission_id,
-                    response.result.error.code,
-                    response.result.error.message,
+                    extra={"setup_id": self.setup_id, "mission_id": self.mission_id},
                 )
                 return None
             if outcome != "secret":
-                # TODO(validate): SECRET-OUTCOME-RAISED an error other than NOT_FOUND, or no secret, raises
-                logger.warning(
-                    "[VALIDATE SECRET-OUTCOME-RAISED] GetSetupSecret for setup_id=%s answered %s, not a secret",
-                    self.setup_id,
-                    outcome,
-                )
                 self.raise_on_error(response.result, SecretServiceError)
                 msg = f"GetSetupSecret answered {outcome} for {self.setup_id}, not a secret"
                 raise SecretServiceError(msg)

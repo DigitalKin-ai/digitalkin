@@ -14,6 +14,8 @@ from redis.exceptions import RedisError, ResponseError
 
 from digitalkin.core.profiling.step_timer import StepTimer
 from digitalkin.core.profiling.task_profiler import TaskProfiler
+from digitalkin.core.task_manager.output_trace import OutputTrace
+from digitalkin.debug_value import DebugValue
 from digitalkin.grpc_servers.exceptions import PermissionDeniedError
 from digitalkin.grpc_servers.interceptors.request_ids import RequestContext
 from digitalkin.logger import logger
@@ -142,46 +144,38 @@ class ModuleRunner:
         last_write_ns = time.monotonic_ns()
         # One write at a time: concurrent sends land in Redis in the order of their seq.
         write_lock = asyncio.Lock()
+        trace = OutputTrace(log_extra) if DebugValue.enabled() else None
 
-        async def _on_output(output_data: Any) -> None:
+        async def _on_output(output_data: Any) -> None:  # ruff: ignore[complex-structure]
             nonlocal first_logged, seq, eos_written, last_write_ns
             last_write_ns = time.monotonic_ns()
             data = output_data.model_dump(mode="json")
             is_eos = isinstance(StreamFrame.classify(data), EndOfStreamOutput)
-            if write_lock.locked():
-                # TODO(validate): OUTPUT-WRITE-SERIALISED concurrent outputs are stored in the order of their seq
-                logger.info("[VALIDATE OUTPUT-WRITE-SERIALISED] output waits for the previous write", extra=log_extra)
             async with write_lock:
                 if task_id in self._ended_streams:
                     eos_written = True
                 if eos_written:
                     if is_eos:
-                        logger.info("duplicate stream.end skipped", extra=log_extra)
+                        logger.debug("Second stream.end not written", extra=log_extra)
                     else:
                         # A reader stops at stream.end: an entry written after it would never be read. Logged by
                         # type and size: the output is module content.
-                        # TODO(validate): OUTPUT-AFTER-EOS-DROPPED stream.end stays the last entry of the stream
                         logger.warning(
-                            "[VALIDATE OUTPUT-AFTER-EOS-DROPPED] output after stream.end dropped: %s bytes=%d",
+                            "Output dropped, the stream already ended: %s, %d bytes",
                             type(output_data).__name__,
                             len(json.dumps(data, default=str)),
                             extra=log_extra,
                         )
+                    if not is_eos:
+                        logger.debug("Dropped output: %s", DebugValue(output_data), extra=log_extra)
                     return
                 if is_eos:
+                    if trace is not None:
+                        trace.close()
                     await self._redis_client.xadd(stream_key, {"eos": b"true"})
                     eos_written = True
                     await self._redis_client.expire(stream_key, stream_settings.redis_stream_ttl)
                     await self._redis_client.expire(idem_key, stream_settings.redis_stream_ttl)
-                    t_eos_write_end = time.perf_counter_ns()
-                    run_s = (t_eos_write_end - runner_start_ns) / 1e9
-                    if run_s > stream_settings.redis_stream_initial_ttl:
-                        logger.info(
-                            "EOS written after %.0fs (> initial TTL %ds); stream + idem kept",
-                            run_s,
-                            stream_settings.redis_stream_initial_ttl,
-                            extra=log_extra,
-                        )
                     return
 
                 seq += 1
@@ -203,29 +197,26 @@ class ModuleRunner:
                     # Redis refused the transaction (EXECABORT, OOM, WRONGTYPE): nothing landed, so the seq is
                     # given back and the stored seqs stay gapless.
                     seq -= 1
-                    # TODO(validate): SEQ-AFTER-WRITE stored seqs stay gapless after a failed output write
-                    logger.info(
-                        "[VALIDATE SEQ-AFTER-WRITE] output write refused; seq %d left to the next output",
-                        seq + 1,
-                        extra=log_extra,
+                    logger.debug(
+                        "Output write refused by Redis; seq %d goes to the next output", seq + 1, extra=log_extra
                     )
                     raise
                 except BaseException as exc:
                     # A timeout, a dropped connection or a cancel may come after EXEC landed: the seq stays taken.
                     # A gap reads as a trimmed stream; a reused seq would hide the next output from a resume.
-                    # TODO(validate): SEQ-KEPT-UNKNOWN-WRITE a write of unknown outcome never lets a seq be reused
-                    logger.info(
-                        "[VALIDATE SEQ-KEPT-UNKNOWN-WRITE] output write outcome unknown (%s); seq %d stays taken",
+                    logger.debug(
+                        "Output write interrupted (%s), it may have landed; seq %d is not reused",
                         type(exc).__name__,
                         seq,
                         extra=log_extra,
                     )
                     raise
+                if trace is not None:
+                    trace.add(seq, output_data, data)
             if not first_logged:
                 logger.debug(
-                    "[perf] producer_first_byte_to_redis: %.1fms task_id=%s",
+                    "First output written %.0f ms after the start of the run",
                     (time.perf_counter_ns() - runner_start_ns) / 1e6,
-                    task_id,
                     extra=log_extra,
                 )
                 first_logged = True
@@ -238,13 +229,6 @@ class ModuleRunner:
                 if remaining_s > 0:
                     await asyncio.sleep(remaining_s)
                     continue
-                if not created:
-                    # TODO(validate): HEARTBEAT-FROM-START setup, preload and slot wait beat, no dial-back idle timeout
-                    logger.info(
-                        "[VALIDATE HEARTBEAT-FROM-START] beat before the task started (module preloaded=%s)",
-                        module is not None,
-                        extra=log_extra,
-                    )
                 run = None if module is None else module.context.agui_run
                 try:
                     if run is not None and run.open:
@@ -255,40 +239,32 @@ class ModuleRunner:
                                 root=StreamHeartbeatOutput(), annotations={"role": BaseRole.SYSTEM}
                             )
                         )
-                except Exception:
+                except Exception as exc:
                     # The beat task is never awaited: log here or the failure is lost. One failed write (a Redis
                     # blip) must not silence the task for good: the next beat is a full interval later.
-                    # TODO(validate): HEARTBEAT-SURVIVES-FAILED-BEAT a failed beat is retried, the beat goes on
                     logger.warning(
-                        "[VALIDATE HEARTBEAT-SURVIVES-FAILED-BEAT] heartbeat failed; next beat in %.1fs",
+                        "Heartbeat failed; the next one is in %g s",
                         interval_s,
-                        exc_info=True,
+                        exc_info=ToolError.redact_exception(exc),
                         extra=log_extra,
                     )
                     await asyncio.sleep(interval_s)
 
         async def _fatal(code: StreamErrorCode, message: str) -> None:
-            redacted = ToolError.redact(message)
             if created or eos_written:
                 # The running task, or the stream.end already written, ends the stream: a second terminator would
-                # follow it.
-                # TODO(validate): RUNNER-ONE-TERMINATOR no stream.error + EOS lands on a stream a task already ends
+                # follow it. The code only: the failure was just logged, and its text can quote the module.
                 logger.warning(
-                    "[VALIDATE RUNNER-ONE-TERMINATOR] stream.error dropped, the stream has its terminator: %s %s",
+                    "Stream error not sent, %s: %s",
+                    "the stream already ended" if eos_written else "the running task ends the stream",
                     code.value,
-                    redacted,
                     extra=log_extra,
                 )
                 return
             # Under the lock: a beat being written lands before the stream.error + stream.end, none after them.
             async with write_lock:
                 beat.cancel()
-            if redacted != message:
-                # TODO(validate): RUNNER-FATAL-REDACT stream.error.message on the dial-back path carries no credential
-                logger.info(
-                    "[VALIDATE RUNNER-FATAL-REDACT] stream.error %s message redacted", code.value, extra=log_extra
-                )
-            await on_fatal(code, redacted)
+            await on_fatal(code, ToolError.redact(message))
 
         # The gateway's dial-back idle guard runs from the seed: setup, preload and the slot wait beat too.
         beat = asyncio.create_task(_heartbeat(), name=f"{task_id}_heartbeat")
@@ -302,6 +278,9 @@ class ModuleRunner:
 
                 setup_data = await self._servicer.module_class.create_setup_model(setup_version.content)
                 timer.mark("setup_model")
+                logger.debug(
+                    "Version %s of setup %s: %s", setup_version.id, setup_id, DebugValue(setup_data), extra=log_extra
+                )
 
                 tool_cache = self._servicer.get_tool_cache(setup_version.setup_id)
                 if tool_cache is None:
@@ -315,42 +294,39 @@ class ModuleRunner:
                 timer.mark("tool_cache_lookup")
             except SetupNotFoundError as exc:
                 # A missing or archived setup is the caller's error, not a module failure: no traceback.
-                # TODO(validate): RUNNER-SETUP-NOT-FOUND a setup the backend answers NOT_FOUND ends the run as NOT_FOUND
                 logger.warning(
-                    "[VALIDATE RUNNER-SETUP-NOT-FOUND] setup %s not found: %s",
+                    "Setup %s not found: %s",
                     setup_id,
-                    ToolError.redact(str(exc)),
+                    DebugValue.visible(exc),
                     extra=log_extra,
                 )
+                DebugValue.tell_failure(exc)
                 await _fatal(StreamErrorCode.NOT_FOUND, f"setup not found: {setup_id}")
                 return
             except UserProfileServiceError as exc:
                 # The user-profile service failed or refused the access check (UNAUTHENTICATED for a task it does not
                 # know): no answer on the access, and no module failure. Only resolve_setup reaches that service here.
-                # TODO(validate): RUNNER-ACCESS-CHECK-FAILED a failed setup access check ends the run with its own code
-                logger.warning(
-                    "[VALIDATE RUNNER-ACCESS-CHECK-FAILED] access check of setup %s failed: %s",
+                logger.error(
+                    "Task refused: the access check of setup %s failed: %s",
                     setup_id,
-                    ToolError.redact(str(exc)),
+                    DebugValue.visible(exc),
                     extra=log_extra,
                 )
+                DebugValue.tell_failure(exc)
                 # The service error text carries the peer's details (an UNAVAILABLE names internal addresses): log only.
                 await _fatal(StreamErrorCode.SETUP_ACCESS_CHECK_FAILED, f"access check of setup {setup_id} failed")
                 return
             except ValidationError as exc:
                 # Without the input values: a setup can hold credentials.
-                try:
-                    errors_json = json.dumps(exc.errors(include_url=False, include_input=False), default=str)
-                except (TypeError, ValueError):
-                    errors_json = repr(exc.errors(include_input=False))
                 missing_paths = [".".join(str(p) for p in e["loc"]) for e in exc.errors() if e["type"] == "missing"]
                 logger.error(
-                    "ValidationError on setup model: module_class=%s missing=%s errors=%s",
+                    "Setup content refused by the setup model of %s: missing fields %s, errors %s",
                     self._servicer.module_class.__name__,
                     missing_paths,
-                    errors_json,
+                    DebugValue.refusals(exc),
                     extra=log_extra,
                 )
+                DebugValue.tell_failure(exc)
                 missing_summary = f" missing_fields={missing_paths}" if missing_paths else ""
                 await _fatal(
                     StreamErrorCode.SETUP_VALIDATION_ERROR,
@@ -371,25 +347,20 @@ class ModuleRunner:
                     or self._servicer.module_class.input_format
                 )
                 model_name = input_format_cls.__name__ if input_format_cls is not None else "<unknown>"
-                try:
-                    errors_json = json.dumps(exc.errors(include_url=False, include_input=False), default=str)
-                except (TypeError, ValueError):
-                    errors_json = repr(exc.errors(include_input=False))
                 missing_paths = [".".join(str(p) for p in e["loc"]) for e in exc.errors() if e["type"] == "missing"]
                 # Field paths and error types only: the input is the user's content.
-                logger.error(
-                    "ValidationError on input model %s: module_class=%s top_keys=%s wire_bytes=%d missing=%s errors=%s",
+                logger.warning(
+                    "Run input refused by %s: top-level fields %s, %d bytes, missing fields %s, errors %s",
                     model_name,
-                    self._servicer.module_class.__name__,
                     top_level_keys,
                     query.ByteSize(),
                     missing_paths,
-                    errors_json,
+                    DebugValue.refusals(exc),
                     extra=log_extra,
                 )
+                DebugValue.tell_failure(exc)
                 output_format = self._servicer.module_class.output_format
                 if isinstance(output_format, type) and issubclass(output_format, AgUiOutput):
-                    logger.info("invalid run input; emitting RUN_ERROR", extra=log_extra)
                     await _on_output(
                         AgUiOutput(
                             root=AgUiRunErrorOutput(
@@ -411,7 +382,11 @@ class ModuleRunner:
 
             cancel_key = f"cancel:{task_id}"
             if await self._redis_client.exists(cancel_key):
-                logger.info("cancelled before preload; aborting", extra=log_extra)
+                logger.info(
+                    "Task done: cancelled before it started (%s)",
+                    CancellationReason.SIGNAL_SERVICE_CANCEL.value,
+                    extra=log_extra,
+                )
                 await _on_output(
                     DataModel[StreamCancelledOutput](
                         root=StreamCancelledOutput(reason=CancellationReason.SIGNAL_SERVICE_CANCEL.value),
@@ -439,8 +414,8 @@ class ModuleRunner:
             timer.mark("preload_join")
 
             if await self._redis_client.exists(cancel_key):
-                logger.info("cancelled after preload; stopping instance", extra=log_extra)
                 cancel_reason = CancellationReason.SIGNAL_SERVICE_CANCEL.value
+                logger.info("Task done: cancelled before it started (%s)", cancel_reason, extra=log_extra)
                 return
 
             await self._servicer.job_manager.run_instance(
@@ -456,17 +431,18 @@ class ModuleRunner:
             if module_task is not None:
                 # From here the beat lives as long as the task: its done-callback stops it.
                 module_task.add_done_callback(lambda _: beat.cancel())
+                if trace is not None:
+                    # The gateway may end the stream itself: what waits for an end is told with the run at the latest.
+                    module_task.add_done_callback(lambda _: trace.close())
             timer.mark("create_job")
-            timer.log("ModuleRunner", task_id)
+            timer.log("run start", task_id)
 
-            if await self._redis_client.exists(cancel_key) and self.cancel(
-                job_id, CancellationReason.SIGNAL_SERVICE_CANCEL
-            ):
-                logger.info("cancelled during registration; task cancelled", extra=log_extra)
+            if await self._redis_client.exists(cancel_key):
+                self.cancel(job_id, CancellationReason.SIGNAL_SERVICE_CANCEL)
 
         except asyncio.CancelledError:
             if not created:
-                logger.warning("runner cancelled before the task started", extra=log_extra)
+                logger.info("Task done: cancelled before it started", extra=log_extra)
                 await _fatal(
                     StreamErrorCode.MODULE_RUNTIME_ERROR,
                     "module runner cancelled before the task started",
@@ -474,25 +450,14 @@ class ModuleRunner:
             raise
         except RedisError as exc:
             # The client reads the error type only; the text names the Redis host.
-            # TODO(validate): RUNNER-REDIS-TEXT the consumer's REDIS_UNAVAILABLE names the error type only
-            logger.warning(
-                "[VALIDATE RUNNER-REDIS-TEXT] ModuleRunner: redis unavailable: %s: %s",
-                type(exc).__name__,
-                exc,
-                extra=log_extra,
-            )
+            logger.error("Redis error in the runner: %s", ToolError.redact_exception(exc), extra=log_extra)
             await _fatal(StreamErrorCode.REDIS_UNAVAILABLE, f"redis unavailable: {type(exc).__name__}")
         except PermissionDeniedError as exc:
-            logger.warning("ModuleRunner: setup access denied: %s", exc, extra=log_extra)
+            logger.warning("Access denied before the task started: %s", DebugValue.visible(exc), extra=log_extra)
+            DebugValue.tell_failure(exc)
             await _fatal(StreamErrorCode.SETUP_ACCESS_DENIED, str(exc))
         except Exception as exc:
-            logger.exception("ModuleRunner: module job failed", extra=log_extra)
-            if isinstance(exc, ValidationError):
-                # TODO(validate): RUNNER-MODULE-VALIDATION-ERROR a module ValidationError is MODULE_RUNTIME_ERROR
-                logger.info(
-                    "[VALIDATE RUNNER-MODULE-VALIDATION-ERROR] module raised a ValidationError: MODULE_RUNTIME_ERROR",
-                    extra=log_extra,
-                )
+            logger.error("Unexpected error in the runner", exc_info=ToolError.redact_exception(exc), extra=log_extra)
             await _fatal(
                 StreamErrorCode.MODULE_RUNTIME_ERROR,
                 f"module execution failed: {type(exc).__name__}: {exc}",
@@ -508,20 +473,17 @@ class ModuleRunner:
                     # A cancel landing in that wait must neither leave the beat running nor skip the stop below.
                     beat.cancel()
                     held = exc
-                    # TODO(validate): HEARTBEAT-STOP-ON-CANCEL a cancel during a beat write stops beat and module
-                    logger.info(
-                        "[VALIDATE HEARTBEAT-STOP-ON-CANCEL] runner cancelled during a beat write; beat stopped",
-                        extra=log_extra,
-                    )
             if module is not None and not created and module.status not in {ModuleStatus.STOPPED, ModuleStatus.FAILED}:
                 if cancel_reason is None:
-                    logger.warning("task never created; stopping preloaded instance", extra=log_extra)
+                    logger.debug("Stopping the prepared module: its task never started", extra=log_extra)
                     # Only a failure path gets here, and on_fatal already wrote stream.error + EOS.
                     eos_written = True
                 try:
                     await module.stop(cancel_reason)
                 finally:
                     await module.context.cleanup()
+            if trace is not None and module_task is None:
+                trace.close()
             profiler.stop()
             RequestContext.reset(ctx_token)
             if held is not None:

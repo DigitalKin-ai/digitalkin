@@ -186,7 +186,7 @@ class TestUrlNeverLoggedInClear:
 
         lines = [r.getMessage() for r in caplog.records]
         assert [line.split(" ")[0:3] for line in lines if "cache.internal" in line or "[::1]" in line] == [
-            ["RedisClient", "created", "for"],
+            ["Redis", "client", "created"],
             ["Redis", "health", "check"],
         ]
         assert [line for line in lines if "hunter2" in line or "pw@" in line] == []

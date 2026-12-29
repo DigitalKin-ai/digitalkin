@@ -1,7 +1,6 @@
 """``rdfc10-xsd``: canonical literals and the digest of a graph."""
 
 import hashlib
-import logging
 from typing import ClassVar
 
 import pyoxigraph as ox
@@ -108,13 +107,6 @@ class TestDigest:
             "http://example.org/a-é~_.%41".translate(GraphCanonicalizer._IRI_ESCAPES) == "http://example.org/a-é~_.%41"
         )
         assert "\x7f".translate(GraphCanonicalizer._IRI_ESCAPES) == "\x7f"
-
-    def test_every_digest_is_logged_for_validation(self, caplog: pytest.LogCaptureFixture) -> None:
-        caplog.set_level(logging.INFO, logger="digitalkin")
-        sha = GraphCanonicalizer.digest([])
-        assert [r.getMessage() for r in caplog.records if "[VALIDATE" in r.getMessage()] == [
-            f"[VALIDATE GRAPH-HASH-ALIGN-BACK] rdfc10-xsd digest {sha} (decimal 1, rdf-canonize escapes)"
-        ]
 
 
 @pytest.mark.validation

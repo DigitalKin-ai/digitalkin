@@ -24,7 +24,7 @@ from tests.modules._test_base_module import (
 )
 
 from digitalkin.core.task_manager.task_session import TaskSession
-from digitalkin.grpc_servers.exceptions import PermissionDeniedError
+from digitalkin.grpc_servers.exceptions import OperationRefusedError, PermissionDeniedError
 from digitalkin.models.core.task_monitor import CancellationReason
 from digitalkin.models.module.module import ModuleCodeModel, ModuleStatus
 from digitalkin.models.module.module_context import ModuleContext
@@ -40,6 +40,7 @@ from digitalkin.services.cost import DefaultCost
 from digitalkin.services.cost.cost_strategy import CostConfig
 from digitalkin.services.registry import DefaultRegistry
 from digitalkin.services.storage import DefaultStorage
+from digitalkin.services.storage.exceptions import StorageServiceError
 
 pytestmark = [pytest.mark.comp_modules, pytest.mark.timeout(20)]
 
@@ -557,7 +558,7 @@ class TestStartOutcomes:
         assert module.status == ModuleStatus.FAILED
 
     @pytest.mark.security
-    async def test_a_tool_error_is_logged_once_redacted_and_without_traceback(
+    async def test_a_tool_error_is_logged_once_without_its_message_nor_a_traceback(
         self, caplog: pytest.LogCaptureFixture
     ) -> None:
         def fails(handler: Any, input_data: Any, setup_data: Any, context: Any) -> None:
@@ -567,13 +568,14 @@ class TestStartOutcomes:
         module_cls = LcHarness.module_cls(handlers={"lc_beta": fails})
         module = LcHarness.instance(module_cls)
 
-        with caplog.at_level("DEBUG", logger="digitalkin"):
+        with caplog.at_level("INFO", logger="digitalkin"):
             await module.start(module_cls.create_input_model({"root": {"protocol": "lc_beta"}}), LcSetup(), LcSink())
 
         assert "SECRET" not in caplog.text
         failures = [record for record in caplog.records if record.getMessage().startswith("Module lifecycle_module")]
         assert [record.getMessage() for record in failures if record.levelname == "WARNING"] == [
-            "Module lifecycle_module failed: quota hit, token=<redacted>"
+            f"Module lifecycle_module failed: ToolError raised at {__file__}:{fails.__code__.co_firstlineno + 2} "
+            f"in {fails.__qualname__} (retryable True)"
         ]
         assert all(record.exc_info is None for record in caplog.records)
 
@@ -595,9 +597,7 @@ class TestStartOutcomes:
 
         (record,) = [record for record in caplog.records if record.exc_info is not None]
         assert record.levelname == "ERROR"
-        assert record.getMessage() == (
-            "[VALIDATE MODULE-ERROR-LOG-REDACT] [VALIDATE MODULE-ERROR-LOG-CHAIN] Error inside module lifecycle_module"
-        )
+        assert record.getMessage() == "Module lifecycle_module failed on an unexpected error"
         assert str(record.exc_info[1]) == "RuntimeError: Client error '401' for url 'https://api.x/search?<redacted>'"
         assert ", in fails\n" in caplog.text
         assert "SECRET" not in caplog.text
@@ -750,25 +750,48 @@ class TestInitFailure:
         assert done_args == [None]
         assert module.status == ModuleStatus.FAILED
         assert module.trigger_handlers == {}
-        logged = [
-            record.getMessage() for record in caplog.records if "Error initializing module" in record.getMessage()
-        ]
-        # The log line carries the same redacted text as the frame, never the raw exception.
+        # One visible line per failure, never the raw exception.
+        (record,) = [record for record in caplog.records if record.levelno >= logging.WARNING]
         assert "SECRET" not in caplog.text
         if isinstance(error, ToolError):
-            # Written for the agent: logged as a warning, redacted, without a traceback.
-            assert logged == [f"Error initializing module: {frame.message}"]
-            assert all(record.exc_info is None for record in caplog.records)
-        elif not isinstance(error, PermissionDeniedError):
+            # Written for the agent: the warning tells where it was raised, not its message, without a traceback.
+            assert record.getMessage().startswith(
+                f"Initialization of module lifecycle_module failed: ToolError raised at {__file__}:"
+            )
+            assert record.getMessage().endswith(f" in {refuses.__qualname__} (retryable True)")
+            assert record.levelname == "WARNING"
+            assert record.exc_info is None
+        elif isinstance(error, PermissionDeniedError):
+            assert record.getMessage() == (
+                f"Module lifecycle_module was denied access during its initialization: PermissionDeniedError: {frame.message}"
+            )
+            assert record.levelname == "WARNING"
+        else:
             # Unexpected: the operator gets the traceback's frames, as for a handler that raises, with the redacted
             # text.
-            tags = "[VALIDATE MODULE-ERROR-LOG-REDACT] [VALIDATE MODULE-ERROR-LOG-CHAIN]"
-            assert logged == [f"{tags} Error initializing module: {frame.message}"]
-            (record,) = [record for record in caplog.records if "Error initializing" in record.getMessage()]
+            assert record.getMessage() == "Initialization of module lifecycle_module failed on an unexpected error"
             assert record.levelname == "ERROR"
             assert record.exc_info is not None
             assert str(record.exc_info[1]) == frame.message
             assert record.exc_info[2] is error.__traceback__
+
+    async def test_the_agent_reads_a_refusal_whole_and_the_log_its_code(self, caplog: pytest.LogCaptureFixture) -> None:
+        said = "r1: INTERNAL pr1vate is locked"
+
+        def refuses(module: Any, setup_data: Any) -> None:
+            msg = f"GetRecord failed for notes:r1: {said}"
+            raise StorageServiceError(msg) from OperationRefusedError("INTERNAL", said)
+
+        module_cls = LcHarness.module_cls(initialize=refuses)
+        sink = LcSink()
+
+        await LcHarness.instance(module_cls).start(
+            module_cls.create_input_model({"root": {"protocol": "lc_alpha"}}), LcSetup(), sink
+        )
+
+        assert sink.sent[0].message == f"StorageServiceError: GetRecord failed for notes:r1: {said}"
+        assert "StorageServiceError: GetRecord failed for notes:r1: [INTERNAL]" in caplog.text
+        assert "pr1vate" not in caplog.text
 
     async def test_no_done_callback_is_needed(self) -> None:
         def refuses(module: Any, setup_data: Any) -> None:
@@ -1128,7 +1151,6 @@ class TestStop:
         assert module_cls.journal == ["cleanup"]
         assert module.status == ModuleStatus.STOPPED
         assert [record.getMessage() for record in caplog.records if record.levelname in {"WARNING", "ERROR"}] == []
-        assert "STOP-ERROR-KEEPS-OUTCOME" not in caplog.text
 
     async def test_a_failed_module_stays_failed_and_still_ends_its_stream(self) -> None:
         module, sink = await self.prepared()
@@ -1178,7 +1200,7 @@ class TestStop:
         assert module.status == after
         # The hook's error reaches the operator with its traceback, whichever path logs it.
         logged = [record for record in caplog.records if record.exc_info is not None]
-        assert [(record.levelname, str(record.exc_info[1])) for record in logged] == [("ERROR", "pool already closed")]
+        assert [(record.levelname, str(record.exc_info[1])) for record in logged] == [("ERROR", "RuntimeError: pool already closed")]
 
     @pytest.mark.parametrize("cancel_reason", [None, "signal_service_cancel"])
     async def test_a_cleanup_that_raises_still_ends_the_stream(self, cancel_reason: str | None) -> None:
@@ -1209,10 +1231,10 @@ class TestStop:
             clock.perf_counter_ns.side_effect = [5_000, 5_000 + elapsed_ns]
             await module.stop()
 
-        messages = [record.getMessage() for record in caplog.records if "cleanup() took" in record.getMessage()]
+        messages = [record.getMessage() for record in caplog.records if "Cleanup of module" in record.getMessage()]
         assert len(messages) == int(warned)
         if warned:
-            assert messages[0].startswith("LcModule.cleanup() took 1000ms;")
+            assert messages[0].startswith("Cleanup of module lifecycle_module took 1000 ms")
             assert "asyncio.to_thread" in messages[0]
         assert sink.labels() == ["stream.end"]
 

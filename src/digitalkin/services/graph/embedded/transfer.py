@@ -10,7 +10,6 @@ from typing import Any, cast
 import pyoxigraph as ox
 from agentic_mesh_protocol.graph.v1 import graph_dto_pb2, graph_enums_pb2, graph_messages_pb2
 
-from digitalkin.logger import logger
 from digitalkin.services.graph.embedded.limits import EmbeddedLimits
 from digitalkin.services.graph.embedded.query import QueryMixin
 from digitalkin.services.graph.embedded.rdf import GraphTerms
@@ -44,29 +43,28 @@ class TransferMixin(QueryMixin):  # RPCs are added by the mixins
             GraphServiceError: ``PATCH_TOO_LARGE`` for an import over ``max_import_bytes`` or a MERGE over
                 ``max_import_merge_triples``, or any refusal of the write.
         """
-        # raised through the GraphServiceError factory
         header = self.prepare(header)
         if header.HasField("file_id"):
             msg = "DefaultGraph has no Filesystem: send the document as chunks"
-            # TODO(validate): GRAPH-UNSUPPORTED-TYPED an unsupported local feature raises GraphUnsupportedError
-            logger.info("[VALIDATE GRAPH-UNSUPPORTED-TYPED] %s", msg)
-            raise GraphUnsupportedError(msg)
+            raise self._logged(header, GraphUnsupportedError(msg), 0)
         if header.compression == graph_enums_pb2.ZSTD:
             msg = "zstd is not available locally"
-            # TODO(validate): GRAPH-UNSUPPORTED-TYPED an unsupported local feature raises GraphUnsupportedError
-            logger.info("[VALIDATE GRAPH-UNSUPPORTED-TYPED] %s", msg)
-            raise GraphUnsupportedError(msg)
+            raise self._logged(header, GraphUnsupportedError(msg), 0)
         limit = self.limits.max_import_bytes
         wire: list[bytes] = []
         total = 0
         stream = chunks if isinstance(chunks, AsyncIterator) else self._aiter(chunks)
-        async for chunk in stream:
-            total += len(chunk)
-            if total > limit:
-                # TODO(validate): GRAPH-IMPORT-PATCH-TOO-LARGE an import over max_import_bytes is PATCH_TOO_LARGE
-                logger.info("[VALIDATE GRAPH-IMPORT-PATCH-TOO-LARGE] import refused past %d bytes", limit)
-                raise GraphServiceError.of(graph_enums_pb2.PATCH_TOO_LARGE, f"An import holds at most {limit} bytes")
-            wire.append(chunk)
+        try:
+            async for chunk in stream:
+                total += len(chunk)
+                if total > limit:
+                    raise GraphServiceError.of(  # ruff: ignore[raise-within-try]  # logged below, never kept in a local
+                        graph_enums_pb2.PATCH_TOO_LARGE, f"An import holds at most {limit} bytes"
+                    )
+                wire.append(chunk)
+        except Exception as e:
+            self._log_failure(header, e, total, from_source=total <= limit)
+            raise
         return await self._offload(self._import, header, wire)
 
     @staticmethod
@@ -175,8 +173,6 @@ class TransferMixin(QueryMixin):  # RPCs are added by the mixins
                 fed = True
                 out += self._inflate_some(decoder, pending, limit - len(out) + 1)
                 if len(out) > limit:
-                    # TODO(validate): GRAPH-IMPORT-INFLATE-CAP decompressed bytes count against max_import_bytes
-                    logger.info("[VALIDATE GRAPH-IMPORT-INFLATE-CAP] gzip import refused past %d inflated bytes", limit)
                     raise GraphServiceError.of(
                         graph_enums_pb2.PATCH_TOO_LARGE, f"An import holds at most {limit} bytes"
                     )
@@ -234,8 +230,6 @@ class TransferMixin(QueryMixin):  # RPCs are added by the mixins
         """
         if header.format in {graph_enums_pb2.JSON_LD, graph_enums_pb2.RDF_XML}:
             name = graph_enums_pb2.RdfFormat.Name(header.format)
-            # TODO(validate): GRAPH-IMPORT-FORMATS JSON-LD and RDF/XML imports are refused RDF_PARSE, as by the service
-            logger.info("[VALIDATE GRAPH-IMPORT-FORMATS] %s import refused", name)
             raise GraphServiceError.of(
                 graph_enums_pb2.RDF_PARSE,
                 f"{name} is not read yet",
@@ -255,8 +249,6 @@ class TransferMixin(QueryMixin):  # RPCs are added by the mixins
                 ox.parse(data, format=GraphTerms.rdf_format(header.format), base_iri=header.base_iri or None), 1
             ):
                 if cap is not None and count > cap:
-                    # TODO(validate): GRAPH-IMPORT-MERGE-CAP a MERGE import over 500 000 statements is PATCH_TOO_LARGE
-                    logger.info("[VALIDATE GRAPH-IMPORT-MERGE-CAP] MERGE import refused past %d statements", cap)
                     raise GraphServiceError.of(
                         graph_enums_pb2.PATCH_TOO_LARGE,
                         f"A MERGE imports at most {cap} triples",
@@ -317,8 +309,6 @@ class TransferMixin(QueryMixin):  # RPCs are added by the mixins
         """
         if request.format not in {graph_enums_pb2.N_TRIPLES, graph_enums_pb2.N_QUADS, graph_enums_pb2.TURTLE}:
             name = graph_enums_pb2.RdfFormat.Name(request.format)
-            # TODO(validate): GRAPH-EXPORT-FORMATS an export writes N-Triples, N-Quads or Turtle only, as the service
-            logger.info("[VALIDATE GRAPH-EXPORT-FORMATS] %s export refused", name)
             raise GraphServiceError.of(
                 graph_enums_pb2.QUERY_REJECTED,
                 f"{name} is not written yet",
@@ -328,13 +318,9 @@ class TransferMixin(QueryMixin):  # RPCs are added by the mixins
         self._require(rec, graph_enums_pb2.VIEW if request.HasField("version") else graph_enums_pb2.VIEW_CURRENT)
         if request.destination == graph_enums_pb2.FILESYSTEM:
             msg = "DefaultGraph has no Filesystem: export to STREAM"
-            # TODO(validate): GRAPH-UNSUPPORTED-TYPED an unsupported local feature raises GraphUnsupportedError
-            logger.info("[VALIDATE GRAPH-UNSUPPORTED-TYPED] %s", msg)
             raise GraphUnsupportedError(msg)
         if request.compression == graph_enums_pb2.ZSTD:
             msg = "zstd is not available locally"
-            # TODO(validate): GRAPH-UNSUPPORTED-TYPED an unsupported local feature raises GraphUnsupportedError
-            logger.info("[VALIDATE GRAPH-UNSUPPORTED-TYPED] %s", msg)
             raise GraphUnsupportedError(msg)
         fmt = GraphTerms.rdf_format(request.format)
         version = request.version if request.HasField("version") else rec.version

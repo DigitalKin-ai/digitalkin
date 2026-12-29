@@ -24,7 +24,7 @@ from google.protobuf import json_format
 from google.protobuf.struct_pb2 import Struct
 from grpc_health.v1 import health_pb2, health_pb2_grpc
 
-from digitalkin.grpc_servers.exceptions import PermissionDeniedError, ServerError
+from digitalkin.grpc_servers.exceptions import OperationRefusedError, PermissionDeniedError, ServerError
 from digitalkin.grpc_servers.utils.grpc_client_wrapper import GrpcClientWrapper
 from digitalkin.grpc_servers.utils.grpc_error_handler import GrpcErrorHandlerMixin
 from digitalkin.logger import logger
@@ -62,7 +62,6 @@ class GrpcKnowledge(KnowledgeStrategy, GrpcClientWrapper, GrpcErrorHandlerMixin)
         self.service_name = "ContextService"
         self._init_channel(client_config)
         self.stub = self._get_or_create_stub(context_service_pb2_grpc.ContextServiceStub)
-        logger.debug("Channel client 'Knowledge' initialized successfully")
 
     async def close(self) -> None:
         """Release this instance's pooled gRPC channel ref."""
@@ -151,10 +150,9 @@ class GrpcKnowledge(KnowledgeStrategy, GrpcClientWrapper, GrpcErrorHandlerMixin)
                 raise
             except ServerError as e:
                 msg = f"Failed to search the knowledge base: {e}"
-                logger.error(msg)
                 raise KnowledgeServiceError(msg) from e
 
-            logger.debug("Knowledge search returned %d document(s)", len(response.results))
+            logger.debug("%d documents found by the knowledge search", len(response.results))
             return [self._proto_to_citation(citation) for citation in response.results]
 
     async def get_connection_tools(self, connection_id: str) -> ConnectionToolset:
@@ -184,7 +182,9 @@ class GrpcKnowledge(KnowledgeStrategy, GrpcClientWrapper, GrpcErrorHandlerMixin)
         )
         result = response.result
         if result.WhichOneof("outcome") != "toolset":
-            raise ConnectionToolError(result.error.code, result.error.message)
+            raise ConnectionToolError(result.error.code, result.error.message) from OperationRefusedError(
+                result.error.code, f"{result.error.code}: {result.error.message}"
+            )
         toolset = result.toolset
         return ConnectionToolset(
             connection_id=toolset.connection_id,
@@ -232,7 +232,9 @@ class GrpcKnowledge(KnowledgeStrategy, GrpcClientWrapper, GrpcErrorHandlerMixin)
         )
         result = response.result
         if result.WhichOneof("outcome") != "output":
-            raise ConnectionToolError(result.error.code, result.error.message)
+            raise ConnectionToolError(result.error.code, result.error.message) from OperationRefusedError(
+                result.error.code, f"{result.error.code}: {result.error.message}"
+            )
         output = result.output
         structured_content = None
         # Decoded only in place of the text, which repeats it; off the event loop past 64 KiB (about 5 ms).
@@ -302,5 +304,4 @@ class GrpcKnowledge(KnowledgeStrategy, GrpcClientWrapper, GrpcErrorHandlerMixin)
                 raise
             except ServerError as e:
                 msg = f"{method} failed: {e}"
-                logger.error(msg)
                 raise KnowledgeServiceError(msg) from e

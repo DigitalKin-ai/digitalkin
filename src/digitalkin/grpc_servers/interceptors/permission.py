@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Any
 import grpc
 import grpc.aio
 
+from digitalkin.debug_value import DebugValue
 from digitalkin.grpc_servers.exceptions import PermissionDeniedError
 from digitalkin.logger import logger
 
@@ -103,13 +104,11 @@ class PermissionClientInterceptor(grpc.aio.UnaryUnaryClientInterceptor):
         except Exception as exc:
             if not isinstance(exc, grpc.aio.AioRpcError) or exc.code() != grpc.StatusCode.PERMISSION_DENIED:
                 # The caller awaits the same call and gets the same error.
-                # TODO(validate): CLIENT-REFUSED-CALL-SURFACES a call grpc refuses before starting fails its caller
-                logger.debug("[VALIDATE CLIENT-REFUSED-CALL-SURFACES] call failed in the interceptor: %r", exc)
                 return call
             method = client_call_details.method
             method_name = method.decode() if isinstance(method, bytes) else method
             details = exc.details() or ""
-            logger.warning("permission denied on %s: %s", method_name, details)
+            logger.warning("Permission denied by %s: %s", method_name, DebugValue.visible(details) or "no reason given")
             return _DeniedUnaryUnaryCall(method_name, details)
         return call
 
@@ -151,9 +150,8 @@ class PermissionStreamClientInterceptor(grpc.aio.UnaryStreamClientInterceptor):
                     raise
                 method = client_call_details.method
                 method_name = method.decode() if isinstance(method, bytes) else method
-                logger.warning("permission denied on %s: %s", method_name, e.details() or "")
-                # TODO(validate): PERM-STREAM a PERMISSION_DENIED server-stream surfaces as PermissionDeniedError
-                logger.info("[VALIDATE PERM-STREAM] %s stream denied -> PermissionDeniedError", method_name)
+                reason = DebugValue.visible(e.details() or "")
+                logger.warning("Permission denied by %s: %s", method_name, reason or "no reason given")
                 msg = f"[{method_name}] {e.details() or 'permission denied'}"
                 raise PermissionDeniedError(msg) from e
             finally:

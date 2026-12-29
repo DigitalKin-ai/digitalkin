@@ -61,7 +61,7 @@ class CommunicationStrategy(BaseStrategy, ABC):
         module_port: int,
         *,
         module_id: str,
-        llm_format: bool = False,
+        llm_format: bool = False,  # ruff: ignore[unused-method-argument]
     ) -> dict[str, Any]:
         """Get the module's config-setup JSON schema (the fields a caller fills at setup/update).
 
@@ -78,11 +78,10 @@ class CommunicationStrategy(BaseStrategy, ABC):
             The config-setup JSON schema, or ``{}`` when unavailable.
         """
         logger.debug(
-            "get_module_config_schema not implemented for %s (%s:%d, llm_format=%s); content validation skipped",
+            "Setup content of module %s at %s:%d not validated: no config schema is read in this mode",
             module_id,
             module_address,
             module_port,
-            llm_format,
         )
         return {}
 

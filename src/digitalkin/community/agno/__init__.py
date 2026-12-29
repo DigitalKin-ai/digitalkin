@@ -59,6 +59,7 @@ from digitalkin.community.agno.hitl import (
     PausedRunRecord,
     PausedRunStore,
 )
+from digitalkin.community.agno.log_filter import ReportedToolFailureFilter
 from digitalkin.community.agno.models import (
     AgUiRunInput,
     AgUiStreamInput,
@@ -66,6 +67,15 @@ from digitalkin.community.agno.models import (
     ToolCallMetadata,
     ToolOutputMetadata,
 )
+from digitalkin.logger import LoggerFactory
+
+# agno installs its handlers when it is imported (above) and only changes levels afterwards.
+# ruff: disable[non-empty-init-module]
+LoggerFactory.adopt_library("agno")
+LoggerFactory.adopt_library("agno-team")
+LoggerFactory.adopt_library("agno-workflow")
+ReportedToolFailureFilter.install()
+# ruff: enable[non-empty-init-module]
 
 __all__ = [
     "HITL_STORAGE_CONFIG",

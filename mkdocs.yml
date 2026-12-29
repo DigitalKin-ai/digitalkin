@@ -8,8 +8,6 @@ site_dir: "site"
 watch: [mkdocs.yml, README.md, src]
 copyright: Copyright &copy; 2025 Digitalkin
 edit_uri: edit/main/docs/
-exclude_docs: |
-  validation_checklist.md
 validation:
   nav:
     omitted_files: warn

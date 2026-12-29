@@ -10,7 +10,6 @@ from pydantic import BaseModel
 
 from digitalkin.community.agno.toolkits.graph.models import ProblemOut
 from digitalkin.exceptions import DigitalKinError
-from digitalkin.logger import logger
 
 
 class InvalidReason(StrEnum):
@@ -110,12 +109,6 @@ class Problems:
         """
         if self.first is None:
             return
-        # TODO(validate): GRAPH-TOOLKIT-ALL-PROBLEMS every refused operation of a call is listed in problems
-        logger.info(
-            "[VALIDATE GRAPH-TOOLKIT-ALL-PROBLEMS] %d operation(s) refused: %s",
-            len(self.items),
-            [p.field for p in self.items],
-        )
         self.first.problems = self.items
         raise self.first
 

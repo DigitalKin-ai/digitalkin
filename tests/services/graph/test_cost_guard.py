@@ -9,7 +9,6 @@ was also sent to the live shard: the two agree.
 """
 
 import json
-import logging
 from typing import Any, ClassVar
 
 import pyoxigraph as ox
@@ -430,7 +429,6 @@ class TestQueryEntryPoints:
         message: str,
         hints: list[str],
     ) -> None:
-        logs.set_level(logging.INFO, logger="digitalkin")
         frames: list[graph_dto_pb2.QueryResponse] = []
         with pytest.raises(QueryRefusedError) as info:
             frames.extend([f async for f in recorded.query(Guarded.request(sparql))])
@@ -442,9 +440,6 @@ class TestQueryEntryPoints:
         assert frames == []
         assert recorded.started == []
         assert (recorded.db.running, recorded.db.places) == (0, {})
-        assert Build.logged(logs, "GRAPH-COST-GUARD-QUERY") == [
-            f"[VALIDATE GRAPH-COST-GUARD-QUERY] query refused: {message}"
-        ]
 
     async def test_check_only_applies_the_guard_without_running(self, recorded: RecordingGraph) -> None:
         with pytest.raises(QueryRefusedError) as info:
@@ -511,9 +506,8 @@ class TestGateEntryPoints:
 
     @pytest.mark.parametrize("rule", GATES.keys())
     async def test_register_gates_refuses_a_costly_gate_and_registers_nothing(
-        self, recorded: RecordingGraph, logs: pytest.LogCaptureFixture, rule: str
+        self, recorded: RecordingGraph, rule: str
     ) -> None:
-        logs.set_level(logging.INFO, logger="digitalkin")
         sparql, message = self.GATES[rule]
         fine = Guarded.gate("FINE", f"SELECT ?a WHERE {{ GRAPH {{{{data}}}} {{ ?a {Iri.P} ?b }} }}")
         with pytest.raises(DefinitionInvalidError) as info:
@@ -526,15 +520,11 @@ class TestGateEntryPoints:
             [],
         )
         assert recorded.db.gate_sets == {}
-        assert Build.logged(logs, "GRAPH-COST-GUARD-GATE") == [
-            f"[VALIDATE GRAPH-COST-GUARD-GATE] gate WIDE refused: {message}"
-        ]
 
     @pytest.mark.parametrize("rule", GATES.keys())
     async def test_a_costly_call_gate_refuses_the_write_and_writes_nothing(
-        self, recorded: RecordingGraph, logs: pytest.LogCaptureFixture, rule: str
+        self, recorded: RecordingGraph, rule: str
     ) -> None:
-        logs.set_level(logging.INFO, logger="digitalkin")
         sparql, message = self.GATES[rule]
         before = await recorded.snapshot()
         write = Build.patch("g", graph_enums_pb2.USERS, ("c", "q", "d"))
@@ -547,9 +537,6 @@ class TestGateEntryPoints:
             [],
         )
         assert await recorded.snapshot() == before
-        assert Build.logged(logs, "GRAPH-COST-GUARD-GATE") == [
-            f"[VALIDATE GRAPH-COST-GUARD-GATE] gate WIDE refused: {message}"
-        ]
 
     async def test_the_focus_gate_of_the_service_example(self, recorded: RecordingGraph) -> None:
         refused = Guarded.gate(
@@ -621,10 +608,7 @@ class TestUpdateEntryPoint:
     }
 
     @pytest.mark.parametrize("name", UPDATES.keys())
-    async def test_a_costly_where_is_refused_and_nothing_is_written(
-        self, recorded: RecordingGraph, logs: pytest.LogCaptureFixture, name: str
-    ) -> None:
-        logs.set_level(logging.INFO, logger="digitalkin")
+    async def test_a_costly_where_is_refused_and_nothing_is_written(self, recorded: RecordingGraph, name: str) -> None:
         update, message, hints = self.UPDATES[name]
         before = await recorded.snapshot()
         with pytest.raises(QueryRefusedError) as info:
@@ -635,9 +619,6 @@ class TestUpdateEntryPoint:
             hints,
         )
         assert await recorded.snapshot() == before
-        assert Build.logged(logs, "GRAPH-COST-GUARD-UPDATE") == [
-            f"[VALIDATE GRAPH-COST-GUARD-UPDATE] update refused: {message}"
-        ]
 
     async def test_a_where_after_another_operation_is_refused_before_its_cost_is_weighed(
         self, recorded: RecordingGraph
@@ -717,10 +698,7 @@ class TestGeneratedGates:
         gates = EmbeddedBuiltins(triples).gates
         assert (name, len(gates), self.refused(gates)) == (name, count, [])
 
-    def test_a_node_level_gate_tests_the_focus_which_a_bind_does_not_connect(
-        self, logs: pytest.LogCaptureFixture
-    ) -> None:
-        logs.set_level(logging.INFO, logger="digitalkin")
+    def test_a_node_level_gate_tests_the_focus_which_a_bind_does_not_connect(self) -> None:
         expr = f'(!isLiteral(?value) && EXISTS {{ VALUES ?c {{ {Iri.C} }} ?value a ?c }} && ?value != "?value")'
         sparql = SparqlText.value_gate(f"{{ ?tx {Iri.P} ?focus }}", None, expr)
         assert sparql == (
@@ -729,9 +707,6 @@ class TestGeneratedGates:
             '?focus a ?c } && ?focus != "?value"))) } }'
         )
         assert GraphChecks.cost_guard(EmbeddedSparql.PLACEHOLDER.sub("<urn:dk:placeholder>", sparql)) is None
-        assert Build.logged(logs, "GRAPH-COST-GUARD-GENERATED") == [
-            f"[VALIDATE GRAPH-COST-GUARD-GENERATED] node-level gate reads ?focus, not a BIND of it: {expr}"
-        ]
 
     def test_a_gate_over_a_path_keeps_its_value_variable(self) -> None:
         sparql = SparqlText.value_gate(f"{{ ?focus a {Iri.C} }}", Iri.P, "isLiteral(?value)")

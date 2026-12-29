@@ -20,6 +20,7 @@ mapped into estimate units, the units Agno sizes the kept tail in.
 from __future__ import annotations
 
 import asyncio
+import logging
 import math
 from dataclasses import dataclass, field
 from enum import Enum
@@ -37,6 +38,7 @@ from typing_extensions import override
 from digitalkin.community.agno.safe_litellm import SafeLiteLLM
 from digitalkin.community.litellm import LiteLLMRegistry
 from digitalkin.logger import logger
+from digitalkin.modules.tool_error import ToolError
 
 if TYPE_CHECKING:
     from agno.models.base import Model
@@ -109,20 +111,19 @@ class TokenCalibration:
         """
         if not isinstance(value, list | tuple):
             if value is not None:
-                # TODO(validate): CALIBRATION-STORED-MALFORMED a foreign token_samples value is dropped, never raised
-                logger.warning("[VALIDATE CALIBRATION-STORED-MALFORMED] Stored token_samples dropped: %.100r", value)
+                logger.warning("Stored token samples dropped: a list was expected, not %s", type(value).__name__)
             return cls()
-        samples: list[tuple[int, int]] = []
-        for pair in value:
-            if (
-                isinstance(pair, list | tuple)
-                and len(pair) == 2  # ruff: ignore[magic-value-comparison]
-                and all(isinstance(count, int | float) and 0 < count < math.inf for count in pair)
-            ):
-                samples.append((int(pair[0]), int(pair[1])))
-            else:
-                # TODO(validate): CALIBRATION-STORED-MALFORMED a malformed stored sample is dropped, never raised
-                logger.warning("[VALIDATE CALIBRATION-STORED-MALFORMED] Stored token sample dropped: %.100r", pair)
+        samples = [
+            (int(pair[0]), int(pair[1]))
+            for pair in value
+            if isinstance(pair, list | tuple)
+            and len(pair) == 2  # ruff: ignore[magic-value-comparison]
+            and all(isinstance(count, int | float) and 0 < count < math.inf for count in pair)
+        ]
+        if len(samples) < len(value):
+            logger.warning(
+                "Stored token samples dropped: %d of %d are not pairs of counts", len(value) - len(samples), len(value)
+            )
         return cls(samples[-cls.max_samples :])
 
     def add(self, estimated: int, provider: int) -> None:
@@ -310,6 +311,8 @@ class HistoryCompactor:
         # The provider's count of the last response, and the history last folded because of it.
         self._last_provider_tokens: int | None = None
         self._outgrown: tuple[Any, ...] | None = None
+        # Type of the last failed view: a history that cannot be folded fails at each model call of the run.
+        self._failed: type[Exception] | None = None
         # One model can serve concurrent calls; two of them must not both fold the same history.
         self._lock = asyncio.Lock()
 
@@ -419,11 +422,11 @@ class HistoryCompactor:
         registry = LiteLLMRegistry.shared()
         try:
             await registry.initialize_many([settings.summary_model])
-        except Exception:
+        except Exception as error:
             logger.warning(
-                "Summary model %s unavailable from the LiteLLM proxy, the agent's model will write summaries",
+                "Summary model %s could not be loaded from the LiteLLM proxy: the agent's model writes the summaries",
                 settings.summary_model,
-                exc_info=True,
+                exc_info=ToolError.redact_exception(error),
             )
             return None
         return registry.try_get(settings.summary_model)
@@ -564,14 +567,13 @@ class HistoryCompactor:
                     self._measured.add(signature)
                     in_context = self._apply(history, record)
                     tokens = await asyncio.to_thread(count_tokens, [*prefix, *in_context], tools, self.model_id)
-                    logger.info(
-                        "History measured: session=%s model=%s estimated=%d provider=%d messages=%d threshold=%d",
+                    logger.debug(
+                        "History of session %s: %d messages, about %d tokens for model %s, folded from %s",
                         self.session_id,
-                        self.model_id,
-                        tokens,
-                        self._calibration.provider_tokens(tokens),
                         len(history),
-                        self.threshold_tokens,
+                        tokens,
+                        self.model_id,
+                        self.compaction.compact_at_tokens,
                     )
                     if self.compaction.should_compact(in_context, context_tokens=tokens):
                         record = await self._fold(prefix, history, in_context, tools, tokens, run_response) or record
@@ -583,10 +585,8 @@ class HistoryCompactor:
                     # Folded at most once per history: a run whose own messages fill the context
                     # would otherwise be summarized on every call.
                     self._outgrown = signature
-                    # TODO(validate): COMPACTION-MID-RUN-FOLD a tool loop past the threshold folds the history mid-run
-                    logger.info(
-                        "[VALIDATE COMPACTION-MID-RUN-FOLD] Run outgrew the threshold, folding mid-run: "
-                        "session=%s model=%s provider=%d threshold=%d",
+                    logger.debug(
+                        "Folding the history of session %s mid-run: model %s counted %d tokens, the threshold is %d",
                         self.session_id,
                         self.model_id,
                         self._last_provider_tokens,
@@ -596,13 +596,18 @@ class HistoryCompactor:
                         await self._fold(prefix, history, self._apply(history, record), tools, None, run_response)
                         or record
                     )
-        except Exception:
-            logger.exception(
-                "History compaction failed, sending the history uncompacted: session=%s model=%s",
+        except Exception as error:
+            # Without its text, which can quote the history.
+            logger.log(
+                logging.DEBUG if self._failed is type(error) else logging.ERROR,
+                "History of session %s could not be compacted: it is sent whole to model %s",
                 self.session_id,
                 self.model_id,
+                exc_info=ToolError.bare_exception(error),
             )
+            self._failed = type(error)
             return messages
+        self._failed = None
         return [*prefix, *self._apply(history, record), *current]
 
     async def force_fold(
@@ -628,8 +633,13 @@ class HistoryCompactor:
             async with self._lock:
                 in_context = self._apply(history, await self._load())
                 new_record = await self._fold(prefix, history, in_context, tools, None, run_response)
-        except Exception:
-            logger.exception("Forced history compaction failed: session=%s model=%s", self.session_id, self.model_id)
+        except Exception as error:
+            logger.error(
+                "History of session %s could not be folded after model %s refused its length",
+                self.session_id,
+                self.model_id,
+                exc_info=ToolError.bare_exception(error),
+            )
             return None
         if new_record is None:
             return None
@@ -654,17 +664,7 @@ class HistoryCompactor:
         if provider_tokens <= 0:
             return
         self._last_provider_tokens = provider_tokens
-        if self._calibrated:
-            return
-        if not calibrate:
-            # TODO(validate): CALIBRATION-SKIP-FALLBACK a fallback model's count never calibrates the session
-            logger.info(
-                "[VALIDATE CALIBRATION-SKIP-FALLBACK] Fallback response not used to calibrate: "
-                "session=%s model=%s provider=%d",
-                self.session_id,
-                self.model_id,
-                provider_tokens,
-            )
+        if self._calibrated or not calibrate:
             return
         self._calibrated = True
         try:  # ruff: ignore[too-many-statements-in-try-clause]
@@ -680,20 +680,19 @@ class HistoryCompactor:
                 stored = await self.db.get_compaction_record(self.session_id) or {}
                 stored["token_samples"] = [list(sample) for sample in self._calibration.samples]
                 await self.db.upsert_compaction_record(self.session_id, stored)
-            logger.info(
-                "Token estimate calibrated: session=%s model=%s estimated=%d provider=%d slope_overhead=%s",
+            logger.debug(
+                "Token estimate of session %s calibrated: %d estimated, %d counted by model %s",
                 self.session_id,
-                self.model_id,
                 estimated,
                 provider_tokens,
-                self._calibration.fit(),
+                self.model_id,
             )
-        except Exception:
+        except Exception as error:
             logger.warning(
-                "Token estimate calibration failed: session=%s model=%s",
+                "Token estimate of session %s not calibrated on model %s",
                 self.session_id,
                 self.model_id,
-                exc_info=True,
+                exc_info=ToolError.bare_exception(error),
             )
 
     def _scale(self) -> None:
@@ -782,14 +781,13 @@ class HistoryCompactor:
         self._record = new_record
         # That count was for the unfolded request.
         self._last_provider_tokens = None
-        stored = await self.db.upsert_compaction_record(self.session_id, self._stored())
+        await self.db.upsert_compaction_record(self.session_id, self._stored())
         logger.info(
-            "History compacted: session=%s model=%s messages=%d tokens %s -> %s stored=%s",
+            "History of session %s compacted for model %s: %d messages summarized, from %s to %s tokens",
             self.session_id,
             self.model_id,
             new_record.messages_compacted,
             new_record.tokens_before,
             new_record.tokens_after,
-            stored,
         )
         return new_record

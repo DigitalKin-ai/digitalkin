@@ -186,14 +186,17 @@ class TestDirectAdmission:
 class TestQueuedAdmission:
     """``MAX_QUEUED_TASKS>0``: a gate of running + queued places, then the wait for an execution slot."""
 
-    async def test_running_queued_and_refused(self, rig: Rig) -> None:
+    async def test_running_queued_and_refused(self, rig: Rig, caplog: pytest.LogCaptureFixture) -> None:
         rig.settings(max_concurrent=1, max_queued=1, admission=0.05, queue_slot=5.0)
         manager = rig.manager(LocalTaskManager)
-        running = await rig.spawn(manager, "running", hold=True)
-        queued = rig.module("queued")
-        queued.body = queued.gate.wait
-        queued_call = asyncio.create_task(manager.create_task("queued", "missions:alpha", queued, queued.launch()))
-        await rig.until(lambda: SlotLedger.free(manager) == (0, 0, 1, 1))
+        with caplog.at_level(logging.INFO, logger="digitalkin"):
+            running = await rig.spawn(manager, "running", hold=True)
+            assert [m for m in caplog.messages if "queued" in m] == [], "a task that finds a free slot is not queued"
+            queued = rig.module("queued")
+            queued.body = queued.gate.wait
+            queued_call = asyncio.create_task(manager.create_task("queued", "missions:alpha", queued, queued.launch()))
+            await rig.until(lambda: SlotLedger.free(manager) == (0, 0, 1, 1))
+        assert [m for m in caplog.messages if "queued" in m] == ["Task queued: all 1 slots are busy, 1 tasks waiting"]
 
         refused_module = rig.module("refused")
         coro = refused_module.launch()
@@ -217,6 +220,37 @@ class TestQueuedAdmission:
             await queued.entered.wait()
         await rig.finish(manager, "queued", queued)
         assert SlotLedger.free(manager) == (1, 2, 0, 0)
+
+    @pytest.mark.parametrize("max_queued", [0, 1], ids=["direct", "queued"])
+    async def test_few_slots_left_is_logged_when_it_begins_not_at_every_task(
+        self, rig: Rig, caplog: pytest.LogCaptureFixture, max_queued: int
+    ) -> None:
+        """10 slots, the threshold at 2 free: one line per fall below it."""
+        rig.settings(max_concurrent=10, max_queued=max_queued)
+        manager = rig.manager(LocalTaskManager)
+        with caplog.at_level(logging.WARNING, logger="digitalkin"):
+            modules = {f"t{n}": await rig.spawn(manager, f"t{n}", hold=True) for n in range(8)}
+            assert caplog.messages == []
+
+            for name in ("t8", "t9"):
+                modules[name] = await rig.spawn(manager, name, hold=True)
+            assert caplog.messages == ["Few task slots left: 1 of 10 free"]
+
+            # Back to the threshold, not above it: still the same shortage.
+            for name in ("t8", "t9"):
+                await rig.finish(manager, name, modules.pop(name))
+            modules["again"] = await rig.spawn(manager, "again", hold=True)
+            assert len(caplog.messages) == 1
+
+            # Above it, then below again: a new shortage.
+            for name in ("t6", "t7", "again"):
+                await rig.finish(manager, name, modules.pop(name))
+            for name in ("u6", "u7", "u8"):
+                modules[name] = await rig.spawn(manager, name, hold=True)
+            assert caplog.messages == ["Few task slots left: 1 of 10 free"] * 2
+
+        for name, module in modules.items():
+            await rig.finish(manager, name, module)
 
     async def test_a_queued_task_gives_its_gate_place_back_when_no_slot_comes(self, rig: Rig) -> None:
         rig.settings(max_concurrent=1, max_queued=1, task_wait=4.0, admission=3.0, queue_slot=0.05)
@@ -878,10 +912,8 @@ class TestCancelWhenTheSignalDoesNotWork:
         assert not task.done()
         assert "stubborn" in manager.tasks_sessions
         assert SlotLedger.free(manager)[0] == 0
-        assert [
-            r.getMessage()
-            for r in caplog.records
-            if "CANCEL-ABANDONED" in r.getMessage() and "stubborn" in r.getMessage()
+        assert [(r.getMessage(), r.task_id) for r in caplog.records] == [  # type: ignore[attr-defined]
+            ("Task still running 0.1 s after the forced cancel; abandoned with its session and slot", "stubborn")
         ]
 
         # The task's own end releases what the abandoned call left.
@@ -917,7 +949,9 @@ class TestCancelWhenTheSignalDoesNotWork:
         await rig.until(lambda: "stubborn" not in manager.tasks_sessions)
         assert SlotLedger.free(manager) == (1, 1, 0, 0)
 
-    async def test_shutdown_goes_on_past_a_task_that_ignores_cancellation(self, rig: Rig) -> None:
+    async def test_shutdown_goes_on_past_a_task_that_ignores_cancellation(
+        self, rig: Rig, caplog: pytest.LogCaptureFixture
+    ) -> None:
         """The stubborn task does not hold the shutdown: its session is cleaned and the call returns."""
         rig.settings(max_concurrent=2)
         manager = rig.manager(LocalTaskManager)
@@ -927,9 +961,15 @@ class TestCancelWhenTheSignalDoesNotWork:
         await stubborn.entered.wait()
 
         started = time.monotonic()
-        await asyncio.wait_for(manager.shutdown("missions:ops", grace_period=0.1), timeout=5.0)
+        with caplog.at_level(logging.DEBUG, logger="digitalkin"):
+            await asyncio.wait_for(manager.shutdown("missions:ops", grace_period=0.1), timeout=5.0)
 
         assert time.monotonic() - started < 0.6
+        # The logs of a task carry its own mission, not the one the shutdown was called with.
+        of_tasks = [r for r in caplog.records if r.module == "base_task_manager" and "task_id" in vars(r)]
+        assert "Task still running 0.1 s after its cancel; forcing it" in [r.getMessage() for r in of_tasks]
+        assert "Sending signal cancel" in [r.getMessage() for r in of_tasks]
+        assert {r.mission_id for r in of_tasks} == {"missions:alpha"}  # type: ignore[attr-defined]
         assert [frame[0] for frame in obedient.frames] == ["stream.cancelled", "stream.end"]
         assert manager.tasks_sessions == {}
 

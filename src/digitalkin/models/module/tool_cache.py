@@ -6,7 +6,6 @@ from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel, Field
 
-from digitalkin.logger import logger
 from digitalkin.models.services.registry import ModuleInfo
 from digitalkin.utils.llm_ready_schema import LlmReadySchema
 
@@ -77,13 +76,8 @@ class ToolModuleInfo(ModuleInfo):
             letter or digit.
         """
         slug = re.sub(r"[^a-z0-9]+", "_", name.lower()).strip("_")
-        if slug:
-            return slug
-        # TODO(validate): SLUG-NON-ASCII-NAME a tool named without an ASCII letter or digit gets
-        # 'tool_<hash>__<trigger>' functions, distinct per name, instead of '__<trigger>'
-        slug = f"tool_{hashlib.sha256(name.encode()).hexdigest()[:8]}"
-        logger.debug("[VALIDATE SLUG-NON-ASCII-NAME] Tool name %r has no ASCII letter or digit: slug '%s'", name, slug)
-        return slug
+        # The hash keeps two such names distinct.
+        return slug or f"tool_{hashlib.sha256(name.encode()).hexdigest()[:8]}"
 
     @classmethod
     async def from_module_info(
@@ -118,13 +112,6 @@ class ToolModuleInfo(ModuleInfo):
         if llm_format:
             input_schema = input_schema.get("json_schema", input_schema)
 
-        # TODO(validate): TOOL-INFO-TAGS a resolved tool carries the registry tags of its module (was always [])
-        logger.debug(
-            "[VALIDATE TOOL-INFO-TAGS] Tool '%s' keeps its module tags %s",
-            tool_name,
-            module_info.tags,
-            extra={"setup_id": setup_id},
-        )
         return cls(
             module_id=module_info.module_id,
             module_type=module_info.module_type,
@@ -191,13 +178,6 @@ class ToolModuleInfo(ModuleInfo):
             if "const" not in protocol_prop:
                 continue
             if protocol_prop["const"] in utility_protocols:
-                # TODO(validate): UTILITY-PROTOCOL-BY-VALUE a peer's healthcheck_*/stream.* definition is never an
-                # LLM tool, whatever its $defs key
-                logger.debug(
-                    "[VALIDATE UTILITY-PROTOCOL-BY-VALUE] Utility protocol skipped, not a tool: $defs '%s' %s",
-                    def_name,
-                    def_schema,
-                )
                 continue
 
             inlined = LlmReadySchema.inline_refs({**def_schema, "$defs": defs})
@@ -261,9 +241,6 @@ class ToolCache(BaseModel):
         Returns:
             A new ``ToolCache`` whose ``dynamic`` layer is private to this mission.
         """
-        if dynamic:
-            # TODO(validate): MISSION-VIEW-SEED-COPY two missions seeded from one dict never share later loads
-            logger.debug("[VALIDATE MISSION-VIEW-SEED-COPY] Mission tool layer seeded with a copy of %s", list(dynamic))
         return ToolCache.model_construct(declared=dict(self.declared), dynamic=dict(dynamic or {}))
 
     def add(self, tool_module_info: ToolModuleInfo) -> None:
@@ -272,13 +249,7 @@ class ToolCache(BaseModel):
         Args:
             tool_module_info: Resolved tool module information.
         """
-        setup_id = tool_module_info.setup_id
-        self.declared[setup_id] = tool_module_info
-        logger.debug(
-            "Tool cached (declared): module_id=%s",
-            tool_module_info.module_id,
-            extra={"setup_id": setup_id},
-        )
+        self.declared[tool_module_info.setup_id] = tool_module_info
 
     def add_dynamic(self, tool_module_info: ToolModuleInfo) -> None:
         """Add a runtime-loaded tool to the mission-scoped ``dynamic`` layer.
@@ -286,13 +257,7 @@ class ToolCache(BaseModel):
         Args:
             tool_module_info: Resolved tool module information.
         """
-        setup_id = tool_module_info.setup_id
-        self.dynamic[setup_id] = tool_module_info
-        logger.debug(
-            "Tool cached (dynamic): module_id=%s",
-            tool_module_info.module_id,
-            extra={"setup_id": setup_id},
-        )
+        self.dynamic[tool_module_info.setup_id] = tool_module_info
 
     def get(
         self,

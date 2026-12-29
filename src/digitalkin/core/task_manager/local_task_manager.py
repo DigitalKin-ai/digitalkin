@@ -50,18 +50,9 @@ class LocalTaskManager(BaseTaskManager):
         registered = False
         try:  # ruff: ignore[too-many-statements-in-try-clause]
             async with self._tasks_lock:
-                await self._validate_task_creation(task_id, mission_id, coro)
+                await self._validate_task_creation(task_id, coro)
                 session = self._create_session(task_id, mission_id, module)
                 registered = True
-
-            logger.info(
-                "Creating local task: '%s'",
-                task_id,
-                extra={
-                    "mission_id": mission_id,
-                    "task_id": task_id,
-                },
-            )
 
             async def _finalize() -> None:
                 await self._cleanup_task(task_id, mission_id=mission_id)
@@ -75,11 +66,8 @@ class LocalTaskManager(BaseTaskManager):
             )
             self.tasks[task_id] = task
 
-            logger.info(
-                "Local task created and started: '%s' (total_tasks=%d)",
-                task_id,
-                len(self.tasks),
-                extra={"mission_id": mission_id, "task_id": task_id},
+            logger.debug(
+                "Task started; %d tasks running", len(self.tasks), extra={"mission_id": mission_id, "task_id": task_id}
             )
 
         except Exception:
@@ -90,9 +78,4 @@ class LocalTaskManager(BaseTaskManager):
                 # H2: this call never registered a session (e.g. duplicate task_id) —
                 # undo only THIS call's admission; never touch the live task.
                 self._release_admission()
-            logger.exception(
-                "Failed to create local task: '%s'",
-                task_id,
-                extra={"mission_id": mission_id, "task_id": task_id},
-            )
             raise

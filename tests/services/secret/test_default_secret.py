@@ -29,9 +29,7 @@ class TestDefaultSecret:
         with patch("digitalkin.services.secret.default_secret.logger") as log:
             assert await secret.get_secret() is None
 
-        assert [call.args for call in log.warning.call_args_list] == [
-            ("No secret found for setup_id: %s", "setups:alpha")
-        ]
+        assert [call.args for call in log.debug.call_args_list] == [("Setup %s has no secret", "setups:alpha")]
 
     async def test_the_stored_secret_is_read_back_whole(self) -> None:
         secret = DefaultSecret("missions:alpha", "setups:alpha", "setup_versions:alpha-1")
@@ -111,9 +109,6 @@ class TestSecretShape:
         assert str(refusal.value) == (
             f"A secret is a flat dict of strings, as the secret service answers it; refused: {refused}"
         )
-        assert log.messages(logging.WARNING) == [
-            f"[VALIDATE LOCAL-SECRET-STRINGS] secret of setups:alpha refused: {refused}"
-        ]
         # A secret value never reaches a log line or an error message.
         assert all("sk-kept-out" not in line for line in [str(refusal.value), *log.messages()])
         assert await secret.get_secret() == {"api_key": "previous"}

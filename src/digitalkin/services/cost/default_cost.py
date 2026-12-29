@@ -98,13 +98,19 @@ class DefaultCost(CostStrategy):
         # The CostService refuses a quantity that is negative or not finite (CreateCostRequest rules).
         if not math.isfinite(quantity) or quantity < 0:
             msg = f"Cost {name} refused: quantity {quantity} is not a finite number >= 0"
-            # TODO(validate): COST-LOCAL-RULES DefaultCost refuses what the CostService refuses
-            logger.error("[VALIDATE COST-LOCAL-RULES] %s", msg)
+            logger.error(
+                "Cost %s x%s (config %s) not recorded: its quantity is not a finite number >= 0",
+                name,
+                quantity,
+                cost_config_name,
+            )
             raise CostServiceError(msg)
         cost_config = self.config.get(cost_config_name)
         if cost_config is None:
             msg = f"Cost config {cost_config_name} not found in the configuration."
-            logger.error(msg)
+            logger.error(
+                "Cost %s x%s (config %s) not recorded: its config is unknown", name, quantity, cost_config_name
+            )
             raise CostServiceError(msg)
         cost_data = CostData.model_validate({
             "name": name,
@@ -120,9 +126,19 @@ class DefaultCost(CostStrategy):
             self.db[cost_data.mission_id] = []
         if cost_data.name in [cost.name for cost in self.db[cost_data.mission_id]]:
             msg = f"Cost with name {cost_data.name} already exists in mission {cost_data.mission_id}"
-            logger.error(msg)
+            # A warning: nothing is billed here, and the cost service itself records several costs of one name.
+            logger.warning(
+                "Cost %s x%s (config %s) not recorded: the local cost service holds one cost of a name per mission",
+                name,
+                quantity,
+                cost_config_name,
+            )
             raise CostServiceError(msg)
         self.db[cost_data.mission_id].append(cost_data)
+        limit = self._limits.get(cost_config_name)
+        within = (
+            limit is not None and self._accumulated.get(f"{cost_config_name}_{limit.limit_type}", 0) <= limit.max_value
+        )
         # Recorded usage counts against the limits check_limit reads.
         self._accumulated[f"{cost_config_name}_quantity"] = (
             self._accumulated.get(f"{cost_config_name}_quantity", 0) + quantity
@@ -130,19 +146,19 @@ class DefaultCost(CostStrategy):
         self._accumulated[f"{cost_config_name}_amount"] = (
             self._accumulated.get(f"{cost_config_name}_amount", 0) + cost_data.cost
         )
-        # TODO(validate): COST-USAGE-ACCUMULATED a recorded cost consumes the limit of its config
-        logger.debug("[VALIDATE COST-USAGE-ACCUMULATED] %s usage: %s", cost_config_name, self._accumulated)
-        limit = self._limits.get(cost_config_name)
-        if limit is not None and self._accumulated[f"{cost_config_name}_{limit.limit_type}"] > limit.max_value:
+        if (
+            limit is not None
+            and within
+            and (reached := self._accumulated[f"{cost_config_name}_{limit.limit_type}"]) > limit.max_value
+        ):
             # A cost already spent is recorded whatever its limit: dropping it would under-bill. The SDK enforces
-            # no limit: a module that wants one calls check_limit before spending.
-            # TODO(validate): COST-LIMIT-PASSED a cost past its limit is recorded and reported, never dropped
+            # no limit: a module that wants one calls check_limit before spending. Told once, by the cost passing it.
             logger.warning(
-                "[VALIDATE COST-LIMIT-PASSED] cost %s recorded past the %s limit of %s: %s > %s",
+                "Cost %s recorded past the %s limit of %s: %s > %s",
                 cost_data.name,
                 limit.limit_type,
                 cost_config_name,
-                self._accumulated[f"{cost_config_name}_{limit.limit_type}"],
+                reached,
                 limit.max_value,
                 extra={"mission_id": self.mission_id},
             )
@@ -174,18 +190,11 @@ class DefaultCost(CostStrategy):
         Returns:
             list[CostData]: The matching costs, empty when the mission has none.
         """
-        costs = [
+        return [
             cost
             for cost in self.db.get(self.mission_id, [])
             if (not names or cost.name in names) and (not cost_types or cost.cost_type.name in cost_types)
         ]
-        logger.info(
-            "default costs AND-filtered: names=%s types=%s matched=%d",
-            names,
-            cost_types,
-            len(costs),
-        )
-        return costs
 
     async def get_cost_config(self) -> list[CostConfig]:
         """Get cost configuration from in-memory config.
@@ -210,9 +219,6 @@ class DefaultCost(CostStrategy):
         names = [config.cost_name for config in configs]
         if len(set(names)) != len(names) or not all(math.isfinite(c.rate) and c.rate > 0 for c in configs):
             msg = f"Cost configuration refused: names must be unique and rates finite > 0: {configs}"
-            # TODO(validate): COST-LOCAL-RULES DefaultCost refuses what the CostService refuses
-            logger.error("[VALIDATE COST-LOCAL-RULES] %s", msg)
             raise CostServiceError(msg)
         self.config = {config.cost_name: config for config in configs}
-        logger.debug("Cost configs stored in memory: %s", self.config)
         return True

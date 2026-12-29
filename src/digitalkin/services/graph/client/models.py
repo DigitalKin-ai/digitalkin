@@ -5,7 +5,6 @@ from typing import Any, Self
 
 from pydantic import BaseModel, ConfigDict, ValidationError, model_validator
 
-from digitalkin.logger import logger
 from digitalkin.services.graph.client.enums import (
     AclEntryOrigin,
     AclEntryState,
@@ -55,8 +54,6 @@ class GraphModel(BaseModel):
             error = e.errors()[0].get("ctx", {}).get("error")
             if not isinstance(error, GraphInvalidRequestError):
                 raise
-            # TODO(validate): GRAPH-MODEL-INVALID-REQUEST a bad AclEntry or GraphSelection is GraphInvalidRequestError
-            logger.info("[VALIDATE GRAPH-MODEL-INVALID-REQUEST] %s refused: %s", type(self).__name__, error)
             raise error from None
 
 

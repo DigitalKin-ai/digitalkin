@@ -17,6 +17,7 @@ from typing import Any, ClassVar
 import grpc
 import grpc.aio
 
+from digitalkin.debug_value import DebugValue
 from digitalkin.grpc_servers.exceptions import (
     CircuitOpenError,
     PermissionDeniedError,
@@ -27,7 +28,7 @@ from digitalkin.grpc_servers.interceptors.permission import (
     PermissionClientInterceptor,
     PermissionStreamClientInterceptor,
 )
-from digitalkin.grpc_servers.interceptors.request_ids import RequestIdClientInterceptor
+from digitalkin.grpc_servers.interceptors.request_ids import RequestContext, RequestIdClientInterceptor
 from digitalkin.grpc_servers.utils.circuit_breaker import CircuitBreaker
 from digitalkin.logger import logger
 from digitalkin.models.grpc_servers.models import ClientConfig
@@ -48,6 +49,10 @@ class GrpcClientWrapper:
 
     stub: Any
     service_name: str = "UnknownService"  # Override in subclasses for better logging
+    # True on a client whose callers log every failed query at a visible level: here it is logged at debug only.
+    caller_logs_failure: bool = False
+    # True on a client whose callers log what an open circuit kept back: here it is logged at debug only.
+    caller_logs_open_circuit: bool = False
     _channel: grpc.aio.Channel | None = None
     _channel_cache_key: str | None = None
     _channel_cache: ClassVar[dict[str, grpc.aio.Channel]] = {}
@@ -71,6 +76,20 @@ class GrpcClientWrapper:
     # responded, so they never trip the breaker. RESOURCE_EXHAUSTED is one of them:
     # the storage service answers it for a deterministic quota refusal.
     _CIRCUIT_FAILURE_CODES: ClassVar[set[grpc.StatusCode]] = _RETRYABLE_CODES | {grpc.StatusCode.UNKNOWN}
+
+    @classmethod
+    def _failure_level(cls, code: grpc.StatusCode) -> int:
+        """Level of the log of a failed call.
+
+        Args:
+            code: Final status of the call.
+
+        Returns:
+            DEBUG for a lookup miss, ERROR when the service failed, WARNING when it refused the request.
+        """
+        if code == grpc.StatusCode.NOT_FOUND:
+            return logging.DEBUG
+        return logging.ERROR if code in cls._CIRCUIT_FAILURE_CODES else logging.WARNING
 
     @staticmethod
     def _build_channel_credentials(config: ClientConfig) -> grpc.ChannelCredentials | None:
@@ -139,8 +158,6 @@ class GrpcClientWrapper:
             PermissionClientInterceptor(),
             PermissionStreamClientInterceptor(),
         ]
-        # TODO(validate): REQUEST-IDS-ON-STREAMS dial-back and M2M Stream calls carry x-task-id/x-setup-id/x-mission-id
-        logger.info("[VALIDATE REQUEST-IDS-ON-STREAMS] channel %s sends request IDs on streaming calls too", cache_key)
         if credentials is not None:
             channel = grpc.aio.secure_channel(
                 config.address,
@@ -204,16 +221,9 @@ class GrpcClientWrapper:
             refs = GrpcClientWrapper._service_refs.pop(self.service_name, 1) - 1
             if refs:
                 GrpcClientWrapper._service_refs[self.service_name] = refs
-            if await GrpcClientWrapper.release_cached_channel(self._channel_cache_key, self._channel):
-                if refs:
-                    # TODO(validate): SERVICE-BREAKER-KEPT closing one of a service's targets keeps its breaker
-                    logger.info(
-                        "[VALIDATE SERVICE-BREAKER-KEPT] %s channel closed, breaker kept for %d holder(s)",
-                        self.service_name,
-                        refs,
-                    )
-                else:
-                    CircuitBreaker.remove(self.service_name)
+            closed = await GrpcClientWrapper.release_cached_channel(self._channel_cache_key, self._channel)
+            if closed and not refs:
+                CircuitBreaker.remove(self.service_name)
         self._channel = None
 
     @classmethod
@@ -261,7 +271,7 @@ class GrpcClientWrapper:
         cls._stub_cache = {k: v for k, v in cls._stub_cache.items() if k[0] != key}
         if channel is None:
             return
-        logger.info("evicted %s with %d holder(s); closed on last release", key, refs)
+        logger.debug("gRPC channel %s replaced at its next use, %d clients still hold the old one", key, refs)
         if refs > 0:
             cls._evicted_refs[channel] = refs
         else:
@@ -283,6 +293,34 @@ class GrpcClientWrapper:
         cls._stub_cache.clear()
         cls._service_refs.clear()
         CircuitBreaker.clear_all()
+
+    def _tell_call(self, query_endpoint: str, request: Any, response: Any, started: float | None) -> None:
+        """Tell at debug what a call sent and, once answered, what it received. The metadata is never shown.
+
+        Args:
+            query_endpoint: rpc name.
+            request: What was sent.
+            response: What came back, None when the call failed (its failure has its own line).
+            started: ``time.perf_counter()`` at the start; None when debug was off or the call was not sent.
+        """
+        if response is None:
+            logger.debug(
+                "Request of the failed gRPC call %s.%s: %s",
+                self.service_name,
+                query_endpoint,
+                DebugValue(request),
+                extra=RequestContext.current(),
+            )
+        elif started is not None:
+            logger.debug(
+                "gRPC call %s.%s done in %.0f ms: sent %s, received %s",
+                self.service_name,
+                query_endpoint,
+                (time.perf_counter() - started) * 1000,
+                DebugValue(request),
+                DebugValue(response),
+                extra=RequestContext.current(),
+            )
 
     async def exec_grpc_query(  # ruff: ignore[complex-structure, too-many-branches, too-many-locals, too-many-statements]
         self,
@@ -327,6 +365,7 @@ class GrpcClientWrapper:
             # M3: validate the method before claiming the half-open probe lock,
             # so a missing method can't escape cb.check() and wedge the breaker.
             msg = f"[gRPC-client:{self.service_name}] RPC method '{query_endpoint}' not found on stub"
+            logger.error("gRPC call %s.%s failed: the service has no such method", self.service_name, query_endpoint)
             raise ServerError(msg)
 
         cb = CircuitBreaker.get_or_create(self.service_name)
@@ -334,12 +373,22 @@ class GrpcClientWrapper:
             probe = cb.check()
         except CircuitOpenError as e:
             error_msg = f"[gRPC-client:{self.service_name}.{query_endpoint}] {e}"
+            e.repeated = not cb.first_refusal(query_endpoint)
+            logger.log(
+                logging.WARNING
+                if not (e.repeated or self.caller_logs_failure or self.caller_logs_open_circuit)
+                else logging.DEBUG,
+                "gRPC call %s.%s not sent: %s; the next ones of this run are told at debug until the service answers",
+                self.service_name,
+                query_endpoint,
+                DebugValue.visible(e),
+            )
+            self._tell_call(query_endpoint, request, None, None)
             raise TransientServerError(error_msg) from e
         epoch = cb.epoch
+        started = time.perf_counter() if DebugValue.enabled() else None
 
         if metadata is None or all(key != "x-idempotency-key" for key, _ in metadata):
-            # TODO(validate): CALL-IDEMPOTENCY-KEY every unary call carries one key on all its attempts
-            logger.debug("[VALIDATE CALL-IDEMPOTENCY-KEY] %s.%s keyed", self.service_name, query_endpoint)
             metadata = (*(metadata or ()), ("x-idempotency-key", uuid.uuid4().hex))
         client_settings = get_client_settings()
         eff_timeout = timeout if timeout is not None else client_settings.timeout
@@ -355,19 +404,11 @@ class GrpcClientWrapper:
                     await asyncio.sleep(backoff_delays[attempt - 1])
                 attempt_timeout = eff_timeout if deadline is None else deadline - time.monotonic()
                 if attempt_timeout is not None and attempt_timeout <= 0 and last_error is not None:
-                    # TODO(validate): SHARED-DEADLINE timeout is one budget for all attempts; spent budget stops retries
-                    logger.info(
-                        "[VALIDATE SHARED-DEADLINE] %s.%s budget spent before attempt %d",
+                    logger.debug(
+                        "gRPC call %s.%s not retried: its deadline of %g s is spent",
                         self.service_name,
                         query_endpoint,
-                        attempt + 1,
-                    )
-                    # TODO(validate): BREAKER-BUDGET-FAILURE a budget spent mid-retries counts once as a failure
-                    logger.info(
-                        "[VALIDATE BREAKER-BUDGET-FAILURE] %s.%s out of budget after %s, counted in the breaker",
-                        self.service_name,
-                        query_endpoint,
-                        last_error.code().name,
+                        eff_timeout,
                     )
                     cb.record_failure(epoch)
                     break  # the budget is spent: surface the last transport error
@@ -375,19 +416,14 @@ class GrpcClientWrapper:
                 try:
                     response = await rpc_method(request, timeout=attempt_timeout, metadata=metadata)
                 except PermissionDeniedError:
-                    # TODO(validate): DENIAL-COUNTS-AS-ANSWER a denial ends a failure streak, closes a half-open circuit
-                    logger.info(
-                        "[VALIDATE DENIAL-COUNTS-AS-ANSWER] %s.%s denied: the peer answered, recorded as a success",
-                        self.service_name,
-                        query_endpoint,
-                    )
-                    cb.record_success(epoch)
+                    cb.record_success(epoch)  # the peer answered
+                    self._tell_call(query_endpoint, request, None, started)
                     raise
                 except grpc.RpcError as e:
                     last_error = e
                     if e.code() in self._RETRYABLE_CODES and attempt < max_retries:
                         logger.warning(
-                            "gRPC transient error on %s.%s [%s] (attempt %d/%d), retrying in %.0fms",
+                            "gRPC call %s.%s failed: [%s], attempt %d of %d, retrying in %.0f ms",
                             self.service_name,
                             query_endpoint,
                             e.code().name,
@@ -395,27 +431,16 @@ class GrpcClientWrapper:
                             max_retries + 1,
                             backoff_delays[attempt] * 1000,
                         )
+                        logger.debug("Text of the failed attempt %d: %s", attempt + 1, DebugValue(e.details()))
                         continue
                     if e.code() in self._CIRCUIT_FAILURE_CODES:
-                        logger.warning(
-                            "circuit-breaker tick: %s.%s [%s]",
-                            self.service_name,
-                            query_endpoint,
-                            e.code().name,
-                        )
                         cb.record_failure(epoch)
                     else:
-                        if e.code() == grpc.StatusCode.RESOURCE_EXHAUSTED:
-                            # TODO(validate): QUOTA-NOT-BREAKER-FAILURE RESOURCE_EXHAUSTED keeps the breaker closed
-                            logger.debug(
-                                "[VALIDATE QUOTA-NOT-BREAKER-FAILURE] %s.%s: quota refusal, the circuit stays closed",
-                                self.service_name,
-                                query_endpoint,
-                            )
                         cb.record_success(epoch)
                     break
                 else:
                     cb.record_success(epoch)
+                    self._tell_call(query_endpoint, request, response, started)
                     return response
 
             if last_error is None:
@@ -426,28 +451,21 @@ class GrpcClientWrapper:
             retried = last_error.code() in self._RETRYABLE_CODES
             suffix = f" (after {max_retries + 1} attempts)" if retried else ""
 
-            log_level = logging.DEBUG if last_error.code() == grpc.StatusCode.NOT_FOUND else logging.ERROR
             logger.log(
-                log_level,
-                "gRPC call failed: %s.%s [%s] %s (%s)",
+                logging.DEBUG if self.caller_logs_failure else self._failure_level(last_error.code()),
+                "gRPC call %s.%s failed: [%s] %s",
                 self.service_name,
                 query_endpoint,
                 status_code,
-                details,
-                type(request).__name__,
+                DebugValue.visible(details),
             )
+            self._tell_call(query_endpoint, request, None, started)
             error_msg = f"[gRPC-client:{self.service_name}.{query_endpoint}] [{status_code}] {details}{suffix}"
             raise (TransientServerError if retried else ServerError)(error_msg) from last_error
         finally:
             # Free the half-open probe this call holds if the loop never resolved it (e.g. CancelledError
             # mid-call or backoff); a call that is not the probe leaves the slot to the probe in flight.
             if probe:
-                # TODO(validate): PROBE-SLOT-OWNER one half-open probe at a time, a cancelled bystander frees nothing
-                logger.info(
-                    "[VALIDATE PROBE-SLOT-OWNER] %s.%s half-open probe ended, its slot freed by its owner only",
-                    self.service_name,
-                    query_endpoint,
-                )
                 cb.release_probe(epoch)
 
     async def exec_grpc_stream(  # ruff: ignore[complex-structure, too-many-branches, too-many-statements]
@@ -485,8 +503,17 @@ class GrpcClientWrapper:
             probe = cb.check()
         except CircuitOpenError as e:
             error_msg = f"[gRPC-client:{self.service_name}.{query_endpoint}] {e}"
+            e.repeated = not cb.first_refusal(query_endpoint)
+            logger.log(
+                logging.WARNING if not (e.repeated or self.caller_logs_open_circuit) else logging.DEBUG,
+                "gRPC call %s.%s not sent: %s; the next ones of this run are told at debug until the service answers",
+                self.service_name,
+                query_endpoint,
+                DebugValue.visible(e),
+            )
             raise ServerError(error_msg) from e
         epoch = cb.epoch
+        began = time.perf_counter() if DebugValue.enabled() else None
 
         client_settings = get_client_settings()
         eff_timeout = timeout if timeout is not None else client_settings.timeout
@@ -505,58 +532,70 @@ class GrpcClientWrapper:
                     and attempt_timeout <= 0
                     and last_error is not None
                 ):
-                    # TODO(validate): SHARED-DEADLINE a stream whose shared budget is spent is not retried
-                    logger.info(
-                        "[VALIDATE SHARED-DEADLINE] %s.%s stream budget spent, no retry",
+                    logger.debug(
+                        "gRPC call %s.%s not retried: its deadline of %g s is spent",
                         self.service_name,
                         query_endpoint,
-                    )
-                    # TODO(validate): BREAKER-BUDGET-STREAM a spent stream budget raises the last error, one failure
-                    logger.info(
-                        "[VALIDATE BREAKER-BUDGET-STREAM] %s.%s out of budget after %s, counted in the breaker",
-                        self.service_name,
-                        query_endpoint,
-                        last_error.code().name,
+                        eff_timeout,
                     )
                     cb.record_failure(epoch)
                     error_msg = (
                         f"[gRPC-client:{self.service_name}.{query_endpoint}] "
                         f"[{last_error.code().name}] {last_error.details()}"
                     )
-                    logger.error("gRPC stream failed: %s", error_msg)
+                    logger.error(
+                        "gRPC call %s.%s failed: [%s] %s",
+                        self.service_name,
+                        query_endpoint,
+                        last_error.code().name,
+                        DebugValue.visible(last_error.details()),
+                    )
+                    self._tell_call(query_endpoint, request, None, began)
                     raise ServerError(error_msg) from last_error
                 call = rpc_method(request, timeout=attempt_timeout, metadata=metadata)
                 started = False
+                frames = 0
                 try:
                     async for frame in call:
                         if not started:
                             cb.record_success(epoch)
                         started = True
+                        frames += 1
                         yield frame
                 except grpc.RpcError as e:
                     last_error = e
                     if not started and e.code() in self._RETRYABLE_CODES and attempt < max_retries:
                         logger.warning(
-                            "gRPC transient error on %s.%s [%s] (attempt %d/%d), retrying",
+                            "gRPC call %s.%s failed: [%s], attempt %d of %d, retrying",
                             self.service_name,
                             query_endpoint,
                             e.code().name,
                             attempt + 1,
                             max_retries + 1,
                         )
+                        logger.debug("Text of the failed attempt %d: %s", attempt + 1, DebugValue(e.details()))
                         continue
                     if e.code() in self._CIRCUIT_FAILURE_CODES:
                         cb.record_failure(epoch)
                     elif not started:
                         cb.record_success(epoch)
                     error_msg = f"[gRPC-client:{self.service_name}.{query_endpoint}] [{e.code().name}] {e.details()}"
-                    logger.error("gRPC stream failed: %s", error_msg)
+                    logger.log(
+                        self._failure_level(e.code()),
+                        "gRPC call %s.%s failed: [%s] %s",
+                        self.service_name,
+                        query_endpoint,
+                        e.code().name,
+                        DebugValue.visible(e.details()),
+                    )
+                    self._tell_call(query_endpoint, request, None, began)
                     raise ServerError(error_msg) from e
                 finally:
                     if not call.done():
                         call.cancel()
                 if not started:
                     cb.record_success(epoch)
+                self._tell_call(query_endpoint, request, f"{frames} messages", began)
                 return
         finally:
             if probe:
@@ -593,8 +632,17 @@ class GrpcClientWrapper:
             probe = cb.check()
         except CircuitOpenError as e:
             error_msg = f"[gRPC-client:{self.service_name}.{query_endpoint}] {e}"
+            e.repeated = not cb.first_refusal(query_endpoint)
+            logger.log(
+                logging.WARNING if not (e.repeated or self.caller_logs_open_circuit) else logging.DEBUG,
+                "gRPC call %s.%s not sent: %s; the next ones of this run are told at debug until the service answers",
+                self.service_name,
+                query_endpoint,
+                DebugValue.visible(e),
+            )
             raise ServerError(error_msg) from e
         epoch = cb.epoch
+        began = time.perf_counter() if DebugValue.enabled() else None
 
         eff_timeout = timeout if timeout is not None else get_client_settings().timeout
         try:
@@ -605,10 +653,18 @@ class GrpcClientWrapper:
             else:
                 cb.record_success(epoch)
             error_msg = f"[gRPC-client:{self.service_name}.{query_endpoint}] [{e.code().name}] {e.details()}"
-            logger.error("gRPC client stream failed: %s", error_msg)
+            logger.log(
+                self._failure_level(e.code()),
+                "gRPC call %s.%s failed: [%s] %s",
+                self.service_name,
+                query_endpoint,
+                e.code().name,
+                DebugValue.visible(e.details()),
+            )
             raise ServerError(error_msg) from e
         else:
             cb.record_success(epoch)
+            self._tell_call(query_endpoint, "a stream of messages", response, began)
             return response
         finally:
             if probe:

@@ -25,13 +25,15 @@ from agno.tools.function import Function, FunctionCall, ToolResult
 from agno.utils import log as agno_log
 from agno.utils.log import agent_logger, set_log_tracebacks, team_logger, workflow_logger
 
-from digitalkin.community.agno.module_toolkit import ModuleToolkit, ReportedToolFailureFilter
+from digitalkin.community.agno.log_filter import ReportedToolCallError
+from digitalkin.community.agno.module_toolkit import ModuleToolkit
 from digitalkin.community.agno.toolkits import DkToolkit
 from digitalkin.mixins.agui_mixin import AgUiRunState
 from digitalkin.models.events import SourceCitation
 from digitalkin.models.module.tool_cache import ToolDefinition, ToolModuleInfo
 from digitalkin.services.communication.exceptions import ToolCallError
 from tests.community.agno.toolkits.toolkit_world import ScriptedCommunication, Wire, World
+from tests.written_log import WrittenLog
 
 pytestmark = [pytest.mark.comp_community]
 
@@ -638,6 +640,16 @@ class TestImages:
         assert "X-Amz-Signature" not in result.content, "a presigned URL expires: the model must not quote it"
         assert "first.png" not in result.content
 
+    async def test_the_line_of_a_call_counts_the_images_only_when_there_are_some(self) -> None:
+        image = Frames.content({"type": "image_url", "image_url": {"url": "https://fs/first.png"}})
+        with WrittenLog(logging.INFO) as log:
+            await Rig([image]).call(query="a")
+            await Rig([Frames.content({"type": "text", "text": "none"})]).call(query="a")
+
+        seen, plain = (line for _level, line in log.lines if " done in " in line)
+        assert seen.endswith(" ms (1 images)")
+        assert plain.endswith(" ms")
+
     async def test_text_only_content_stays_a_plain_string(self) -> None:
         frame = Frames.content({"type": "text", "text": "no image here"})
 
@@ -745,7 +757,7 @@ class TestRelayCustomEvent:
     async def test_a_malformed_message_is_ignored(self, message: dict[str, Any]) -> None:
         world = World()
 
-        await ModuleToolkit._relay_custom_event(world.context, message)
+        await ModuleToolkit._relay_custom_event(world.context, message, "setups:rag")
 
         assert world.sent == []
 
@@ -800,7 +812,7 @@ class TestRelaySources:
         await agent.context.agui_run.cite(agent.context, SourceCitation(url="https://a.io/x"), None)
 
         for message in tool.sent:
-            await ModuleToolkit._relay_custom_event(agent.context, Wire.received(message.model_dump(mode="json")))
+            await ModuleToolkit._relay_custom_event(agent.context, Wire.received(message.model_dump(mode="json")), "setups:rag")
 
         events = agent.sent_events()
         assert {message.root.protocol for message in agent.sent} == {"agui_activity_snapshot"}
@@ -823,7 +835,7 @@ class TestRelaySources:
             {"url": "https://also-ok.io/doc"},
         )
 
-        await ModuleToolkit._relay_custom_event(agent.context, frame)
+        await ModuleToolkit._relay_custom_event(agent.context, frame, "setups:rag")
 
         assert agent.sent_events()[-1]["content"] == {
             "sources": [{"url": "https://ok.io/", "title": "first valid"}, {"url": "https://also-ok.io/doc"}]
@@ -832,7 +844,7 @@ class TestRelaySources:
     async def test_without_an_agent_run_the_snapshot_is_forwarded_for_the_next_relay(self) -> None:
         middle = World()
 
-        await ModuleToolkit._relay_custom_event(middle.context, self._snapshot({"url": "https://a.io/"}))
+        await ModuleToolkit._relay_custom_event(middle.context, self._snapshot({"url": "https://a.io/"}), "setups:rag")
 
         assert middle.sent_events() == [
             {
@@ -861,90 +873,44 @@ class TestRelaySources:
         })
 
         for frame in (plan, no_list, no_content):
-            await ModuleToolkit._relay_custom_event(world.context, frame)
+            await ModuleToolkit._relay_custom_event(world.context, frame, "setups:rag")
 
         assert world.sent == []
 
 
 @pytest.mark.regression
 class TestFailureLogging:
-    """One tool failure is one SDK warning, and agno's traceback of it is dropped (changelog 1.0.7)."""
-
-    @staticmethod
-    def _raise(error: Exception) -> None:
-        raise error
-
-    @staticmethod
-    def _record(error: Exception | None, level: int = logging.ERROR) -> logging.LogRecord:
-        exc_info = None
-        if error is not None:
-            try:
-                raise error
-            except type(error):
-                exc_info = sys.exc_info()
-        return logging.LogRecord("agno", level, __file__, 1, "msg", None, exc_info)
-
-    @pytest.mark.parametrize(
-        ("error", "level", "kept"),
-        [
-            (ToolCallError("reported"), logging.ERROR, False),
-            (ToolCallError("reported"), logging.CRITICAL, False),
-            (ToolCallError("reported"), logging.WARNING, True),
-            (ValueError("unexpected"), logging.ERROR, True),
-            (None, logging.ERROR, True),
-        ],
-    )
-    def test_the_filter_drops_only_an_error_record_of_a_tool_call_error(
-        self, error: Exception | None, level: int, kept: bool
-    ) -> None:
-        assert ReportedToolFailureFilter().filter(self._record(error, level)) is kept
-
-    def test_the_filter_reads_the_handled_error_when_the_record_has_none(self) -> None:
-        """An agno ``log_error`` carries no exc_info unless tracebacks are on; the error is the one being handled."""
-        keep = ReportedToolFailureFilter().filter
-        error_record = logging.LogRecord("agno", logging.ERROR, __file__, 1, "msg", None, None)
-        try:
-            self._raise(ToolCallError("reported"))
-        except ToolCallError:
-            assert keep(error_record) is False
-        try:
-            self._raise(ValueError("unexpected"))
-        except ValueError:
-            assert keep(error_record) is True
-        assert keep(error_record) is True
+    """One tool failure is one SDK warning, and agno's own report of it is dropped."""
 
     @pytest.mark.parametrize("tracebacks", [False, True])
-    async def test_agno_logs_one_warning_and_no_error_for_a_tool_call_error(
+    async def test_agno_logs_nothing_of_a_failure_the_toolkit_told(
         self, tracebacks: bool, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """A real agno FunctionCall raising ToolCallError: its warning stays, even with a traceback; its error goes."""
+        """A real agno FunctionCall raising the toolkit's error: neither its warning nor its error is written."""
 
         async def search() -> str:
             await asyncio.sleep(0)
-            raise ToolCallError(json.dumps({"error": "[MODULE_FAILED] rate limit"}))
+            raise ReportedToolCallError(json.dumps({"error": "[MODULE_FAILED] rate limit"}))
 
         records: list[logging.LogRecord] = []
         handler = logging.Handler()
         handler.emit = records.append  # type: ignore[method-assign]
-        log_filter = ReportedToolFailureFilter()
         monkeypatch.setattr(agno_log, "logger", agent_logger)
         monkeypatch.setattr(agent_logger, "disabled", False)
         previous, level = agno_log.log_tracebacks, agent_logger.level
         agent_logger.setLevel(logging.WARNING)
         set_log_tracebacks(tracebacks)
         agent_logger.addHandler(handler)
-        agent_logger.addFilter(log_filter)
         try:
             result = await FunctionCall(function=Function.from_callable(search), arguments={}).aexecute()
         finally:
             agent_logger.removeHandler(handler)
-            agent_logger.removeFilter(log_filter)
             set_log_tracebacks(previous)
             agent_logger.setLevel(level)
 
         assert result.status == "failure"
-        assert [r.levelno for r in records if r.levelno >= logging.WARNING] == [logging.WARNING]
-        assert "[MODULE_FAILED] rate limit" in records[-1].getMessage()
+        assert "[MODULE_FAILED] rate limit" in str(result.error), "the model still reads it"
+        assert [r.getMessage() for r in records if r.levelno >= logging.WARNING] == []
 
     async def test_a_failing_call_logs_one_sdk_warning_without_traceback(
         self, caplog: pytest.LogCaptureFixture
@@ -961,24 +927,20 @@ class TestFailureLogging:
         assert exc.value.__suppress_context__ is True
         assert exc.value.__cause__ is None
 
-    async def test_an_unexpected_transport_error_is_logged_with_its_traceback(
+    async def test_an_unexpected_transport_error_is_logged_with_its_type_and_place(
         self, caplog: pytest.LogCaptureFixture
     ) -> None:
-        """Only a failure the tool itself reported is logged bare; a transport surprise keeps its traceback."""
+        """Only a failure the tool itself reported is logged bare; a transport surprise keeps its frames, not its text."""
         rig = Rig([Frames.START], raises=ConnectionResetError("peer reset the stream"))
 
         with caplog.at_level("WARNING", logger="digitalkin"), pytest.raises(ToolCallError):
             await rig.call(query="a")
 
-        traced = [r for r in caplog.records if r.exc_info is not None and "search_documents" in r.getMessage()]
-        assert [type(r.exc_info[1]) for r in traced if r.exc_info] == [ConnectionResetError]
-
-    def test_toolkit_installs_the_filter_on_every_agno_logger_once(self) -> None:
-        Rig()
-        Rig()
-
-        for agno_logger in (agent_logger, team_logger, workflow_logger):
-            assert sum(isinstance(f, ReportedToolFailureFilter) for f in agno_logger.filters) == 1
+        (told,) = {id(r): r for r in caplog.records if "search_documents" in r.getMessage()}.values()
+        assert told.getMessage().endswith("ConnectionResetError")
+        assert told.exc_info is not None
+        assert str(told.exc_info[1]) == "ConnectionResetError"
+        assert told.exc_info[2] is not None
 
 
 @pytest.mark.unit
@@ -996,7 +958,7 @@ class TestForeignToolFunction:
         first_error = {"root": {"protocol": "stream.cancelled", "reason": "user_stop"}}
         frames = (Frames.START, Frames.FIRST, first_error, Frames.LAST, Frames.fatal(), Frames.CUSTOM, Frames.END)
 
-        success, error, count = await ModuleToolkit._drain(world.context, self._stream(*frames))
+        success, error, count = await ModuleToolkit._drain(world.context, self._stream(*frames), "setups:rag")
 
         assert success == Wire.received(Frames.LAST)
         assert error == Wire.received(Frames.fatal())
@@ -1028,7 +990,7 @@ class TestForeignToolFunction:
         self, frames: tuple[dict[str, Any], ...], kept: dict[str, Any]
     ) -> None:
         """``_drain``: "A ``stream.error``/``stream.cancelled`` outranks a bare ``error`` field"."""
-        _success, error, count = await ModuleToolkit._drain(World().context, self._stream(*frames))
+        _success, error, count = await ModuleToolkit._drain(World().context, self._stream(*frames), "setups:rag")
 
         assert error == Wire.received(kept)
         assert count == len(frames)
@@ -1037,7 +999,7 @@ class TestForeignToolFunction:
         world = World()
 
         success, error, _count = await ModuleToolkit._drain(
-            world.context, self._stream(Frames.CUSTOM, Frames.fatal(), Frames.END)
+            world.context, self._stream(Frames.CUSTOM, Frames.fatal(), Frames.END), "setups:rag"
         )
 
         assert success is None

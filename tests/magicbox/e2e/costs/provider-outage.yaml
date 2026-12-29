@@ -1,6 +1,6 @@
 # Le service de facturation tombe pendant un run : les coûts attendent, puis partent une seule fois.
 #
-# SDK : GrpcCost — un refus passager met le coût de côté sous sa clé (`[VALIDATE COST-PARKED]`, `outbox:cost`) et le renvoie
+# SDK : GrpcCost — un refus passager met le coût de côté sous sa clé (« Cost … parked to be resent », `outbox:cost`) et le renvoie
 #       au prochain succès ou avant `stream.end`. Facturer deux fois ou jamais serait invisible pour l'utilisateur.
 # Coupure de 25 s pendant la réponse : le run peut finir normalement ou en erreur, les coûts doivent tomber juste.
 id: costs.provider-outage
@@ -34,7 +34,7 @@ cases:
       - kind: logs
         name: la panne a bien touché la facturation (sinon le cas ne prouve rien)
         services: ['repo:archetype-ada']
-        match: '\[VALIDATE COST-PARKED\]'
+        match: 'Cost .+ not confirmed by the cost service: parked to be resent'
         since: case
         within_s: 60
       # Pas de `kin_wait` : il refuse un run fini en erreur, permis ici.
@@ -72,6 +72,6 @@ cases:
       - kind: logs
         name: aucun coût perdu à la fermeture
         services: ['repo:archetype-ada']
-        match: '\[VALIDATE COST-LOST\]'
+        match: 'Cost .+ lost: '
         since: case
         absent: true

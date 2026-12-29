@@ -536,9 +536,9 @@ class TestRunMerge:
             ("r2", "COMPLETED", None),
             ("new", "RUNNING", None),
         ]
-        warnings = _Agno.logged(caplog, "stored run(s) it lacked")
-        assert len(warnings) == 1
-        assert "save carried 2 run(s), kept 2 stored run(s) it lacked: ['r0', 'r2']" in warnings[0]
+        assert _Agno.logged(caplog, "lacked") == [
+            "Save of session s1 carried 2 runs but lacked 2 stored ones, which are kept: ['r0', 'r2']"
+        ]
 
     async def test_a_save_carrying_every_stored_run_warns_about_nothing(
         self, db: StorageDb, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
@@ -548,7 +548,7 @@ class TestRunMerge:
         with caplog.at_level(logging.WARNING, logger="digitalkin"):
             await db.upsert_session(_Agno.session([_Agno.run("r1"), _Agno.run("r0"), _Agno.run("r2")]))
         assert await _Agno.run_ids(db) == ["r0", "r1", "r2"], "a stored run keeps its position, whatever the order"
-        assert _Agno.logged(caplog, "it lacked") == []
+        assert _Agno.logged(caplog, "lacked") == []
 
 
 @pytest.mark.edge_case
@@ -607,12 +607,13 @@ class TestToolResultCut:
         monkeypatch.setattr(logging.getLogger("digitalkin"), "propagate", True)
         cutting = StorageDb(storage=db.storage, tool_result_chars=10)
         runs = [_Agno.run("r0", messages=[_Agno.tool(index, "x" * 10 + "y" * 500) for index in range(6)])]
-        with caplog.at_level(logging.INFO, logger="digitalkin"):
+        with caplog.at_level(logging.DEBUG, logger="digitalkin"):
             await cutting.upsert_session(_Agno.session(runs))
-        logged = _Agno.logged(caplog, "old tool result")
-        assert len(logged) == 1, "one result is older than the five most recent"
+        logged = _Agno.logged(caplog, "Old tool results of session s1 cut to 10 characters")
+        assert len(logged) == 1, "one line for the whole save"
         assert "c0" in logged[0]
-        assert "cut from 510 to 10 chars" in logged[0]
+        assert "510" in logged[0]
+        assert "c1" not in logged[0], "one result is older than the five most recent"
         assert "x" * 10 not in logged[0]
         assert "y" * 10 not in logged[0]
 
@@ -647,10 +648,10 @@ class TestSessionCap:
         assert await _Agno.run_ids(db) == ["r3", "r4", "r5"]
         dropped = [
             re.fullmatch(
-                r"\[VALIDATE AGNO-SESSION-CAP\] Session s1 over 4194304 bytes: oldest run (\S+) \((\d+) bytes\) dropped",
+                r"Session s1 is over 4194304 bytes, its oldest runs are dropped \(run, bytes\): \[\('(\S+)', (\d+)\)\]",
                 message,
             )
-            for message in _Agno.logged(caplog, "AGNO-SESSION-CAP")
+            for message in _Agno.logged(caplog, "oldest runs are dropped")
         ]
         assert [(match.group(1), int(match.group(2)) > 1_200_000) for match in dropped if match] == [
             ("r1", True),
@@ -664,30 +665,26 @@ class TestSessionCap:
 
         assert await _Agno.run_ids(db) == ["r2", "r3", "r4:request"]
 
-    async def test_turns_run_in_hitl_order_never_bring_a_dropped_run_back(
-        self, db: StorageDb, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    async def test_turns_run_in_hitl_order_never_bring_a_dropped_run_back(self, db: StorageDb) -> None:
         """``hitl.py`` order: Agno loads the session, ``keep_request`` stores ``<run>:request``, Agno saves.
 
         The kept request pushes the session over the cap and drops its oldest run; Agno's save still
         carries that run, as loaded before. The run must not come back at the end of the history.
         """
-        monkeypatch.setattr(logging.getLogger("digitalkin"), "propagate", True)
         stored: list[list[str]] = []
-        with caplog.at_level(logging.INFO, logger="digitalkin"):
-            for index in range(1, 7):
-                created = 1_700_000_000 + 60 * index
-                user = {"id": f"u{index}", "role": "user", "content": "x" * 1_200_000, "created_at": created}
-                loaded = await db.get_session("s1", deserialize=False)
-                runs = loaded["runs"] if isinstance(loaded, dict) else []
-                await db.keep_request(
-                    _Agno.skeleton(), {**_Agno.request(f"r{index}"), "created_at": created, "messages": [user]}
-                )
-                answer = {"id": f"a{index}", "role": "assistant", "content": f"answer {index}"}
-                await db.upsert_session(
-                    _Agno.session([*runs, _Agno.run(f"r{index}", created_at=created, messages=[user, answer])])
-                )
-                stored.append(await _Agno.run_ids(db))
+        for index in range(1, 7):
+            created = 1_700_000_000 + 60 * index
+            user = {"id": f"u{index}", "role": "user", "content": "x" * 1_200_000, "created_at": created}
+            loaded = await db.get_session("s1", deserialize=False)
+            runs = loaded["runs"] if isinstance(loaded, dict) else []
+            await db.keep_request(
+                _Agno.skeleton(), {**_Agno.request(f"r{index}"), "created_at": created, "messages": [user]}
+            )
+            answer = {"id": f"a{index}", "role": "assistant", "content": f"answer {index}"}
+            await db.upsert_session(
+                _Agno.session([*runs, _Agno.run(f"r{index}", created_at=created, messages=[user, answer])])
+            )
+            stored.append(await _Agno.run_ids(db))
 
         assert stored == [
             ["r1"],
@@ -700,11 +697,6 @@ class TestSessionCap:
         session = await db.get_session("s1")
         assert isinstance(session, AgentSession)
         assert [message.id for message in session.get_messages() if message.role == "user"] == ["u4", "u5", "u6"]
-        assert _Agno.logged(caplog, "AGNO-SESSION-RUN-ORDER") == [
-            f"[VALIDATE AGNO-SESSION-RUN-ORDER] Session s1: run {run_id} is older than the last stored run,"
-            " put back in creation order"
-            for run_id in ("r1", "r2", "r3")
-        ]
 
     async def test_a_newest_run_alone_over_the_cap_is_refused_and_logged_with_its_size(
         self,
@@ -717,8 +709,8 @@ class TestSessionCap:
         with caplog.at_level(logging.ERROR, logger="digitalkin"):
             assert await wire.upsert_session(_Agno.session([self.turn("r1", 5_000_000)])) is None
 
-        (refused,) = _Agno.logged(caplog, "Writing session s1")
-        size = re.fullmatch(r"Writing session s1 \((\d+) bytes\) failed", refused)
+        (refused,) = _Agno.logged(caplog, "Session s1 not saved")
+        size = re.fullmatch(r"Session s1 not saved: writing its (\d+) bytes failed", refused)
         assert size is not None
         assert int(size.group(1)) > 5_000_000
         assert backend.data("agno_sessions", "s1") is None
@@ -741,15 +733,14 @@ class TestEmptyAssistantMessages:
             {"id": "m5", "role": "assistant", "content": [{"type": "text", "text": ""}]},
             {"id": "m6", "role": "assistant", "content": "Done."},
         ]
-        with caplog.at_level(logging.INFO, logger="digitalkin"):
+        with caplog.at_level(logging.DEBUG, logger="digitalkin"):
             await db.upsert_session(_Agno.session([_Agno.run("r0"), _Agno.run("r1", messages=messages)]))
 
         raw = await db.get_session("s1", deserialize=False)
         assert isinstance(raw, dict)
         assert [message["id"] for message in raw["runs"][1]["messages"]] == ["m0", "m3", "m4", "m5", "m6"]
-        assert _Agno.logged(caplog, "empty assistant message") == [
-            "Session s1: empty assistant message m1 of run r1 not stored",
-            "Session s1: empty assistant message m2 of run r1 not stored",
+        assert _Agno.logged(caplog, "Empty assistant message") == [
+            "Empty assistant messages left out of session s1 (run, message): [('r1', 'm1'), ('r1', 'm2')]"
         ]
 
 
@@ -816,23 +807,20 @@ class TestKeptRequest:
         assert total == 1
 
     @pytest.mark.security
-    async def test_a_request_left_out_of_a_continued_run_is_logged_without_its_text(
+    async def test_a_request_is_left_out_of_its_continued_run_and_of_the_log(
         self, db: StorageDb, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """The request is the user's own text: the log names the run and counts its messages."""
+        """The run holds its own copy of the request, which is the user's own text."""
         monkeypatch.setattr(logging.getLogger("digitalkin"), "propagate", True)
         await db.keep_request(_Agno.skeleton(), _Agno.request("r1", "ORNITHORYNQUE-47: write the poem"))
         db.continued_requests.add("r1:request")
 
         with caplog.at_level(logging.INFO, logger="digitalkin"):
-            await db.get_session("s1")
+            session = await db.get_session("s1")
 
-        assert _Agno.logged(caplog, "CONTINUE-READS-REQUEST-ONCE") == [
-            (
-                "[VALIDATE CONTINUE-READS-REQUEST-ONCE] Session s1: kept request r1:request (1 messages) left out of"
-                " its continued run's history"
-            )
-        ]
+        assert isinstance(session, AgentSession)
+        assert not session.runs
+        assert "ORNITHORYNQUE-47" not in caplog.text
 
     async def test_a_later_run_appends_the_request_and_keeps_the_stored_session(self, db: StorageDb) -> None:
         stored = _Agno.session([_Agno.run("r0"), _Agno.run("r1")], user_id="u1", session_data={"title": "kept"})
@@ -903,12 +891,12 @@ class TestKeptRequest:
         await db.keep_request(_Agno.skeleton(), _Agno.request("r2"))
         with caplog.at_level(logging.WARNING, logger="digitalkin"):
             await db.upsert_session(_Agno.session([_Agno.run("r0"), _Agno.run("r1"), _Agno.run("r2", "RUNNING")]))
-            quiet = _Agno.logged(caplog, "it lacked")
+            quiet = _Agno.logged(caplog, "lacked")
             await db.upsert_session(_Agno.session([_Agno.run("r1"), _Agno.run("r2", "RUNNING")]))
         assert quiet == []
-        loud = _Agno.logged(caplog, "it lacked")
+        loud = _Agno.logged(caplog, "lacked")
         assert len(loud) == 1
-        assert loud[0].endswith("kept 1 stored run(s) it lacked: ['r0']")
+        assert loud[0].endswith("lacked 1 stored ones, which are kept: ['r0']")
         assert await _Agno.run_ids(db) == ["r0", "r1", "r2:request", "r2"]
 
 

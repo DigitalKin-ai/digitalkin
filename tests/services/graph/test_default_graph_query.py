@@ -3,7 +3,6 @@
 import gzip
 import hashlib
 import json
-import logging
 from collections.abc import AsyncIterator
 from typing import Any, ClassVar
 
@@ -256,30 +255,24 @@ class TestSparqlGuard:
             f"{keyword} is not allowed: the dataset is closed and queries are read-only",
         )
 
-    async def test_service_and_load_refusals_are_logged(self, alice, caplog) -> None:
-        caplog.set_level(logging.INFO, logger="digitalkin")
+    async def test_service_and_load_are_refused(self, alice) -> None:
         await Reads.seed(alice, "a", USERS, ("s1", "p", "1"))
-        for sparql in ("SELECT * WHERE { SERVICE <http://x/> { ?s ?p ?o } }", "LOAD <http://x/>"):
+        for keyword, sparql in (
+            ("SERVICE", "SELECT * WHERE { SERVICE <http://x/> { ?s ?p ?o } }"),
+            ("LOAD", "LOAD <http://x/>"),
+        ):
             with pytest.raises(QueryRefusedError) as e:
                 await Reads.run(alice, sparql=sparql, graphs=Build.named("a"))
             assert e.value.reason_name == "QUERY_REJECTED"
-        assert Build.logged(caplog, "GRAPH-SPARQL-GUARD") == [
-            "[VALIDATE GRAPH-SPARQL-GUARD] query refused: SERVICE",
-            "[VALIDATE GRAPH-SPARQL-GUARD] query refused: LOAD",
-        ]
+            assert e.value.message.startswith(f"{keyword} is not allowed")
 
-    async def test_a_keyword_hidden_after_a_carriage_return_is_still_refused(self, alice, caplog) -> None:
-        caplog.set_level(logging.INFO, logger="digitalkin")
+    async def test_a_keyword_hidden_after_a_carriage_return_is_still_refused(self, alice) -> None:
         await Reads.seed(alice, "a", USERS, ("s1", "p", "1"))
         with pytest.raises(QueryRefusedError) as e:
             await Reads.run(
                 alice, sparql="SELECT * WHERE { # comment\rSERVICE <http://x/> { ?s ?p ?o } }", graphs=Build.named("a")
             )
         assert e.value.reason_name == "QUERY_REJECTED"
-        assert Build.logged(caplog, "GRAPH-SPARQL-GUARD") == [
-            "[VALIDATE GRAPH-SPARQL-GUARD] query line terminators normalized before the guard",
-            "[VALIDATE GRAPH-SPARQL-GUARD] query refused: SERVICE",
-        ]
 
     async def test_keywords_inside_strings_iris_and_comments_are_data(self, alice) -> None:
         await Reads.seed(alice, "a", USERS, ("s1", "from", '"SERVICE INSERT"'))
@@ -350,15 +343,11 @@ class TestAtVersion:
         oldest = await Reads.run(g, sparql=Reads.ALL, graphs=Build.named("a", at=1))
         assert Build.rows(oldest) == [[EX + "s", EX + "1"]]
 
-    async def test_a_version_not_reached_yet_conflicts(self, alice, caplog) -> None:
-        caplog.set_level(logging.INFO, logger="digitalkin")
+    async def test_a_version_not_reached_yet_conflicts(self, alice) -> None:
         await Reads.seed(alice, "a", USERS, ("s1", "p", "1"))
         with pytest.raises(VersionConflictError) as e:
             await Reads.run(alice, sparql=Reads.ALL, graphs=Build.named("a", at=2))
         assert (e.value.reason_name, e.value.expected_version, e.value.actual_version) == ("VERSION_CONFLICT", 2, 1)
-        assert Build.logged(caplog, "GRAPH-VERSION-AHEAD-CONFLICT") == [
-            "[VALIDATE GRAPH-VERSION-AHEAD-CONFLICT] version 2 asked, head is 1"
-        ]
 
     async def test_a_named_query_at_a_version_not_reached_yet_conflicts(self, alice) -> None:
         await Reads.seed(alice, "a", USERS, ("s1", "p", "1"))
@@ -516,8 +505,7 @@ class TestPaging:
                 return out
             token = {"page_token": fs[-1].trailer.next_page_token}
 
-    async def test_pages_cover_the_result_once_with_a_short_last_page(self, alice, caplog) -> None:
-        caplog.set_level(logging.INFO, logger="digitalkin")
+    async def test_pages_cover_the_result_once_with_a_short_last_page(self, alice) -> None:
         await self._five(alice)
         pages = await self._pages(alice)
         assert [Build.rows(p) for p in pages] == [
@@ -529,10 +517,6 @@ class TestPaging:
             (True, graph_enums_pb2.MAX_ROWS),
             (True, graph_enums_pb2.MAX_ROWS),
             (False, graph_enums_pb2.NOT_TRUNCATED),
-        ]
-        assert Build.logged(caplog, "GRAPH-PAGE-TOKEN-HMAC") == [
-            "[VALIDATE GRAPH-PAGE-TOKEN-HMAC] signed page token issued at offset 2",
-            "[VALIDATE GRAPH-PAGE-TOKEN-HMAC] signed page token issued at offset 4",
         ]
 
     async def test_a_token_freezes_the_versions_read(self, alice) -> None:
@@ -547,8 +531,7 @@ class TestPaging:
         assert (read.version, read.past_version) == (1, True)
         assert Build.rows(second) == [[EX + "s2", "2"], [EX + "s3", "3"]]
 
-    async def test_a_token_of_another_query_or_caller_is_refused(self, alice, bob, caplog) -> None:
-        caplog.set_level(logging.INFO, logger="digitalkin")
+    async def test_a_token_of_another_query_or_caller_is_refused(self, alice, bob) -> None:
         await Build.create(alice, "a", visibility=common_enums_pb2.INTERNAL)
         await alice.apply_patch(Build.patch("a", USERS, *[(f"s{i}", "p", i) for i in range(5)]))
         flt = Reads.readable(USERS, graph_id_prefix="a")
@@ -566,10 +549,6 @@ class TestPaging:
                 "QUERY_REJECTED",
                 "page_token does not belong to this query",
             )
-        assert (
-            Build.logged(caplog, "GRAPH-PAGE-TOKEN-HMAC")[1:]
-            == ["[VALIDATE GRAPH-PAGE-TOKEN-HMAC] page token refused (not signed for this caller and query)"] * 4
-        )
 
     async def test_a_truncated_result_without_order_by_has_no_token(self, alice) -> None:
         await self._five(alice)
@@ -870,8 +849,7 @@ class TestImport:
         assert e.value.reason_name == "ROLE_DENIED"
         assert (await Build.get(alice, "shared", ORGANIZATIONS)).graph.triple_count == 0
 
-    async def test_replace_runs_its_gates_on_the_whole_new_content(self, alice, caplog) -> None:
-        caplog.set_level(logging.INFO, logger="digitalkin")
+    async def test_replace_runs_its_gates_on_the_whole_new_content(self, alice) -> None:
         local = Build.gate(
             "LOCAL-G",
             f"SELECT ?focus WHERE {{ GRAPH {{{{data}}}} {{ ?focus <{EX}bad> ?o }} }}",
@@ -896,9 +874,6 @@ class TestImport:
             )
         assert [dict(r) for r in e.value.gate_report.verdicts[0].rows] == [{"focus": f"<{EX}old>"}]
         assert e.value.gate_report.verdicts[0].delta_only is False
-        assert Build.logged(caplog, "GRAPH-IMPORT-REPLACE-WHOLE") == [
-            "[VALIDATE GRAPH-IMPORT-REPLACE-WHOLE] import REPLACE of g gated on the whole graph"
-        ]
 
 
 @pytest.mark.validation
@@ -935,12 +910,10 @@ class TestImportRefusals:
         ],
         ids=["file-id", "zstd"],
     )
-    async def test_a_source_the_local_engine_lacks_is_unsupported(self, alice, caplog, kw, message) -> None:
-        caplog.set_level(logging.INFO, logger="digitalkin")
+    async def test_a_source_the_local_engine_lacks_is_unsupported(self, alice, kw, message) -> None:
         with pytest.raises(GraphUnsupportedError) as e:
             await alice.import_graph(Reads.header(**kw), [] if "file_id" in kw else [Reads.TTL])
         assert str(e.value) == message
-        assert Build.logged(caplog, "GRAPH-UNSUPPORTED-TYPED") == [f"[VALIDATE GRAPH-UNSUPPORTED-TYPED] {message}"]
         assert (await alice.list_graphs(graph_dto_pb2.ListGraphsRequest())).pagination.total_count == 0
 
 

@@ -9,6 +9,7 @@ mission registry (``LoadRig``) whose remote tool module answers in protobuf. A p
 from __future__ import annotations
 
 import json
+import logging
 import re
 from typing import TYPE_CHECKING, Any
 
@@ -538,7 +539,9 @@ class TestLeaderLoad:
 class TestLoadLoopBounds:
     """A run that keeps loading is cut after ``MAX_AUTO_CONTINUES`` continues; labels never fail a run."""
 
-    async def test_a_model_loading_forever_is_continued_exactly_the_limit_then_ends_on_one_error(self) -> None:
+    async def test_a_model_loading_forever_is_continued_exactly_the_limit_then_ends_on_one_error(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
         """Every continue runs one more load: the limit counts continues, not runs, and stops there."""
 
         class Tight(AgnoHitlRunner):
@@ -562,6 +565,9 @@ class TestLoadLoopBounds:
         assert await Tight(agent=agent, storage=storage).run("go", send=send, thread_id="thread-1") is None
 
         assert calls == ["call-load-0", "call-load-1", "call-load-2"]
+        assert [record.getMessage() for record in caplog.records if record.levelno >= logging.ERROR] == [
+            "Run of thread thread-1 stopped after 3 in-process tool loads in a row"
+        ]
         assert [
             (type(event).__name__, event.error_type) for event in events if type(event).__name__ == "RunErrorEvent"
         ] == [("RunErrorEvent", RunErrorCode.AUTO_CONTINUE_LIMIT)]

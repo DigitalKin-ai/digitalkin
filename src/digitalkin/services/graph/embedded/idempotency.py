@@ -55,12 +55,11 @@ class IdempotencyMixin(EmbeddedBase):  # RPCs are added by the mixins
         if stored is None:
             return None
         digest, result = stored
-        # TODO(validate): GRAPH-IDEMPOTENCY-ORG key scoped by organization; replay served after the access check
-        logger.info("[VALIDATE GRAPH-IDEMPOTENCY-ORG] %s replay served under its organization", rpc)
         if digest != IdempotencyMixin._digest(request, extra):
             raise GraphServiceError.of(
                 graph_enums_pb2.IDEMPOTENCY_KEY_REUSED, "this idempotency key was used with a different request"
             )
+        logger.debug("%s not run again: the result stored for its idempotency key is returned", rpc)
         out = type(result)()
         out.CopyFrom(result)
         if "idempotent_replay" in out.DESCRIPTOR.fields_by_name:

@@ -274,10 +274,10 @@ class TestDialBackReceive:
 
         assert len(responses) == 1
         assert _drained(queue)[:2] == [_chunk(1), _chunk(2)]
-        dropped = list(dict.fromkeys(r.getMessage() for r in caplog.records if "DROPPED output" in r.getMessage()))
+        dropped = list(dict.fromkeys(r.getMessage() for r in caplog.records if r.getMessage().startswith("Output of ")))
         assert len(dropped) == 2
         # The output is conversation content: the log names its kind and size, never its values.
-        assert all("bytes)" in line and "v3" not in line and "string_value" not in line for line in dropped)
+        assert all(line.endswith(" bytes") and "v3" not in line and "string_value" not in line for line in dropped)
         assert "EndOfStreamOutput" in dropped[1]
 
 

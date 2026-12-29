@@ -92,11 +92,8 @@ class ProtoStreamReader:
                     seq_field = fields.get(b"seq")
                     if seq_field is None:
                         # No stored seq to compare (a peer's seq-less write): never hidden, never a seq reference.
-                        # TODO(validate): SEQ-LESS-ENTRY-YIELDED a seq-less stream.error reaches a resumed reader
-                        logger.info(
-                            "[VALIDATE SEQ-LESS-ENTRY-YIELDED] entry %s has no seq: task_id=%s",
-                            self._last_id,
-                            self._task_id,
+                        logger.debug(
+                            "Stream entry %s delivered without a seq", self._last_id, extra={"task_id": self._task_id}
                         )
                     else:
                         # errors="replace": a non-UTF-8 seq is malformed like any other, not a crash of the stream.
@@ -104,14 +101,19 @@ class ProtoStreamReader:
                         try:
                             seq = int(seq_raw)
                         except ValueError:
-                            logger.warning("Malformed seq=%r, skipping: task_id=%s", seq_raw, self._task_id)
+                            logger.warning(
+                                "Stream entry %s dropped: malformed seq %r",
+                                self._last_id,
+                                seq_raw,
+                                extra={"task_id": self._task_id},
+                            )
                             continue
                         if seq != self._last_seq + 1 and self._last_seq > 0:
                             logger.warning(
-                                "Gap in proto stream: task_id=%s expected=%d got=%d",
-                                self._task_id,
+                                "Gap in the stream: seq %d expected, %d read",
                                 self._last_seq + 1,
                                 seq,
+                                extra={"task_id": self._task_id},
                             )
                         self._last_seq = seq
 
@@ -126,15 +128,13 @@ class ProtoStreamReader:
                         s.Clear()
                     if not s.fields:
                         # Identity and size only: an entry's payload is module output (personal data).
-                        # TODO(validate): DROPPED-ENTRY-LOGGED every entry dropped for its payload is logged with it
                         logger.warning(
-                            "[VALIDATE DROPPED-ENTRY-LOGGED] entry %s dropped, bad payload: task_id=%s seq=%r "
-                            "fields=%s pb_bytes=%d",
+                            "Stream entry %s dropped: no readable payload (seq %r, fields %s, %d bytes)",
                             self._last_id,
-                            self._task_id,
                             seq_field,
                             sorted(k.decode(errors="replace") for k in fields),
                             len(fields.get(b"pb", b"")),
+                            extra={"task_id": self._task_id},
                         )
                         continue
                     yield s

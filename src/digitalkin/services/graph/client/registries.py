@@ -6,7 +6,6 @@ from itertools import starmap
 import pyoxigraph as ox
 from agentic_mesh_protocol.graph.v1 import graph_dto_pb2, graph_enums_pb2
 
-from digitalkin.logger import logger
 from digitalkin.services.graph.canonical import GraphCanonicalizer
 from digitalkin.services.graph.client import models as m
 from digitalkin.services.graph.client.codec import GraphCodec
@@ -284,9 +283,6 @@ class NamedQueries:
             The row stream; use it as an async context manager.
         """
         bound: dict[str, Term] = {k: Terms.coerce(v) for k, v in (parameters or {}).items()}
-        if max_bytes is not None:
-            # TODO(validate): GRAPH-NAMED-QUERY-MAX-BYTES a named CONSTRUCT keeps a document up to max_bytes
-            logger.info("[VALIDATE GRAPH-NAMED-QUERY-MAX-BYTES] query %s keeps up to %d bytes", query_id, max_bytes)
 
         def open_page(token: str | None, limit: int | None) -> AsyncIterator[graph_dto_pb2.RunNamedQueryResponse]:
             request = graph_dto_pb2.RunNamedQueryRequest(

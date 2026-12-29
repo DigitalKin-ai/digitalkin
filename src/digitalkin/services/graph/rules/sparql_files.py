@@ -41,7 +41,6 @@ from typing import ClassVar
 from agentic_mesh_protocol.graph.v1 import graph_enums_pb2, graph_messages_pb2
 
 from digitalkin.exceptions import DigitalKinError
-from digitalkin.logger import logger
 from digitalkin.services.graph.checks import GraphChecks
 from digitalkin.services.graph.embedded.binder import SparqlBinder
 from digitalkin.services.graph.embedded.rdf import EmbeddedSparql
@@ -454,8 +453,6 @@ class SparqlFileReader:
                 msg = f"@stages {word} is repeated; give each of schema, edit, import, audit once"
                 raise SparqlFileError(Problem.DUPLICATE_STAGE, path, number, msg)
             found.append(stage)
-        # TODO(validate): SPARQL-FILE-STAGES a gate file with @stages runs only at those stages
-        logger.info("[VALIDATE SPARQL-FILE-STAGES] gate file %s runs at stages %s", path, sorted(found))
         return tuple(sorted(found))
 
     @classmethod
@@ -557,11 +554,6 @@ class SparqlFileReader:
             if spec.name not in read:
                 msg = f"@param {spec.name} is not a variable its WHERE reads"
                 raise SparqlFileError(Problem.PARAM_NOT_IN_QUERY, file.path, 0, msg)
-            if variables and spec.name not in variables:
-                # TODO(validate): GRAPH-NAMED-PARAMETER-RULES a parameter is read by a WHERE, projected or not
-                logger.info(
-                    "[VALIDATE GRAPH-NAMED-PARAMETER-RULES] %s: @param %s is read but not projected", file.id, spec.name
-                )
         if file.kind == "view":
             cls.check_view(file, text, variables)
         return replace(file, variables=tuple(variables))

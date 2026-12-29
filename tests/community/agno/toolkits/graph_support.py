@@ -660,7 +660,7 @@ class KitLog:
 
         Args:
             caplog: The pytest fixture.
-            prefix: Message prefix, e.g. ``[VALIDATE GRAPH-TOOLKIT``.
+            prefix: Message prefix, e.g. ``Graph tool edit``.
 
         Returns:
             ``(level name, message)`` in order.

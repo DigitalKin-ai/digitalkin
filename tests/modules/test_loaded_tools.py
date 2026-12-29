@@ -112,9 +112,8 @@ class TestLoadedToolStorePersistence:
             assert await store.list_setup_ids() == [FILES, DOCS]
 
         assert logs.problems() == []
-        assert logs.at(logging.INFO, "LoadedToolStore:") == [
-            *(f"LoadedToolStore: persisted '{sid}'" for sid in (FILES, DOCS, FILES, FILES)),
-            f"LoadedToolStore: 2 loaded tool(s) to rehydrate: ['{FILES}', '{DOCS}']",
+        assert logs.at(logging.DEBUG, "Load of") == [
+            f"Load of {sid} saved for the next turns of the mission" for sid in (FILES, DOCS, FILES, FILES)
         ]
         assert [(r.context, r.collection, r.record_id, r.data) for r in storage.storage.values()] == [
             (MISSION, "loaded_tools", FILES, LoadedToolRecord(setup_id=FILES)),
@@ -173,9 +172,8 @@ class TestLoadedToolStoreFailSoft:
         assert storage.storage == {}
         assert logs.problems() == [
             (
-                "LoadedToolStore: collection 'loaded_tools' is not registered on this module "
-                "(add LOADED_TOOLS_STORAGE_CONFIG to services_config_params); "
-                f"'{DOCS}' will not survive the current turn"
+                f"Load of {DOCS} will not survive this turn: the module does not register the loaded_tools collection "
+                "(add LOADED_TOOLS_STORAGE_CONFIG to services_config_params)"
             )
         ]
 
@@ -191,9 +189,9 @@ class TestLoadedToolStoreFailSoft:
 
         assert saved is False
         assert logs.problems() == [
-            f"LoadedToolStore: could not persist '{DOCS}'; it will not survive this turn"
+            f"Load of {DOCS} could not be saved, it will not survive this turn"
         ]
-        assert logs.at(logging.INFO, "persisted") == []
+        assert logs.at(logging.DEBUG, "saved for the next turns") == []
         storage.down.clear()
         assert await store.list_setup_ids() == [FILES]
 
@@ -241,12 +239,7 @@ class TestLoadedToolStoreAgainstBackendRules:
             foreign("twin-field", SelectedTool(setup_id="setups:someone-elses-selection", name="Selected")),
         ]
 
-        with LogTap.capture() as logs:
-            assert await store.list_setup_ids() == [DOCS, FILES]
-
-        assert logs.at(logging.INFO, "to rehydrate") == [
-            f"LoadedToolStore: 2 loaded tool(s) to rehydrate: ['{DOCS}', '{FILES}']"
-        ]
+        assert await store.list_setup_ids() == [DOCS, FILES]
 
     async def test_a_mission_filling_exactly_one_backend_page_lists_it_whole(self) -> None:
         """100 records is the most the storage service answers in one call: the store must ask for all of them."""
@@ -326,16 +319,16 @@ class TestRehydrateLoadedTools:
         assert sorted(context.tool_cache.dynamic) == [DOCS, FILES]
         # Revoked, deleted and module-less ids are dropped for good; a registry or module hiccup is retried next turn.
         assert await store.list_setup_ids() == [DOCS, FLAPPING, UNREACHABLE, FILES]
-        assert logs.at(logging.WARNING, "rehydrate_loaded_tools") == [
-            f"rehydrate_loaded_tools: access to '{REVOKED}' was revoked; dropping it from the mission",
-            f"rehydrate_loaded_tools: '{DELETED}' no longer exists; dropping it from the mission",
-            f"rehydrate_loaded_tools: could not restore '{FLAPPING}': registry flapping",
-            f"rehydrate_loaded_tools: '{ORPHAN}' no longer exists; dropping it from the mission",
-            f"rehydrate_loaded_tools: could not restore '{UNREACHABLE}': module unreachable",
-        ]
-        assert logs.at(logging.INFO, "rehydrate_loaded_tools") == [
-            "rehydrate_loaded_tools: restored 2/7 loaded tool(s)"
-        ]
+        earlier = "loaded earlier in the mission,"
+        deleted, orphan, revoked, flapping, unreachable = logs.problems()
+        assert revoked == f"Access to tool {REVOKED}, {earlier} was revoked: removing it from the mission"
+        assert deleted.startswith(f"Tool {DELETED} not resolved: ")
+        assert orphan.startswith(f"Tool {ORPHAN} not resolved: ")
+        assert flapping.startswith(f"Tool {FLAPPING}, {earlier} could not be restored for this turn: ")
+        assert "registry flapping" in flapping
+        assert unreachable.startswith(f"Tool {UNREACHABLE}, {earlier} could not be restored for this turn: ")
+        assert "module unreachable" in unreachable
+        assert logs.at(logging.DEBUG, "Restored") == ["Restored 2 of the 7 tools loaded earlier in the mission"]
 
     async def test_a_kept_id_is_restored_once_the_registry_answers_again(self, stage: Stage) -> None:
         storage = CappedStorage(MISSION)
@@ -380,8 +373,8 @@ class TestRehydrateLoadedTools:
         assert list(context.tool_cache.dynamic) == [FILES]
         assert sorted(stage.registry.called("get_setup")) == [DOCS, FILES]
         assert await LoadedToolStore(CappedStorage(MISSION)).list_setup_ids() == [FILES]
-        assert logs.at(logging.WARNING, "rehydrate_loaded_tools") == [
-            f"rehydrate_loaded_tools: access to '{DOCS}' was revoked; dropping it from the mission"
+        assert logs.problems() == [
+            f"Access to tool {DOCS}, loaded earlier in the mission, was revoked: removing it from the mission"
         ]
 
     async def test_a_tool_already_in_the_mission_layer_is_not_resolved_again(self, stage: Stage) -> None:

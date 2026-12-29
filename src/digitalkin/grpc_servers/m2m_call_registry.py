@@ -10,6 +10,8 @@ from typing import TYPE_CHECKING, Any
 
 from agentic_mesh_protocol.gateway.v1 import gateway_messages_pb2
 
+from digitalkin.core.resilience.task_supervisor import log_unhandled
+from digitalkin.debug_value import DebugValue
 from digitalkin.grpc_servers.exceptions import M2MAtCapacityError
 from digitalkin.grpc_servers.utils.circuit_breaker import CircuitBreaker
 from digitalkin.logger import logger
@@ -138,6 +140,7 @@ class M2MCallRegistry:
         """Spawn the TTL sweeper task."""
         if self._sweeper is None:
             self._sweeper = asyncio.create_task(self._sweep_loop(), name="m2m_call_sweeper")
+            self._sweeper.add_done_callback(log_unhandled)
 
     async def stop(self) -> None:
         """Cancel the TTL sweeper task and the resume windows still open."""
@@ -163,31 +166,14 @@ class M2MCallRegistry:
                 if entry.expires_at >= now:
                     continue
                 self.unregister(tid)
-                try:
+                with contextlib.suppress(asyncio.QueueFull):
                     entry.output_queue.put_nowait(None)
-                except asyncio.QueueFull:
-                    logger.warning(
-                        "[m2m-sweeper] queue full while reaping task_id=%s target=%s",
-                        tid,
-                        entry.target_key,
-                    )
-                log_extra = {"task_id": tid, "setup_id": entry.setup_id, "mission_id": entry.mission_id}
-                breaker = self.breaker_for(entry.target_key)
-                if entry.breaker_epoch is not None and entry.breaker_epoch != breaker.epoch:
-                    # TODO(validate): M2M-BREAKER-EPOCH an outcome from before a breaker state change is ignored
-                    logger.info(
-                        "[VALIDATE M2M-BREAKER-EPOCH] reaped call of epoch %d not counted, breaker at epoch %d",
-                        entry.breaker_epoch,
-                        breaker.epoch,
-                        extra=log_extra,
-                    )
-                breaker.record_failure(entry.breaker_epoch)
+                self.breaker_for(entry.target_key).record_failure(entry.breaker_epoch)
                 logger.warning(
-                    "[m2m-sweeper] reaped task_id=%s target=%s (no reader for %.1fs)",
-                    tid,
+                    "Call to %s dropped: nothing read its output for %g s",
                     entry.target_key,
                     m2m.call_ttl_s,
-                    extra=log_extra,
+                    extra={"task_id": tid, "setup_id": entry.setup_id, "mission_id": entry.mission_id},
                 )
 
     async def handle_dial_back_receive(
@@ -213,23 +199,17 @@ class M2MCallRegistry:
             StreamResponse: the cached query, or the cursor in ``seq`` on a resume.
         """
         handle = self._entries[task_id]
-        log_extra = {
-            "task_id": handle.task_id,
-            "setup_id": handle.setup_id,
-            "mission_id": handle.mission_id,
-            "target_key": handle.target_key,
-        }
+        log_extra = {"task_id": handle.task_id, "setup_id": handle.setup_id, "mission_id": handle.mission_id}
         self._legs[task_id] = request_iterator
         grace = self._graces.pop(task_id, None)
         if grace is not None:
             grace.cancel()
         if resume:
             cursor = self._cursors.get(task_id, 0)
-            # TODO(validate): M2M-RESUME-CURSOR a target re-dialing a cut call resumes after the last frame received
-            logger.info("[VALIDATE M2M-RESUME-CURSOR] stream.resume answered with cursor %d", cursor, extra=log_extra)
+            logger.debug("%s resumes the call after seq %d", handle.target_key, cursor, extra=log_extra)
             yield gateway_messages_pb2.StreamResponse(seq=cursor, task_id=task_id)
         else:
-            logger.info("[m2m-dialback] dial-back received, replying with query", extra=log_extra)
+            logger.debug("%s dialed back: sending it the query", handle.target_key, extra=log_extra)
             yield gateway_messages_pb2.StreamResponse(seq=0, task_id=task_id, data=handle.query)
 
         ended = False
@@ -242,15 +222,15 @@ class M2MCallRegistry:
                 self._cursors[task_id] = upstream.from_seq
 
                 if not await self._hold(handle, upstream.data):
-                    # TODO(validate): M2M-DROP-BY-SIZE a dropped output is logged by kind, seq and size, never content
                     logger.warning(
-                        "[VALIDATE M2M-DROP-BY-SIZE] [m2m-dialback] output_queue full — DROPPED output %s seq=%d "
-                        "(%d bytes)",
+                        "Output of %s dropped, the output queue of the call is full: %s, seq %d, %d bytes",
+                        handle.target_key,
                         type(kind).__name__,
                         upstream.from_seq,
                         upstream.data.ByteSize(),
                         extra=log_extra,
                     )
+                    logger.debug("Dropped output: %s", DebugValue(upstream.data), extra=log_extra)
 
                 # Breaker outcome is recorded only in call_module.
                 if isinstance(kind, EndOfStreamOutput) or (isinstance(kind, StreamErrorOutput) and kind.fatal):
@@ -261,6 +241,7 @@ class M2MCallRegistry:
                 await self._hold(handle, None)
             elif self._legs.get(task_id) is request_iterator:
                 self._graces[task_id] = asyncio.create_task(self._close_unresumed(handle), name=f"m2m_grace_{task_id}")
+                self._graces[task_id].add_done_callback(log_unhandled)
             if self._entries.get(task_id) is not handle:
                 # A leg that outlived its call wrote a cursor nobody will read.
                 self._cursors.pop(task_id, None)
@@ -274,16 +255,15 @@ class M2MCallRegistry:
         grace = get_gateway_settings().m2m.call_resume_grace_s
         log_extra = {"task_id": handle.task_id, "setup_id": handle.setup_id, "mission_id": handle.mission_id}
         logger.warning(
-            "[m2m-dialback] dial-back to %s cut before stream.end; waiting %.1fs for stream.resume",
+            "Dial-back of %s cut before the end of the stream: waiting %g s for it to resume",
             handle.target_key,
             grace,
             extra=log_extra,
         )
         await asyncio.sleep(grace)
         del self._graces[handle.task_id]
-        # TODO(validate): M2M-RESUME-GRACE a cut call no re-dial resumed fails after call_resume_grace_s
         logger.warning(
-            "[VALIDATE M2M-RESUME-GRACE] no stream.resume from %s within %.1fs: call cut",
+            "Call to %s ended: its dial-back did not resume within %g s",
             handle.target_key,
             grace,
             extra=log_extra,
@@ -307,10 +287,15 @@ class M2MCallRegistry:
         except asyncio.QueueFull:
             if self._entries.get(handle.task_id) is not handle:
                 return False
-            # TODO(validate): M2M-FULL-QUEUE-HELD a slow caller loses no output beyond the queue bound
-            logger.info("[VALIDATE M2M-FULL-QUEUE-HELD] output_queue full, holding the output for %s", handle.task_id)
+            timeout = get_gateway_settings().m2m.call_timeout_s
+            logger.debug(
+                "Output queue of the call to %s full: waiting up to %g s for its caller to read",
+                handle.target_key,
+                timeout,
+                extra={"task_id": handle.task_id, "setup_id": handle.setup_id, "mission_id": handle.mission_id},
+            )
             try:
-                await asyncio.wait_for(handle.output_queue.put(item), timeout=get_gateway_settings().m2m.call_timeout_s)
+                await asyncio.wait_for(handle.output_queue.put(item), timeout=timeout)
             except TimeoutError:  # not the builtin before Python 3.11
                 return False
         return True

@@ -341,8 +341,8 @@ class TestBillingThroughLitellm:
         gaps = [r.getMessage() for r in logged if "differs from the proxy" in r.getMessage()]
         assert len(gaps) == int(warned)
         if warned:
-            assert "model=claude-opus-4-5" in gaps[0]
-            assert gaps[0].endswith(f"proxy=${proxy_cost}")
+            assert "model claude-opus-4-5" in gaps[0]
+            assert f"against ${proxy_cost}" in gaps[0]
 
     async def test_nothing_is_booked_for_an_unpriced_model(self, proxy: _ProxyChat, mission: Recorder) -> None:
         await proxy.call({"prompt_tokens": 20_000, "completion_tokens": 0, "total_tokens": 20_000}, model="unpriced")
@@ -357,9 +357,8 @@ class TestBillingThroughLitellm:
 
         assert mission.calls == []
         unbilled = [r.getMessage() for r in logged if "not billed" in r.getMessage()]
-        assert unbilled == (
-            ["LLM call of mission mission-unknown not billed: no cost service registered"] if mission_id else []
-        )
+        assert len(unbilled) == (1 if mission_id else 0)
+        assert all("mission mission-unknown has no cost service registered" in line for line in unbilled)
 
 
 @pytest.mark.unit
@@ -425,7 +424,7 @@ class TestMissionRouting:
             {billed: [("llm_input_tokens", "chatbot_input", 5.0)]} if billed else {}
         )
 
-    async def test_a_response_without_usage_books_nothing(
+    async def test_a_response_without_usage_books_nothing_and_says_so(
         self, mission: Recorder, logged: list[logging.LogRecord]
     ) -> None:
         await CostTrackingLogger().async_log_success_event(
@@ -436,7 +435,10 @@ class TestMissionRouting:
         )
 
         assert mission.calls == []
-        assert [r.getMessage() for r in logged] == [], "an answer without usage is expected, not a tracking failure"
+        (record,) = logged
+        assert record.levelname == "WARNING", "the call was paid and is not billed"
+        assert "model claude-opus-4-5 not billed" in record.getMessage()
+        assert vars(record)["mission_id"] == "mission-1"
 
 
 class _OldPromptDetails(BaseModel):
@@ -661,7 +663,7 @@ class TestRunUsage:
         usage = Usage(prompt_tokens=10, completion_tokens=4, total_tokens=14)
         token = RequestContext.bind(task_id="task-late")
         try:
-            with caplog.at_level(logging.INFO, logger="digitalkin"):
+            with caplog.at_level(logging.DEBUG, logger="digitalkin"):
                 CostTrackingLogger.count_toward_run(usage, "claude-sonnet-4-5", None, started_in_run)
                 CostTrackingLogger.count_toward_run(
                     usage, "claude-sonnet-4-5", None, datetime.now(timezone.utc) + timedelta(1)
@@ -669,7 +671,7 @@ class TestRunUsage:
         finally:
             RequestContext.reset(token)
 
-        late = {id(r): r.getMessage() for r in caplog.records if "[VALIDATE AGUI-USAGE-LATE]" in r.getMessage()}
+        late = {id(r): r.getMessage() for r in caplog.records if "after its AG-UI run closed" in r.getMessage()}
         assert len(late) == 1, "only the call started while the run was open is reported as its late usage"
 
     def test_a_call_outside_any_task_is_not_read(self, logged: list[logging.LogRecord]) -> None:
@@ -737,9 +739,9 @@ class TestNeverRaises:
             CostRegistry.unregister("mission-1", cost)  # type: ignore[arg-type]
 
         assert attempts == ["llm_input_tokens"]
-        assert [(r.levelname, r.getMessage(), r.exc_info is not None) for r in logged] == [
-            ("ERROR", "Cost tracking failed", True)
-        ]
+        (record,) = logged
+        assert (record.levelname, record.exc_info is not None) == ("ERROR", True)
+        assert record.getMessage().startswith("LLM cost of model claude-opus-4-5 not fully booked")
 
 
 @pytest.mark.contract

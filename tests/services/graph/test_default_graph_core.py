@@ -124,17 +124,13 @@ class TestCreateGraph:
             await Build.get(alice)
         assert missing.value.reason_name == "GRAPH_NOT_FOUND"
 
-    async def test_the_graph_quota_counts_per_scope(self, db, caplog) -> None:
-        caplog.set_level(logging.INFO, logger="digitalkin")
+    async def test_the_graph_quota_counts_per_scope(self, db) -> None:
         g = make(db, limits=Seed.limits(max_graphs_per_scope=2))
         await Build.create(g, "a")
         await Build.create(g, "b")
         with pytest.raises(QuotaExceededError) as e:
             await Build.create(g, "c")
         assert e.value.reason_name == "QUOTA_GRAPHS"
-        assert Build.logged(caplog, "GRAPH-LIMITS-TS") == [
-            "[VALIDATE GRAPH-LIMITS-TS] graph quota of the scope reached: 2 graphs"
-        ]
         assert (await Build.create(g, "c", ORGANIZATIONS)).version == 1
         assert (await Build.create(make(db, "bob", limits=Seed.limits(max_graphs_per_scope=2)), "c")).version == 1
 
@@ -157,14 +153,10 @@ class TestCreateGraphRequestRules:
         ],
         ids=["strict-without-ontology", "no-schema-mode"],
     )
-    async def test_the_schema_mode_rules(self, alice, caplog, kw, message) -> None:
-        caplog.set_level(logging.INFO, logger="digitalkin")
+    async def test_the_schema_mode_rules(self, alice, kw, message) -> None:
         with pytest.raises(GraphInvalidRequestError) as e:
             await alice.create_graph(graph_dto_pb2.CreateGraphRequest(ref=Build.ref(), **kw))
         assert str(e.value) == message
-        assert Build.logged(caplog, "GRAPH-EMBEDDED-PREPARE") == [
-            "[VALIDATE GRAPH-EMBEDDED-PREPARE] CreateGraphRequest refused by the proto rules"
-        ]
 
     async def test_a_graph_id_holds_255_characters_of_any_script(self, alice) -> None:
         longest = "é" * 254 + "图"
@@ -301,15 +293,11 @@ class TestDropGraph:
         assert (e.value.reason_name, e.value.expected_version, e.value.actual_version) == ("VERSION_CONFLICT", 1, 2)
         assert (await Build.get(alice)).graph.status == graph_enums_pb2.ACTIVE
 
-    async def test_a_retried_drop_returns_the_stored_result(self, alice, caplog) -> None:
-        caplog.set_level(logging.INFO, logger="digitalkin")
+    async def test_a_retried_drop_returns_the_stored_result(self, alice) -> None:
         await Build.create(alice)
         request = graph_dto_pb2.DropGraphRequest(ref=Build.ref(), expected_version=1, idempotency_key="d" * 16)
         first = await alice.drop_graph(request)
         assert await alice.drop_graph(request) == first
-        assert Build.logged(caplog, "GRAPH-DROP-REPLAY") == [
-            "[VALIDATE GRAPH-DROP-REPLAY] DropGraph of g replayed (dropped version 2)"
-        ]
         with pytest.raises(GraphNotFoundError) as e:
             await alice.drop_graph(
                 graph_dto_pb2.DropGraphRequest(ref=Build.ref(), expected_version=1, idempotency_key="e" * 16)
@@ -426,8 +414,7 @@ class TestApplyPatch:
             [EX + "a", EX + "q", EX + "z"],
         ]
 
-    async def test_a_sparql_update_applies_its_delta(self, alice, caplog) -> None:
-        caplog.set_level(logging.INFO, logger="digitalkin")
+    async def test_a_sparql_update_applies_its_delta(self, alice) -> None:
         await alice.apply_patch(Build.patch("g", USERS, ("a", "p", "old"), create_if_missing=True))
         update = f'DELETE {{ ?s <{EX}p> ?o }} INSERT {{ ?s <{EX}p> "ünï ✓"@fr }} WHERE {{ ?s <{EX}p> ?o }}'
         written = await alice.apply_patch(
@@ -435,9 +422,6 @@ class TestApplyPatch:
         )
         assert (written.triples_added, written.triples_removed, written.graph.version) == (1, 1, 2)
         assert await Build.content(alice) == [[EX + "a", EX + "p", "ünï ✓"]]
-        assert Build.logged(caplog, "GRAPH-UPDATE-DELTA") == [
-            "[VALIDATE GRAPH-UPDATE-DELTA] update applied as 1 template delta step(s)"
-        ]
 
     @pytest.mark.parametrize(
         ("update", "keyword"),
@@ -537,7 +521,7 @@ class TestIdempotency:
     """A key per (organization, user, RPC): same request replays, another request is refused."""
 
     async def test_a_replay_returns_the_stored_result_and_applies_nothing(self, alice, caplog) -> None:
-        caplog.set_level(logging.INFO, logger="digitalkin")
+        caplog.set_level(logging.DEBUG, logger="digitalkin")
         request = Build.patch("g", USERS, ("a", "p", "b"), create_if_missing=True, idempotency_key="k" * 20)
         first = await alice.apply_patch(request)
         await alice.apply_patch(Build.patch("g", USERS, ("a", "p", "c")))
@@ -546,9 +530,10 @@ class TestIdempotency:
         again.idempotent_replay = False
         assert again == first
         assert (await Build.get(alice)).graph.version == 2
-        assert Build.logged(caplog, "GRAPH-IDEMPOTENCY-ORG") == [
-            "[VALIDATE GRAPH-IDEMPOTENCY-ORG] ApplyPatch replay served under its organization"
-        ]
+        assert (
+            caplog.messages.count("ApplyPatch not run again: the result stored for its idempotency key is returned")
+            == 1
+        )
 
     async def test_a_key_reused_for_another_request_is_refused(self, alice) -> None:
         await alice.apply_patch(
@@ -754,7 +739,12 @@ class TestGates:
             Build.patch("g", USERS, ("a", "bad", "x"), call_gates=[Build.gate()], dry_run=True)
         )
         (verdict,) = dry.gate_report.verdicts
-        assert (dry.dry_run, dry.gate_report.passed, dry.next_version, dry.HasField("version")) == (True, False, 2, False)
+        assert (dry.dry_run, dry.gate_report.passed, dry.next_version, dry.HasField("version")) == (
+            True,
+            False,
+            2,
+            False,
+        )
         assert (verdict.gate_id, verdict.status, verdict.row_count) == ("NO-BAD", graph_enums_pb2.FAIL, 1)
         assert ((await Build.get(alice)).graph.version, (await Build.get(alice)).graph.triple_count) == (1, 0)
 
@@ -891,15 +881,11 @@ class TestGates:
             await alice.register_gates(graph_dto_pb2.RegisterGatesRequest(gates=[Build.gate("FINE"), bad]))
         assert e.value.reason_name == "GATE_DEFINITION_INVALID"
 
-    async def test_a_local_or_path_gate_must_bind_its_focus(self, alice, caplog) -> None:
-        caplog.set_level(logging.INFO, logger="digitalkin")
+    async def test_a_local_or_path_gate_must_bind_its_focus(self, alice) -> None:
         unfocused = Build.gate("CYCLE", f"SELECT ?n WHERE {{ ?n <{EX}p>+ ?n }}", scope_class=graph_enums_pb2.PATH)
         with pytest.raises(DefinitionInvalidError) as e:
             await alice.register_gates(graph_dto_pb2.RegisterGatesRequest(gates=[unfocused]))
         assert e.value.message == "CYCLE: a PATH gate binds $focus to the node it checks"
-        assert Build.logged(caplog, "GRAPH-GATE-FOCUS-REQUIRED") == [
-            "[VALIDATE GRAPH-GATE-FOCUS-REQUIRED] PATH gate CYCLE refused: no $focus"
-        ]
         focused = Build.gate(
             "CYCLE", f"SELECT ?focus WHERE {{ ?focus <{EX}p>+ ?focus }}", scope_class=graph_enums_pb2.PATH
         )
@@ -954,8 +940,7 @@ class TestValidate:
 class TestGraphRules:
     """SetGraphRules: rights, CAS, an audit of the new rules (NON-EMPTY aside), then a RULES version."""
 
-    async def test_an_audit_refuses_rules_the_content_breaks(self, alice, caplog) -> None:
-        caplog.set_level(logging.INFO, logger="digitalkin")
+    async def test_an_audit_refuses_rules_the_content_breaks(self, alice) -> None:
         await alice.apply_patch(Build.patch("g", USERS, ("a", "bad", "x"), create_if_missing=True))
         sha = (await alice.register_gates(graph_dto_pb2.RegisterGatesRequest(gates=[Build.gate()]))).gate_set_sha256
         with pytest.raises(GateViolationError) as e:
@@ -969,9 +954,6 @@ class TestGraphRules:
             "GATE_VIOLATION",
             ["NO-BAD"],
         )
-        assert Build.logged(caplog, "GRAPH-RULES-NO-NON-EMPTY") == [
-            "[VALIDATE GRAPH-RULES-NO-NON-EMPTY] SetGraphRules audit runs without NON-EMPTY"
-        ]
         await alice.apply_patch(Build.ops("g", Build.remove("a", "bad", "x"), expected_version=1))
         bound = await alice.set_graph_rules(
             graph_dto_pb2.SetGraphRulesRequest(ref=Build.ref(), gate_set_sha256=sha, expected_version=2)
@@ -1028,8 +1010,7 @@ class TestGraphRules:
         assert unknown.value.reason_name == "GATE_DEFINITION_INVALID"
         assert (await Build.get(alice)).graph.version == 1
 
-    async def test_a_strict_graph_lists_its_acyclic_gates_last(self, alice, caplog) -> None:
-        caplog.set_level(logging.INFO, logger="digitalkin")
+    async def test_a_strict_graph_lists_its_acyclic_gates_last(self, alice) -> None:
         onto = await Build.pin(
             alice,
             f"<{EX}dependsOn> {Seed.RDF_TYPE} <http://www.w3.org/2002/07/owl#ObjectProperty> .\n"
@@ -1039,9 +1020,6 @@ class TestGraphRules:
         listed = await alice.list_gates(graph_dto_pb2.ListGatesRequest(graph=Build.ref()))
         assert [(g.gate_id, g.builtin) for g in listed.gates][-1] == ("ACYCLIC:dependsOn", True)
         assert [g.gate_id for g in listed.gates if g.gate_id.startswith("ACYCLIC:")] == ["ACYCLIC:dependsOn"]
-        assert Build.logged(caplog, "GRAPH-LIST-ACYCLIC") == [
-            "[VALIDATE GRAPH-LIST-ACYCLIC] graph g lists its ontology acyclic gates"
-        ]
         generic = await alice.list_gates(
             graph_dto_pb2.ListGatesRequest(include_builtins=True, schema_mode=graph_enums_pb2.STRICT)
         )
@@ -1154,17 +1132,13 @@ class TestHistory:
             )
         assert (stale.value.expected_version, stale.value.actual_version) == (3, 4)
 
-    async def test_a_restore_to_an_unreached_version_conflicts(self, alice, caplog) -> None:
-        caplog.set_level(logging.INFO, logger="digitalkin")
+    async def test_a_restore_to_an_unreached_version_conflicts(self, alice) -> None:
         await Seed.three_versions(alice)
         with pytest.raises(VersionConflictError) as e:
             await alice.restore_version(
                 graph_dto_pb2.RestoreVersionRequest(ref=Build.ref(), target_version=4, expected_version=3)
             )
         assert (e.value.reason_name, e.value.expected_version, e.value.actual_version) == ("VERSION_CONFLICT", 4, 3)
-        assert Build.logged(caplog, "GRAPH-VERSION-AHEAD-CONFLICT") == [
-            "[VALIDATE GRAPH-VERSION-AHEAD-CONFLICT] version 4 asked, head is 3"
-        ]
         assert (await Build.get(alice)).graph.version == 3
 
     async def test_restoring_the_head_changes_nothing(self, alice) -> None:
@@ -1183,21 +1157,16 @@ class TestHistory:
         assert [(v.version, v.label) for v in only.versions] == [(3, "étape 3")]
         assert (await Build.get(alice)).graph.version == 3
 
-    async def test_a_snapshot_to_the_filesystem_is_unsupported_locally(self, alice, caplog) -> None:
-        caplog.set_level(logging.INFO, logger="digitalkin")
+    async def test_a_snapshot_to_the_filesystem_is_unsupported_locally(self, alice) -> None:
         await Seed.three_versions(alice)
         with pytest.raises(GraphUnsupportedError) as e:
             await alice.snapshot(graph_dto_pb2.SnapshotRequest(ref=Build.ref(), export_to_filesystem=True))
         assert str(e.value) == "DefaultGraph has no Filesystem"
-        assert Build.logged(caplog, "GRAPH-UNSUPPORTED-TYPED") == [
-            "[VALIDATE GRAPH-UNSUPPORTED-TYPED] DefaultGraph has no Filesystem"
-        ]
         assert [
             v.snapshot for v in (await alice.list_versions(graph_dto_pb2.ListVersionsRequest(ref=Build.ref()))).versions
         ] == [False] * 3
 
-    async def test_every_version_stays_restorable_past_versions_retained(self, db, caplog) -> None:
-        caplog.set_level(logging.INFO, logger="digitalkin")
+    async def test_every_version_stays_restorable_past_versions_retained(self, db) -> None:
         g = make(db, limits=Seed.limits(versions_retained=2))
         await Seed.three_versions(g)
         page = await g.list_versions(graph_dto_pb2.ListVersionsRequest(ref=Build.ref()))
@@ -1206,9 +1175,6 @@ class TestHistory:
             graph_dto_pb2.RestoreVersionRequest(ref=Build.ref(), target_version=1, expected_version=3)
         )
         assert (restored.graph.version, restored.graph.triple_count) == (4, 1)
-        assert Build.logged(caplog, "GRAPH-VERSIONS-KEPT") == [
-            f"[VALIDATE GRAPH-VERSIONS-KEPT] version 1 read, 2 versions behind the head of {next(iter(db.by_uid))}"
-        ]
 
 
 @pytest.mark.contract
@@ -1258,8 +1224,7 @@ class TestOntologies:
             )
         assert e.value.reason_name == "RDF_PARSE"
 
-    async def test_an_ontology_without_a_class_or_a_property_is_refused(self, alice, caplog) -> None:
-        caplog.set_level(logging.INFO, logger="digitalkin")
+    async def test_an_ontology_without_a_class_or_a_property_is_refused(self, alice) -> None:
         doc = f'<{EX}Thing> <http://www.w3.org/2000/01/rdf-schema#label> "thing" .'.encode()
         sha = GraphCanonicalizer.digest({q.triple for q in ox.parse(doc, format=ox.RdfFormat.N_TRIPLES)})
         with pytest.raises(DefinitionInvalidError) as e:
@@ -1273,9 +1238,6 @@ class TestOntologies:
             "ONTOLOGY_PROFILE_VIOLATION",
             missing,
         )
-        assert Build.logged(caplog, "GRAPH-ONTOLOGY-CLASS-AND-PROPERTY") == [
-            f"[VALIDATE GRAPH-ONTOLOGY-CLASS-AND-PROPERTY] ontology {sha} refused: {missing}"
-        ]
 
     async def test_an_ontology_outside_the_strict_profile_is_refused(self, alice) -> None:
         extra = f"<{EX}Thing> <http://www.w3.org/2002/07/owl#equivalentClass> <{EX}Other> .\n"
@@ -1291,17 +1253,12 @@ class TestOntologies:
 class TestWireShapes:
     """Server-minted ids follow the prefixes the proto rules require."""
 
-    async def test_a_write_result_carries_a_graph_patch_id(self, alice, caplog) -> None:
-        caplog.set_level(logging.INFO, logger="digitalkin")
+    async def test_a_write_result_carries_a_graph_patch_id(self, alice) -> None:
         written = await alice.apply_patch(Build.patch("g", USERS, ("a", "p", "b"), create_if_missing=True))
         assert written.version.patch_id.startswith("graph_patch:")
         Build.valid(written)
-        assert Build.logged(caplog, "GRAPH-MINTED-ID-PREFIX") == [
-            f"[VALIDATE GRAPH-MINTED-ID-PREFIX] version 1 minted as {written.version.patch_id}, commit none"
-        ]
 
-    async def test_a_commit_id_is_a_graph_commit_id(self, alice, caplog) -> None:
-        caplog.set_level(logging.INFO, logger="digitalkin")
+    async def test_a_commit_id_is_a_graph_commit_id(self, alice) -> None:
         await Build.create(alice, "a")
         await Build.create(alice, "b")
         result = await alice.apply_batch(
@@ -1311,20 +1268,12 @@ class TestWireShapes:
         )
         assert result.commit_id.startswith("graph_commit:")
         Build.valid(result)
-        assert Build.logged(caplog, "GRAPH-MINTED-ID-PREFIX")[-2:] == [
-            f"[VALIDATE GRAPH-MINTED-ID-PREFIX] version 2 minted as {r.version.patch_id}, commit {result.commit_id}"
-            for r in result.results
-        ]
 
-    async def test_an_ontology_iri_is_urn_dk_onto(self, alice, caplog) -> None:
-        caplog.set_level(logging.INFO, logger="digitalkin")
+    async def test_an_ontology_iri_is_urn_dk_onto(self, alice) -> None:
         sha = await Build.pin(alice)
         served = await alice.get_ontology(graph_dto_pb2.GetOntologyRequest(sha256=sha))
         assert served.ontology.ontology_iri == f"urn:dk:onto:{sha}"
         Build.valid(served)
-        assert Build.logged(caplog, "GRAPH-ONTO-IRI") == [
-            f"[VALIDATE GRAPH-ONTO-IRI] ontology pinned as urn:dk:onto:{sha}"
-        ]
 
     async def test_metadata_responses_pass_the_proto_rules(self, alice) -> None:
         await alice.apply_patch(Build.patch("g", USERS, ("a", "p", "b"), create_if_missing=True))

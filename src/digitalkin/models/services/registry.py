@@ -60,10 +60,10 @@ class ModuleInfo(BaseModel):
             The normalized enum member, or the value unchanged.
         """
         if value == "tool":
-            logger.warning("legacy module_type 'tool' normalized to 'tool_module'")
+            logger.debug("Legacy module type 'tool' read as 'tool_module'")
             return RegistryModuleType.TOOL_MODULE
         if value == "kin":
-            logger.warning("legacy module_type 'kin' normalized to 'archetype'")
+            logger.debug("Legacy module type 'kin' read as 'archetype'")
             return RegistryModuleType.ARCHETYPE
         return value
 

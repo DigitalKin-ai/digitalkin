@@ -2764,21 +2764,6 @@ class TestServiceWriteLock:
 
         assert setup.setups[setup_id].current_setup_version.content == {"a": 10}
 
-    async def test_a_waiting_write_logs_the_validate_marker(self, caplog: pytest.LogCaptureFixture) -> None:
-        manager, _, setup_id = await self._yielding_service({"products": []})
-
-        with caplog.at_level("INFO"):
-            await asyncio.gather(
-                *(
-                    manager.services_manager(
-                        AppendServiceAction(setup_id=setup_id, path="products", value=index, structure={})
-                    )
-                    for index in range(2)
-                )
-            )
-
-        assert "[VALIDATE SERVICE-WRITE-LOCK]" in caplog.text
-
 
 @pytest.mark.concurrency
 class TestSetVersionLock:
@@ -2816,18 +2801,16 @@ class TestSetVersionLock:
 class TestRefusalWording:
     """A validator's refusal reaches the model as ``refused: <reason>``, without pydantic's framing."""
 
-    async def test_a_model_validator_refusal_is_clean(self, caplog: pytest.LogCaptureFixture) -> None:
-        with caplog.at_level("INFO"):
-            env = _env(
-                await ServicesManager(*_stores()).services_manager(
-                    {"action": "create", "name": "Catalog", "content": {"a": 1}, "structure": {"nope": "x"}}  # type: ignore[arg-type]
-                )
+    async def test_a_model_validator_refusal_is_clean(self) -> None:
+        env = _env(
+            await ServicesManager(*_stores()).services_manager(
+                {"action": "create", "name": "Catalog", "content": {"a": 1}, "structure": {"nope": "x"}}  # type: ignore[arg-type]
             )
+        )
 
         assert env["metadata"]["success"] is False
         assert env["error"].startswith("refused: 1 structure keys are not in the configuration")
         assert "Value error" not in env["error"]
-        assert "[VALIDATE REFUSAL-CLEAN-REASON]" in caplog.text
 
     async def test_a_field_refusal_keeps_the_field_name(self) -> None:
         env = _env(
@@ -3684,9 +3667,9 @@ class TestGenerate:
         assert "JSON" in output["failed"][1]["reason"]
         assert "split" in output["hint"].lower()
         # The instructions are the user's text: the log gives their length, the envelope gives them back.
-        assert "generate: section 0 at a failed" in caplog.text
-        assert "instructions of 10 chars" in caplog.text
-        assert "instructions of 12 chars" in caplog.text
+        assert f"of 3 for setup {setup_id} could not be written" in caplog.text
+        assert "instructions of 10 characters" in caplog.text
+        assert "instructions of 12 characters" in caplog.text
         assert "write slow" not in caplog.text
         assert "write chatty" not in caplog.text
 
@@ -4061,8 +4044,8 @@ class _OutOfOrderWriter(_Writer):
 
 
 @pytest.mark.concurrency
-class TestGenerateOrderAndMarkers:
-    """``generate`` keeps the section order whatever finishes first, and logs its validation markers."""
+class TestGenerateOrder:
+    """``generate`` keeps the section order whatever finishes first, and puts a redone section where ``at`` says."""
 
     @pytest.mark.regression
     async def test_slices_land_in_section_order_not_completion_order(self) -> None:
@@ -4086,53 +4069,53 @@ class TestGenerateOrderAndMarkers:
         assert ids == list(range(12)), "sections are merged in their order, not as they finish"
         assert [item["section"] for item in output["sections"]] == [0, 1, 2, 3]
 
-    async def test_writer_stream_and_generate_at_are_logged(self, caplog: pytest.LogCaptureFixture) -> None:
+    async def test_a_section_redone_with_at_lands_at_that_index(self) -> None:
         writer = _Writer({"first": [TestGenerate._products(0, 2)], "redo": [TestGenerate._products(2, 2)]})
-        manager, _, setup_id = await TestGenerate._service(writer, {"products": []})
+        manager, setup, setup_id = await TestGenerate._service(writer, {"products": []})
 
-        with caplog.at_level("INFO"):
-            await manager.services_manager(
-                GenerateServiceAction(setup_id=setup_id, brief="b", sections=[TestGenerate._section("products", "first")])
+        await manager.services_manager(
+            GenerateServiceAction(setup_id=setup_id, brief="b", sections=[TestGenerate._section("products", "first")])
+        )
+        await manager.services_manager(
+            GenerateServiceAction(
+                setup_id=setup_id,
+                brief="b",
+                sections=[ServiceSection(path="products", instructions="write redo", summary="s", at=0)],
             )
-            await manager.services_manager(
-                GenerateServiceAction(
-                    setup_id=setup_id,
-                    brief="b",
-                    sections=[ServiceSection(path="products", instructions="write redo", summary="s", at=0)],
-                )
-            )
+        )
 
-        assert "[VALIDATE WRITER-STREAM]" in caplog.text
-        assert "[VALIDATE GENERATE-AT]" in caplog.text
+        ids = [item["id"] for item in setup.setups[setup_id].current_setup_version.content["products"]]
+        assert ids == [2, 3, 0, 1]
 
 
 @pytest.mark.unit
-class TestValidateMarkers:
-    """Each read and receipt fix logs its production validation marker (docs/validation_checklist.md)."""
+class TestReadsAndReceipts:
+    """A staged write waits for ``set_version``; a text page fits its budget; an escaped text is refused."""
 
-    async def test_staged_and_set_version_receipts_log_their_markers(self, caplog: pytest.LogCaptureFixture) -> None:
+    async def test_a_staged_write_is_served_only_after_set_version(self) -> None:
         manager, setup_id = await TestWriteReceipts._service()
+        served = LoadServiceAction(setup_id=setup_id, key="products[0]")
 
-        with caplog.at_level("INFO"):
-            staged = _env(
-                await manager.services_manager(
-                    PatchServiceAction(
-                        setup_id=setup_id, path="products[0]", value="x", structure={}, set_as_current=False
-                    )
-                )
-            )["output"]
+        staged = _env(
+            await manager.services_manager(
+                PatchServiceAction(setup_id=setup_id, path="products[0]", value="x", structure={}, set_as_current=False)
+            )
+        )["output"]
+        before = _env(await manager.services_manager(served))["output"]
+        receipt = _env(
             await manager.services_manager({
                 "action": "set_version",
                 "setup_id": setup_id,
                 "setup_version_id": staged["setup_version_id"],
             })
+        )
+        after = _env(await manager.services_manager(served))["output"]
 
-        assert "[VALIDATE DRAFT-WRITE]" in caplog.text
-        assert "[VALIDATE SET-VERSION-RECEIPT]" in caplog.text
+        assert receipt["metadata"]["success"] is True
+        assert "x" not in before.values()
+        assert "x" in after.values()
 
-    async def test_text_pages_log_their_estimate_and_fit(
-        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-    ) -> None:
+    async def test_a_text_page_fits_its_budget_and_estimates_the_rest(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv("DIGITALKIN_SERVICES_MANAGER_LOAD_PAGE_CHARS", "300")
         # semantic-text-splitter < 0.33.6 hands a short text back whole, whatever its JSON size
         whole = SimpleNamespace(from_callback=lambda *_a, **_kw: SimpleNamespace(chunks=lambda text: [text]))
@@ -4141,13 +4124,13 @@ class TestValidateMarkers:
         created = await setup.create_setup({"name": "N", "content": {"notes": '"' * 200}, "structure": {}})
         manager = ServicesManager(setup, registry)
 
-        with caplog.at_level("INFO"):
-            await manager.services_manager(LoadServiceAction(setup_id=created.id, key="notes", offset=0))
+        answer = await manager.services_manager(LoadServiceAction(setup_id=created.id, key="notes", offset=0))
 
-        assert "[VALIDATE PAGE-ESTIMATE]" in caplog.text
-        assert "[VALIDATE TEXT-PAGE-FIT]" in caplog.text
+        page = _env(answer)["output"]
+        assert len(json.dumps(page["page"])) <= 300
+        assert page["part"] == "characters 0-149 of 200; about 1 more pages; the next page starts at 149"
 
-    async def test_a_refused_escaped_text_logs_its_marker(self, caplog: pytest.LogCaptureFixture) -> None:
+    async def test_a_refused_escaped_text_is_logged(self, caplog: pytest.LogCaptureFixture) -> None:
         manager, setup_id = await TestEscapedTextIsRefused._service()
 
         with caplog.at_level("WARNING"):
@@ -4156,7 +4139,7 @@ class TestValidateMarkers:
                 {"action": "patch", "setup_id": setup_id, "path": "note", "value": "a\\nb\\nc", "structure": {}},
             )
 
-        assert "[VALIDATE ESCAPED-TEXT-REFUSED]" in caplog.text
+        assert "Setup text refused: its line breaks or accents are written out" in caplog.text
 
 
 @pytest.mark.unit
@@ -4988,8 +4971,8 @@ class TestDraftFixWave:
         return await TestDraftActions._opened(mission)
 
     @pytest.mark.parametrize("close", [DiscardDraftServiceAction, PublishDraftServiceAction])
-    async def test_a_draft_closed_during_generate_saves_nothing(self, close: type, caplog: Any) -> None:
-        manager, setup, draft_id = await self._opened()
+    async def test_a_draft_closed_during_generate_saves_nothing(self, close: type) -> None:
+        manager, setup, _ = await self._opened()
         before = [version.id for version in setup.backend.versions["setups:nikita"]]
         published = (await setup.get_setup({"setup_id": "setups:nikita"})).current_setup_version.id
 
@@ -5000,12 +4983,11 @@ class TestDraftFixWave:
         manager.bind_writer(_HookedWriter({"intro": ['"Welcome"']}, close_the_draft))  # type: ignore[arg-type]
         section = ServiceSection(path="intro", instructions="write intro", summary="the welcome")
 
-        with caplog.at_level("INFO"):
-            env = _env(
-                await manager.services_manager(
-                    GenerateServiceAction(setup_id="setups:nikita", brief="a brand", sections=[section])
-                )
+        env = _env(
+            await manager.services_manager(
+                GenerateServiceAction(setup_id="setups:nikita", brief="a brand", sections=[section])
             )
+        )
 
         after = await setup.get_setup({"setup_id": "setups:nikita"})
         assert env["metadata"]["success"] is False
@@ -5018,7 +5000,6 @@ class TestDraftFixWave:
         assert len(published_now) == len(before) + (close is PublishDraftServiceAction)
         if close is DiscardDraftServiceAction:
             assert after.current_setup_version.id == published
-        assert f"[VALIDATE GENERATE-DRAFT-GONE] setups:nikita: draft {draft_id} closed" in caplog.text
 
     async def test_generate_without_a_draft_still_saves_a_published_version(self) -> None:
         setup, registry = _draft_stores()
@@ -5041,21 +5022,19 @@ class TestDraftFixWave:
             "intro": "Welcome",
         }
 
-    async def test_update_refuses_a_rename_while_a_draft_is_open(self, caplog: Any) -> None:
+    async def test_update_refuses_a_rename_while_a_draft_is_open(self) -> None:
         manager, setup, draft_id = await self._opened()
 
-        with caplog.at_level("INFO"):
-            env = _env(
-                await manager.services_manager(
-                    UpdateServiceAction(setup_id="setups:nikita", name="Renamed", content={"x": 1}, structure={})
-                )
+        env = _env(
+            await manager.services_manager(
+                UpdateServiceAction(setup_id="setups:nikita", name="Renamed", content={"x": 1}, structure={})
             )
+        )
 
         assert env["metadata"]["success"] is False
         assert "pass the new name to publish_draft" in env["error"]
         assert (await setup.get_setup_version({"setup_version_id": draft_id})).content == {"branding": True}
         assert (await setup.get_setup({"setup_id": "setups:nikita"})).name == "Nikita"
-        assert "[VALIDATE DRAFT-NO-RENAME] setups:nikita" in caplog.text
 
     async def test_update_keeping_the_name_writes_the_draft_and_publish_keeps_the_name(self) -> None:
         manager, setup, draft_id = await self._opened()
@@ -5100,24 +5079,22 @@ class TestDraftFixWave:
             assert env["metadata"]["success"] is True, env
             assert env["metadata"]["target"] == {"target": "published", "held_by_other_mission": False}
 
-    async def test_an_edit_from_a_draft_version_id_is_refused(self, caplog: Any) -> None:
+    async def test_an_edit_from_a_draft_version_id_is_refused(self) -> None:
         setup, registry = _draft_stores()
         await self._manager(setup, registry, "missions:m2").services_manager(OpenDraftServiceAction(setup_id="setups:nikita"))
         foreign = (await setup.get_setup({"setup_id": "setups:nikita"})).draft_setup_version_id
         assert foreign is not None
 
-        with caplog.at_level("INFO"):
-            env = _env(
-                await self._manager(setup, registry, "missions:m1").services_manager(
-                    PatchServiceAction(
-                        setup_id="setups:nikita", path="branding", value=2, structure={}, setup_version_id=foreign
-                    )
+        env = _env(
+            await self._manager(setup, registry, "missions:m1").services_manager(
+                PatchServiceAction(
+                    setup_id="setups:nikita", path="branding", value=2, structure={}, setup_version_id=foreign
                 )
             )
+        )
 
         assert env["metadata"]["success"] is False
         assert f"{foreign} is a draft, not a version to edit; refused" in env["error"]
-        assert "[VALIDATE DRAFT-VERSION-ID-REFUSED] setups:nikita" in caplog.text
 
     async def test_get_never_shows_another_missions_draft_ids(self) -> None:
         setup, registry = _draft_stores()
@@ -5169,16 +5146,17 @@ class TestDraftFixWave:
         assert env["metadata"]["success"] is True, env
         assert env["output"] == {"setup_id": "setups:nikita", "discarded": draft_id}
 
-    async def test_draft_base_log_says_whether_another_mission_holds_the_draft(self, caplog: Any) -> None:
+    async def test_a_load_reads_the_published_version_when_another_mission_holds_the_draft(self) -> None:
         setup, registry = _draft_stores()
         await self._manager(setup, registry, "missions:m2").services_manager(OpenDraftServiceAction(setup_id="setups:nikita"))
 
-        with caplog.at_level("INFO"):
+        env = _env(
             await self._manager(setup, registry, "missions:m1").services_manager(LoadServiceAction(setup_id="setups:nikita"))
-
-        assert "[VALIDATE DRAFT-BASE] setups:nikita reads published (draft None, held_by_other_mission True)" in (
-            caplog.text
         )
+
+        assert env["output"] == {"branding": True}
+        assert env["metadata"]["target"]["target"] == "published"
+        assert env["metadata"]["target"]["held_by_other_mission"] is True
 
     def test_the_tool_text_says_a_replaced_draft_refuses_the_next_write_once(self) -> None:
         description = (ServicesManager(*_draft_stores()).async_functions["services_manager"].description or "").lower()
@@ -5339,7 +5317,7 @@ class TestForeignDraftStaysHidden:
         assert (setup.backend.drafts["setups:nikita"], setup.backend.versions["setups:nikita"]) == before
 
     @pytest.mark.parametrize("draft_id", ["setup_versions:8f2e4a1b", "setup_versions:⟨8f2e-4a1b⟩"])
-    async def test_the_backends_refusal_hides_the_draft_id(self, draft_id: str, caplog: Any) -> None:
+    async def test_the_backends_refusal_hides_the_draft_id(self, draft_id: str) -> None:
         manager, setup, _ = await self._held_by_m2()
         # Horizon's own text (SetupDraftInProgressError).
         text = (
@@ -5351,14 +5329,12 @@ class TestForeignDraftStaysHidden:
             side_effect=ServerError(f"[UpdateSetup] FAILED_PRECONDITION: {text}")
         )
 
-        with caplog.at_level("INFO"):
-            env = _env(await manager.services_manager(OpenDraftServiceAction(setup_id="setups:nikita")))
+        env = _env(await manager.services_manager(OpenDraftServiceAction(setup_id="setups:nikita")))
 
         assert env["metadata"]["success"] is False
         assert "8f2e" not in env["error"]
         assert "expire à `2026-12-23T11:00:00.000Z`" in env["error"]
         assert "Ne réessaie pas" in env["error"]
-        assert draft_id in caplog.text
 
     async def test_change_visibility_answers_without_the_draft_fields(self) -> None:
         manager, _, draft_id = await self._held_by_m2()

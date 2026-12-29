@@ -8,7 +8,6 @@ from typing import ClassVar
 import pyoxigraph as ox
 from agentic_mesh_protocol.graph.v1 import graph_enums_pb2, graph_messages_pb2
 
-from digitalkin.logger import logger
 from digitalkin.services.graph.embedded.gates import EmbeddedGates
 from digitalkin.services.graph.embedded.limits import EmbeddedLimits
 from digitalkin.services.graph.embedded.rdf import EmbeddedSparql
@@ -65,12 +64,6 @@ class GateFactory:
             s: min(ms, EmbeddedGates.default_budget(self.SCOPES[s]))  # type: ignore[arg-type]  # protobuf enum int
             for s, ms in asked.items()
         }
-        # TODO(validate): GRAPH-SHACL-BUDGETS compiled gates get at most LOCAL 250, PATH 1000, GLOBAL 10000 ms
-        logger.info(
-            "[VALIDATE GRAPH-SHACL-BUDGETS] compiled gate budgets LOCAL %d, PATH %d, GLOBAL %d ms (asked %d, %d, %d)",
-            *self.budgets.values(),
-            *asked.values(),
-        )
 
     def add(
         self,
@@ -236,10 +229,6 @@ class SparqlText:
         """
         values = f"?focus {path} ?value"
         if not path:
-            # TODO(validate): GRAPH-COST-GUARD-GENERATED a node-level gate tests ?focus, which a BIND does not connect
-            logger.info(
-                "[VALIDATE GRAPH-COST-GUARD-GENERATED] node-level gate reads ?focus, not a BIND of it: %s", expr
-            )
             values = "BIND(?focus AS ?value)"
             expr = cls.VALUE_VARIABLE.sub(lambda m: "?focus" if m.group() == "?value" else m.group(), expr)
         return f"SELECT DISTINCT ?focus ?value WHERE {{ GRAPH {{{{data}}}} {{ {target} {values} FILTER(!({expr})) }} }}"

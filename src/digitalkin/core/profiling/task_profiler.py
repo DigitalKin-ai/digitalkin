@@ -55,16 +55,10 @@ class TaskProfiler:
         for stale in candidates[keep_n:]:
             try:
                 stale.unlink()
-            except OSError:
-                logger.debug("Profiler rotation: could not delete %s", stale)
+            except OSError as error:
+                logger.debug("Old profile not deleted: %s (%s)", stale, error)
             else:
-                # TODO(validate): PROFILER-KEEP-N-ALL-BACKENDS viztracer .json and yappi .pstats stay at KEEP_N files
-                logger.info(
-                    "[VALIDATE PROFILER-KEEP-N-ALL-BACKENDS] Profiler rotation deleted %s (keep %d most recent %s)",
-                    stale,
-                    keep_n,
-                    suffixes,
-                )
+                logger.debug("Old profile deleted: %s (the %d most recent are kept)", stale, keep_n)
 
     def start(self) -> None:
         """Start the profiler. No-op when mode is NONE."""
@@ -93,11 +87,13 @@ class TaskProfiler:
                 self._profiler.start()
 
         except ImportError:
-            logger.warning("Profiler %s requested but package not installed, skipping", self._mode.value)
+            logger.warning("Task not profiled: %s is not installed", self._mode.value, extra={"task_id": self._task_id})
             self._profiler = None
             self._yappi_started = False
         except Exception:
-            logger.exception("Failed to start profiler %s for task %s", self._mode.value, self._task_id)
+            logger.exception(
+                "Task not profiled: %s failed to start", self._mode.value, extra={"task_id": self._task_id}
+            )
             self._profiler = None
             self._yappi_started = False
 
@@ -120,7 +116,9 @@ class TaskProfiler:
                 path = os.path.join(self._output_dir, f"{base}.json")
                 self._profiler.save(path)
                 event_count = self._profiler.parse()
-                logger.info("VizTracer profile saved: %s (%d events)", path, event_count)
+                logger.info(
+                    "VizTracer profile saved: %s (%d events)", path, event_count, extra={"task_id": self._task_id}
+                )
 
             elif self._mode == ProfilerMode.YAPPI:
                 import yappi
@@ -129,7 +127,7 @@ class TaskProfiler:
                 stats = yappi.get_func_stats()
                 path = os.path.join(self._output_dir, f"{base}.pstats")
                 stats.save(path, type="pstat")
-                logger.info("Yappi profile saved: %s", path)
+                logger.info("Yappi profile saved: %s", path, extra={"task_id": self._task_id})
                 buf = io.StringIO()
                 stats.sort("ttot", "desc").print_all(
                     out=buf,
@@ -137,22 +135,24 @@ class TaskProfiler:
                 )
                 output = buf.getvalue()
                 if output.strip():
-                    logger.info("Yappi top functions:\n%s", output.rstrip())
+                    logger.debug("Yappi top functions:\n%s", output.rstrip(), extra={"task_id": self._task_id})
                 yappi.clear_stats()
 
             elif self._mode == ProfilerMode.PYINSTRUMENT:
                 self._profiler.stop()
                 path = os.path.join(self._output_dir, f"{base}.html")
                 Path(path).write_text(self._profiler.output_html(), encoding="utf-8")
-                logger.info("Pyinstrument profile saved: %s", path)
-                logger.info("Pyinstrument summary:\n%s", self._profiler.output_text())
+                logger.info("Pyinstrument profile saved: %s", path, extra={"task_id": self._task_id})
+                logger.debug(
+                    "Pyinstrument summary:\n%s", self._profiler.output_text(), extra={"task_id": self._task_id}
+                )
 
             self._rotate_profiles(
                 self._output_dir, get_profiling_settings().profiler_keep_n, (os.path.splitext(path)[1],)
             )
 
         except Exception:
-            logger.exception("Failed to stop/save profiler %s for task %s", self._mode.value, self._task_id)
+            logger.exception("%s profiling ended with an error", self._mode.value, extra={"task_id": self._task_id})
         finally:
             self._profiler = None
             self._yappi_started = False

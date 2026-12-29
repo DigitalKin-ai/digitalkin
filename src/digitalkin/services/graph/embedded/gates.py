@@ -13,6 +13,7 @@ from agentic_mesh_protocol.graph.v1 import graph_enums_pb2, graph_messages_pb2
 from google.protobuf.struct_pb2 import Struct
 from google.protobuf.timestamp_pb2 import Timestamp
 
+from digitalkin.debug_value import DebugValue
 from digitalkin.logger import logger
 from digitalkin.services.graph.checks import GraphChecks
 from digitalkin.services.graph.digests import GraphDigests
@@ -215,7 +216,7 @@ class EmbeddedGates:
                 touched,
                 now,
                 clock,
-                (stage, cls.LOCAL_BATCH if batch_above is None else batch_above),
+                (stage, cls.LOCAL_BATCH if batch_above is None else batch_above, graph_id),
             )
             if builtins is not None and gate.builtin and verdict.status == graph_enums_pb2.FAIL:
                 del verdict.hints[:]
@@ -238,7 +239,7 @@ class EmbeddedGates:
         touched: set[ox.NamedNode | ox.BlankNode] | None,
         now: str,
         clock: Callable[[], float],
-        run: tuple[int, int],
+        run: tuple[int, int, str],
     ) -> graph_messages_pb2.GateVerdict:
         """Run one gate and build its verdict.
 
@@ -249,7 +250,7 @@ class EmbeddedGates:
             touched: Touched subjects, or ``None`` for a full evaluation.
             now: The ``xsd:dateTime`` literal that replaces ``NOW()`` (the receipt's ``evaluated_at``).
             clock: Monotonic seconds.
-            run: The ``GateStage`` and the touched nodes above which a LOCAL gate runs once.
+            run: The ``GateStage``, the touched nodes above which a LOCAL gate runs once, and the graph id.
 
         Returns:
             The verdict (``GATE_ERROR`` on any evaluation failure: fail closed).
@@ -267,28 +268,9 @@ class EmbeddedGates:
         one_pass = local and touched is not None and len(touched) > run[1]
         max_rows = gate.max_rows if gate.HasField("max_rows") else EmbeddedLimits.gate_max_rows_default
         focuses: list[ox.NamedNode | ox.BlankNode | None] = list(touched) if local and touched is not None else [None]
-        own = gate.budget_ms if gate.HasField("budget_ms") else cls.default_budget(gate.scope_class)
         default = cls.default_budget(graph_enums_pb2.GLOBAL if one_pass or audit else gate.scope_class)
         budget = min(gate.budget_ms, default) if gate.HasField("budget_ms") and not one_pass else default
-        if budget < own and gate.HasField("budget_ms"):
-            # TODO(validate): GRAPH-GATE-BUDGET-CAP an explicit budget_ms above its cap is lowered; a wider audit or
-            #  one-pass budget is the rule and is not logged (one line per gate per audit flooded the logs)
-            logger.info(
-                "[VALIDATE GRAPH-GATE-BUDGET-CAP] gate %s runs on %d ms (own %d, stage %s, one pass: %s)",
-                gate.gate_id,
-                budget,
-                own,
-                graph_enums_pb2.GateStage.Name(run[0]),
-                one_pass,
-            )
         started = clock()
-        if "{{ontology}}" in gate.sparql:
-            # TODO(validate): GRAPH-GATE-ONTOLOGY-DATASET {{ontology}} is urn:dk:onto:<sha256> (data graph if OPEN)
-            logger.info(
-                "[VALIDATE GRAPH-GATE-ONTOLOGY-DATASET] gate %s reads {{ontology}} as %s",
-                gate.gate_id,
-                graphs[-1].value,
-            )
         try:
             sparql = GraphChecks.with_now(cls.expanded(gate.sparql, graphs[0].value, graphs[-1].value), now)
             if one_pass and touched is not None and (once := GraphChecks.one_pass(sparql)) is not None:
@@ -296,7 +278,14 @@ class EmbeddedGates:
             else:
                 cls._query(store, graphs, sparql, focuses, gate, verdict, max_rows, audit=audit)
         except (GraphServiceError, RuntimeError, SyntaxError, ValueError, OSError) as e:
-            logger.warning("[embedded graph] gate %s could not be evaluated: %s", gate.gate_id, e)
+            logger.warning(
+                "Gate with sparql_sha256 %s failed closed on graph %s at %s: it could not be evaluated, %s",
+                gate.sparql_sha256,
+                run[2],
+                graph_enums_pb2.GateStage.Name(run[0]),
+                e.reason_name if isinstance(e, GraphServiceError) else type(e).__name__,
+            )
+            DebugValue.tell_failure(e)
             verdict.status = graph_enums_pb2.GATE_ERROR  # type: ignore[misc]  # protobuf stub: __slots__
             # An OSError may carry a host path: its text stays out of the hint.
             cause = (
@@ -309,16 +298,13 @@ class EmbeddedGates:
             hint = f"{gate.gate_id}: {cause} (fail closed)"
             if GraphChecks.utf16(hint) > cls.HINT_CHARS:  # cut in UTF-16 code units, as the service's JS slice
                 hint = f"{hint.encode('utf-16-le')[: 2 * cls.HINT_CHARS].decode('utf-16-le', 'ignore')}…"
-            # TODO(validate): GRAPH-GATE-ERROR-CAUSE a GATE_ERROR verdict carries "<gate_id>: <cause> (fail closed)"
-            logger.info("[VALIDATE GRAPH-GATE-ERROR-CAUSE] %s", hint)
             verdict.hints.append(hint)
         verdict.elapsed_ms = (clock() - started) * 1000  # type: ignore[misc]  # protobuf stub: __slots__
         verdict.delta_only = local  # type: ignore[misc]  # protobuf stub: __slots__
         if verdict.elapsed_ms > budget:
-            # TODO(validate): GRAPH-GATE-BUDGETS a gate without budget_ms gets its class default; the verdict says so
-            logger.info(
-                "[VALIDATE GRAPH-GATE-BUDGETS] gate %s took %.1f ms, budget %d ms",
-                gate.gate_id,
+            logger.debug(
+                "Gate with sparql_sha256 %s failed closed: it took %.0f ms, over its budget of %d ms",
+                gate.sparql_sha256,
                 verdict.elapsed_ms,
                 budget,
             )
@@ -378,21 +364,20 @@ class EmbeddedGates:
                     ),
                 )
             ]
-            # TODO(validate): GRAPH-AUDIT-ASK-NODES an audit asks a LOCAL / PATH ASK gate node by node, 10000 at most
-            logger.info(
-                "[VALIDATE GRAPH-AUDIT-ASK-NODES] gate %s asked about %d subjects one by one",
-                gate.gate_id,
-                len(focuses),
-            )
             if len(focuses) > cap:
+                logger.debug(
+                    "Gate with sparql_sha256 %s not evaluated: over %d nodes to check one by one",
+                    gate.sparql_sha256,
+                    cap,
+                )
                 msg = f"more than {cap} nodes to ask one by one; write the gate as a SELECT"
                 raise ValueError(msg)
         elif len(focuses) > EmbeddedLimits.local_batch_max:
-            # TODO(validate): GRAPH-LOCAL-BATCH-CAP node by node past 500 touched nodes fails closed, as the service
-            logger.info(
-                "[VALIDATE GRAPH-LOCAL-BATCH-CAP] gate %s: %d nodes to check one by one, fail closed",
-                gate.gate_id,
+            logger.debug(
+                "Gate with sparql_sha256 %s not evaluated: %d nodes to check one by one, at most %d are",
+                gate.sparql_sha256,
                 len(focuses),
+                EmbeddedLimits.local_batch_max,
             )
             msg = f"the patch touches more than {EmbeddedLimits.local_batch_max} nodes. {cls.TOO_MANY_NODES}"
             raise ValueError(msg)
@@ -431,12 +416,6 @@ class EmbeddedGates:
             verdict: The verdict, updated in place.
             max_rows: Cap on the sample rows kept in the verdict.
         """
-        # TODO(validate): GRAPH-GATE-BATCH a LOCAL gate over many touched nodes runs once, rewritten as the service does
-        logger.info(
-            "[VALIDATE GRAPH-GATE-BATCH] gate %s ran once over the graph for %d touched nodes",
-            gate.gate_id,
-            len(touched),
-        )
         result = store.query(sparql, prefixes=EmbeddedSparql.PREDECLARED, default_graph=[*graphs], named_graphs=graphs)
         if gate.pass_when == graph_enums_pb2.EMPTY:
             cls._collect(result, gate, verdict, max_rows, touched)

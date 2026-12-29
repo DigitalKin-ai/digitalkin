@@ -15,6 +15,7 @@ from agno.tools.function import Function
 from pydantic import BaseModel, Field, TypeAdapter, ValidationError
 
 from digitalkin.community.agno.toolkits.base import DkToolkit
+from digitalkin.debug_value import DebugValue
 from digitalkin.grpc_servers.exceptions import PermissionDeniedError
 from digitalkin.logger import logger
 from digitalkin.models.events import ToolInfo
@@ -62,12 +63,12 @@ class ConnectionCatalog:
         try:
             return TypeAdapter(list[ConnectionEntry]).validate_json(value)
         except ValidationError as error:
-            # Neither the value nor pydantic's copy of it: the entry names the user's connections.
             logger.warning(
-                "connection_tools entry ignored, it does not parse (%d characters): %s",
+                "List of connections ignored, the agent is offered none: it does not parse (%d characters): %s",
                 len(value),
-                error.errors(include_url=False, include_context=False, include_input=False),
+                DebugValue.refusals(error),
             )
+            DebugValue.tell_failure(error)
             return []
 
 
@@ -130,9 +131,9 @@ class ConnectionToolkit(DkToolkit):
                 properties = properties if isinstance(properties, dict) else {}
                 untyped = [name for name, sub in properties.items() if '"$ref":' in json.dumps(sub)]
                 logger.warning(
-                    "Connection %s: $refs of %s not inlined, arguments sent without a schema: %s",
-                    self.connection_id,
+                    "Schema of tool %s of connection %s cannot be inlined, arguments sent without a schema: %s",
                     tool.name,
+                    self.connection_id,
                     untyped,
                 )
                 parameters = {
@@ -178,7 +179,7 @@ class ConnectionToolkit(DkToolkit):
             The text to put in a failure envelope or a log.
         """
         if len(text) > 2000:  # ruff: ignore[magic-value-comparison]
-            logger.info("Connection failure text cut: %d characters, 2000 kept at most", len(text))
+            logger.debug("Failure text of a connection cut to 2000 of its %d characters", len(text))
             text = f"{(text[:2000].rsplit(None, 1) or [''])[0]} [cut]"
         text = ToolError.redact(text)
         # JSON held in a JSON string escapes the quotes the patterns look for: redacted again one level at a time, a
@@ -204,23 +205,38 @@ class ConnectionToolkit(DkToolkit):
             try:
                 output = await self._knowledge.call_connection_tool(self.connection_id, tool_name, arguments)
             except ConnectionToolError as error:
-                return self._fail(self.failure_text(str(error)), tool=function_name, code=error.code)
-            except (PermissionDeniedError, ValueError) as error:
-                text = self.failure_text(f"could not call {tool_name}: {error}")
-                logger.warning("Connection %s: %s", self.connection_id, text)
-                return self._fail(text, tool=function_name)
-            except KnowledgeServiceError as error:
-                # The transport failed: nothing says whether the tool ran, and a blind second call may repeat a write.
-                text = self.failure_text(
-                    f"no answer from {tool_name}, which may have run: check its effect before calling it again. {error}"
+                logger.warning(
+                    "Tool %s of connection %s not run or not answered: %s", tool_name, self.connection_id, error.code
                 )
-                logger.warning("Connection %s: %s", self.connection_id, text)
-                return self._fail(text, tool=function_name)
+                DebugValue.tell_failure(error)
+                return self._fail(self.failure_text(str(error)), tool=function_name, code=error.code)
+            except (KnowledgeServiceError, PermissionDeniedError, ValueError) as error:
+                # The service already told its own failure; a ValueError stopped the call before it.
+                (logger.warning if isinstance(error, ValueError) else logger.debug)(
+                    "Tool %s of connection %s could not be called: %s",
+                    tool_name,
+                    self.connection_id,
+                    type(error).__name__,
+                )
+                DebugValue.tell_failure(error)
+                # The transport failed: nothing says whether the tool ran, and a blind second call may repeat a write.
+                text = (
+                    f"no answer from {tool_name}, which may have run: check its effect before calling it again. {error}"
+                    if isinstance(error, KnowledgeServiceError)
+                    else f"could not call {tool_name}: {error}"
+                )
+                return self._fail(self.failure_text(text), tool=function_name)
             if output.is_error:
                 text = output.text or (
                     f"{tool_name} failed without a message"
                     if output.structured_content is None
                     else json.dumps(output.structured_content, ensure_ascii=False)
+                )
+                logger.debug(
+                    "Tool %s of connection %s answered an error of %d characters",
+                    tool_name,
+                    self.connection_id,
+                    len(text),
                 )
                 return self._fail(self.failure_text(text), tool=function_name)
             result: dict[str, Any] = {"text": output.text}

@@ -228,36 +228,10 @@ class TestSlidingTtl:
 
         assert await stack.redis.protocols("t-after-end") == ["script_out", "<eos>"]
         # The dropped output is logged by type and size: it is module content.
-        dropped = [r.getMessage() for r in caplog.records if "[VALIDATE OUTPUT-AFTER-EOS-DROPPED]" in r.getMessage()]
+        dropped = [r.getMessage() for r in caplog.records if r.getMessage().startswith("Output dropped")]
         assert len(dropped) == 1
-        assert re.fullmatch(r".* output after stream\.end dropped: ScriptOutput bytes=\d+", dropped[0]), dropped
+        assert re.fullmatch(r"Output dropped, the stream already ended: ScriptOutput, \d+ bytes", dropped[0]), dropped
         assert "late reply" not in caplog.text
-
-    @pytest.mark.parametrize(("initial_ttl", "expected_marks"), [("0", 1), ("611", 0)])
-    async def test_eos_past_the_initial_ttl_is_logged_once(
-        self,
-        monkeypatch: pytest.MonkeyPatch,
-        caplog: pytest.LogCaptureFixture,
-        initial_ttl: str,
-        expected_marks: int,
-    ) -> None:
-        env = {**_TTL_ENV, "DIGITALKIN_GATEWAY_STREAM_REDIS_STREAM_INITIAL_TTL": initial_ttl}
-        async with RunnerStack.open(monkeypatch, env=env) as stack:
-            setup = await stack.create_setup("s", {})
-
-            async def script(_input: Any, _setup: Any, context: Any) -> None:
-                await stack.emit(context, 1)
-                await asyncio.sleep(0.01)
-
-            stack.script = script
-            with caplog.at_level("INFO"):
-                await stack.run("t-long", setup.id)
-                await stack.wait_task("t-long")
-
-        marks = [r.getMessage() for r in caplog.records if "EOS written after" in r.getMessage()]
-        assert len(marks) == expected_marks
-        if marks:
-            assert marks[0].endswith("(> initial TTL 0s); stream + idem kept")
 
 
 @pytest.mark.idempotency

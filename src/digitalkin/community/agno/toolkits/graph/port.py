@@ -15,7 +15,6 @@ import pyoxigraph as ox
 from agentic_mesh_protocol.graph.v1 import graph_enums_pb2
 
 from digitalkin.community.agno.toolkits.graph.models import LastWriter
-from digitalkin.logger import logger
 from digitalkin.services.graph.client import ImportMode, RdfFormat, SchemaMode
 from digitalkin.services.graph.client.codec import GraphCodec
 from digitalkin.services.graph.embedded.builtins import EmbeddedBuiltins
@@ -101,11 +100,6 @@ class GraphPort:
         Returns:
             ``GraphHandle.patch`` / ``load`` keyword arguments.
         """
-        # TODO(validate): GRAPH-TOOLKIT-SCHEMA-MODE a write that may create the graph names its schema_mode
-        logger.info(
-            "[VALIDATE GRAPH-TOOLKIT-SCHEMA-MODE] creating write binds schema_mode %s",
-            "open" if open_graph or self.settings.schema_mode != "strict" else "strict",
-        )
         if open_graph or self.settings.schema_mode != "strict":
             return {"create": SchemaMode.OPEN}
         return {

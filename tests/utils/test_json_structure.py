@@ -43,7 +43,7 @@ class TestClip:
 
         assert JsonStructure.clip({"a": text}) == {"a": text[:511] + "…"}
 
-    def test_only_the_long_entry_changes_and_it_is_logged_with_its_path_and_length(
+    def test_only_the_long_entry_changes_and_it_is_logged_with_its_length(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """Entries are neither dropped, reordered nor judged: a path naming nothing is the agent's business."""
@@ -61,7 +61,7 @@ class TestClip:
             ("z", "last"),
         ]
         assert authored == before
-        assert recorded.call_args_list == [call("json structure: clipped %s from %d chars", 'nowhere["at.all"]', 900)]
+        assert recorded.call_args_list == [call("Structure description cut from %d to %d characters", 900, 512)]
 
 
 @pytest.mark.wire
@@ -219,24 +219,12 @@ class TestResolve:
         assert type(resolved[path]) is type(expected)
 
     @pytest.mark.parametrize("path", _misses())
-    def test_an_unresolvable_path_is_dropped_and_logged(self, path: str, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Dropped input is logged with its content. A string is not indexed, and a dotted digit is not an index.
-
-        Asserted on the logger rather than caplog: the project logger does not propagate,
-        so a root-level capture sees nothing and the assertion would pass vacuously.
-        """
-        recorded = Mock()
-        monkeypatch.setattr(json_structure.logger, "debug", recorded)
-
+    def test_an_unresolvable_path_is_left_out(self, path: str) -> None:
+        """A string is not indexed, and a dotted digit is not an index."""
         assert JsonStructure.resolve(self._document(), [path]) == {}
-        assert recorded.call_args_list == [call("json structure: unresolved path %s", path)]
 
-    def test_hits_and_misses_interleaved_keep_every_hit_under_its_own_path(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    def test_hits_and_misses_interleaved_keep_every_hit_under_its_own_path(self) -> None:
         """A miss does not end the read, and a stored ``null``, ``false``, ``0`` or ``[]`` is a hit."""
-        recorded = Mock()
-        monkeypatch.setattr(json_structure.logger, "debug", recorded)
         hits, misses = self._hits(), self._misses()
         paths = [path for pair in zip(misses, (path for path, _ in hits), strict=False) for path in pair]
         paths += [path for path, _ in hits[len(misses) :]]
@@ -244,7 +232,6 @@ class TestResolve:
         resolved = JsonStructure.resolve(self._document(), paths)
 
         assert list(resolved.items()) == hits
-        assert recorded.call_args_list == [call("json structure: unresolved path %s", path) for path in misses]
 
     def test_the_document_is_not_changed_by_a_read(self) -> None:
         document = self._document()
@@ -631,7 +618,7 @@ class TestPrune:
         Parents, siblings and unparsable entries stay, in their order, and the stored map is not changed.
         """
         recorded = Mock()
-        monkeypatch.setattr(json_structure.logger, "info", recorded)
+        monkeypatch.setattr(json_structure.logger, "debug", recorded)
         stored = self._map()
 
         kept = JsonStructure.prune(stored, path)
@@ -639,7 +626,7 @@ class TestPrune:
         assert list(kept.items()) == [(entry, text) for entry, text in self._map().items() if entry not in dropped]
         assert stored == self._map()
         assert recorded.call_args_list == [
-            call("json structure: dropped %s (%s), described again by the edit of %s", entry, self._map()[entry], path)
+            call("Structure entry dropped with the element it described: %d characters", len(self._map()[entry]))
             for entry in dropped
         ]
 
@@ -672,12 +659,8 @@ class TestForget:
             'tools["': "an entry that cannot be parsed",
         }
 
-    def test_removing_a_list_item_moves_only_the_later_items_of_that_list_down(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    def test_removing_a_list_item_moves_only_the_later_items_of_that_list_down(self) -> None:
         """Only the index at the removed item's depth moves; a renamed entry is written in the grammar's form."""
-        recorded = Mock()
-        monkeypatch.setattr(json_structure.logger, "info", recorded)
         stored = self._map()
 
         forgotten = JsonStructure.forget(stored, "tools[1]")
@@ -695,23 +678,11 @@ class TestForget:
             ('tools["', "an entry that cannot be parsed"),
         ]
         assert stored == self._map()
-        renames = [args.args for args in recorded.call_args_list if args.args[0].startswith("json structure: renamed")]
-        assert renames == [
-            ("json structure: renamed %s to %s after removing %s", '["tools"][2]', "tools[1]", "tools[1]"),
-            ("json structure: renamed %s to %s after removing %s", "tools[2].tags[2]", "tools[1].tags[2]", "tools[1]"),
-            ("json structure: renamed %s to %s after removing %s", "tools[3]", "tools[2]", "tools[1]"),
-            ("json structure: renamed %s to %s after removing %s", "tools[10].name", "tools[9].name", "tools[1]"),
-        ]
 
-    def test_removing_the_last_item_renames_nothing(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        recorded = Mock()
-        monkeypatch.setattr(json_structure.logger, "info", recorded)
+    def test_removing_the_last_item_renames_nothing(self) -> None:
         stored = {"tools[0]": "a", "tools[1].name": "b", "tools[2]": "c", "tools[2].name": "d"}
 
         assert JsonStructure.forget(stored, "tools[2]") == {"tools[0]": "a", "tools[1].name": "b"}
-        assert [args.args[0] for args in recorded.call_args_list] == [
-            "json structure: dropped %s (%s), described again by the edit of %s"
-        ] * 2
 
     @pytest.mark.parametrize(
         ("path", "kept"),
@@ -1257,17 +1228,9 @@ class TestCanonical:
             ('["items"].0.title', "items[0].title"),
         ],
     )
-    def test_a_dotted_index_on_a_list_is_bracketed(
-        self, path: str, expected: str, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """Only a digit key that lands on a list becomes an index, wherever it sits, and the rewrite is logged."""
-        recorded = Mock()
-        monkeypatch.setattr(json_structure.logger, "info", recorded)
-
+    def test_a_dotted_index_on_a_list_is_bracketed(self, path: str, expected: str) -> None:
+        """Only a digit key that lands on a list becomes an index, wherever it sits."""
         assert JsonStructure.canonical(self._document(), path) == expected
-        assert recorded.call_args_list == [
-            call("[VALIDATE DOTTED-INDEX] json structure: read %s as %s", path, expected)
-        ]
 
     @pytest.mark.parametrize(
         "path",
@@ -1289,15 +1252,9 @@ class TestCanonical:
             "items.0[",
         ],
     )
-    def test_a_path_with_nothing_to_rewrite_comes_back_as_written_and_logs_nothing(
-        self, path: str, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    def test_a_path_with_nothing_to_rewrite_comes_back_as_written(self, path: str) -> None:
         """An object key ``"0"`` stays a key, a non-ASCII or signed digit is no index, a malformed path is the caller's."""
-        recorded = Mock()
-        monkeypatch.setattr(json_structure.logger, "info", recorded)
-
         assert JsonStructure.canonical(self._document(), path) is path
-        recorded.assert_not_called()
 
     def test_a_document_that_is_a_list_is_indexed_from_its_first_segment(self) -> None:
         assert JsonStructure.canonical([{"title": "a"}, {"0": ["b"]}], "1.0.0") == "[1].0[0]"

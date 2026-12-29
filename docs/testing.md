@@ -407,6 +407,18 @@ selects all 18.
 | `tests/benchmarks/bench_redis_commands.py` | `docker compose up -d tests-redis`, then `uv run pytest tests/benchmarks/bench_redis_commands.py -v -s` | Not collected by default (`python_files = "test_*.py"`): name it on the command line. Marked `comp_core`, `performance` and `integration`; it uses `RealRedis.client` (`DIGITALKIN_REDIS_URL`, default `redis://localhost:6399/0`), so it skips without Redis and fails under `DIGITALKIN_REQUIRE_REDIS`. Asserts p95 budgets of 5 to 20 ms per command |
 | `tests/performances/` | `uv run pytest tests/performances` | `performance` tests; they run in the CI Unit leg. Machine-dependent numbers go to `DIGITALKIN_AGUI_BENCH_OUT` and are never asserted |
 
+## Log call guard
+
+`tests/utils/test_log_calls.py` reads every file under `src/digitalkin` without importing it; a new file is covered
+from its first line. It refuses: a message that is not a string literal (a conditional between literals is one;
+pass values as `%s` arguments), an f-string or `.format` in a log call, an `extra` key other than `task_id`, `setup_id`,
+`setup_version_id` and `mission_id` (`job_id` included: it is only printed as `task_id` when it comes from
+`current_ids()`), a message starting with `[`, `debug:` (any case), `->`, `→`, `←` or `✓`, `%r` with a precision (it
+quotes content), and the former `[VALIDATE` tags and `TODO(validate)` comments. The `LoggerMixin` helpers may forward
+their own `message` parameter. `extra` keys are read from a dict literal written at the call or assigned to a name in
+the same function (or an enclosing one); a dict built any other way (key assignment, `dict(...)`, a method, an
+attribute, a parameter) is not seen.
+
 ## Conventions
 
 - The component marker goes once in the file's `pytestmark`; each class carries the kinds it proves.

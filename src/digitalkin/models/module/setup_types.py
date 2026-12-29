@@ -2,10 +2,14 @@
 
 import asyncio
 import copy
+import logging
+import traceback
 import types
 import typing
+from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any, ClassVar, Generic, TypeVar, cast, get_args, get_origin
 
+import httpx
 from pydantic import BaseModel, Field, create_model
 from pydantic.json_schema import SkipJsonSchema
 
@@ -30,6 +34,8 @@ class SetupModel(BaseModel, Generic[SetupModelT]):
 
     _clean_model_cache: ClassVar[dict[tuple[type, bool, bool], type]] = {}
     _CLEAN_MODEL_CACHE_MAX: ClassVar[int] = 64
+    unresolved_told: ClassVar[ContextVar[set[tuple[Any, ...]] | None]] = ContextVar("unresolved_told", default=None)
+    """What was said of the unresolved values while several schemas of one model are built together."""
     resolved_tools: dict[str, ToolModuleInfo] = Field(
         default_factory=dict,
         json_schema_extra={"ui:widget": "hidden"},
@@ -61,7 +67,6 @@ class SetupModel(BaseModel, Generic[SetupModelT]):
             return cast("type[SetupModelT]", cls._clean_model_cache[cache_key])
 
         clean_fields: dict[str, Any] = {}
-        excluded_fields: set[str] = set()
         refreshed_models: dict[type, type] = {}
 
         for name, field_info in cls.model_fields.items():
@@ -70,7 +75,6 @@ class SetupModel(BaseModel, Generic[SetupModelT]):
             is_hidden = (extra.get("ui:widget") == "hidden") if isinstance(extra, dict) else False
 
             if (is_config and not config_fields) or (is_hidden and not hidden_fields):
-                excluded_fields.add(name)
                 clean_fields[name] = cls._hidden_field(field_info)
                 continue
 
@@ -90,8 +94,6 @@ class SetupModel(BaseModel, Generic[SetupModelT]):
             clean_fields[name] = (current_annotation, current_field_info)
 
         m = create_model(cls.__name__, __base__=cls, **clean_fields)
-        # TODO(validate): SETUP-CLEAN-ON-CLASS clean model subclasses the setup (methods, super(), config kept)
-        logger.debug("[VALIDATE SETUP-CLEAN-ON-CLASS] %s clean model hides %s", cls.__name__, sorted(excluded_fields))
 
         if not force:
             if len(cls._clean_model_cache) >= cls._CLEAN_MODEL_CACHE_MAX:
@@ -123,8 +125,6 @@ class SetupModel(BaseModel, Generic[SetupModelT]):
         hidden.exclude = True
         if field_info.is_required():
             hidden.default = None
-        # TODO(validate): SETUP-HIDDEN-ALIAS a filtered-out field is read under its alias and kept out of the schema
-        logger.debug("[VALIDATE SETUP-HIDDEN-ALIAS] hidden field keeps alias %r", field_info.alias)
         return cast("Any", SkipJsonSchema)[cast("Any", typing.Optional)[field_info.annotation]], hidden
 
     @classmethod
@@ -162,8 +162,6 @@ class SetupModel(BaseModel, Generic[SetupModelT]):
                 rebuilt |= arg
         else:
             rebuilt = origin[new_args]
-        # TODO(validate): NESTED-REFRESH-DEEP dynamic fields of models in Optional, nested containers, unions refreshed
-        logger.debug("[VALIDATE NESTED-REFRESH-DEEP] %s refreshed as %s", annotation, rebuilt)
         return rebuilt
 
     @classmethod
@@ -200,9 +198,6 @@ class SetupModel(BaseModel, Generic[SetupModelT]):
         if not has_changes:
             return model_cls
 
-        # TODO(validate): NESTED-REFRESH-ON-CLASS refreshed nested model subclasses the declared one (config, docstring,
-        # validators, parent models kept)
-        logger.debug("[VALIDATE NESTED-REFRESH-ON-CLASS] %s refreshed as a subclass", model_cls.__name__)
         return create_model(model_cls.__name__, __base__=model_cls, __doc__=model_cls.__doc__, **clean_fields)
 
     @classmethod
@@ -224,13 +219,7 @@ class SetupModel(BaseModel, Generic[SetupModelT]):
         result = await DynamicSchemaResolver.resolve_safe(fetchers)
 
         if result.errors:
-            for key, error in result.errors.items():
-                logger.warning(
-                    "Failed to resolve '%s' for field '%s': %s",
-                    key,
-                    field_name,
-                    error,
-                )
+            cls._log_unresolved(field_name, field_info, {k: result.errors[k] for k in fetchers if k in result.errors})
 
         if not result.values:
             return field_info
@@ -243,6 +232,57 @@ class SetupModel(BaseModel, Generic[SetupModelT]):
         new_field_info.metadata = [m for m in new_field_info.metadata if not isinstance(m, DynamicField)]
 
         return new_field_info
+
+    @classmethod
+    def _log_unresolved(cls, field_name: str, field_info: "FieldInfo", errors: dict[str, Exception]) -> None:
+        """Log in one line the values of a field that could not be resolved, with the cause they share.
+
+        A refused or unreachable service needs no traceback; any other error comes with its own, told once.
+
+        Args:
+            field_name: Name of the field.
+            field_info: Its declaration, the same object in every schema of the model.
+            errors: What each fetcher raised, by the key of its value.
+        """
+        # Not at the top: digitalkin.modules imports the models.
+        from digitalkin.debug_value import DebugValue
+        from digitalkin.modules.tool_error import ToolError
+
+        causes: dict[str, None] = {}
+        crashes: dict[tuple[Any, ...], Exception] = {}
+        refusals: dict[tuple[Any, ...], Exception] = {}
+        for error in errors.values():
+            cause = type(error).__name__
+            if isinstance(error, httpx.HTTPStatusError):
+                cause = f"{cause} {error.response.status_code}"
+            causes[cause] = None
+            # One error met by several fetchers: the same texts, raised at the same places, down to its first cause.
+            links: list[BaseException] = []
+            same: list[Any] = [cause]
+            link: BaseException | None = error
+            while link is not None and all(link is not each for each in links):
+                links.append(link)
+                at = [(frame.f_code.co_filename, line) for frame, line in traceback.walk_tb(link.__traceback__)][-1:]
+                same += [type(link).__name__, DebugValue.visible(link), *at]
+                link = link.__context__ if link.__cause__ is None else link.__cause__
+            expected = isinstance(error, httpx.HTTPError | ConnectionError | TimeoutError)
+            (refusals if expected else crashes).setdefault(tuple(same), error)
+        said = (id(field_info), *errors, *causes, *crashes)
+        told = cls.unresolved_told.get()
+        repeated = told is not None and said in told
+        if told is not None:
+            told.add(said)
+        copies = [] if repeated else [ToolError.bare_exception(crash) for crash in crashes.values()]
+        logger.log(
+            logging.DEBUG if repeated else logging.WARNING,
+            "Dynamic values of setup field %s could not be resolved: %s (%s)",
+            field_name,
+            ", ".join(errors),
+            ", ".join(causes),
+            exc_info=ExceptionGroup("each error", copies) if len(copies) > 1 else next(iter(copies), None),
+        )
+        for error in () if repeated else refusals.values():
+            DebugValue.tell_failure(error)
 
     async def build_tool_cache(
         self,
@@ -273,8 +313,11 @@ class SetupModel(BaseModel, Generic[SetupModelT]):
         finally:
             for task in resolving.values():
                 task.cancel()
-        counts = " ".join(f"{sid}={len(info.tools)}" for sid, info in cache.entries.items())
-        logger.info("Tool cache built: %d entries [%s]", len(cache.entries), counts)
+        logger.debug(
+            "Tool cache built with %d tools, functions of each: %s",
+            len(cache.entries),
+            {sid: len(info.tools) for sid, info in cache.entries.items()},
+        )
         return cache
 
     async def _collect_tools_recursive(
@@ -307,10 +350,6 @@ class SetupModel(BaseModel, Generic[SetupModelT]):
             elif isinstance(field_value, BaseModel):
                 nested_models.append(field_value)
             elif isinstance(field_value, (list, tuple, set, frozenset, dict)):
-                # TODO(validate): TOOL-WALK-CONTAINERS ToolReferences in a tuple or a nested container are resolved
-                logger.debug(
-                    "[VALIDATE TOOL-WALK-CONTAINERS] Walking %s in '%s'", type(field_value).__name__, field_name
-                )
                 fields.extend(
                     (field_name, item)
                     for item in (field_value.values() if isinstance(field_value, dict) else field_value)
@@ -358,20 +397,22 @@ class SetupModel(BaseModel, Generic[SetupModelT]):
                     resolving[key] = asyncio.ensure_future(
                         ToolReference(selected_tools=[entry]).resolve(registry, communication, trim=False)
                     )
-                else:
-                    # TODO(validate): TOOL-RESOLVE-ONCE a shared selection is resolved once per build
-                    logger.debug(
-                        "[VALIDATE TOOL-RESOLVE-ONCE] '%s': %s joins an identical selection", field_name, key[0]
-                    )
                 shared.append(resolving[key])
             try:
                 for infos in await asyncio.gather(*shared):
                     for info in infos:
                         if info.setup_id not in self.resolved_tools:
                             self.resolved_tools[info.setup_id] = info
-                            logger.info("Resolved tool '%s' -> module_id=%s", info.setup_id, info.module_id)
-            except Exception:
-                logger.exception("Failed to resolve ToolReference '%s'", field_name)
+            except Exception as error:
+                # Not at the top: digitalkin.modules imports the models.
+                from digitalkin.modules.tool_error import ToolError
+
+                logger.error(
+                    "Tools %s of setup field %s could not be resolved",
+                    [entry.setup_id for entry in tool_ref.selected_tools],
+                    field_name,
+                    exc_info=ToolError.redact_exception(error),
+                )
 
         missing: list[str] = []
         for entry in tool_ref.selected_tools:
@@ -382,11 +423,8 @@ class SetupModel(BaseModel, Generic[SetupModelT]):
                 continue
             cache.add(tool_info)
 
-        if missing:
+        # With both services, the resolution itself logged why each one is missing.
+        if missing and not (registry and communication):
             logger.warning(
-                "ToolReference '%s' has %d unresolved setup_id(s): %s "
-                "(each has an upstream 'Tool resolve failed' log with the reason)",
-                field_name,
-                len(missing),
-                missing,
+                "Tools %s of setup field %s not resolved: no registry or communication service", missing, field_name
             )

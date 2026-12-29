@@ -457,8 +457,8 @@ class TestDialBackResume:
         assert held == [Frames.struct(frame) for frame in queued]  # no None while a re-dial may still come
         assert waited >= 0.25
         assert registry._graces == {}
-        assert [r.getMessage() for r in caplog.records if "M2M-RESUME-GRACE" in r.getMessage()] == [
-            "[VALIDATE M2M-RESUME-GRACE] no stream.resume from tgt:1 within 0.3s: call cut"
+        assert [r.getMessage() for r in caplog.records if r.getMessage().startswith("Call to ")] == [
+            "Call to tgt:1 ended: its dial-back did not resume within 0.3 s"
         ]
 
     async def test_a_re_dial_in_the_window_is_answered_with_the_last_seq_and_continues_the_call(

@@ -382,7 +382,7 @@ class RunnerStack:
 
     async def on_fatal(self, task_id: str, code: StreamErrorCode, message: str) -> None:
         self.fatals.append((code, message))
-        await self.gateway._emit_fatal_to_redis(task_id, code, message, log_extra={"task_id": task_id})
+        await self.gateway._emit_fatal_to_redis(task_id, code, message, log_extra={"task_id": task_id}, logged=True)
 
     async def run(
         self,

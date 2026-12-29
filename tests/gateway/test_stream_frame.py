@@ -28,6 +28,7 @@ from digitalkin.models.module.utility import (
     StreamStartOutput,
     UtilityProtocol,
 )
+from tests.written_log import WrittenLog
 
 pytestmark = [pytest.mark.comp_gateway, pytest.mark.timeout(30)]
 
@@ -349,47 +350,36 @@ class TestPeerFrames:
 
 @pytest.mark.security
 class TestLogsCarryNoFrameContent:
-    """A peer frame can hold secrets: each ``classify`` log names the frame (kind, code, fields, size), never values."""
+    """A peer frame can hold secrets: each ``classify`` log names it by kind, known fields and size, never by value."""
 
     @pytest.mark.parametrize(
-        ("case", "marker", "line"),
+        ("case", "line"),
         [
-            (
-                "null-root",
-                "STREAM-FRAME-NULL-ROOT",
-                r"Struct frame with a null root read as a failure: code=RATE_LIMITED bytes=\d+",
-            ),
+            ("null-root", r"Frame with a null root read as a failure \(\d+ bytes\)"),
             (
                 "non-finite",
-                "STREAM-FRAME-NON-FINITE",
                 (
-                    r"EndOfStreamOutput frame read from its own fields only \(non-finite number\): "
-                    r"fields=\['note', 'progress', 'protocol'\] bytes=\d+"
+                    r"EndOfStreamOutput frame holds a non-finite number, only its known fields are read: "
+                    r"\['protocol'\] \(\d+ bytes\)"
                 ),
             ),
             (
                 "structured-protocol",
-                "STREAM-FRAME-STRUCTURED-PROTOCOL",
-                r"Frame with a list or object protocol read as a domain frame: protocol type=list bytes=\d+",
+                r"Frame whose protocol is a list read as an output of the module \(\d+ bytes\)",
             ),
-            (
-                "fatal-default",
-                "STREAM-ERROR-FATAL-DEFAULT",
-                r"stream.error without fatal read as non-fatal: code=NOT_FOUND",
-            ),
+            ("fatal-default", r"Stream error without a fatal flag read as non-fatal \(code NOT_FOUND\)"),
             (
                 "schema",
-                "STREAM-FRAME-SCHEMA",
                 (
-                    r"Malformed StreamErrorOutput frame kept unvalidated: errors=\[\('message', 'string_type'\)\] "
-                    r"fields=\['code', 'fatal', 'message', 'protocol'\] bytes=\d+"
+                    r"Malformed StreamErrorOutput frame kept unvalidated: errors \[\('message', 'string_type'\)\], "
+                    r"known fields \['code', 'fatal', 'message', 'protocol'\] of 4 \(\d+ bytes\)"
                 ),
             ),
         ],
         ids=["null-root", "non-finite", "structured-protocol", "fatal-default", "schema"],
     )
     def test_the_log_names_the_frame_and_never_dumps_it(
-        self, case: str, marker: str, line: str, caplog: pytest.LogCaptureFixture
+        self, case: str, line: str, caplog: pytest.LogCaptureFixture
     ) -> None:
         secret = "sk-live-frame-secret"
         non_finite = _Frames.struct({"root": {"protocol": "stream.end", "note": secret, "progress": 0.0}})
@@ -404,13 +394,13 @@ class TestLogsCarryNoFrameContent:
             },
         }[case]
 
-        with caplog.at_level("DEBUG"):
+        with caplog.at_level("DEBUG", logger="digitalkin"):
             StreamFrame.classify(frame)
 
-        lines = [r.getMessage() for r in caplog.records if r.getMessage().startswith(f"[VALIDATE {marker}] ")]
-        assert len(lines) == 1
-        assert re.fullmatch(line, lines[0].removeprefix(f"[VALIDATE {marker}] ")), lines[0]
-        assert secret not in caplog.text
+        written = [r for r in caplog.records if r.name == "digitalkin" and WrittenLog.hides_content(r)]
+        (logged,) = [record.getMessage() for record in written]
+        assert re.fullmatch(line, logged), logged
+        assert secret not in "".join(caplog.handler.format(record) for record in written)
 
 
 @pytest.mark.unit

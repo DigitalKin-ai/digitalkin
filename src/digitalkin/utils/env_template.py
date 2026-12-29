@@ -34,7 +34,6 @@ from pydantic.fields import FieldInfo
 from pydantic_core import PydanticUndefined, to_json
 from pydantic_settings import BaseSettings
 
-from digitalkin.logger import logger
 from digitalkin.utils.env_manager import EnvManager
 
 
@@ -116,19 +115,12 @@ class EnvTemplate:
         elif isinstance(value, list | dict | tuple | set | frozenset | BaseModel):
             # pydantic-settings reads a complex field as JSON, not as a Python repr.
             text = to_json(value).decode()
-            # TODO(validate): ENV-TEMPLATE-JSON-DEFAULT a copied template builds the settings with collection defaults
-            logger.debug("[VALIDATE ENV-TEMPLATE-JSON-DEFAULT] default written as JSON: %s", text)
         else:
             text = str(value)
         if not any(char.isspace() or char in "#$'\"" for char in text):
             return text
-        if "'" not in text:
-            if "\\\\" not in text and not text.endswith("\\"):
-                return f"'{text}'"
-            # TODO(validate): ENV-TEMPLATE-BACKSLASH-QUOTE python-dotenv reads a value with a backslash pair back whole
-            logger.debug(
-                "[VALIDATE ENV-TEMPLATE-BACKSLASH-QUOTE] value with a backslash pair or trailing one double-quoted"
-            )
+        if "'" not in text and "\\\\" not in text and not text.endswith("\\"):
+            return f"'{text}'"
         return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
     @classmethod
@@ -168,19 +160,11 @@ class EnvTemplate:
                 continue
             default = extra.get("env_example", field.default)
             if default is PydanticUndefined:
-                # TODO(validate): ENV-TEMPLATE-NO-DEFAULT a field without a default is rendered commented out
-                logger.debug("[VALIDATE ENV-TEMPLATE-NO-DEFAULT] %s has no default: rendered empty", name)
                 default = None
             value = cls._render_value(default)
             if value.startswith('"') and ("$" in value or "`" in value):
                 # sh expands $ and ` inside double quotes, python-dotenv keeps a \$ escape: no quoting is literal
                 # for both, so the line is never live and the field's default applies.
-                # TODO(validate): ENV-TEMPLATE-NO-LITERAL-QUOTING no generated template holds such a default
-                logger.info(
-                    "[VALIDATE ENV-TEMPLATE-NO-LITERAL-QUOTING] %s=%s written commented: no quoting keeps it literal",
-                    name,
-                    value,
-                )
                 note = "Commented: no env-file quoting keeps this value literal under sh; the field default applies."
                 rows.append((name, value, f"{description} {note}" if description else note, True))
                 continue
@@ -208,9 +192,6 @@ class EnvTemplate:
         case_sensitive = model.model_config.get("case_sensitive")
         for candidate in (field.annotation, *get_args(field.annotation)):
             if inspect.isclass(candidate) and issubclass(candidate, BaseModel):
-                if candidate is field.annotation:
-                    # TODO(validate): ENV-TEMPLATE-BARE-NESTED a field annotated with the model itself is expanded
-                    logger.debug("[VALIDATE ENV-TEMPLATE-BARE-NESTED] %s expanded into %s rows", name, candidate)
                 return [
                     (f"{name}{delimiter}{sub if case_sensitive else sub.upper()}", "", info.description or "", True)
                     for sub, info in candidate.model_fields.items()
@@ -246,9 +227,6 @@ class EnvTemplate:
             for name, value, description, commented in rows:
                 lines.append("")
                 # Every line is a comment: a bare second line would be live env-file text.
-                if "\n" in description.strip():
-                    # TODO(validate): ENV-TEMPLATE-COMMENT-LINES no line of a multi-line description is live
-                    logger.debug("[VALIDATE ENV-TEMPLATE-COMMENT-LINES] %s: every description line commented", name)
                 lines += [f"# {line}".rstrip() for line in description.splitlines()]
                 lines.append(f"{'#' if commented else ''}{name}={value}")
             blocks.append("\n".join(lines) + "\n")

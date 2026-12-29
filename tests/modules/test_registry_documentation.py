@@ -198,7 +198,7 @@ class TestRegistrySchemas:
         reference = await LcHarness.module_cls().build_registry_schemas()
         module_cls = LcRegistration.module_cls(**undeclared)
 
-        with caplog.at_level("INFO", logger="digitalkin"):
+        with caplog.at_level("DEBUG", logger="digitalkin"):
             schemas = await module_cls.build_registry_schemas()
 
         emptied |= {"cost_schema"}
@@ -226,7 +226,7 @@ class TestRegistrySchemas:
         assert schemas == {**reference, "output_schema": {}}
         (record,) = [record for record in caplog.records if record.levelname == "ERROR"]
         assert record.getMessage() == (
-            "Registry schema output_schema sent empty for RegisteredModule: build failed: "
+            "Registry schema output_schema of RegisteredModule could not be built, sent empty: "
             "RecursionError('recursive model (llm_format=True)')"
         )
 

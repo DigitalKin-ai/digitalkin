@@ -59,14 +59,6 @@ def _keys(node: object) -> set[str]:
     return set()
 
 
-def _dropped(caplog: pytest.LogCaptureFixture) -> list[str]:
-    return [
-        r.getMessage().removeprefix("[VALIDATE TOOL-SCHEMA-PORTABLE] ")
-        for r in caplog.records
-        if r.getMessage().startswith("[VALIDATE TOOL-SCHEMA-PORTABLE]")
-    ]
-
-
 @pytest.mark.regression
 class TestToolDefinitionFields:
     def test_agno_execution_fields_never_reach_the_request(self) -> None:
@@ -82,18 +74,6 @@ class TestToolDefinitionFields:
         (sent,) = _sent_tools(_manager_function(strict=True))
 
         assert sent["function"]["strict"] is True
-
-    def test_each_dropped_field_is_logged_with_its_value(self, caplog: pytest.LogCaptureFixture) -> None:
-        function = _manager_function(requires_confirmation=False, approval_type="audit")
-        dropped = {k: v for k, v in function.to_dict().items() if k not in {"name", "description", "parameters"}}
-        assert {"requires_confirmation": False, "approval_type": "audit"}.items() <= dropped.items()
-
-        with caplog.at_level(logging.DEBUG, logger="digitalkin"):
-            _sent_tools(function)
-
-        assert sorted(m for m in _dropped(caplog) if "discriminator" not in m) == sorted(
-            f"Tool kins_manager: dropped {key}={value!r} from the model request" for key, value in dropped.items()
-        )
 
     @pytest.mark.parametrize(
         "tool",
@@ -161,7 +141,7 @@ class TestToolSchemaUnions:
         """An MCP server can send one: raising here fails every model request while its connection is loaded."""
         values = {"allOf": {"minLength": 1}, "oneOf": [{"type": "string"}], "anyOf": [{"type": "integer"}]}
 
-        sent = SafeLiteLLM._portable_schema({key: values[key] for key in keys}, "x")
+        sent = SafeLiteLLM._portable_schema({key: values[key] for key in keys})
 
         assert sent["anyOf"] == [{"type": "integer"}]
         assert sorted(sent["allOf"], key=str) == [{"anyOf": [{"type": "string"}]}, {"minLength": 1}]
@@ -241,16 +221,6 @@ class TestToolSchemaUnions:
         (sent,) = _sent_tools(Function(name="odd_names", parameters=parameters))
 
         assert sent["function"]["parameters"] == parameters
-
-    def test_discriminator_is_logged_when_dropped(self, caplog: pytest.LogCaptureFixture) -> None:
-        discriminator = TypeAdapter(ManagerArgs).json_schema()["properties"]["action"]["discriminator"]
-
-        with caplog.at_level(logging.DEBUG, logger="digitalkin"):
-            _sent_tools(_manager_function())
-
-        assert [m for m in _dropped(caplog) if "discriminator" in m] == [
-            f"Tool kins_manager: dropped discriminator={discriminator!r}"
-        ]
 
 
 @pytest.mark.unit
@@ -343,7 +313,7 @@ class TestGeminiNestedSchemas:
             received = self._received({**self.OBJECT, "required": ["id", "ghost"]})
 
         assert received == {**self.OBJECT, "required": ["id"]}
-        assert "[VALIDATE TOOL-SCHEMA-GEMINI] Tool t: dropped [\"required ['ghost']\"]" in caplog.messages
+        assert "Schema of tool t sent to Gemini without [\"required ['ghost']\"]" in caplog.messages
 
     def test_malformed_keywords_do_not_fail_the_request(self) -> None:
         node = {**self.OBJECT, "required": [{}, ["id"], "id"], "anyOf": {"a": 1}, "allOf": [True, None]}

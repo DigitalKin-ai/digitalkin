@@ -11,6 +11,7 @@ from typing import Any, ClassVar, Literal
 from google.protobuf import json_format, struct_pb2
 from pydantic import BaseModel, Field, ValidationError
 
+from digitalkin.debug_value import DebugValue
 from digitalkin.logger import logger
 from digitalkin.models.grpc_servers.stream_error_codes import StreamErrorCode
 from digitalkin.models.module.base_types import DataTrigger
@@ -72,7 +73,6 @@ class StreamErrorOutput(UtilityProtocol):
     protocol: Literal["stream.error"] = "stream.error"
     code: StreamErrorCode
     message: str
-    # TODO(validate): STREAM-ERROR-FATAL-DEFAULT a stream.error without fatal no longer ends a tool call
     fatal: bool = False
 
     def failure_text(self) -> str:
@@ -246,13 +246,7 @@ class StreamFrame:
                 if code_value is not None and code_value.WhichOneof("kind") == "string_value":
                     model = ModuleCodeModel
                     if root_value is not None:
-                        # TODO(validate): STREAM-FRAME-NULL-ROOT a Struct failure frame with root null fails, as a dict
-                        logger.info(
-                            "[VALIDATE STREAM-FRAME-NULL-ROOT] Struct frame with a null root read as a failure: "
-                            "code=%s bytes=%d",
-                            code_value.string_value,
-                            frame.ByteSize(),
-                        )
+                        logger.debug("Frame with a null root read as a failure (%d bytes)", frame.ByteSize())
             else:
                 protocol_value = root_value.struct_value.fields.get("protocol")
                 if protocol_value is not None and protocol_value.string_value in cls._sentinels:
@@ -261,15 +255,14 @@ class StreamFrame:
                 try:
                     data = json_format.MessageToDict(holder)
                 except ValueError:
-                    # TODO(validate): STREAM-FRAME-NON-FINITE a peer sentinel or failure holding Infinity/NaN classifies
+                    data = {name: holder[name] for name in model.model_fields if name in holder.fields}
+                    # Known field names only: a peer's own names are content.
                     logger.warning(
-                        "[VALIDATE STREAM-FRAME-NON-FINITE] %s frame read from its own fields only "
-                        "(non-finite number): fields=%s bytes=%d",
+                        "%s frame holds a non-finite number, only its known fields are read: %s (%d bytes)",
                         model.__name__,
-                        sorted(holder.fields),
+                        sorted(data),
                         holder.ByteSize(),
                     )
-                    data = {name: holder[name] for name in model.model_fields if name in holder.fields}
         else:
             root = frame.get("root")
             if root is None and isinstance(frame.get("code"), str):
@@ -277,10 +270,8 @@ class StreamFrame:
             elif isinstance(root, dict):
                 protocol = root.get("protocol")
                 if isinstance(protocol, list | dict):
-                    # TODO(validate): STREAM-FRAME-STRUCTURED-PROTOCOL a list/object root.protocol is a domain frame
-                    logger.info(
-                        "[VALIDATE STREAM-FRAME-STRUCTURED-PROTOCOL] Frame with a list or object protocol read as a "
-                        "domain frame: protocol type=%s bytes=%d",
+                    logger.debug(
+                        "Frame whose protocol is a %s read as an output of the module (%d bytes)",
                         type(protocol).__name__,
                         len(json.dumps(frame, default=str)),
                     )
@@ -289,22 +280,28 @@ class StreamFrame:
         if model is None:
             return frame
         if model is StreamErrorOutput and "fatal" not in data:
-            logger.info(
-                "[VALIDATE STREAM-ERROR-FATAL-DEFAULT] stream.error without fatal read as non-fatal: code=%s",
-                data.get("code"),
+            code = data.get("code")
+            logger.debug(
+                "Stream error without a fatal flag read as non-fatal (code %s)",
+                # Any other code is the peer's own text.
+                code if isinstance(code, str) and code in StreamErrorCode.__members__ else "unknown",
             )
         try:
             return model.model_validate(data)
         except ValidationError as exc:
-            # TODO(validate): STREAM-FRAME-SCHEMA every peer's stream.* sentinels and failure frames validate
-            # The error locations and kinds, never the values: a frame can hold secrets.
+            # Known field names and error kinds, never the values nor a peer's own names: a frame can hold secrets.
             logger.warning(
-                "[VALIDATE STREAM-FRAME-SCHEMA] Malformed %s frame kept unvalidated: errors=%s fields=%s bytes=%d",
+                "Malformed %s frame kept unvalidated: errors %s, known fields %s of %d (%d bytes)",
                 model.__name__,
-                [(".".join(map(str, e["loc"])), e["type"]) for e in exc.errors(include_url=False, include_input=False)],
-                sorted(data),
+                [
+                    (e["loc"][0] if e["loc"] and e["loc"][0] in model.model_fields else "unknown field", e["type"])
+                    for e in exc.errors(include_url=False, include_input=False)
+                ],
+                sorted(data.keys() & model.model_fields.keys()),
+                len(data),
                 len(json.dumps(data, default=str)),
             )
+            DebugValue.tell_failure(exc)
             missing = [name for name, field in model.model_fields.items() if field.is_required() and name not in data]
             return model.model_construct(**{**dict.fromkeys(missing, ""), **data})
 

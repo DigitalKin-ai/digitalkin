@@ -1,11 +1,9 @@
 """Exceptions of the graph service: the reason-to-class map, the proto round trip and the messages."""
 
-import logging
 from typing import ClassVar
 
 import pytest
 from agentic_mesh_protocol.graph.v1 import graph_enums_pb2, graph_messages_pb2
-from tests.services.graph.conftest import Build
 
 from digitalkin.services.graph import (
     BatchError,
@@ -107,8 +105,7 @@ class TestReasonMapping:
         )
         assert (type(exc), str(exc)) == (GraphServiceError, f"{name}: ")
 
-    def test_an_unknown_reason_number_gives_the_base_class(self, caplog: pytest.LogCaptureFixture) -> None:
-        caplog.set_level(logging.INFO, logger="digitalkin")
+    def test_an_unknown_reason_number_gives_the_base_class(self) -> None:
         exc = GraphServiceError.from_proto(graph_messages_pb2.GraphError(reason=999, message="newer"))
         assert (type(exc), exc.reason, exc.message, exc.reason_name, str(exc)) == (
             GraphServiceError,
@@ -119,21 +116,12 @@ class TestReasonMapping:
         )
         assert type(GraphServiceError.of(999, "m")) is GraphServiceError
         assert exc.to_proto() == graph_messages_pb2.GraphError(reason=999, message="newer")
-        assert Build.logged(caplog, "GRAPH-UNKNOWN-REASON")[0] == (
-            "[VALIDATE GRAPH-UNKNOWN-REASON] GraphErrorReason 999 is unknown to this SDK"
-        )
 
-    def test_an_operation_problem_with_an_unknown_reason_is_named_by_its_number(
-        self, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        caplog.set_level(logging.INFO, logger="digitalkin")
+    def test_an_operation_problem_with_an_unknown_reason_is_named_by_its_number(self) -> None:
         problem = GraphCodec.problem_from_proto(
             graph_messages_pb2.OperationProblem(operation_index=2, reason=998, message="newer", hints=["h"])
         )
         assert problem == OperationProblem(operation_index=2, reason="998", message="newer", hints=("h",))
-        assert Build.logged(caplog, "GRAPH-UNKNOWN-REASON") == [
-            "[VALIDATE GRAPH-UNKNOWN-REASON] GraphErrorReason 998 is unknown to this SDK"
-        ]
 
 
 @pytest.mark.wire

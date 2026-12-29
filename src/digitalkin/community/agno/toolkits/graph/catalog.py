@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import asyncio
-import time
 from typing import TYPE_CHECKING, ClassVar
 
 import pyoxigraph as ox
 
 from digitalkin.community.agno.toolkits.graph.ontology import OntologyIndex
 from digitalkin.logger import logger
+from digitalkin.modules.tool_error import ToolError
 from digitalkin.services.graph.errors import GraphNotFoundError, GraphServiceError, GraphTransportError
 from digitalkin.services.graph.rules.compiler import RuleCompiler
 from digitalkin.services.graph.rules.examples import ExampleBuilder
@@ -59,8 +59,13 @@ class OntologyCatalog:
             try:
                 document = await self.port.ontology(sha)
                 triples = [q.triple for q in ox.parse(document, format=ox.RdfFormat.N_TRIPLES)]
-            except (GraphServiceError, GraphTransportError, NotImplementedError, SyntaxError, ValueError):
-                logger.warning("GraphTools: ontology %s unreadable", sha, extra=self.addressing.ids(), exc_info=True)
+            except (GraphServiceError, GraphTransportError, NotImplementedError, SyntaxError, ValueError) as error:
+                logger.warning(
+                    "Ontology %s could not be read: the graph is handled without it",
+                    sha,
+                    exc_info=ToolError.bare_exception(error),
+                    extra=self.addressing.ids(),
+                )
                 return None
             self.pinned[sha] = OntologyIndex(triples, self.settings.base)
         return self.pinned[sha]
@@ -144,26 +149,21 @@ class OntologyCatalog:
         Returns:
             The examples, cached for the process; empty on failure.
         """
-        start = time.perf_counter()
         try:
             rules = RuleCompiler.compile(
                 ontology=ox.serialize(onto.triples, format=ox.RdfFormat.N_TRIPLES) or b"",
                 fmt=ox.RdfFormat.N_TRIPLES,
             )
             found = ExampleBuilder.build(rules, prefixes={"kg": k[1]})
-        except (GraphServiceError, GenerationError, ValueError):
-            logger.warning("GraphTools: no examples for ontology %s", k[0], extra=self.addressing.ids(), exc_info=True)
+        except (GraphServiceError, GenerationError, ValueError) as error:
+            logger.warning(
+                "No example built from ontology %s: the agent is shown none",
+                k[0],
+                exc_info=ToolError.bare_exception(error),
+                extra=self.addressing.ids(),
+            )
             found = {}
         if len(self.built) >= 32:  # ruff: ignore[magic-value-comparison]
             del self.built[next(iter(self.built))]
         self.built[k] = found
-        # TODO(validate): GRAPH-TOOLKIT-EXAMPLES-SHARED examples built once per ontology and process, off the loop
-        logger.info(
-            "[VALIDATE GRAPH-TOOLKIT-EXAMPLES-SHARED] examples of ontology %s built in %d ms off the event loop: "
-            "%d classes, shared by every toolkit",
-            k[0],
-            (time.perf_counter() - start) * 1000,
-            len(found),
-            extra=self.addressing.ids(),
-        )
         return found

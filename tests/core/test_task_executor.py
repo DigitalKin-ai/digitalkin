@@ -11,6 +11,7 @@ import gc
 import inspect
 import json
 import logging
+import re
 import time
 import weakref
 from typing import TYPE_CHECKING, Any
@@ -150,6 +151,22 @@ class TestOutcome:
         assert run.session.started_at <= run.session.completed_at
         assert run.finalized == [("failed", True)]
 
+    @pytest.mark.security
+    async def test_the_message_of_a_tool_error_stays_out_of_the_log(
+        self, rig: Rig, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        async def fails() -> None:
+            await asyncio.sleep(0)
+            msg = "Server says: pr1vate"
+            raise ToolError(msg)
+
+        with caplog.at_level("INFO", logger="digitalkin"):
+            await (await Run(rig, "quoting").start(fails()))
+
+        assert "Task failed" in caplog.text
+        assert ", in fails\n" in caplog.text
+        assert "pr1vate" not in caplog.text
+
     async def test_a_status_write_that_fails_is_a_failed_task_whose_coroutine_never_runs(
         self, rig: Rig, caplog: pytest.LogCaptureFixture
     ) -> None:
@@ -163,12 +180,12 @@ class TestOutcome:
         run.session.refused = frozenset({"running"})
         coro = run.module.launch()
 
-        with caplog.at_level("WARNING", logger="digitalkin"):
+        with caplog.at_level("INFO", logger="digitalkin"):
             await (await run.start(coro))
             await asyncio.sleep(0.01)
 
         assert run.executor._backstops == set()
-        assert "task cancelled before its first step" not in caplog.text
+        assert "before it started" not in caplog.text
         assert not run.session.cancelled
         assert run.task.exception() is None
         assert inspect.getcoroutinestate(coro) == inspect.CORO_CLOSED
@@ -199,7 +216,7 @@ class TestOutcome:
         assert task.exception() is None
         assert calls == 1
         assert run.session.status == "completed"
-        leaked = [record for record in caplog.records if "on_finalize raised" in record.message]
+        leaked = [record for record in caplog.records if "Task cleanup failed" in record.message]
         assert len(leaked) == 1
         assert (leaked[0].mission_id, leaked[0].task_id) == ("missions:alpha", "leaky")
 
@@ -386,7 +403,7 @@ class TestCancelBeforeFirstStep:
 
         runs[1].module.body = fail
         runs[2].module.body = runs[2].module.gate.wait
-        with caplog.at_level("WARNING"):
+        with caplog.at_level("INFO"):
             for run in runs:
                 await run.start()
             await runs[2].module.entered.wait()
@@ -406,8 +423,31 @@ class TestCancelBeforeFirstStep:
         ]
         assert [run.session.cancelled for run in runs] == [False, False, True]
         assert [run.executor._backstops for run in runs] == [set(), set(), set()]
-        backstop_lines = ("task cancelled before its first step", "Background task")
-        assert [message for message in caplog.messages if message.startswith(backstop_lines)] == []
+        assert [message for message in caplog.messages if message.startswith("Background task")] == []
+        # One "Task done" line per task, whatever the end: the backstop's would say "before it started".
+        done = {r.task_id: r.getMessage() for r in caplog.records if r.getMessage().startswith("Task done: ")}  # type: ignore[attr-defined]
+        assert len([message for message in caplog.messages if message.startswith("Task done: ")]) == 3
+        assert re.fullmatch(r"Task done: completed in \d+\.\d\d s", done["completes"])
+        assert re.fullmatch(r"Task done: failed in \d+\.\d\d s", done["fails"])
+        assert re.fullmatch(r"Task done: cancelled in \d+\.\d\d s \(signal_service_cancel\)", done["cancelled"])
+
+    async def test_a_task_cancelled_before_its_first_step_says_so_in_its_end_line(
+        self, rig: Rig, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        run = Run(rig, "early")
+        await run.module.preload()
+
+        with caplog.at_level("INFO"):
+            await run.start()
+            assert run.signal("cancel") is True
+            with pytest.raises(asyncio.CancelledError):
+                await run.task
+            await rig.until(lambda: not run.executor._backstops)
+
+        done = [r for r in caplog.records if r.getMessage().startswith("Task done: ")]
+        assert [(r.getMessage(), r.task_id) for r in done] == [  # type: ignore[attr-defined]
+            ("Task done: cancelled before it started (signal_service_cancel)", "early")
+        ]
 
     async def test_a_backstop_that_dies_is_named_in_the_log(self, rig: Rig, caplog: pytest.LogCaptureFixture) -> None:
         """The backstop is a fire-and-forget task: its failure must not vanish with it."""
@@ -484,7 +524,5 @@ class TestSignalRegistration:
         assert run.session.status == "completed"
         assert run.module.frames == [("stream.end",)]
         assert live._task_refs == {}
-        disabled = [
-            record.message for record in caplog.records if "signals disabled for task_id=deaf" in record.message
-        ]
-        assert len(disabled) == 1
+        disabled = [r for r in caplog.records if r.message.startswith("Task runs without cancel signals: ")]
+        assert [r.task_id for r in disabled] == ["deaf"]

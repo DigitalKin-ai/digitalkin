@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
+    from agno.models.message import Message
     from agno.models.response import ModelResponse
 
 
@@ -27,6 +28,8 @@ class StreamProgress:
         text: Characters of text received.
         reasoning: Characters of reasoning received.
         tools: Per tool-call index, its function name and the characters of arguments received.
+        request: The messages last sent.
+        received: The chunks themselves, kept for the debug log only; None when debug is off.
     """
 
     started: float = field(init=False)
@@ -37,6 +40,8 @@ class StreamProgress:
     text: int = 0
     reasoning: int = 0
     tools: dict[int, list[str | int]] = field(default_factory=dict)
+    request: list[Message] = field(default_factory=list, repr=False)
+    received: list[ModelResponse] | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
         """Start the clock."""
@@ -48,6 +53,8 @@ class StreamProgress:
         Args:
             chunk: The parsed chunk.
         """
+        if self.received is not None:
+            self.received.append(chunk)
         now = time.monotonic()
         self.silence = max(self.silence, now - (self.started if self.last is None else self.last))
         self.last = now
@@ -65,13 +72,34 @@ class StreamProgress:
                 entry[0] = function["name"]
             entry[1] = int(entry[1]) + len(function.get("arguments") or "")
 
-    def elapsed(self) -> float:
-        """Seconds since the call started.
+    @staticmethod
+    def answer(chunks: list[ModelResponse]) -> dict[str, Any]:
+        """Assemble what a model answered, for the debug log.
+
+        Args:
+            chunks: The chunks of a stream, or one whole response.
 
         Returns:
-            The elapsed time.
+            The text, the reasoning, the tool calls, the usage and the served model; what is absent is left out.
         """
-        return time.monotonic() - self.started
+        calls: dict[int, dict[str, str]] = {}
+        answer: dict[str, Any] = {
+            "text": "".join(chunk.content for chunk in chunks if isinstance(chunk.content, str)),
+            "reasoning": "".join(chunk.reasoning_content or "" for chunk in chunks),
+        }
+        for chunk in chunks:
+            for rank, call in enumerate(chunk.tool_calls or []):
+                function = call.get("function") or {}
+                entry = calls.setdefault(call.get("index", rank), {"name": "", "arguments": ""})
+                entry["name"] = function.get("name") or entry["name"]
+                entry["arguments"] += function.get("arguments") or ""
+            if chunk.response_usage is not None:
+                answer["usage"] = {
+                    "input_tokens": chunk.response_usage.input_tokens,
+                    "output_tokens": chunk.response_usage.output_tokens,
+                }
+            answer.update(chunk.provider_data or {})
+        return {name: held for name, held in {**answer, "tool_calls": list(calls.values())}.items() if held}
 
     def summary(self) -> str:
         """Describe what the call received.
@@ -83,8 +111,8 @@ class StreamProgress:
         silence = max(self.silence, now - (self.started if self.last is None else self.last))
         calls = ", ".join(f"{name} ({size} chars of arguments)" for name, size in self.tools.values())
         return (
-            f"{now - self.started:.1f}s, first chunk "
-            + ("never" if self.first is None else f"at {self.first:.1f}s")
-            + f", longest silence {silence:.1f}s, {self.chunks} chunks, text {self.text} chars, "
+            f"{now - self.started:.2f} s, first chunk "
+            + ("never" if self.first is None else f"at {self.first:.2f} s")
+            + f", longest silence {silence:.2f} s, {self.chunks} chunks, text {self.text} chars, "
             f"reasoning {self.reasoning} chars, tool calls {calls or 'none'}"
         )

@@ -93,8 +93,6 @@ class StorageStrategy(BaseStrategy, ABC):
             case Context.USERS:
                 return f"{context.value}:"
             case _:
-                # TODO(validate): STORAGE-CONTEXT-REFUSED UNSPECIFIED/ORGANIZATIONS raise ValueError, no RPC is sent
-                logger.warning("[VALIDATE STORAGE-CONTEXT-REFUSED] storage context %s refused", context.name)
                 msg = f"Storage has no {context.name} context: use MISSIONS, SETUP or (listing only) USERS"
                 raise ValueError(msg)
 
@@ -177,9 +175,6 @@ class StorageStrategy(BaseStrategy, ABC):
             The number as int or float.
         """
         number = float(value)
-        if abs(number) == 2**53:
-            # TODO(validate): STRUCT-SAFE-INT ±2**53 read from a Struct is a float, every whole number below it an int
-            logger.debug("[VALIDATE STRUCT-SAFE-INT] %r read as a float: it may stand for its odd neighbour", number)
         return int(number) if number.is_integer() and abs(number) < 2**53 else number
 
     @abstractmethod
@@ -348,8 +343,6 @@ class StorageStrategy(BaseStrategy, ABC):
         """
         lock = self._record_locks[key]
         if lock.locked() or lock._waiters:  # ruff: ignore[private-member-access]
-            # TODO(validate): RECORD-LOCK-KEPT a removal never lets two writers into one record (no "already exists")
-            logger.debug("[VALIDATE RECORD-LOCK-KEPT] lock of %s kept: an operation still holds or awaits it", key)
             return
         del self._record_locks[key]
 
@@ -386,8 +379,6 @@ class StorageStrategy(BaseStrategy, ABC):
                 or the call fails.
         """
         if not isinstance(data_type, DataType):
-            # TODO(validate): DATA-TYPE-REFUSED a data_type that is not a DataType raises ValueError, not AttributeError
-            logger.warning("[VALIDATE DATA-TYPE-REFUSED] %s:%s refused: data type %r", collection, record_id, data_type)
             msg = f"Invalid data type '{data_type}'. Must be one of {list(DataType.__members__.keys())}"
             raise ValueError(msg)  # ruff: ignore[type-check-without-type-error]
         record_id = record_id or uuid4().hex
@@ -509,18 +500,13 @@ class StorageStrategy(BaseStrategy, ABC):
         ctx = self._resolve_context(context)
         if visibilities and Visibility.UNSPECIFIED in visibilities:
             # The storage service refuses UNSPECIFIED in a visibility filter (INVALID_ARGUMENT).
-            logger.info(
-                "UNSPECIFIED dropped from the visibility filter: collection=%s filter=%s",
-                collection,
-                visibilities,
+            logger.debug(
+                "UNSPECIFIED ignored in the visibility filter of collection %s: it filters nothing", collection
             )
             visibilities = [v for v in visibilities if v is not Visibility.UNSPECIFIED]
         if limit > 100:  # ruff: ignore[magic-value-comparison]
-            # TODO(validate): STORAGE-LIST-CAP a limit above 100 lists 100 records on every backend, with a warning
             logger.warning(
-                "[VALIDATE STORAGE-LIST-CAP] ListRecords limit %d on %s capped to 100 (proto maximum)",
-                limit,
-                collection,
+                "Listing of collection %s limited to 100 records, the largest page, instead of %d", collection, limit
             )
             limit = 100
         return await self._list_page(collection, ctx, visibilities, record_id, limit, offset)
@@ -608,8 +594,6 @@ class StorageStrategy(BaseStrategy, ABC):
                 create after a missed update counts against the quota).
         """
         if not isinstance(data_type, DataType):
-            # TODO(validate): DATA-TYPE-REFUSED a data_type that is not a DataType raises ValueError, not AttributeError
-            logger.warning("[VALIDATE DATA-TYPE-REFUSED] %s:%s refused: data type %r", collection, record_id, data_type)
             msg = f"Invalid data type '{data_type}'. Must be one of {list(DataType.__members__.keys())}"
             raise ValueError(msg)  # ruff: ignore[type-check-without-type-error]
         validated_data = self._validate_data(collection, data)
@@ -618,6 +602,6 @@ class StorageStrategy(BaseStrategy, ABC):
             updated = await self._update(collection, record_id, validated_data, ctx, visibility)
             if updated is not None:
                 return updated
-            logger.info("no record to update, creating %s:%s", collection, record_id)
+            logger.debug("Record %s:%s to be created: there is none to update", collection, record_id)
             record = self._create_storage_record(collection, record_id, validated_data, data_type, ctx, visibility)
             return await self._store(record)

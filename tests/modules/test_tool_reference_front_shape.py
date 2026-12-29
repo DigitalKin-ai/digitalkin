@@ -5,7 +5,7 @@ The front's tool select widget writes ``[{setupId, triggers: {}}]`` for a tool t
 same ``triggers: {}`` on the next save, reading such a bare id as the whole tool (``tool-with-config.ts:33-36``,
 with a TODO saying the backend may still return that format). ``{}`` and a bare id record no trigger: the whole
 tool is on. A selection that sets
-every trigger false is a choice and stays dropped (TRIGGER-FALSE-OFF).
+every trigger false is a choice and stays dropped.
 """
 
 import logging
@@ -42,9 +42,7 @@ class TestFrontShape:
 
         assert [tool.name for tool in resolved.tools] == ["list_files", "read_file"]
         assert setup.model_dump() == {"tools": [{"setupId": "setups:files", "triggers": {}}]}
-        assert logs.at(logging.INFO, "TRIGGER-EMPTY-WHOLE-TOOL") == [
-            "[VALIDATE TRIGGER-EMPTY-WHOLE-TOOL] Tool 'setups:files' selection records no trigger: all 2 turned on"
-        ]
+        assert logs.problems() == []
 
     async def test_a_selection_with_every_trigger_false_stays_dropped(self) -> None:
         setup = AgentSetup.model_validate({
@@ -76,8 +74,8 @@ class TestFrontShape:
         ]
         # Read back as the shape the front writes now.
         assert setup.model_dump()["tools"][0] == {"setupId": "setups:files", "triggers": {}}
-        assert logs.at(logging.INFO, "TOOL-SELECTION-BARE-ID") == [
-            f"[VALIDATE TOOL-SELECTION-BARE-ID] tool {sid} stored as a bare setup id: whole tool"
+        assert logs.at(logging.DEBUG, "bare setup id") == [
+            f"Tool {sid} is stored as a bare setup id, the whole tool is selected"
             for sid in stored
             if isinstance(sid, str) and sid.strip()
         ]

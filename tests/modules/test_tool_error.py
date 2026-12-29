@@ -1,5 +1,7 @@
 """ToolError: the message a trigger raises for the calling agent, and its redaction."""
 
+import asyncio
+import traceback
 from typing import Annotated
 
 import httpx
@@ -7,8 +9,11 @@ import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 from pydantic import BaseModel, StringConstraints, ValidationError
+from redis.exceptions import ResponseError
 
+from digitalkin.grpc_servers.exceptions import OperationRefusedError
 from digitalkin.modules import ToolError
+from digitalkin.services.communication.exceptions import ToolCallError
 
 pytestmark = [pytest.mark.comp_modules]
 
@@ -281,6 +286,45 @@ class TestRedact:
 class TestRedactException:
     """The copy a log gets: every link of the chain with its frames, its type and its redacted text."""
 
+    @pytest.mark.parametrize(
+        ("text", "shown"),
+        [
+            ("[MODULE_FAILED] no document named pr1vate", "ToolCallError: [MODULE_FAILED]"),
+            ("[CANCELLED] pr1vate", "ToolCallError: [CANCELLED]"),
+            ("[pr1vate] text", "ToolCallError"),
+            ('{"error": "[MODULE_FAILED] pr1vate"}', "ToolCallError"),
+            ("", "ToolCallError"),
+        ],
+    )
+    def test_a_failed_tool_call_shows_its_code_not_the_text_of_the_remote_tool(self, text: str, shown: str) -> None:
+        assert str(ToolError.redact_exception(ToolCallError(text))) == shown
+
+    def test_the_words_of_an_in_band_refusal_read_as_its_code_through_every_wrapper(self) -> None:
+        said = "r1: INTERNAL pr1vate is locked"
+        service = ValueError(said)
+        service.__cause__ = OperationRefusedError("INTERNAL", said)
+        wrapper = RuntimeError(f"GetRecord failed for notes:r1: {service}")
+        wrapper.__cause__ = service
+
+        copy = ToolError.redact_exception(ExceptionGroup("two reads", [wrapper, KeyError("x")]))
+
+        shown = "".join(traceback.format_exception(copy))
+        assert "RuntimeError: GetRecord failed for notes:r1: [INTERNAL]" in shown
+        assert "OperationRefusedError: [INTERNAL]" in shown
+        assert "pr1vate" not in shown
+
+    def test_the_command_redis_refused_is_dropped_from_every_text_that_quotes_it(self) -> None:
+        refused = ResponseError("Command # 1 (XADD s * pb (a) pr1vate...) of pipeline caused error: OOM too big")
+        wrapper = RuntimeError(f"output not sent: {refused}")
+        wrapper.__cause__ = refused
+
+        copy = ToolError.redact_exception(wrapper)
+
+        assert (str(copy), str(copy.__cause__)) == (
+            "RuntimeError: output not sent: OOM too big",
+            "ResponseError: OOM too big",
+        )
+
     def test_a_cycle_in_the_chain_is_copied_once_and_kept(self) -> None:
         first, second = ValueError("api_key=S3CR3T"), KeyError()
         first.__context__, second.__context__ = second, first
@@ -312,6 +356,102 @@ class TestRedactException:
         assert copy.__suppress_context__ is True
         assert str(copy.__context__) == "ValueError: token=<redacted>"
         assert copy.__traceback__ is raised.value.__traceback__
+
+    async def test_a_task_group_shows_each_of_its_errors_redacted(self) -> None:
+        """The type and the frame of every sub-exception, nested groups included; no secret, no ToolError text."""
+
+        async def leaks() -> None:
+            msg = "api_key=S3CR3T"
+            raise ValueError(msg)
+
+        async def quotes() -> None:
+            msg = "Server says: pr1vate"
+            raise ToolError(msg)
+
+        async def nests() -> None:
+            async with asyncio.TaskGroup() as group:
+                group.create_task(quotes())
+
+        with pytest.raises(ExceptionGroup) as raised:
+            async with asyncio.TaskGroup() as group:
+                group.create_task(leaks())
+                group.create_task(nests())
+
+        copy = ToolError.redact_exception(raised.value)
+        rendered = "".join(traceback.format_exception(copy))
+
+        assert str(copy) == f"ExceptionGroup: {raised.value}"
+        assert "ValueError: api_key=<redacted>" in rendered
+        assert "ToolError\n" in rendered
+        assert ", in leaks\n" in rendered
+        assert ", in quotes\n" in rendered
+        assert "S3CR3T" not in rendered
+        assert "pr1vate" not in rendered
+
+    def test_a_bare_copy_keeps_the_types_and_the_frames_of_the_chain_and_no_text(self) -> None:
+        said = "pr1vate row"
+
+        def read() -> None:
+            try:
+                raise KeyError(said)
+            except KeyError as error:
+                raise ValueError(said) from error
+
+        with pytest.raises(ValueError, match="pr1vate") as raised:
+            read()
+        raised.value.add_note("pr1vate note")
+        group = ExceptionGroup("pr1vate", [raised.value, OSError("pr1vate")])
+        raised.value.__cause__.__cause__ = group  # type: ignore[union-attr]
+
+        copy = ToolError.bare_exception(raised.value)
+        shown = "".join(traceback.format_exception(copy))
+
+        assert "pr1vate" not in shown
+        assert (str(copy), str(copy.__cause__)) == ("ValueError", "KeyError")
+        assert str(ToolError.bare_exception(group)) == "ExceptionGroup (ValueError, OSError)"
+        assert ", in read\n" in shown
+        assert copy.__cause__.__cause__.__cause__ is None  # type: ignore[union-attr]
+
+    @pytest.mark.regression
+    def test_an_error_whose_own_text_cannot_be_read_is_told_by_its_type(self) -> None:
+        """A log call on a failure path must not raise the error of a broken ``__str__`` instead."""
+
+        class Unreadable(ValueError):
+            def __str__(self) -> str:
+                raise RuntimeError
+
+        class UnreadableRefusal(OperationRefusedError):
+            def __str__(self) -> str:
+                raise RuntimeError
+
+        wrapper = KeyError("api_key=S3CR3T")
+        wrapper.__cause__, wrapper.__context__ = Unreadable(), UnreadableRefusal("INTERNAL", "pr1vate")
+        group = ExceptionGroup("two reads", [wrapper, Unreadable()])
+
+        copy, bare = ToolError.redact_exception(group), ToolError.bare_exception(group)
+
+        first, second = copy.exceptions  # type: ignore[attr-defined]
+        assert (str(first), str(second)) == ("KeyError: 'api_key=<redacted>'", "Unreadable")
+        assert (str(first.__cause__), str(first.__context__)) == ("Unreadable", "UnreadableRefusal")
+        assert str(bare) == "ExceptionGroup (KeyError, Unreadable)"
+        assert str(ToolError.bare_exception(wrapper).__cause__) == "Unreadable"
+
+    def test_a_group_keeps_its_cause_and_a_member_linked_back_to_it(self) -> None:
+        member, cause = ValueError("token=S3CR3T"), KeyError("k")
+        group = BaseExceptionGroup("", [member, member, KeyboardInterrupt()])
+        group.__cause__, member.__context__ = cause, group
+
+        copy = ToolError.redact_exception(group)
+
+        assert isinstance(copy, ExceptionGroup)
+        assert copy.message == "BaseExceptionGroup"
+        assert [str(error) for error in copy.exceptions] == [
+            "ValueError: token=<redacted>",
+            "ValueError: token=<redacted>",
+            "KeyboardInterrupt",
+        ]
+        assert str(copy.__cause__) == "KeyError: 'k'"
+        assert copy.exceptions[0].__context__ is copy
 
 
 @pytest.mark.property

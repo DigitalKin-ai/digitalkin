@@ -8,15 +8,18 @@ from __future__ import annotations
 
 import logging
 import tempfile
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
 from digitalkin.community.agno.agui_content import AgUiContent
 from digitalkin.community.agno.models import AgUiStreamInput
+from digitalkin.grpc_servers.exceptions import OperationRefusedError
 from digitalkin.models.settings.agui import get_agui_settings
 from digitalkin.services.filesystem.default_filesystem import DefaultFilesystem
+from digitalkin.services.filesystem.exceptions import FilesystemServiceError
 from digitalkin.services.filesystem.filesystem_strategy import FilesystemRecord, UploadFileData
 
 if TYPE_CHECKING:
@@ -205,7 +208,8 @@ class TestPromptAndMarkers:
 
         assert extracted == ("Read this", [])
         assert [record.getMessage() for record in caplog.records] == [
-            "document part with neither a file id nor a url (data source, application/pdf, 8 chars)"
+            "Attachment dropped from a user message: document part with neither a file id nor a url "
+            "(data source, application/pdf, 8 characters)"
         ]
 
 
@@ -286,7 +290,7 @@ class TestImages:
 
         assert extracted == ("[Image attached id=files:img filename=n/a]\nRead this", [])
         assert [record.getMessage() for record in caplog.records if record.levelno == logging.WARNING] == [
-            f"inline image files:img (image/png, {len(value)} chars) not passed to the model"
+            f"Inline image files:img (image/png, {len(value)} characters) not passed to the model: not valid base64"
         ]
 
     @pytest.mark.edge_case
@@ -354,8 +358,31 @@ class TestPlatformFiles:
 
         assert extracted == ("[Image attached id=files:gone filename=n/a]\nRead this", [])
         assert [record.getMessage() for record in caplog.records if record.levelno == logging.WARNING] == [
-            "Could not resolve image files:gone: Error getting file: File not found with id files:gone"
+            "Image files:gone not passed to the model, its file could not be read: FilesystemServiceError: "
+            "Error getting file: File not found with id files:gone"
         ]
+
+    async def test_the_words_of_a_refusal_stay_out_of_the_log(self, caplog: pytest.LogCaptureFixture) -> None:
+        said = "files:f1: DATA_LOSS pr1vate.png is damaged"
+        refusal = FilesystemServiceError(f"FilesystemServiceError in GetFile: {said}")
+        refusal.__cause__ = OperationRefusedError("DATA_LOSS", said)
+        context = Message.context(SimpleNamespace(get_file=AsyncMock(side_effect=refusal)))
+
+        with caplog.at_level(logging.INFO, logger="digitalkin"):
+            await AgUiContent.extract(
+                Message.content({
+                    "type": "image",
+                    "source": {"type": "file", "value": "provider-handle", "mimeType": "image/png"},
+                    "metadata": {"fileId": "files:f1"},
+                }),
+                context,
+            )
+
+        assert (
+            "Image files:f1 not passed to the model, its file could not be read: FilesystemServiceError: "
+            "FilesystemServiceError in GetFile: [DATA_LOSS]"
+        ) in [record.getMessage() for record in caplog.records]
+        assert "pr1vate" not in caplog.text
 
     async def test_a_file_without_a_public_url_gives_no_image(
         self, tmp_path: Any, monkeypatch: pytest.MonkeyPatch

@@ -1,6 +1,6 @@
 # Un module redémarré se réinscrit sous le même id : aucun doublon, et les kins existants continuent de marcher.
 #
-# SDK : ModuleServer (inscription à chaque démarrage, « Module registered successfully »), canaux gRPC du back rouverts.
+# SDK : ModuleServer (inscription à chaque démarrage, « Module … registered at … »), canaux gRPC du back rouverts.
 id: registry.restart
 title: Redémarrer un outil le réinscrit sans doublon, ses kins servent toujours
 tags: [registry, resilience, m2m, kin, db]

@@ -370,9 +370,10 @@ class TestMissingIds:
         assert wire.since(mark).frames == []
         assert json.dumps(ctx.agui_run.state, sort_keys=True) == before
         assert ctx.agui_run.messages == {}
-        dropped = [message for message in sdk_log.messages(logging.WARNING) if message.startswith("dropped ")]
         size = len(event.model_dump_json(exclude_none=True))
-        assert dropped == [f"dropped {event.event.value} without id (subagent {event.subagent_run_id!r}, {size} bytes)"]
+        assert sdk_log.messages(logging.WARNING) == [
+            f"Event {event.event.value} dropped: it has no id (subagent run {event.subagent_run_id!r}, {size} bytes)"
+        ]
 
         await trigger.send_message(ctx, TextMessageStartedEvent(message_id="m-after"))
         assert wire.since(mark).types == ["TEXT_MESSAGE_START"]
@@ -682,7 +683,8 @@ class TestToolCalls:
         assert wire.since(mark).frames == []
         assert set(ctx.agui_run.state["tools"]) == {"known"}
         assert ctx.agui_run.state["tools"]["known"]["status"] == "running"
-        assert [m for m in sdk_log.messages(logging.WARNING) if "unknown this run never opened" in m]
+        (dropped,) = sdk_log.messages(logging.WARNING)
+        assert "tool call unknown dropped: AG-UI run r1 never opened that call" in dropped
         Front().replay(wire)
 
     async def test_two_results_never_share_a_message_id(self, ctx: ModuleContext, wire: Wire) -> None:
@@ -926,7 +928,8 @@ class TestRunEndings:
 
         assert wire.since(mark).frames == []
         assert ctx.agui_run.state["run"] == {"status": "completed", "error": None, "heartbeatAt": None}
-        assert [m for m in sdk_log.messages(logging.INFO) if "already closed (completed)" in m and late.content in m]
+        assert [m for m in sdk_log.messages() if "already closed (completed" in m]
+        assert [m for m in sdk_log.messages() if late.content in m] == []
 
     @pytest.mark.parametrize("ending", ["failed", "cancelled"])
     async def test_a_failed_or_cancelled_run_takes_no_run_finished(
@@ -1036,6 +1039,6 @@ class TestDropLogsCarryNoContent:
         await trigger.send_message(ctx, event)
 
         assert wire.since(mark).frames == []
-        logged = sdk_log.messages(logging.INFO)
+        logged = sdk_log.messages()
         assert [m for m in logged if f"{len(event.model_dump_json(exclude_none=True))} bytes" in m]
         assert [m for m in logged if "PRIVATE-TEXT" in m] == []

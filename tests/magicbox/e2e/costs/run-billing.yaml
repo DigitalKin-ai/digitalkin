@@ -57,6 +57,6 @@ cases:
         name: aucun coût mis de côté ni perdu
         services: ['repo:archetype-ada']
         # L'id de mission est sur une autre ligne du log JSON : un motif qui l'exige ne trouverait jamais rien.
-        match: '\[VALIDATE COST-(PARKED|LOST)\]'
+        match: 'Cost .+ (not confirmed by the cost service: parked to be resent|lost: )'
         since: case
         absent: true

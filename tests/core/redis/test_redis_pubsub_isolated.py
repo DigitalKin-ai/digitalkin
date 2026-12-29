@@ -344,9 +344,7 @@ class TestPeerPayloads:
             assert await bench.cancelled("t1", timeout=0.5), "the cancel right behind a bad payload was lost"
         # A peer payload is logged by its size, never its content.
         size = len(poison)
-        assert [line for line in log.messages(logging.WARNING) if "SIGNAL-UNUSABLE-PAYLOAD-DROPPED" in line] == [
-            f"[VALIDATE SIGNAL-UNUSABLE-PAYLOAD-DROPPED] unusable signal dropped: task_id=t1, payload size {size}"
-        ]
+        assert log.messages(logging.WARNING) == [f"Signal dropped: unusable payload of {size} bytes"]
         assert bench.state() == {"t1": (True, "cancel", 61)}
         assert bench.listener._counters["restarts"] == 0, "a bad payload is not a Redis outage"
 

@@ -22,7 +22,6 @@ from typing import Any, ClassVar
 from agentic_mesh_protocol.graph.v1 import graph_enums_pb2, graph_messages_pb2
 
 from digitalkin.exceptions import DigitalKinError
-from digitalkin.logger import logger
 
 
 class KnowledgeGraphError(DigitalKinError):
@@ -118,8 +117,6 @@ class GraphServiceError(KnowledgeGraphError):
         """
         value = graph_enums_pb2.GraphErrorReason.DESCRIPTOR.values_by_number.get(reason)
         if value is None:
-            # TODO(validate): GRAPH-UNKNOWN-REASON a reason of a newer server is named by its number, never a crash
-            logger.info("[VALIDATE GRAPH-UNKNOWN-REASON] GraphErrorReason %d is unknown to this SDK", reason)
             return str(reason)
         return value.name
 

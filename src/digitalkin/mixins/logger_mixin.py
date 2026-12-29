@@ -21,7 +21,7 @@ class LoggerMixin:
             message: Debug message to log (supports %s lazy formatting)
             *args: Format arguments for lazy string interpolation
         """
-        return context.callbacks.logger.debug(message, *args, extra=context.session.current_ids())
+        return context.callbacks.logger.debug(message, *args, extra=context.session.current_ids(), stacklevel=2)
 
     @staticmethod
     def log_info(context: ModuleContext, message: str, *args: Any) -> None:
@@ -32,7 +32,7 @@ class LoggerMixin:
             message: Info message to log (supports %s lazy formatting)
             *args: Format arguments for lazy string interpolation
         """
-        return context.callbacks.logger.info(message, *args, extra=context.session.current_ids())
+        return context.callbacks.logger.info(message, *args, extra=context.session.current_ids(), stacklevel=2)
 
     @staticmethod
     def log_warning(context: ModuleContext, message: str, *args: Any) -> None:
@@ -43,7 +43,7 @@ class LoggerMixin:
             message: Warning message to log (supports %s lazy formatting)
             *args: Format arguments for lazy string interpolation
         """
-        return context.callbacks.logger.warning(message, *args, extra=context.session.current_ids())
+        return context.callbacks.logger.warning(message, *args, extra=context.session.current_ids(), stacklevel=2)
 
     @staticmethod
     def log_error(context: ModuleContext, message: str, *args: Any) -> None:
@@ -54,4 +54,4 @@ class LoggerMixin:
             message: Error message to log (supports %s lazy formatting)
             *args: Format arguments for lazy string interpolation
         """
-        return context.callbacks.logger.error(message, *args, extra=context.session.current_ids())
+        return context.callbacks.logger.error(message, *args, extra=context.session.current_ids(), stacklevel=2)

@@ -150,6 +150,7 @@ def restoring_loader(loaded: list[str], answer: Any) -> tuple[LoadManager, list[
         knowledge=SimpleNamespace(get_connection_tools=get, call_connection_tool=AsyncMock()),
         loaded_connection_ids=AsyncMock(return_value=loaded),
         callbacks=SimpleNamespace(),
+        session=SimpleNamespace(current_ids=dict),
     )
     loader = LoadManager(context)  # type: ignore[arg-type]
     base: list[Any] = [loader]

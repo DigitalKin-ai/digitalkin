@@ -8,7 +8,6 @@ import dataclasses
 import datetime as dt
 import json
 import logging
-import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, ClassVar
@@ -132,19 +131,6 @@ class Ask:
         )
         frames = [f async for f in g.query(request)]
         return frames[-1].trailer.row_count, frames[-1].trailer.truncated_by, frames
-
-    @staticmethod
-    def lines(caplog: pytest.LogCaptureFixture, ident: str) -> list[str]:
-        """The ``[VALIDATE <ident>]`` messages of the ``digitalkin`` logger, in order.
-
-        Args:
-            caplog: The capture fixture.
-            ident: The validation id.
-
-        Returns:
-            The messages.
-        """
-        return [r.getMessage() for r in caplog.records if r.getMessage().startswith(f"[VALIDATE {ident}]")]
 
 
 @pytest.mark.contract
@@ -271,26 +257,19 @@ class TestTripleQuotas:
 
 @pytest.mark.edge_case
 class TestGraphQuota:
-    async def test_a_context_holds_up_to_its_cap_and_refuses_one_more(self, db, logs: pytest.LogCaptureFixture) -> None:
+    async def test_a_context_holds_up_to_its_cap_and_refuses_one_more(self, db) -> None:
         g = make(db, limits=graph_messages_pb2.GraphLimits(max_graphs_per_scope=2))
         for name in ("a", "b"):
             await g.create_graph(
                 graph_dto_pb2.CreateGraphRequest(ref=Build.ref(name), schema_mode=graph_enums_pb2.OPEN)
             )
-        with logs.at_level(logging.INFO, logger="digitalkin"):
-            with pytest.raises(QuotaExceededError) as created:
-                await g.create_graph(
-                    graph_dto_pb2.CreateGraphRequest(ref=Build.ref("c"), schema_mode=graph_enums_pb2.OPEN)
-                )
-            with pytest.raises(QuotaExceededError) as patched:
-                await Ask.seed(g, "c", 1)
+        with pytest.raises(QuotaExceededError) as created:
+            await g.create_graph(graph_dto_pb2.CreateGraphRequest(ref=Build.ref("c"), schema_mode=graph_enums_pb2.OPEN))
+        with pytest.raises(QuotaExceededError) as patched:
+            await Ask.seed(g, "c", 1)
         assert {(e.reason, e.message) for e in (created.value, patched.value)} == {
             (graph_enums_pb2.QUOTA_GRAPHS, "graph count quota exceeded")
         }
-        assert (
-            Ask.lines(logs, "GRAPH-LIMITS-TS")
-            == ["[VALIDATE GRAPH-LIMITS-TS] graph quota of the scope reached: 2 graphs"] * 2
-        )
         assert sorted(r.graph_id for r in db.graphs.values()) == ["a", "b"]
 
     async def test_the_cap_is_per_context(self, db) -> None:
@@ -366,20 +345,17 @@ class TestDeltaCaps:
             ref=Build.ref(), patch=graph_messages_pb2.PatchBody(sparql_update=sparql)
         )
 
-    async def test_a_delta_past_its_triple_cap_is_refused(self, db, logs, monkeypatch) -> None:
+    async def test_a_delta_past_its_triple_cap_is_refused(self, db, monkeypatch) -> None:
         monkeypatch.setattr(EmbeddedLimits, "max_delta_triples", 3)
         g = make(db)
         assert (await Ask.seed(g, "g", 3)).triples_added == 3
-        with logs.at_level(logging.INFO, logger="digitalkin"), pytest.raises(QuotaExceededError) as info:
+        with pytest.raises(QuotaExceededError) as info:
             await Ask.seed(g, "g", 4, start=3)
         assert (info.value.reason, info.value.message, info.value.hints) == (
             graph_enums_pb2.PATCH_TOO_LARGE,
             "A patch may change at most 3 triples",
             self.SPLIT,
         )
-        assert Ask.lines(logs, "GRAPH-DELTA-CAPS") == [
-            "[VALIDATE GRAPH-DELTA-CAPS] delta of 4 triples, 388 bytes refused"
-        ]
         assert next(iter(db.graphs.values())).triple_count == 3
 
     async def test_a_delta_past_its_text_cap_is_refused(self, db, monkeypatch) -> None:
@@ -415,7 +391,7 @@ class TestDeltaCaps:
             await g.apply_patch(Build.ops("g", *[one] * 13))
         assert info.value.message == "A patch may change at most 3 triples"
 
-    async def test_an_update_where_past_the_cap_is_refused(self, db, logs, monkeypatch) -> None:
+    async def test_an_update_where_past_the_cap_is_refused(self, db, monkeypatch) -> None:
         monkeypatch.setattr(EmbeddedLimits, "max_delta_triples", 3)
         g = make(db)
         await Ask.seed(g, "g", 3)
@@ -423,16 +399,13 @@ class TestDeltaCaps:
         assert (await g.apply_patch(self.update(update))).triples_removed == 3
         await Ask.seed(g, "g", 3)
         await Ask.seed(g, "g", 1, start=3)
-        with logs.at_level(logging.INFO, logger="digitalkin"), pytest.raises(QuotaExceededError) as info:
+        with pytest.raises(QuotaExceededError) as info:
             await g.apply_patch(self.update(update))
         assert (info.value.reason, info.value.message, info.value.hints) == (
             graph_enums_pb2.PATCH_TOO_LARGE,
             "The WHERE matches more than 3 solutions",
             ["Narrow the WHERE, or split the change."],
         )
-        assert Ask.lines(logs, "GRAPH-UPDATE-CAPS") == [
-            "[VALIDATE GRAPH-UPDATE-CAPS] update WHERE past 3 solutions refused"
-        ]
 
     async def test_an_update_side_past_the_cap_is_refused(self, db, monkeypatch) -> None:
         monkeypatch.setattr(EmbeddedLimits, "max_delta_triples", 3)
@@ -446,19 +419,14 @@ class TestDeltaCaps:
             ["Narrow the WHERE, use fewer templates, or split the change."],
         )
 
-    async def test_an_update_counts_every_filled_template_triple_as_the_service_does(
-        self, db, logs, monkeypatch
-    ) -> None:
+    async def test_an_update_counts_every_filled_template_triple_as_the_service_does(self, db, monkeypatch) -> None:
         monkeypatch.setattr(EmbeddedLimits, "max_delta_triples", 3)
         g = make(db)
         await Ask.seed(g, "g", 3)
         update = f'INSERT {{ <{EX}x> <{EX}q> "v" . <{EX}x> <{EX}r> "v" }} WHERE {{ ?s <{EX}p> ?o }}'
-        with logs.at_level(logging.INFO, logger="digitalkin"), pytest.raises(QuotaExceededError) as info:
+        with pytest.raises(QuotaExceededError) as info:
             await g.apply_patch(self.update(update))
         assert info.value.message == "The update changes more than 3 triples on one side"
-        assert Ask.lines(logs, "GRAPH-UPDATE-CAPS") == [
-            "[VALIDATE GRAPH-UPDATE-CAPS] update side past 3 filled triples refused (2 distinct)"
-        ]
 
     async def test_an_update_counts_the_bytes_of_every_filled_template_triple(self, db, monkeypatch) -> None:
         line = len(str(ox.Triple(ox.NamedNode(f"{EX}x"), ox.NamedNode(f"{EX}q"), ox.Literal("v")))) + 3
@@ -494,18 +462,15 @@ class TestDeltaCaps:
             )
         assert info.value.message == "A patch may change at most 10 bytes of triples"
 
-    async def test_an_ontology_past_its_statement_cap_is_refused(self, alice, logs, monkeypatch) -> None:
+    async def test_an_ontology_past_its_statement_cap_is_refused(self, alice, monkeypatch) -> None:
         monkeypatch.setattr(EmbeddedLimits, "max_ontology_triples", 1)
-        with logs.at_level(logging.INFO, logger="digitalkin"), pytest.raises(QuotaExceededError) as info:
+        with pytest.raises(QuotaExceededError) as info:
             await Build.pin(alice)
         assert (info.value.reason, info.value.message, info.value.hints) == (
             graph_enums_pb2.PATCH_TOO_LARGE,
             "The document holds more than 1 triples",
             [],
         )
-        assert Ask.lines(logs, "GRAPH-ONTOLOGY-CAP") == [
-            "[VALIDATE GRAPH-ONTOLOGY-CAP] ontology of 2 statements refused"
-        ]
         monkeypatch.setattr(EmbeddedLimits, "max_ontology_triples", 2)
         assert await Build.pin(alice)
 
@@ -581,7 +546,7 @@ class TestAtVersionCaps:
         await g.apply_patch(Build.ops("g", Build.remove("s0", "p", 0)))
         assert (await Ask.rows(g, "g", at=1))[0] == 3
 
-    async def test_the_text_of_a_rebuilt_version_is_capped(self, db, logs, monkeypatch) -> None:
+    async def test_the_text_of_a_rebuilt_version_is_capped(self, db, monkeypatch) -> None:
         line = len(f'<{EX}s0> <{EX}p> "0"^^<http://www.w3.org/2001/XMLSchema#integer>') + 2
         g = make(db)
         await Ask.seed(g, "g", 3)
@@ -589,14 +554,13 @@ class TestAtVersionCaps:
         monkeypatch.setattr(EmbeddedLimits, "max_at_version_chars", 3 * line)
         assert (await Ask.rows(g, "g", at=1))[0] == 3
         monkeypatch.setattr(EmbeddedLimits, "max_at_version_chars", 3 * line - 1)
-        with logs.at_level(logging.INFO, logger="digitalkin"), pytest.raises(DatasetTooLargeError) as info:
+        with pytest.raises(DatasetTooLargeError) as info:
             await Ask.rows(g, "g", at=1)
         assert (info.value.reason, info.value.message, info.value.hints) == (
             graph_enums_pb2.AT_VERSION_TOO_LARGE,
             f"Rebuilding version 1 holds more than {3 * line - 1} characters",
             ["Read the head, or a version closer to it in size; DiffVersions shows what changed."],
         )
-        assert len(Ask.lines(logs, "GRAPH-AT-VERSION-CHARS")) == 1
 
     async def test_a_version_over_the_triple_cap_is_refused(self, db) -> None:
         g = make(db, limits=graph_messages_pb2.GraphLimits(max_at_version_triples=3))
@@ -667,7 +631,7 @@ class TestAtVersionCaps:
         assert (count, free, frames[0].header.graphs_read[0].past_version) == (2, [True], True)
 
     async def test_the_journal_walk_stops_at_the_deadline_before_the_head_is_copied(
-        self, logs: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+        self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         db = EmbeddedGraphDb()
         g = make(db)
@@ -678,17 +642,13 @@ class TestAtVersionCaps:
         placed: list[int] = []
         real = GraphTerms.quads
         monkeypatch.setattr(GraphTerms, "quads", staticmethod(lambda *a: placed.append(1) or real(*a)))
-        with logs.at_level(logging.INFO, logger="digitalkin"), pytest.raises(DatasetTooLargeError) as info:
+        with pytest.raises(DatasetTooLargeError) as info:
             await Ask.rows(g, "g", at=1, timeout_ms=30_000)
-        uid = next(iter(db.graphs.values())).uid
         assert (info.value.reason, info.value.message, placed) == (
             graph_enums_pb2.AT_VERSION_TOO_LARGE,
             "rebuilding that version exceeds the time cap",
             [],
         )
-        assert Ask.lines(logs, "GRAPH-AT-VERSION-DEADLINE") == [
-            f"[VALIDATE GRAPH-AT-VERSION-DEADLINE] rebuild of {uid} stopped after 10.0 s"
-        ]
 
     async def test_a_rebuild_of_exactly_10_s_is_kept(self, db) -> None:
         g = make(EmbeddedGraphDb(clock=Script(100.0, 100.0, 100.0, 110.0)))
@@ -697,22 +657,18 @@ class TestAtVersionCaps:
         count, _, frames = await Ask.rows(g, "g", at=1, timeout_ms=30_000)
         assert (count, frames[0].header.graphs_read[0].past_version) == (2, True)
 
-    async def test_a_rebuild_past_10_s_is_refused(self, logs: pytest.LogCaptureFixture) -> None:
+    async def test_a_rebuild_past_10_s_is_refused(self) -> None:
         db = EmbeddedGraphDb()
         g = make(db)
         await Ask.seed(g, "g", 2)
         await g.apply_patch(Build.ops("g", Build.remove("s1", "p", 1)))
         db.clock = Script(100.0, 100.0, 100.0, 110.001)
-        with logs.at_level(logging.INFO, logger="digitalkin"), pytest.raises(DatasetTooLargeError) as info:
+        with pytest.raises(DatasetTooLargeError) as info:
             await Ask.rows(g, "g", at=1, timeout_ms=30_000)
         assert (info.value.reason, info.value.message) == (
             graph_enums_pb2.AT_VERSION_TOO_LARGE,
             "rebuilding that version exceeds the time cap",
         )
-        uid = next(iter(db.graphs.values())).uid
-        assert Ask.lines(logs, "GRAPH-AT-VERSION-DEADLINE") == [
-            f"[VALIDATE GRAPH-AT-VERSION-DEADLINE] rebuild of {uid} stopped after 10.0 s"
-        ]
 
 
 @pytest.mark.edge_case
@@ -728,20 +684,17 @@ class TestQueryCaps:
         assert (await Ask.rows(g, "g", max_rows=3))[:2] == (2, graph_enums_pb2.MAX_ROWS)
         assert (await Ask.rows(g, "g", max_rows=2))[:2] == (2, graph_enums_pb2.MAX_ROWS)
 
-    async def test_a_query_past_its_deadline_is_stopped(self, logs: pytest.LogCaptureFixture) -> None:
+    async def test_a_query_past_its_deadline_is_stopped(self) -> None:
         db = EmbeddedGraphDb()
         g = make(db)
         await Ask.seed(g, "g", 3)
         db.clock = Ticker(6.0)
-        with logs.at_level(logging.INFO, logger="digitalkin"), pytest.raises(QueryRefusedError) as info:
+        with pytest.raises(QueryRefusedError) as info:
             await Ask.rows(g, "g")
         assert (info.value.reason, info.value.message) == (
             graph_enums_pb2.QUERY_TIMEOUT,
             "the query exceeded its deadline",
         )
-        assert Ask.lines(logs, "GRAPH-QUERY-DEADLINE") == [
-            "[VALIDATE GRAPH-QUERY-DEADLINE] query stopped at its deadline after 0 rows"
-        ]
 
     async def test_the_configured_timeout_cap_bounds_the_request(self, db) -> None:
         capped = make(db, limits=graph_messages_pb2.GraphLimits(max_query_timeout_ms=5000))
@@ -766,13 +719,11 @@ class TestQueryCaps:
         """
         return [len(f.solutions.rows) for f in frames if f.WhichOneof("frame") == "solutions"]
 
-    async def test_a_page_holds_1000_rows(self, alice, logs: pytest.LogCaptureFixture) -> None:
+    async def test_a_page_holds_1000_rows(self, alice) -> None:
         await Ask.seed(alice, "g", 1000)
         await Ask.seed(alice, "g", 1, start=1000)
-        with logs.at_level(logging.INFO, logger="digitalkin"):
-            _, _, frames = await Ask.rows(alice, "g")
+        _, _, frames = await Ask.rows(alice, "g")
         assert self.pages(frames) == [1000, 1]
-        assert Ask.lines(logs, "GRAPH-SOLUTION-PAGE") == ["[VALIDATE GRAPH-SOLUTION-PAGE] 1001 solutions in 2 pages"]
 
     async def test_a_page_holds_one_frame_and_a_solution_past_it_is_refused(self, db) -> None:
         size = graph_dto_pb2.Solution(values=[graph_messages_pb2.Term(iri=f"{EX}s0")]).ByteSize() + 4
@@ -841,8 +792,7 @@ class TestImportBytes:
         assert info.value.reason == graph_enums_pb2.RDF_PARSE
         assert db.graphs == {}
 
-    async def test_chunks_past_the_cap_are_patch_too_large(self, db, caplog) -> None:
-        caplog.set_level(logging.INFO, logger="digitalkin")
+    async def test_chunks_past_the_cap_are_patch_too_large(self, db) -> None:
         g = make(db, limits=graph_messages_pb2.GraphLimits(max_import_bytes=len(self.DOC)))
         header = graph_dto_pb2.ImportHeader(ref=Build.ref(), **self.HEADER)
         with pytest.raises(QuotaExceededError) as info:
@@ -852,13 +802,9 @@ class TestImportBytes:
             f"An import holds at most {len(self.DOC)} bytes",
             [],
         )
-        assert Build.logged(caplog, "GRAPH-IMPORT-PATCH-TOO-LARGE") == [
-            f"[VALIDATE GRAPH-IMPORT-PATCH-TOO-LARGE] import refused past {len(self.DOC)} bytes"
-        ]
         assert db.graphs == {}
 
-    async def test_a_merge_over_its_statement_cap_is_patch_too_large(self, db, caplog, monkeypatch) -> None:
-        caplog.set_level(logging.INFO, logger="digitalkin")
+    async def test_a_merge_over_its_statement_cap_is_patch_too_large(self, db, monkeypatch) -> None:
         monkeypatch.setattr(EmbeddedLimits, "max_import_merge_triples", 2)
         g = make(db)
         doc = b"".join(f"<urn:s{i}> <urn:p> <urn:o> .\n".encode() for i in range(3))
@@ -869,9 +815,6 @@ class TestImportBytes:
             "A MERGE imports at most 2 triples",
             ["Import a larger document with mode REPLACE."],
         )
-        assert Build.logged(caplog, "GRAPH-IMPORT-MERGE-CAP") == [
-            "[VALIDATE GRAPH-IMPORT-MERGE-CAP] MERGE import refused past 2 statements"
-        ]
         replace = graph_dto_pb2.ImportHeader(ref=Build.ref(), **{**self.HEADER, "mode": graph_enums_pb2.REPLACE})
         assert (await g.import_graph(replace, [doc])).triples_added == 3
 
@@ -900,7 +843,7 @@ class TestGateLimits:
         gate = EmbeddedGates.describe(self.gate(scope_class=scope))
         touched = set() if scope == graph_enums_pb2.LOCAL else None
         verdicts = []
-        with logs.at_level(logging.INFO, logger="digitalkin"):
+        with logs.at_level(logging.DEBUG, logger="digitalkin"):
             for step in (budget_s, budget_s + 0.001):
                 report = EmbeddedGates.evaluate(
                     [gate],
@@ -916,8 +859,9 @@ class TestGateLimits:
                 verdicts.append((report.verdicts[0].status, report.verdicts[0].over_budget))
         assert verdicts == [(graph_enums_pb2.PASS, False), (graph_enums_pb2.GATE_ERROR, True)]
         budget = int(budget_s * 1000)
-        assert Ask.lines(logs, "GRAPH-GATE-BUDGETS") == [
-            f"[VALIDATE GRAPH-GATE-BUDGETS] gate G took {budget + 1:.1f} ms, budget {budget} ms"
+        assert Build.starting(logs, "Gate with") == [
+            f"Gate with sparql_sha256 {gate.sparql_sha256} failed closed: "
+            f"it took {budget + 1} ms, over its budget of {budget} ms"
         ]
 
     def test_an_explicit_budget_wins(self) -> None:
@@ -976,39 +920,29 @@ class TestGateLimits:
             out.append((verdict.status, verdict.over_budget, list(verdict.hints)))
         return out
 
-    def test_an_explicit_budget_above_its_class_default_is_capped(self, logs: pytest.LogCaptureFixture) -> None:
+    def test_an_explicit_budget_above_its_class_default_is_capped(self) -> None:
         gate = self.gate(scope_class=graph_enums_pb2.LOCAL, budget_ms=900)
-        with logs.at_level(logging.INFO, logger="digitalkin"):
-            verdicts = self.verdicts(gate, set(), (0.25, 0.251))
+        verdicts = self.verdicts(gate, set(), (0.25, 0.251))
         assert verdicts == [
             (graph_enums_pb2.PASS, False, []),
             (graph_enums_pb2.GATE_ERROR, True, ["G: over its budget of 250 ms (fail closed)"]),
         ]
-        assert (
-            Ask.lines(logs, "GRAPH-GATE-BUDGET-CAP")
-            == ["[VALIDATE GRAPH-GATE-BUDGET-CAP] gate G runs on 250 ms (own 900, stage STAGE_EDIT, one pass: False)"]
-            * 2
-        )
 
     @pytest.mark.parametrize(("budget_ms", "budget_s"), [(5000, 5.0), (None, 10.0)])
-    def test_an_audit_caps_every_gate_at_the_global_default(
-        self, logs: pytest.LogCaptureFixture, budget_ms: int | None, budget_s: float
-    ) -> None:
+    def test_an_audit_caps_every_gate_at_the_global_default(self, budget_ms: int | None, budget_s: float) -> None:
         gate = self.gate(scope_class=graph_enums_pb2.LOCAL, **({} if budget_ms is None else {"budget_ms": budget_ms}))
-        with logs.at_level(logging.INFO, logger="digitalkin"):
-            verdicts = self.verdicts(gate, None, (budget_s, budget_s + 0.001), stage=graph_enums_pb2.STAGE_AUDIT)
+        verdicts = self.verdicts(gate, None, (budget_s, budget_s + 0.001), stage=graph_enums_pb2.STAGE_AUDIT)
         assert verdicts == [
             (graph_enums_pb2.PASS, False, []),
             (graph_enums_pb2.GATE_ERROR, True, [f"G: over its budget of {int(budget_s * 1000)} ms (fail closed)"]),
         ]
-        assert Ask.lines(logs, "GRAPH-GATE-BUDGET-CAP") == []
 
-    def test_an_audit_logs_only_an_explicit_budget_it_lowers(self, logs: pytest.LogCaptureFixture) -> None:
+    def test_an_audit_lowers_an_explicit_budget_to_the_global_default(self) -> None:
         gate = self.gate(scope_class=graph_enums_pb2.GLOBAL, budget_ms=20000)
-        with logs.at_level(logging.INFO, logger="digitalkin"):
-            self.verdicts(gate, None, (0.0,), stage=graph_enums_pb2.STAGE_AUDIT)
-        assert Ask.lines(logs, "GRAPH-GATE-BUDGET-CAP") == [
-            "[VALIDATE GRAPH-GATE-BUDGET-CAP] gate G runs on 10000 ms (own 20000, stage STAGE_AUDIT, one pass: False)"
+        verdicts = self.verdicts(gate, None, (10.0, 10.001), stage=graph_enums_pb2.STAGE_AUDIT)
+        assert verdicts == [
+            (graph_enums_pb2.PASS, False, []),
+            (graph_enums_pb2.GATE_ERROR, True, ["G: over its budget of 10000 ms (fail closed)"]),
         ]
 
     @staticmethod
@@ -1039,22 +973,19 @@ class TestGateLimits:
         ("pass_when", "failing"), [(graph_enums_pb2.ASK_TRUE, 499), (graph_enums_pb2.ASK_FALSE, 2)]
     )
     def test_an_ask_gate_past_500_nodes_runs_once_on_what_the_touched_nodes_match(
-        self, logs: pytest.LogCaptureFixture, pass_when: int, failing: int
+        self, monkeypatch: pytest.MonkeyPatch, pass_when: int, failing: int
     ) -> None:
         gate = self.ask(f"ASK {{ GRAPH {{{{data}}}} {{ $focus <{EX}due> ?d }} }}")
         gate.pass_when = pass_when
         due = ox.NamedNode(f"{EX}due")
         content = [ox.Triple(ox.NamedNode(n), due, ox.Literal("x")) for n in ("urn:n:0", "urn:n:2", "urn:elsewhere")]
         touched = {ox.NamedNode(f"urn:n:{i}") for i in range(501)}
-        with logs.at_level(logging.INFO, logger="digitalkin"):
-            verdict = EmbeddedGates.evaluate(
-                [gate], graph_enums_pb2.STAGE_EDIT, "g", "urn:dk:graph:g", content, touched, None, batch_above=16
-            ).verdicts[0]
+        passes = Build.one_passes(monkeypatch)
+        verdict = EmbeddedGates.evaluate(
+            [gate], graph_enums_pb2.STAGE_EDIT, "g", "urn:dk:graph:g", content, touched, None, batch_above=16
+        ).verdicts[0]
         assert (verdict.status, verdict.row_count) == (graph_enums_pb2.FAIL, failing)
-        assert Ask.lines(logs, "GRAPH-GATE-BATCH") == [
-            "[VALIDATE GRAPH-GATE-BATCH] gate G ran once over the graph for 501 touched nodes"
-        ]
-        assert Ask.lines(logs, "GRAPH-LOCAL-BATCH-CAP") == []
+        assert passes == [501]
 
     @pytest.mark.parametrize(
         ("cap", "status", "hints"),
@@ -1068,7 +999,7 @@ class TestGateLimits:
         ],
     )
     def test_an_audit_asks_a_local_ask_gate_about_every_subject(
-        self, logs: pytest.LogCaptureFixture, monkeypatch, cap: int, status: int, hints: list[str]
+        self, monkeypatch, cap: int, status: int, hints: list[str]
     ) -> None:
         monkeypatch.setattr(EmbeddedLimits, "audit_ask_nodes", cap)
         gate = self.ask(f"ASK {{ GRAPH {{{{data}}}} {{ $focus <{EX}due> ?d }} }}")
@@ -1077,14 +1008,10 @@ class TestGateLimits:
             ox.Triple(ox.NamedNode("urn:n:0"), ox.NamedNode(f"{EX}due"), ox.Literal("x")),
             ox.Triple(ox.NamedNode("urn:n:1"), ox.NamedNode(f"{EX}other"), ox.Literal("x")),
         ]
-        with logs.at_level(logging.INFO, logger="digitalkin"):
-            verdict = EmbeddedGates.evaluate(
-                [gate], graph_enums_pb2.STAGE_AUDIT, "g", "urn:dk:graph:g", content, None, None
-            ).verdicts[0]
+        verdict = EmbeddedGates.evaluate(
+            [gate], graph_enums_pb2.STAGE_AUDIT, "g", "urn:dk:graph:g", content, None, None
+        ).verdicts[0]
         assert (verdict.status, verdict.row_count, list(verdict.hints)) == (status, 1 if cap == 2 else 0, hints)
-        assert Ask.lines(logs, "GRAPH-AUDIT-ASK-NODES") == [
-            "[VALIDATE GRAPH-AUDIT-ASK-NODES] gate G asked about 2 subjects one by one"
-        ]
 
     @pytest.mark.parametrize(
         "sparql",
@@ -1098,13 +1025,14 @@ class TestGateLimits:
     )
     @pytest.mark.parametrize(("nodes", "fails"), [(500, False), (501, True)])
     def test_a_gate_one_pass_would_change_fails_closed_past_500_nodes(
-        self, logs: pytest.LogCaptureFixture, sparql: str, nodes: int, fails: bool
+        self, logs: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch, sparql: str, nodes: int, fails: bool
     ) -> None:
         gate = self.ask(sparql)
         if sparql.startswith("SELECT"):
             gate.pass_when = graph_enums_pb2.EMPTY
         touched = {ox.NamedNode(f"urn:n:{i}") for i in range(nodes)}
-        with logs.at_level(logging.INFO, logger="digitalkin"):
+        passes = Build.one_passes(monkeypatch)
+        with logs.at_level(logging.DEBUG, logger="digitalkin"):
             (verdict,) = self.verdicts(gate, touched, (0.0,))
         message = "the patch touches more than 500 nodes. Import the document with REPLACE, or in smaller MERGEs."
         assert verdict == (
@@ -1112,14 +1040,21 @@ class TestGateLimits:
             if fails
             else (graph_enums_pb2.PASS, False, [])
         )
-        assert Ask.lines(logs, "GRAPH-LOCAL-BATCH-CAP") == (
-            ["[VALIDATE GRAPH-LOCAL-BATCH-CAP] gate G: 501 nodes to check one by one, fail closed"] if fails else []
+        sha = EmbeddedGates.describe(gate).sparql_sha256
+        assert Build.starting(logs, "Gate with") == (
+            [
+                f"Gate with sparql_sha256 {sha} not evaluated: 501 nodes to check one by one, at most 500 are",
+                f"Gate with sparql_sha256 {sha} failed closed on graph g at STAGE_EDIT: "
+                "it could not be evaluated, ValueError",
+            ]
+            if fails
+            else []
         )
-        assert Ask.lines(logs, "GRAPH-GATE-BATCH") == []
+        assert passes == []
 
     @pytest.mark.parametrize(("cap", "touched", "batched"), [(500, 19, False), (500, 20, True), (18, 19, True)])
     async def test_a_write_runs_a_local_gate_once_past_min_cap_and_its_graph_size_before_the_write(
-        self, alice, logs: pytest.LogCaptureFixture, monkeypatch, cap: int, touched: int, batched: bool
+        self, alice, monkeypatch, cap: int, touched: int, batched: bool
     ) -> None:
         monkeypatch.setattr(EmbeddedLimits, "local_batch_max", cap)
         for start in range(0, 3990, 998):
@@ -1130,13 +1065,9 @@ class TestGateLimits:
         )
         request = Build.patch("g", Ask.USERS, *[(f"t{i}", "q", i) for i in range(touched)])
         request.call_gates.append(gate)
-        with logs.at_level(logging.INFO, logger="digitalkin"):
-            await alice.apply_patch(request)
-        assert Ask.lines(logs, "GRAPH-GATE-BATCH") == (
-            [f"[VALIDATE GRAPH-GATE-BATCH] gate G ran once over the graph for {touched} touched nodes"]
-            if batched
-            else []
-        )
+        passes = Build.one_passes(monkeypatch)
+        await alice.apply_patch(request)
+        assert passes == ([touched] if batched else [])
 
     @pytest.mark.parametrize(("max_rows", "reported"), [(None, 20), (1, 1), (50, 50)])
     async def test_a_gate_reports_up_to_max_rows_and_counts_them_all(
@@ -1173,15 +1104,16 @@ class TestGateLimits:
         kept = await make(EmbeddedGraphDb(measure_gates=True, clock=Ticker(10.0))).register_gates(request)
         assert [g.gate_id for g in kept.gates] == ["G"]
         db = EmbeddedGraphDb(measure_gates=True, clock=Ticker(10.001))
-        with logs.at_level(logging.INFO, logger="digitalkin"), pytest.raises(DefinitionInvalidError) as info:
+        with logs.at_level(logging.DEBUG, logger="digitalkin"), pytest.raises(DefinitionInvalidError) as info:
             await make(db).register_gates(request)
         assert (info.value.reason, info.value.message) == (
             graph_enums_pb2.GATE_DEFINITION_INVALID,
             "gate G took 10001 ms on a 100000-triple graph, over its budget",
         )
-        assert Ask.lines(logs, "GRAPH-GATE-BENCH") == [
-            "[VALIDATE GRAPH-GATE-BENCH] gate G took 10001 ms on the benchmark graph"
-        ]
+        assert Build.starting(logs, "Gate with")[-1] == (
+            f"Gate with sparql_sha256 {kept.gates[0].sparql_sha256} refused: "
+            "it took 10001 ms on the benchmark graph, over its budget"
+        )
         assert db.gate_sets == {}
 
 
@@ -1214,18 +1146,15 @@ class TestSparqlCaps:
             ["Only the SPARQL 1.1 built-ins and the XSD casts (xsd:integer(…), xsd:dateTime(…)…) are available."],
         )
 
-    async def test_a_query_nested_past_64_is_refused_before_parsing(self, alice, logs) -> None:
+    async def test_a_query_nested_past_64_is_refused_before_parsing(self, alice) -> None:
         await Ask.seed(alice, "g", 1)
-        with logs.at_level(logging.INFO, logger="digitalkin"), pytest.raises(QueryRefusedError) as info:
+        with pytest.raises(QueryRefusedError) as info:
             await self.query(alice, f"SELECT * WHERE {{ {self.DEEP} }}")
         assert (info.value.reason, info.value.message, info.value.hints) == (
             graph_enums_pb2.QUERY_REJECTED,
             "SPARQL nested more than 64 deep",
             self.FLATTEN,
         )
-        assert Ask.lines(logs, "GRAPH-SPARQL-NESTING") == [
-            "[VALIDATE GRAPH-SPARQL-NESTING] SPARQL nested past 64 refused"
-        ]
 
     async def test_an_update_and_a_gate_nested_past_64_are_refused_as_queries_are(self, alice) -> None:
         await Ask.seed(alice, "g", 1)
@@ -1249,19 +1178,16 @@ class TestSparqlCaps:
             self.FLATTEN,
         )
 
-    async def test_a_regex_pattern_past_256_characters_and_bad_flags_are_refused(self, alice, logs) -> None:
+    async def test_a_regex_pattern_past_256_characters_and_bad_flags_are_refused(self, alice) -> None:
         await Ask.seed(alice, "g", 1)
         problem = "regex pattern of 257 characters: at most 256 are allowed"
-        with logs.at_level(logging.INFO, logger="digitalkin"), pytest.raises(QueryRefusedError) as info:
+        with pytest.raises(QueryRefusedError) as info:
             await self.query(alice, f'SELECT ?s WHERE {{ ?s ?p ?o FILTER(REGEX(STR(?o), "{"a" * 257}")) }}')
         assert (info.value.reason, info.value.message, info.value.hints) == (
             graph_enums_pb2.QUERY_REJECTED,
             f"The query is refused: {problem}",
             [problem],
         )
-        assert Ask.lines(logs, "GRAPH-REGEX-RULES") == [
-            "[VALIDATE GRAPH-REGEX-RULES] 1 of 1 REGEX/REPLACE call(s) refused"
-        ]
         with pytest.raises(QueryRefusedError) as info:
             await self.query(alice, 'SELECT ?s WHERE { ?s ?p ?o BIND(REPLACE(STR(?o), "a", "b", "g") AS ?r) }')
         assert (

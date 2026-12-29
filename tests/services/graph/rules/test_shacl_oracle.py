@@ -7,7 +7,7 @@ from typing import ClassVar
 import pyoxigraph as ox
 import pytest
 from agentic_mesh_protocol.graph.v1 import graph_enums_pb2
-from tests.services.graph.rules.helpers import Harness, Logs, Rules
+from tests.services.graph.rules.helpers import Harness, Rules
 
 from digitalkin.services.graph.errors import DefinitionInvalidError
 from digitalkin.services.graph.rules import RuleCompiler, RuleOptions
@@ -230,33 +230,26 @@ class TestGateShape:
             (graph_enums_pb2.LOCAL, 250, graph_enums_pb2.EMPTY)
         }
 
-    def test_a_budget_asked_above_the_class_default_is_capped_at_it(self, caplog: pytest.LogCaptureFixture) -> None:
+    def test_a_budget_asked_above_the_class_default_is_capped_at_it(self) -> None:
         options = RuleOptions(local_budget_ms=900, path_budget_ms=100)
-        with Logs.attached(caplog):
-            gates = RuleCompiler.compile(
-                shapes=Oracle.shape("sh:path ( ex:p ex:q ) ; sh:minCount 1")
-                + Oracle.shape("sh:path ex:p ; sh:minCount 1").replace("ex:S", "ex:T"),
-                options=options,
-            ).gates
+        gates = RuleCompiler.compile(
+            shapes=Oracle.shape("sh:path ( ex:p ex:q ) ; sh:minCount 1")
+            + Oracle.shape("sh:path ex:p ; sh:minCount 1").replace("ex:S", "ex:T"),
+            options=options,
+        ).gates
         assert sorted((g.scope_class, g.budget_ms) for g in gates) == [
             (graph_enums_pb2.LOCAL, 250),
             (graph_enums_pb2.PATH, 100),
         ]
-        assert Logs.validate(caplog, "GRAPH-SHACL-BUDGETS") == [
-            (
-                "[VALIDATE GRAPH-SHACL-BUDGETS] compiled gate budgets LOCAL 250, PATH 100, GLOBAL 10000 ms "
-                "(asked 900, 100, 10000)"
-            )
-        ]
 
-    def test_the_default_budgets_are_the_class_defaults(self, caplog: pytest.LogCaptureFixture) -> None:
-        with Logs.attached(caplog):
-            RuleCompiler.compile(shapes=Oracle.shape("sh:path ex:p ; sh:minCount 1"))
-        assert Logs.validate(caplog, "GRAPH-SHACL-BUDGETS") == [
-            (
-                "[VALIDATE GRAPH-SHACL-BUDGETS] compiled gate budgets LOCAL 250, PATH 1000, GLOBAL 10000 ms "
-                "(asked 250, 1000, 10000)"
-            )
+    def test_the_default_budgets_are_the_class_defaults(self) -> None:
+        gates = RuleCompiler.compile(
+            shapes=Oracle.shape("sh:path ( ex:p ex:q ) ; sh:minCount 1")
+            + Oracle.shape("sh:path ex:p ; sh:minCount 1").replace("ex:S", "ex:T")
+        ).gates
+        assert sorted((g.scope_class, g.budget_ms) for g in gates) == [
+            (graph_enums_pb2.LOCAL, 250),
+            (graph_enums_pb2.PATH, 1000),
         ]
 
     def test_a_gate_over_its_budget_is_a_gate_error_never_a_pass(self, rules: CompiledRules) -> None:

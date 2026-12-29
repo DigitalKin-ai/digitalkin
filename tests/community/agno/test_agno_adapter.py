@@ -1114,16 +1114,22 @@ class TestErrorCode:
     @pytest.mark.parametrize(
         ("raised", "logged"),
         [
-            (ValueError("boom"), "[VALIDATE RUN-ERROR-CODE-UNMAPPED] ValueError: boom"),
-            (AgnoError("generic"), "[VALIDATE RUN-ERROR-CODE-UNMAPPED] agno_error: generic"),
+            (
+                ValueError("boom"),
+                "Agno run r1 failed on ValueError, reported as UNKNOWN",
+            ),
+            (
+                AgnoError("generic"),
+                "Agno run r1 failed on agno_error, reported as UNKNOWN",
+            ),
             (
                 ModelProviderError("Unknown model error"),
-                "[VALIDATE RUN-ERROR-CODE-AGNO-PROVIDER] UNKNOWN: Unknown model error",
+                "Agno run r1 failed on model_provider_error, reported as UNKNOWN",
             ),
         ],
         ids=["python-exception", "agno-untyped", "provider-without-cause"],
     )
-    def test_a_failure_that_names_no_cause_is_unknown_and_logged_with_its_text(
+    def test_a_failure_that_names_no_cause_is_unknown_and_logged_with_its_type(
         self, raised: BaseException, logged: str, caplog: pytest.LogCaptureFixture
     ) -> None:
         lead = Speaker("r1", name="Ada", ident="ada")
@@ -1133,9 +1139,9 @@ class TestErrorCode:
             rows = trace.feed(adapter, lead.started(), lead.failed(raised))
 
         assert rows[1:] == [("run_error", "UNKNOWN", str(raised))]
-        assert [record.getMessage() for record in caplog.records if "VALIDATE" in record.getMessage()] == [logged]
+        assert [(record.levelname, record.getMessage()) for record in caplog.records] == [("ERROR", logged)]
 
-    def test_an_error_without_a_type_is_unknown_and_not_reported_as_unmapped(
+    def test_an_error_without_a_type_is_unknown_and_told_as_such(
         self, caplog: pytest.LogCaptureFixture
     ) -> None:
         lead = Speaker("r1", name="Ada", ident="ada")
@@ -1145,7 +1151,9 @@ class TestErrorCode:
             rows = trace.feed(adapter, lead.started(), lead.other("RunErrorEvent", content="it broke"))
 
         assert rows[1:] == [("run_error", "UNKNOWN", "it broke")]
-        assert [record.getMessage() for record in caplog.records if "VALIDATE" in record.getMessage()] == []
+        assert [record.getMessage() for record in caplog.records] == [
+            "Agno run r1 failed on no error type, reported as UNKNOWN"
+        ]
 
     @pytest.mark.parametrize(
         ("raised", "code"),
@@ -2135,13 +2143,9 @@ class TestCitationsAndCustomEvents:
             ("text_start", "M1", None, None),
             ("text", "M1", "x", None),
         ]
-        dropped = [record.getMessage() for record in caplog.records if "Dropped source citation" in record.getMessage()]
-        assert [message.split(": 1 validation error")[0] for message in dropped] == [
-            "Dropped source citation {'url': 'javascript:alert(1)', 'title': 'xss'}",
-            "Dropped source citation {'url': 'file:///etc/passwd', 'title': 'local'}",
-            "Dropped source citation {'url': 'not a url'}",
-            "Dropped source citation None",
-        ]
+        dropped = [record.getMessage() for record in caplog.records]
+        assert len(dropped) == 4
+        assert all(message.startswith("Source citation of agno run r1 dropped: ") for message in dropped)
 
     def test_a_tools_custom_event_is_forwarded_under_the_run_that_emitted_it(self) -> None:
         lead = Speaker("r1", name="Ada", ident="ada")

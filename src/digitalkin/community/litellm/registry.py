@@ -9,7 +9,7 @@ from typing import Any, ClassVar
 
 import httpx
 from litellm.types.utils import Choices, ModelResponse, ModelResponseBase, ModelResponseStream, StreamingChoices
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
 from digitalkin.community.litellm.model_specs import (
     CapacityInfo,
@@ -21,6 +21,7 @@ from digitalkin.community.litellm.model_specs import (
     ThoughtCapacity,
 )
 from digitalkin.community.litellm.settings import get_litellm_settings
+from digitalkin.debug_value import DebugValue
 from digitalkin.logger import logger
 from digitalkin.utils.dynamic_schema import DynamicField
 
@@ -70,7 +71,6 @@ class LiteLLMClient:
             headers=headers,
             http2=True,
         ) as client:
-            logger.info("Fetching all models from LiteLLM")
             response = await client.get("/model/info")
             response.raise_for_status()
             data = response.json()
@@ -96,7 +96,6 @@ class LiteLLMClient:
         Raises:
             ValueError: If the proxy does not serve the model.
         """
-        logger.info("Fetching model '%s' from LiteLLM", model_name)
         for model_data in await self.fetch_raw_models(http_timeout=http_timeout):
             if model_data.get("model_name") == model_name:
                 return model_data
@@ -166,7 +165,7 @@ class ModelParser:
             return CapacityInfo(context_window=int(context), max_output=int(output))
         except (ValueError, TypeError):
             logger.warning(
-                "Invalid capacity values for model %s: context=%s, output=%s",
+                "Token limits of model %s not known, not whole numbers in the LiteLLM catalogue: context %s, output %s",
                 self._data.get("model_name"),
                 context,
                 output,
@@ -189,13 +188,9 @@ class ModelParser:
             result = (value if isinstance(value, Decimal) else Decimal(str(value))).quantize(
                 Decimal("1E-9"), rounding=ROUND_HALF_EVEN
             )
-        except (InvalidOperation, ValueError, TypeError) as e:
-            logger.warning("Failed to convert %s to Decimal: %s", value, e)
+        except (InvalidOperation, ValueError, TypeError):
             return None
-        if result < 0:
-            logger.warning("Negative cost value detected: %s", result)
-            return None
-        return result
+        return None if result < 0 else result
 
     def parse_costs(self) -> CostInfo:
         """Read every price, converted from per-unit to per-million.
@@ -205,9 +200,17 @@ class ModelParser:
         """
         cost_data = {}
         for field_name in CostInfo.model_fields:
-            decimal_value = self._to_decimal(self._model_info.get(field_name))
+            raw = self._model_info.get(field_name)
+            decimal_value = self._to_decimal(raw)
             if decimal_value is not None:
                 cost_data[field_name] = decimal_value * 1_000_000
+            elif raw is not None and raw != "":  # ruff: ignore[compare-to-empty-string]
+                logger.warning(
+                    "Price %s of model %s ignored, it is not a number of 0 or more: %s",
+                    field_name,
+                    self._data.get("model_name"),
+                    raw,
+                )
         return CostInfo(**cost_data)
 
     def parse_support(self) -> SupportInfo:
@@ -382,18 +385,16 @@ class LiteLLMRegistry:
             rows = await self._client.fetch_raw_models()
             self._remember_deployments(rows)
             if model_name:
-                logger.info("Loading model '%s'", model_name)
                 row = next((r for r in rows if r.get("model_name") == model_name), None)
                 if row is None:
                     msg = f"Model '{model_name}' not found in LiteLLM"
                     raise ValueError(msg)
                 self._parse_model(row, strict=True)
             else:
-                logger.info("Loading all models")
                 for model_data in rows:
                     self._parse_model(model_data, strict=False)
                 self._initialized = True
-            logger.info("LiteLLM registry now holds %d models", len(self._models))
+            logger.debug("LiteLLM catalogue read: %d models known", len(self._models))
 
     async def initialize_many(self, names: Iterable[str]) -> None:
         """Load several models in a single ``/model/info`` round trip.
@@ -408,7 +409,6 @@ class LiteLLMRegistry:
             wanted = {n for n in names if n and n not in self._models}
             if not wanted:
                 return
-            logger.info("Loading %d models from LiteLLM: %s", len(wanted), sorted(wanted))
             rows = await self._client.fetch_raw_models()
             self._remember_deployments(rows)
             for model_data in rows:
@@ -419,7 +419,7 @@ class LiteLLMRegistry:
             if wanted:
                 msg = f"Models not found in LiteLLM: {sorted(wanted)}"
                 raise ValueError(msg)
-            logger.info("LiteLLM registry now holds %d models", len(self._models))
+            logger.debug("LiteLLM catalogue read: %d models known", len(self._models))
 
     def _parse_model(self, model_data: dict[str, Any], *, strict: bool) -> None:
         """Parse one entry into the registry.
@@ -435,10 +435,14 @@ class LiteLLMRegistry:
         try:
             spec = ModelParser(model_data).to_model_spec()
         except (TypeError, ValueError) as e:
+            cause = e.__cause__ or e
+            (logger.error if strict else logger.warning)(
+                "Model %s not loaded, its entry in the LiteLLM catalogue is invalid: %s",
+                model_data.get("model_name"),
+                DebugValue.refusals(cause) if isinstance(cause, ValidationError) else type(cause).__name__,
+            )
             if strict:
-                logger.exception("Failed to parse model")
                 raise
-            logger.warning("Failed to parse model: %s", e)
             return
         self._models[spec.name] = spec
 
@@ -523,13 +527,6 @@ class LiteLLMRegistry:
             deployment = served.get("model_id") or None
             group = served.get("model_group") or (self._deployment_groups.get(deployment) if deployment else None)
             if group or deployment:
-                # TODO(validate): SERVED-ROUTE-FROM-BODY a stream with no proxy header (first token after
-                # the SSE keepalive ping) still bills and labels the served group, a fallback included
-                logger.info(
-                    "[VALIDATE SERVED-ROUTE-FROM-BODY] Served route read from the stream body: group=%s deployment=%s",
-                    group,
-                    deployment,
-                )
                 return group, deployment
         return None, None
 
@@ -565,7 +562,7 @@ class LiteLLMRegistry:
             for model_data in await self._client.fetch_raw_models(http_timeout=self.FAST_TIMEOUT)
             if isinstance(name := model_data.get("model_name"), str) and name.strip()
         }
-        logger.info("Fetched %d model names from LiteLLM", len(model_names))
+        logger.debug("LiteLLM catalogue read: %d model names listed", len(model_names))
         return sorted(model_names & self.PRIORITY_MODELS) + sorted(model_names - self.PRIORITY_MODELS)
 
     async def fetch_default_model_name(self) -> str:

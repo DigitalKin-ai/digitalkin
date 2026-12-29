@@ -110,8 +110,8 @@ class TestWithheldModuleLog:
             found = await local.search(name="alpha")
 
         assert [module.module_id for module in found] == ["modules:alpha-public"]
-        assert [r.getMessage() for r in caplog.records if "REGISTRY-LOCAL-PUBLIC-ONLY" in r.getMessage()] == [
-            "[VALIDATE REGISTRY-LOCAL-PUBLIC-ONLY] search withholds the non-PUBLIC module modules:alpha-internal"
+        assert [r.getMessage() for r in caplog.records if "not PUBLIC" in r.getMessage()] == [
+            "Module modules:alpha-internal left out of the search: it is not PUBLIC"
         ]
 
     async def test_a_deregistered_module_leaves_the_withheld_set(self) -> None:

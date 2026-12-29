@@ -26,7 +26,8 @@ from digitalkin.community.agno.toolkits.connection import ConnectionToolkit
 from digitalkin.community.agno.toolkits.registry.loader.action import LoadActionCtx, LoadActions
 from digitalkin.grpc_servers.exceptions import PermissionDeniedError
 from digitalkin.logger import logger
-from digitalkin.services.knowledge.exceptions import KnowledgeServiceError
+from digitalkin.modules.tool_error import ToolError
+from digitalkin.services.knowledge.exceptions import ConnectionToolError, KnowledgeServiceError
 
 if TYPE_CHECKING:
     from agno.agent import Agent
@@ -130,13 +131,12 @@ class LoadManager(DkToolkit):
                 ids.append(connection_id)
             else:
                 withdrawn.append(connection_id)
-                # TODO(validate): CONNECTION-WITHDRAWN-TOLD the model reads which loaded connection is gone
-                logger.info(
-                    "[VALIDATE CONNECTION-WITHDRAWN-TOLD] restore_connections: %s is not offered to this run, not"
-                    " restored",
-                    connection_id,
-                )
         if withdrawn:
+            logger.debug(
+                "Connections loaded earlier but not offered to this run: %s",
+                withdrawn,
+                extra=self._ctx.session.current_ids(),
+            )
             self.add_instructions = True
             # No instructions yet when the run offers no connection at all.
             self.instructions = (
@@ -151,14 +151,19 @@ class LoadManager(DkToolkit):
         for connection_id, answer in zip(ids, answers, strict=True):
             if isinstance(answer, (KnowledgeServiceError, PermissionDeniedError, ValueError)):
                 logger.warning(
-                    "restore_connections: %s not restored this turn: %s",
+                    "Connection %s not restored for this turn: %s",
                     connection_id,
-                    ConnectionToolkit.failure_text(str(answer)),
+                    answer.code if isinstance(answer, ConnectionToolError) else type(answer).__name__,
+                    extra=self._ctx.session.current_ids(),
                 )
             elif isinstance(answer, BaseException):
                 raise answer
             elif not answer.tools:
-                logger.warning("restore_connections: %s not restored this turn: no tool is allowed", connection_id)
+                logger.debug(
+                    "Connection %s not restored for this turn: no tool is allowed on it",
+                    connection_id,
+                    extra=self._ctx.session.current_ids(),
+                )
             else:
                 self._base_tools.append(ConnectionToolkit(answer, self._ctx.knowledge))
 
@@ -271,8 +276,6 @@ class LoadManager(DkToolkit):
             if isinstance(payload, str):
                 # _nest_action passes a JSON-string action through untouched: parse it as JSON,
                 # like the CRUD managers, instead of refusing it as a non-object.
-                # TODO(validate): LOAD-JSON-STRING-ACTION a load_manager action sent as a JSON string loads the tool
-                logger.info("[VALIDATE LOAD-JSON-STRING-ACTION] load_manager action sent as a JSON string: %s", payload)
                 action = TypeAdapter(LoadActions).validate_json(payload)
             else:
                 action = TypeAdapter(LoadActions).validate_python(payload)
@@ -294,7 +297,12 @@ class LoadManager(DkToolkit):
             # execute is written never to raise, but a backend surprise (a gRPC error the action
             # didn't anticipate) must still not crash the module — the exception would otherwise
             # propagate through the HITL runner into the module run lifecycle. Fail-safe envelope.
-            logger.exception("LoadManager: load failed unexpectedly")
+            logger.error(
+                "Load action %s failed on an unexpected error",
+                action.action,
+                exc_info=ToolError.bare_exception(error),
+                extra=self._ctx.session.current_ids(),
+            )
             return self._fail(
                 ConnectionToolkit.failure_text(f"could not load: {type(error).__name__}: {error}"), tool="load"
             )

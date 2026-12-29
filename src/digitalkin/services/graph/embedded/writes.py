@@ -93,12 +93,6 @@ class WriteMixin(BindingsMixin):  # RPCs are added by the mixins
                 graph_enums_pb2.GRAPH_ALREADY_EXISTS, f"graph {ref.graph_id!r} already exists", ref=ref
             )
         if self.db.scope_graphs.get((target.context_id, target.organization_id), 0) >= self.limits.max_graphs_per_scope:
-            # TODO(validate): GRAPH-LIMITS-TS defaults are the TS values (100 graphs per scope, 10 M triples per graph)
-            logger.warning(
-                "[VALIDATE GRAPH-LIMITS-TS] graph quota of the scope reached: %d graphs",
-                self.limits.max_graphs_per_scope,
-                extra={"organization_id": target.organization_id},
-            )
             raise GraphServiceError.of(graph_enums_pb2.QUOTA_GRAPHS, "graph count quota exceeded")
         if ref.scope == graph_enums_pb2.USERS:
             if visibility == common_enums_pb2.PUBLIC:
@@ -205,8 +199,6 @@ class WriteMixin(BindingsMixin):  # RPCs are added by the mixins
         """
         steps = EmbeddedSparql.update_steps(update)
         staged = len(steps) > 1
-        # TODO(validate): GRAPH-UPDATE-DELTA sparql_update runs as per-operation template deltas on the live store
-        logger.info("[VALIDATE GRAPH-UPDATE-DELTA] update applied as %d template delta step(s)", len(steps))
         added: set[ox.Triple] = set()
         removed: set[ox.Triple] = set()
         try:
@@ -280,11 +272,8 @@ class WriteMixin(BindingsMixin):  # RPCs are added by the mixins
                 raise refusal from e
             raise GraphServiceError.of(graph_enums_pb2.QUERY_SYNTAX, str(e)) from e
         except (RuntimeError, ValueError, OSError) as e:
-            logger.warning("[embedded graph] update refused by the engine: %s", e)
             raise GraphServiceError.of(graph_enums_pb2.QUERY_REJECTED, "the engine refused the update") from e
         if len(solutions) > cap:
-            # TODO(validate): GRAPH-UPDATE-CAPS an update WHERE past 50 000 solutions is PATCH_TOO_LARGE
-            logger.info("[VALIDATE GRAPH-UPDATE-CAPS] update WHERE past %d solutions refused", cap)
             raise GraphServiceError.of(
                 graph_enums_pb2.PATCH_TOO_LARGE,
                 f"The WHERE matches more than {cap} solutions",
@@ -317,12 +306,6 @@ class WriteMixin(BindingsMixin):  # RPCs are added by the mixins
                             DeltaBuilder.refuse(0, text)
                         counts[side] += 1
                         if counts[side] > cap:
-                            # TODO(validate): GRAPH-UPDATE-CAPS each filled template triple counts, repeats included
-                            logger.info(
-                                "[VALIDATE GRAPH-UPDATE-CAPS] update side past %d filled triples refused (%d distinct)",
-                                cap,
-                                len(sides[side]),
-                            )
                             raise GraphServiceError.of(
                                 graph_enums_pb2.PATCH_TOO_LARGE,
                                 f"The update changes more than {cap} triples on one side",
@@ -430,10 +413,7 @@ class WriteMixin(BindingsMixin):  # RPCs are added by the mixins
         except BaseException:
             self._discard(plan)
             raise
-        if not plan.report.passed and dry_run:
-            # TODO(validate): GRAPH-DRY-RUN-REPORT a dry run whose gates fail returns its report, not GATE_VIOLATION
-            logger.info("[VALIDATE GRAPH-DRY-RUN-REPORT] dry run of %s returns a failing gate report", rec.graph_id)
-        elif not plan.report.passed:
+        if not plan.report.passed and not dry_run:
             self._discard(plan)
             raise GraphServiceError.of(
                 graph_enums_pb2.GATE_VIOLATION, "a blocking gate failed", gate_report=plan.report
@@ -460,12 +440,7 @@ class WriteMixin(BindingsMixin):  # RPCs are added by the mixins
         """
         rec = plan.rec
         touched: set[ox.NamedNode | ox.BlankNode] | None = None
-        if gates and plan.kind == graph_enums_pb2.IMPORT_REPLACE:
-            # TODO(validate): GRAPH-IMPORT-REPLACE-WHOLE an Import REPLACE runs its gates on the whole new graph
-            logger.info(
-                "[VALIDATE GRAPH-IMPORT-REPLACE-WHOLE] import REPLACE of %s gated on the whole graph", rec.graph_id
-            )
-        elif gates and plan.kind != graph_enums_pb2.RULES:
+        if gates and plan.kind not in {graph_enums_pb2.IMPORT_REPLACE, graph_enums_pb2.RULES}:
             # Both ends of every changed triple: a LOCAL gate on an inverse path focuses the object
             # (``[ sh:inversePath ex:knows ]`` on ex:a changes when ``ex:x ex:knows ex:a`` is added)
             touched = cast(
@@ -492,12 +467,6 @@ class WriteMixin(BindingsMixin):  # RPCs are added by the mixins
                 - touched
             )
             if referrers:
-                # TODO(validate): GRAPH-RANGE-UNTYPED-REFERRERS a removed rdf:type re-gates the subjects referring to it
-                logger.info(
-                    "[VALIDATE GRAPH-RANGE-UNTYPED-REFERRERS] %d referrer(s) of an untyped node re-gated on %s",
-                    len(referrers),
-                    rec.graph_id,
-                )
                 touched |= referrers
         report = EmbeddedGates.evaluate(
             gates,
@@ -582,12 +551,12 @@ class WriteMixin(BindingsMixin):  # RPCs are added by the mixins
             info.provenance.CopyFrom(provenance)
         if report is not None:
             info.receipt.CopyFrom(report)
-        # TODO(validate): GRAPH-MINTED-ID-PREFIX patch_id is graph_patch:<hex>, commit_id graph_commit:<hex>
-        logger.info(
-            "[VALIDATE GRAPH-MINTED-ID-PREFIX] version %d minted as %s, commit %s",
+        logger.debug(
+            "Graph %s written: version %d, %d triples added, %d removed",
+            rec.graph_id,
             info.version,
-            info.patch_id,
-            commit_id or "none",
+            info.triples_added,
+            info.triples_removed,
         )
         rec.journal.append(JournalEntry(info, added, removed))
         rec.updated_by = self.user_id
@@ -748,12 +717,6 @@ class WriteMixin(BindingsMixin):  # RPCs are added by the mixins
         self._require(rec, graph_enums_pb2.ARCHIVE)
         replay = self._replay("DropGraph", request)
         if replay is not None:
-            # TODO(validate): GRAPH-DROP-REPLAY a keyed DropGraph retry returns its stored result, even once PURGING
-            logger.info(
-                "[VALIDATE GRAPH-DROP-REPLAY] DropGraph of %s replayed (dropped version %d)",
-                rec.graph_id,
-                replay.dropped_version,
-            )
             return replay
         if rec.status == graph_enums_pb2.PURGING:
             raise GraphServiceError.of(
@@ -894,8 +857,6 @@ class WriteMixin(BindingsMixin):  # RPCs are added by the mixins
                 e.batch_item_index = index
                 e.message = f"Batch item {index}: {e.message}"
                 e.args = (f"{e.reason_name}: {e.message}",)
-                # TODO(validate): GRAPH-BATCH-ITEM-MESSAGE a batch refusal names its item: "Batch item <n>: <message>"
-                logger.info("[VALIDATE GRAPH-BATCH-ITEM-MESSAGE] %s", e.message)
                 raise
 
     def _batch_write(self, request: graph_dto_pb2.ApplyBatchRequest, plans: list[_Plan]) -> graph_dto_pb2.BatchResult:
@@ -920,8 +881,6 @@ class WriteMixin(BindingsMixin):  # RPCs are added by the mixins
                 e.batch_item_index = index
                 e.message = f"Batch item {index}: {e.message}"
                 e.args = (f"{e.reason_name}: {e.message}",)
-                # TODO(validate): GRAPH-BATCH-ITEM-MESSAGE a batch refusal names its item: "Batch item <n>: <message>"
-                logger.info("[VALIDATE GRAPH-BATCH-ITEM-MESSAGE] %s", e.message)
                 raise
         commit_id = "" if request.dry_run else f"graph_commit:{uuid.uuid4().hex}"
         result = graph_dto_pb2.BatchResult()
@@ -1155,8 +1114,6 @@ class WriteMixin(BindingsMixin):  # RPCs are added by the mixins
             raise GraphServiceError.of(
                 graph_enums_pb2.GATE_DEFINITION_INVALID, "the gate set is not registered in the organization"
             )
-        # TODO(validate): GRAPH-RULES-NO-NON-EMPTY rules of an empty strict graph change (NON-EMPTY guards writes only)
-        logger.info("[VALIDATE GRAPH-RULES-NO-NON-EMPTY] SetGraphRules audit runs without NON-EMPTY")
         report = EmbeddedGates.evaluate(
             [
                 g

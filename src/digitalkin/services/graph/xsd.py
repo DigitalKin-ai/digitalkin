@@ -12,8 +12,6 @@ import struct
 from decimal import Decimal
 from typing import ClassVar
 
-from digitalkin.logger import logger
-
 
 class XsdLexical:
     """Lexical validation, canonical forms and gate well-formedness of the XSD datatypes the graph service checks."""
@@ -268,8 +266,6 @@ class XsdLexical:
         try:
             return struct.unpack("f", struct.pack("f", value))[0]
         except OverflowError:
-            # TODO(validate): GRAPH-FLOAT-PACK-OVERFLOW xsd:float past FLT_MAX canonicalizes the same on every CPython
-            logger.info("[VALIDATE GRAPH-FLOAT-PACK-OVERFLOW] %r packs past the 32-bit range: infinite", value)
             return math.copysign(math.inf, value)
 
     @classmethod

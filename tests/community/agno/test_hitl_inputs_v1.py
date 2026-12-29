@@ -9,7 +9,6 @@ loop", attachments: "the SDK never fetches a URL or a file") and the ``AgnoHitlR
 from __future__ import annotations
 
 import base64
-import binascii
 import logging
 from typing import Any
 from unittest.mock import patch
@@ -186,11 +185,14 @@ class TestContentText:
             (b"\xff\xd8JPEG-bytes", "image/jpeg", None),
         ]
         assert self._dropped(caplog) == [
-            "message m1: image part img-url (url source, image/png, 39 chars) not passed to the model",
-            "message m1: document part doc-file (file source, None, 11 chars) not passed to the model",
-            f"message m1: document part doc-inline (data source, application/pdf, {len(pdf)} chars) not passed to the model",
-            f"message m1: audio part audio-inline (data source, audio/wav, {len(pdf)} chars) not passed to the model",
-            "message m1: image part img-file (file source, image/png, 10 chars) not passed to the model",
+            f"Attachment {part} of message m1 not passed to the model: {told} characters)"
+            for part, told in (
+                ("img-url", "image part (url source, image/png, 39"),
+                ("doc-file", "document part (file source, None, 11"),
+                ("doc-inline", f"document part (data source, application/pdf, {len(pdf)}"),
+                ("audio-inline", f"audio part (data source, audio/wav, {len(pdf)}"),
+                ("img-file", "image part (file source, image/png, 10"),
+            )
         ]
 
     @pytest.mark.parametrize(("spare", "decoded"), [(0, True), (-1, False)], ids=["at-the-limit", "one-char-over"])
@@ -213,7 +215,8 @@ class TestContentText:
             []
             if decoded
             else [
-                f"message m1: image part img-1 (data source, image/png, {len(Desk.PNG)} chars) not passed to the model"
+                "Attachment img-1 of message m1 not passed to the model: image part "
+                f"(data source, image/png, {len(Desk.PNG)} characters)"
             ]
         )
 
@@ -230,13 +233,9 @@ class TestContentText:
             text = AgnoHitlRunner._content_text("m1", content, images)
 
         assert (text, [image.content for image in images]) == ("", [b"\x89PNG-bytes"])
-        reason = self._dropped(caplog)
-        assert reason[0].startswith("Inline image img-bad of message m1 is not valid base64: ")
-        with pytest.raises(binascii.Error) as raised:
-            base64.b64decode("not*base64", validate=True)
-        assert reason == [
-            f"Inline image img-bad of message m1 is not valid base64: {raised.value}",
-            "message m1: image part img-bad (data source, image/png, 10 chars) not passed to the model",
+        assert self._dropped(caplog) == [
+            "Attachment img-bad of message m1 not passed to the model: image part "
+            "(data source, image/png, 10 characters, not valid base64)"
         ]
 
     def test_without_an_image_list_inline_images_are_dropped(self, caplog: pytest.LogCaptureFixture) -> None:
@@ -247,7 +246,8 @@ class TestContentText:
             assert AgnoHitlRunner._content_text("m1", [TextPart(text="a"), part], None) == "a"
 
         assert self._dropped(caplog) == [
-            f"message m1: image part img-1 (data source, image/png, {len(Desk.PNG)} chars) not passed to the model"
+            "Attachment img-1 of message m1 not passed to the model: image part "
+            f"(data source, image/png, {len(Desk.PNG)} characters)"
         ]
 
 
@@ -486,7 +486,7 @@ class TestResume:
 class TestAgnoMessagesToAgUi:
     """``agno_messages_to_agui``: the model's messages at pause time, reshaped for the front's snapshot."""
 
-    def test_messages_are_reshaped_and_every_dropped_item_is_logged_with_its_content(
+    def test_messages_are_reshaped_and_every_dropped_item_is_logged_without_its_content(
         self, caplog: pytest.LogCaptureFixture
     ) -> None:
         messages = [
@@ -521,7 +521,7 @@ class TestAgnoMessagesToAgUi:
             AgnoMessage(id="t3", role="tool", tool_call_id="c3", content=None),
         ]
 
-        with caplog.at_level(logging.INFO, logger="digitalkin.community.agno.hitl"):
+        with caplog.at_level(logging.DEBUG, logger="digitalkin.community.agno.hitl"):
             converted = HitlEvents.agno_messages_to_agui(messages)
 
         assert [message.model_dump(exclude_none=True) for message in converted] == [
@@ -543,11 +543,11 @@ class TestAgnoMessagesToAgUi:
         assert [
             record.getMessage() for record in caplog.records if record.name == "digitalkin.community.agno.hitl"
         ] == [
-            "agno message u1 (user): non-text part not converted: {'type': 'image_url', 'image_url': {'url': 'https://x.io/a.png'}}",
-            "Dropped agno tool call without id or function name on a1: {'id': 'c0', 'function': {'arguments': '{}'}}",
-            "Dropped agno tool call without id or function name on a1: {'function': {'name': 'orphan', 'arguments': '{}'}}",
-            "Dropped agno tool call without id or function name on a1: {'id': 'c2', 'function': 'ask'}",
-            "Dropped agno tool message t2 without tool_call_id: 'lost'",
+            "Part of type image_url left out of the front's copy of user message u1",
+            "Tool call c0 left out of the front's copy of message a1: it lacks an id or a tool name",
+            "Tool call None left out of the front's copy of message a1: it lacks an id or a tool name",
+            "Tool call c2 left out of the front's copy of message a1: it lacks an id or a tool name",
+            "Tool result message t2 (4 characters) left out of the front's copy: it names no tool call",
         ]
 
     async def test_a_pause_hands_the_front_its_messages_and_a_snapshot_carries_them(self) -> None:

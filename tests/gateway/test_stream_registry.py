@@ -193,8 +193,8 @@ class TestZombieReap:
             await asyncio.sleep(0)
 
         # The backstop is the only trace of a dial-back that skipped its cleanup: it must reach the warning log.
-        assert [(r.levelno, r.getMessage()) for r in caplog.records if "Reaping" in r.getMessage()] == [
-            (logging.WARNING, f"Reaping local zombie: dial-back finished without unregister, task_id={task_id}")
+        assert [(r.levelno, r.task_id, r.getMessage()) for r in caplog.records if "left open" in r.getMessage()] == [
+            (logging.WARNING, task_id, "Stream session left open by its dial-back: closed now")
         ]
         assert registry.get(task_id) is None
         assert zombie._stop_event.is_set() is True
@@ -235,7 +235,7 @@ class TestZombieReap:
             await dial
             await asyncio.sleep(0.05)
 
-        assert [r.getMessage() for r in caplog.records if "zombie" in r.getMessage()] == []
+        assert [r.getMessage() for r in caplog.records if "left open" in r.getMessage()] == []
         assert registry._monitored_tasks == set()
 
     @pytest.mark.concurrency
@@ -269,7 +269,7 @@ class TestZombieReap:
 
         assert registry.get("retried") is retry
         assert retry._stop_event.is_set() is False
-        assert [r.getMessage() for r in caplog.records if "zombie" in r.getMessage()] == []
+        assert [r.getMessage() for r in caplog.records if "left open" in r.getMessage()] == []
 
 
 @pytest.mark.lifecycle

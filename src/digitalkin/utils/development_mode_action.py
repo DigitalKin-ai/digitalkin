@@ -1,15 +1,11 @@
 """Argparse action of the ``-d/--dev-mode`` flag."""
 
-import logging
 from argparse import Action, ArgumentParser, Namespace
 from collections.abc import Sequence
 from typing import Any
 
-from digitalkin.logger import logger
 from digitalkin.models.services.services import ServicesMode
 from digitalkin.utils.env_manager import EnvManager
-
-logger.setLevel(logging.INFO)
 
 
 class DevelopmentModeMappingAction(Action):

@@ -52,7 +52,7 @@ class JsonStructure:
             if len(text) <= cls._DESCRIPTION_CHARS:
                 clipped[path] = text
                 continue
-            logger.debug("json structure: clipped %s from %d chars", path, len(text))
+            logger.debug("Structure description cut from %d to %d characters", len(text), cls._DESCRIPTION_CHARS)
             clipped[path] = text[: cls._DESCRIPTION_CHARS - 1] + "…"
         return clipped
 
@@ -65,16 +65,13 @@ class JsonStructure:
             paths: Key paths from a setup's structure map.
 
         Returns:
-            Path to value for every path that resolves; unresolvable paths are omitted
-            and logged.
+            Path to value for every path that resolves; unresolvable paths are omitted.
         """
         values: dict[str, Any] = {}
         for path in paths:
             found, node = cls._walk(content, path)
             if found:
                 values[path] = node
-            else:
-                logger.debug("json structure: unresolved path %s", path)
         return values
 
     @classmethod
@@ -137,12 +134,7 @@ class JsonStructure:
                 segments[position] = int(segment)
                 rewritten = True
             node = cls._follow(node, [segments[position]])[1]
-        if not rewritten:
-            return path
-        written = cls._encode(segments)
-        # TODO(validate): DOTTED-INDEX a dotted list index from a model is stored and edited in the bracket form
-        logger.info("[VALIDATE DOTTED-INDEX] json structure: read %s as %s", path, written)
-        return written
+        return cls._encode(segments) if rewritten else path
 
     @classmethod
     def patch(cls, content: dict[str, Any], path: str, value: Any) -> None:
@@ -403,8 +395,8 @@ class JsonStructure:
         """Update a map for the removal of the element at ``path``.
 
         The element's entries are dropped (:meth:`prune`). When it was a list item, the entries
-        of the later items of that list move down one index, as the items did; each renamed
-        entry is logged. A stored entry that cannot be parsed is kept as is.
+        of the later items of that list move down one index, as the items did. A stored entry
+        that cannot be parsed is kept as is.
 
         Args:
             structure: The stored map; left untouched.
@@ -434,9 +426,7 @@ class JsonStructure:
                 forgotten[entry] = text
                 continue
             segments[depth] = index - 1
-            renamed = cls._encode(segments)
-            logger.info("json structure: renamed %s to %s after removing %s", entry, renamed, path)
-            forgotten[renamed] = text
+            forgotten[cls._encode(segments)] = text
         return forgotten
 
     @classmethod
@@ -485,7 +475,7 @@ class JsonStructure:
             except ValueError:
                 under = False
             if under:
-                logger.info("json structure: dropped %s (%s), described again by the edit of %s", entry, text, path)
+                logger.debug("Structure entry dropped with the element it described: %d characters", len(text))
             else:
                 kept[entry] = text
         return kept
@@ -517,8 +507,6 @@ class JsonStructure:
                 segments = cls._target(entry)
             except ValueError as error:
                 msg = f"structure key {entry!r}: {error}"
-                # TODO(validate): STRUCTURE-KEY-REFUSED an empty or negative-index structure key refuses the edit
-                logger.info("[VALIDATE STRUCTURE-KEY-REFUSED] json structure: refused the edit of %s, %s", path, msg)
                 raise ValueError(msg) from error
             if segments[: len(branch)] != branch or not cls._follow(content, segments)[0]:
                 misplaced.append(entry)
@@ -642,8 +630,6 @@ class JsonStructure:
                 index = path[cursor:end]
                 # ASCII digits only, behind an optional "-": int() would also read "1_0", " 1 ", "+1" and "٣".
                 if not (index.removeprefix("-").isascii() and index.removeprefix("-").isdigit()):
-                    # TODO(validate): STRUCTURE-INDEX-ASCII a bracket index that is not plain ASCII digits is refused
-                    logger.debug("[VALIDATE STRUCTURE-INDEX-ASCII] index %r refused in %r", index, path)
                     msg = f"index {index!r} is not made of ASCII digits"
                     raise ValueError(msg)
                 segments.append(int(index))

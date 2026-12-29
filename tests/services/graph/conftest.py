@@ -12,6 +12,7 @@ from agentic_mesh_protocol.graph.v1 import graph_dto_pb2, graph_enums_pb2, graph
 
 from digitalkin.services.graph import DefaultGraph, EmbeddedGraphDb, GraphStrategy
 from digitalkin.services.graph.canonical import GraphCanonicalizer
+from digitalkin.services.graph.embedded.gates import EmbeddedGates
 
 EX = "http://example.org/"
 
@@ -190,9 +191,22 @@ class Build:
         return message
 
     @staticmethod
-    def logged(caplog: pytest.LogCaptureFixture, marker: str) -> list[str]:
-        """The ``[VALIDATE <marker>]`` messages captured so far (the test sets ``digitalkin`` to INFO first)."""
-        return [r.getMessage() for r in caplog.records if r.getMessage().startswith(f"[VALIDATE {marker}]")]
+    def starting(caplog: pytest.LogCaptureFixture, start: str) -> list[str]:
+        """The messages captured so far that start with ``start``."""
+        return [m for m in caplog.messages if m.startswith(start)]
+
+    @staticmethod
+    def one_passes(monkeypatch: pytest.MonkeyPatch) -> list[int]:
+        """The touched nodes of each gate that runs once over the graph from now on, in order."""
+        passes: list[int] = []
+        run = EmbeddedGates._query_once
+
+        def once(*args: Any) -> None:
+            passes.append(len(args[3]))
+            run(*args)
+
+        monkeypatch.setattr(EmbeddedGates, "_query_once", once)
+        return passes
 
 
 @pytest.fixture

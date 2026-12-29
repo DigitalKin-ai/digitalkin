@@ -103,8 +103,6 @@ class QueryMixin(WriteMixin):  # RPCs are added by the mixins
             sort_keys=True,
         ).encode()
         mac = hmac.new(self.db.secret, payload, hashlib.sha256).digest()
-        # TODO(validate): GRAPH-PAGE-TOKEN-HMAC page tokens are HMAC-signed and bound to user, query and frozen versions
-        logger.info("[VALIDATE GRAPH-PAGE-TOKEN-HMAC] signed page token issued at offset %d", offset)
         return (
             base64.urlsafe_b64encode(payload).decode().rstrip("=")
             + "."
@@ -142,8 +140,6 @@ class QueryMixin(WriteMixin):  # RPCs are added by the mixins
             frozen = data["g"]
             if all(isinstance(g, list) and [type(x) for x in g] == [str, int] for g in frozen):
                 return frozen, data["n"]
-        # TODO(validate): GRAPH-PAGE-TOKEN-HMAC a forged, foreign or malformed page token is refused
-        logger.info("[VALIDATE GRAPH-PAGE-TOKEN-HMAC] page token refused (not signed for this caller and query)")
         raise GraphServiceError.of(graph_enums_pb2.QUERY_REJECTED, "page_token does not belong to this query")
 
     def _unseal(self, token: str) -> dict[str, Any] | None:
@@ -221,9 +217,12 @@ class QueryMixin(WriteMixin):  # RPCs are added by the mixins
                 or not held
                 or (past and graph_enums_pb2.VIEW not in held)
             ):
-                if past and held and graph_enums_pb2.VIEW not in held:
-                    # TODO(validate): GRAPH-PAGE-TOKEN-HMAC a page token over a past version needs VIEW
-                    logger.info("[VALIDATE GRAPH-PAGE-TOKEN-HMAC] past version of %s refused: no VIEW", uid)
+                if rec is not None and past and held and graph_enums_pb2.VIEW not in held:
+                    logger.debug(
+                        "Page token refused: it reads version %d of graph %s, a past one its caller may not view",
+                        version,
+                        rec.graph_id,
+                    )
                 raise GraphServiceError.of(graph_enums_pb2.GRAPH_NOT_FOUND, "a graph of the paged query is gone")
             items.append((rec, version, past))
         return items
@@ -356,16 +355,14 @@ class QueryMixin(WriteMixin):  # RPCs are added by the mixins
             store.extend(self.db.store.quads_for_pattern(None, None, None, name))
             for t in added:
                 store.remove(ox.Quad(t.subject, t.predicate, t.object, name))
-                self._overdue(rec, started)
+                self._overdue(started)
             store.extend(GraphTerms.quads(removed, name))
-            self._overdue(rec, started)
+            self._overdue(started)
             if past:
                 chars += sum(
                     GraphChecks.utf16(str(q.triple)) + 2 for q in store.quads_for_pattern(None, None, None, name)
                 )
                 if chars > EmbeddedLimits.max_at_version_chars:
-                    # TODO(validate): GRAPH-AT-VERSION-CHARS past versions of one query hold at most 128 Mi characters
-                    logger.info("[VALIDATE GRAPH-AT-VERSION-CHARS] rebuild of %s v%d refused", rec.uid, version)
                     raise GraphServiceError.of(
                         graph_enums_pb2.AT_VERSION_TOO_LARGE,
                         f"Rebuilding version {version} holds more than "
@@ -407,7 +404,6 @@ class QueryMixin(WriteMixin):  # RPCs are added by the mixins
         except RuntimeError as e:
             raise GraphServiceError.of(graph_enums_pb2.QUERY_PARAMETER_INVALID, str(e)) from e
         except (OSError, ValueError) as e:
-            logger.warning("[embedded graph] the engine failed to start a query: %s", e)
             raise GraphServiceError.of(graph_enums_pb2.QUERY_REJECTED, "the engine failed to evaluate the query") from e
 
     @staticmethod
@@ -424,14 +420,13 @@ class QueryMixin(WriteMixin):  # RPCs are added by the mixins
 
         Raises:
             GraphServiceError: ``QUERY_PARAMETER_INVALID`` for a bad binding, ``QUERY_REJECTED`` for any other
-                engine failure (the detail is logged, not returned).
+                engine failure (its type is logged, its text is neither logged nor returned).
         """
         try:
             yield from itertools.islice(cast("Iterable[Any]", result), offset, None)
         except RuntimeError as e:
             raise GraphServiceError.of(graph_enums_pb2.QUERY_PARAMETER_INVALID, str(e)) from e
         except (OSError, ValueError, SyntaxError) as e:
-            logger.warning("[embedded graph] the engine failed while reading rows: %s", e)
             raise GraphServiceError.of(graph_enums_pb2.QUERY_REJECTED, "the engine failed to evaluate the query") from e
 
     def _collect_rows(
@@ -481,8 +476,6 @@ class QueryMixin(WriteMixin):  # RPCs are added by the mixins
         frame_bytes = self.limits.chunk_bytes - 1024
         for row in self._engine_rows(result, offset):
             if clock() > deadline:
-                # TODO(validate): GRAPH-QUERY-DEADLINE timeout_ms is enforced on every row: QUERY_TIMEOUT
-                logger.info("[VALIDATE GRAPH-QUERY-DEADLINE] query stopped at its deadline after %d rows", len(rows))
                 raise GraphServiceError.of(graph_enums_pb2.QUERY_TIMEOUT, "the query exceeded its deadline")
             if len(rows) >= max_rows:
                 trailer.truncated_by = graph_enums_pb2.MAX_ROWS  # type: ignore[misc]  # protobuf stub: __slots__
@@ -494,8 +487,6 @@ class QueryMixin(WriteMixin):  # RPCs are added by the mixins
                 kept: Any = (solution, solution.ByteSize() + 4)
                 size = kept[1]
                 if size > frame_bytes:
-                    # TODO(validate): GRAPH-SOLUTION-PAGE a solution past one 1 MiB frame is QUERY_RESULT_TOO_LARGE
-                    logger.info("[VALIDATE GRAPH-SOLUTION-PAGE] a solution of %d bytes refused", size)
                     raise GraphServiceError.of(
                         graph_enums_pb2.QUERY_RESULT_TOO_LARGE,
                         "A solution runs past 1 MiB: no page holds it",
@@ -508,9 +499,8 @@ class QueryMixin(WriteMixin):  # RPCs are added by the mixins
                 kept = row
                 size = len(f"{row} .\n".encode())
             if used + size > max_bytes:
-                # TODO(validate): GRAPH-QUERY-BYTES max_bytes counts the encoded rows and may stop at the first one
-                logger.info(
-                    "[VALIDATE GRAPH-QUERY-BYTES] result stopped at %d rows, %d bytes: a row of %d bytes is past %d",
+                logger.debug(
+                    "Query result cut at %d rows and %d bytes: the next row, of %d bytes, passes the limit of %d",
                     len(rows),
                     used,
                     size,
@@ -544,8 +534,6 @@ class QueryMixin(WriteMixin):  # RPCs are added by the mixins
             used += size
         if page.rows:
             frames.append(frame(solutions=page))
-        # TODO(validate): GRAPH-SOLUTION-PAGE a SolutionPage holds up to 1000 rows and one 1 MiB frame
-        logger.info("[VALIDATE GRAPH-SOLUTION-PAGE] %d solutions in %d pages", len(rows), len(frames))
         return frames
 
     @staticmethod
@@ -647,16 +635,11 @@ class QueryMixin(WriteMixin):  # RPCs are added by the mixins
         named, read = (SparqlBinder.names(mask), SparqlBinder.read(mask)) if substitutions else (set(), set())
         for variable, term in substitutions.items():
             if variable.value not in named:
-                # TODO(validate): GRAPH-BINDING-BLANK-NODE a binding is refused: blank node, not named, not read
-                logger.info(
-                    "[VALIDATE GRAPH-BINDING-BLANK-NODE] ?%s is bound, but the query does not name it", variable.value
-                )
                 raise GraphServiceError.of(
                     graph_enums_pb2.QUERY_PARAMETER_INVALID,
                     f"?{variable.value} is bound, but the query does not name it",
                 )
             if variable.value not in read:
-                logger.info("[VALIDATE GRAPH-BINDING-BLANK-NODE] ?%s is bound, but no WHERE reads it", variable.value)
                 raise GraphServiceError.of(
                     graph_enums_pb2.QUERY_PARAMETER_INVALID,
                     f"?{variable.value} is bound, but no WHERE reads it",
@@ -665,15 +648,9 @@ class QueryMixin(WriteMixin):  # RPCs are added by the mixins
                     ],
                 )
             if isinstance(term, ox.BlankNode):
-                logger.info("[VALIDATE GRAPH-BINDING-BLANK-NODE] ?%s is bound to a blank node: refused", variable.value)
                 raise GraphServiceError.of(
                     graph_enums_pb2.QUERY_PARAMETER_INVALID,
                     f"?{variable.value} is bound to a blank node: a query binds an IRI or a literal",
-                )
-            if form == graph_enums_pb2.SELECT and variable.value not in variables:
-                # TODO(validate): GRAPH-BINDING-VALUES a binding reaches a variable the SELECT does not project
-                logger.info(
-                    "[VALIDATE GRAPH-BINDING-VALUES] ?%s is bound through VALUES: not in the projection", variable.value
                 )
         text = SparqlBinder.bind(text, {v.value: t for v, t in substitutions.items()})
         opened = _Open(
@@ -782,12 +759,12 @@ class QueryMixin(WriteMixin):  # RPCs are added by the mixins
             )
             if frames is not None:
                 return frames
-            # TODO(validate): GRAPH-QUERY-UNLOCKED a query overlapping a write staging runs again, then UNAVAILABLE
-            logger.info(
-                "[VALIDATE GRAPH-QUERY-UNLOCKED] a write was staging on the dataset: attempt %d discarded", attempt + 1
-            )
+            logger.debug("Query attempt %d of 2 discarded: a write was in progress on one of its graphs", attempt + 1)
         msg = "UNAVAILABLE"
-        raise GraphTransportError(msg, "a write was staging on the graph while the query started", retryable=True)
+        raise self._logged(
+            request,
+            GraphTransportError(msg, "a write was staging on the graph while the query started", retryable=True),
+        )
 
     def _row_frames(
         self,
@@ -915,7 +892,7 @@ class QueryMixin(WriteMixin):  # RPCs are added by the mixins
             yield item
             await asyncio.sleep(0)
 
-    def _named(self, request: graph_dto_pb2.RunNamedQueryRequest) -> _Open:  # ruff: ignore[complex-structure]
+    def _named(self, request: graph_dto_pb2.RunNamedQueryRequest) -> _Open:
         # ruff: ignore[docstring-missing-exception]  # raised through the GraphServiceError factory
         """Bind the parameters of a registered query and resolve it (worker thread, under the db lock).
 
@@ -960,9 +937,6 @@ class QueryMixin(WriteMixin):  # RPCs are added by the mixins
                 fits = kind == "literal" and (value.literal.datatype or GraphTerms.XSD_STRING) == datatype
                 expected = f"a literal of {datatype}"
             if not fits:
-                if kind == "blank_node":
-                    # TODO(validate): GRAPH-BINDING-BLANK-NODE a binding naming a blank node is QUERY_PARAMETER_INVALID
-                    logger.info("[VALIDATE GRAPH-BINDING-BLANK-NODE] parameter %s is a blank node: refused", param.name)
                 raise GraphServiceError.of(
                     graph_enums_pb2.QUERY_PARAMETER_INVALID, f"{query.query_id}: {param.name} takes {expected}"
                 )

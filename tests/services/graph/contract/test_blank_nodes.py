@@ -6,7 +6,6 @@ stored node. Results are compared up to relabelling, never by label text. Known 
 ``ORDER BY`` still ranks those blank nodes among the IRIs.
 """
 
-import logging
 import re
 from typing import Any
 
@@ -219,24 +218,6 @@ class TestLabelsAreRequestScoped:
     async def object_label(alice: GraphStrategy) -> str:
         rows = await Blank.select(alice, "SELECT ?o WHERE { ?s ?p ?o FILTER(isBLANK(?o)) }")
         return rows[0][0][1]
-
-    async def test_each_new_label_of_a_patch_is_logged_once(
-        self, harness: Harness, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        harness.skip_live("the in-process engine logs its [VALIDATE] lines")
-        caplog.set_level(logging.INFO, logger="digitalkin")
-        alice = await harness.caller("alice", "org-a")
-        await alice.create_graph(Req.create())
-        await alice.apply_patch(
-            Blank.patch(
-                Blank.add(Blank.term(blank="b"), Blank.P, Blank.term(lexical="1")),
-                Blank.add(Blank.term(blank="b"), Blank.Q, Blank.term(blank="c")),
-            )
-        )
-        assert Build.logged(caplog, "GRAPH-BLANK-LABEL-SCOPE") == [
-            "[VALIDATE GRAPH-BLANK-LABEL-SCOPE] label _:b is scoped to this patch",
-            "[VALIDATE GRAPH-BLANK-LABEL-SCOPE] label _:c is scoped to this patch",
-        ]
 
     async def test_an_update_naming_a_blank_node_makes_a_node_per_run(self, harness: Harness) -> None:
         alice = await harness.caller("alice", "org-a")

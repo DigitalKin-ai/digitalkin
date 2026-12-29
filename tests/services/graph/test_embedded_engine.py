@@ -24,7 +24,6 @@ from digitalkin.services.graph import (
     GraphInvalidRequestError,
     QuotaExceededError,
     RdfDocumentError,
-    VersionNotRestorableError,
 )
 from digitalkin.services.graph.canonical import GraphCanonicalizer
 from digitalkin.services.graph.embedded.gates import EmbeddedGates
@@ -99,19 +98,6 @@ class Terms:
         """
         rec = next(iter(db.graphs.values()))
         return {q.triple for q in db.store.quads_for_pattern(None, None, None, ox.NamedNode(rec.iri))}
-
-    @staticmethod
-    def lines(caplog: pytest.LogCaptureFixture, ident: str) -> list[str]:
-        """The ``[VALIDATE <ident>]`` messages of the ``digitalkin`` logger, in order.
-
-        Args:
-            caplog: The capture fixture.
-            ident: The validation id.
-
-        Returns:
-            The messages.
-        """
-        return [r.getMessage() for r in caplog.records if r.getMessage().startswith(f"[VALIDATE {ident}]")]
 
 
 class History:
@@ -248,24 +234,20 @@ class TestContentHash:
         assert done.version.content_sha256 == GraphCanonicalizer.digest([GraphTerms.triple_to_ox(plain)])
 
     async def test_a_write_hashes_up_to_1000_triples_and_a_caller_pays_above_once(
-        self, db, alice, logs: pytest.LogCaptureFixture
+        self, db, alice, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         request = graph_dto_pb2.ListVersionsRequest(ref=Build.ref())
-        with logs.at_level(logging.INFO, logger="digitalkin"):
-            at_ceiling = await alice.apply_patch(
-                Terms.patch("g", [Terms.triple(f"s{i}", "p", f"o{i}") for i in range(1000)], create_if_missing=True)
-            )
-            assert at_ceiling.version.content_sha256 == GraphCanonicalizer.digest(Terms.stored(db))
-            over = await alice.apply_patch(Terms.patch("g", [Terms.triple("t", "p", "o")]))
-            assert over.version.HasField("content_sha256") is False
-            head = (await alice.list_versions(request)).versions[0]
-            assert (head.version, head.content_sha256) == (2, GraphCanonicalizer.digest(Terms.stored(db)))
-            again = (await alice.list_versions(request)).versions[0]
-            assert again.content_sha256 == head.content_sha256
-        assert Terms.lines(logs, "GRAPH-CONTENT-SHA-LAZY") == [
-            "[VALIDATE GRAPH-CONTENT-SHA-LAZY] content_sha256 computed for 1000 triples (ceiling 1000)",
-            "[VALIDATE GRAPH-CONTENT-SHA-LAZY] content_sha256 computed for 1001 triples (ceiling 250000)",
-        ]
+        at_ceiling = await alice.apply_patch(
+            Terms.patch("g", [Terms.triple(f"s{i}", "p", f"o{i}") for i in range(1000)], create_if_missing=True)
+        )
+        assert at_ceiling.version.content_sha256 == GraphCanonicalizer.digest(Terms.stored(db))
+        over = await alice.apply_patch(Terms.patch("g", [Terms.triple("t", "p", "o")]))
+        assert over.version.HasField("content_sha256") is False
+        head = (await alice.list_versions(request)).versions[0]
+        assert (head.version, head.content_sha256) == (2, GraphCanonicalizer.digest(Terms.stored(db)))
+        monkeypatch.setattr(GraphCanonicalizer, "digest", None)  # hashed once: the stored digest is read
+        again = (await alice.list_versions(request)).versions[0]
+        assert again.content_sha256 == head.content_sha256
         rec = next(iter(db.graphs.values()))
         assert rec.journal[-1].info.content_sha256 == head.content_sha256
 
@@ -372,18 +354,15 @@ class TestCountersAndCaches:
         assert rec.stats[0] == 2
         assert [(t.iri, t.count) for t in later.graph.stats.top_predicates] == [(EX + "q", 2), (EX + "p", 1)]
 
-    async def test_the_graph_count_quota_follows_drops(self, db, logs: pytest.LogCaptureFixture) -> None:
+    async def test_the_graph_count_quota_follows_drops(self, db) -> None:
         g = make(db, limits=graph_messages_pb2.GraphLimits(max_graphs_per_scope=2))
         for name in ("a", "b"):
             await g.create_graph(
                 graph_dto_pb2.CreateGraphRequest(ref=Build.ref(name), schema_mode=graph_enums_pb2.OPEN)
             )
-        with logs.at_level(logging.INFO, logger="digitalkin"), pytest.raises(QuotaExceededError) as info:
+        with pytest.raises(QuotaExceededError) as info:
             await g.create_graph(graph_dto_pb2.CreateGraphRequest(ref=Build.ref("c"), schema_mode=graph_enums_pb2.OPEN))
         assert (info.value.reason, info.value.message) == (graph_enums_pb2.QUOTA_GRAPHS, "graph count quota exceeded")
-        assert Terms.lines(logs, "GRAPH-LIMITS-TS") == [
-            "[VALIDATE GRAPH-LIMITS-TS] graph quota of the scope reached: 2 graphs"
-        ]
         await g.drop_graph(graph_dto_pb2.DropGraphRequest(ref=Build.ref("a"), expected_version=1))
         made = await g.create_graph(
             graph_dto_pb2.CreateGraphRequest(ref=Build.ref("c"), schema_mode=graph_enums_pb2.OPEN)
@@ -461,7 +440,7 @@ class TestInjectedClock:
         ticks = iter(range(10_000))
         db = EmbeddedGraphDb(clock=lambda: float(next(ticks)))
         g = make(db)
-        with logs.at_level(logging.INFO, logger="digitalkin"), pytest.raises(GateViolationError) as info:
+        with logs.at_level(logging.DEBUG, logger="digitalkin"), pytest.raises(GateViolationError) as info:
             await self.write(g)
         verdict = info.value.gate_report.verdicts[0]
         assert (info.value.reason, verdict.gate_id, verdict.status, verdict.over_budget, verdict.elapsed_ms) == (
@@ -472,8 +451,8 @@ class TestInjectedClock:
             1000.0,
         )
         assert list(verdict.hints) == ["BUDGETED: over its budget of 5 ms (fail closed)"]
-        assert Terms.lines(logs, "GRAPH-GATE-BUDGETS") == [
-            "[VALIDATE GRAPH-GATE-BUDGETS] gate BUDGETED took 1000.0 ms, budget 5 ms"
+        assert Build.starting(logs, "Gate with") == [
+            f"Gate with sparql_sha256 {verdict.sparql_sha256} failed closed: it took 1000 ms, over its budget of 5 ms"
         ]
         assert db.graphs == {}
 
@@ -541,17 +520,13 @@ class TestLocalGatesBatching:
 
     @pytest.mark.parametrize(("touched_count", "batched"), [(64, False), (65, True)])
     def test_the_gate_runs_once_unbound_above_64_touched_nodes(
-        self, logs: pytest.LogCaptureFixture, touched_count: int, batched: bool
+        self, monkeypatch: pytest.MonkeyPatch, touched_count: int, batched: bool
     ) -> None:
         touched = {ox.NamedNode(f"urn:n:{i}") for i in range(touched_count)}
-        with logs.at_level(logging.INFO, logger="digitalkin"):
-            rows = self.run(touched)
+        passes = Build.one_passes(monkeypatch)
+        rows = self.run(touched)
         assert rows[0] == len({i for i in range(touched_count) if i % 4 == 0})
-        assert Terms.lines(logs, "GRAPH-GATE-BATCH") == (
-            [f"[VALIDATE GRAPH-GATE-BATCH] gate NEGATIVE ran once over the graph for {touched_count} touched nodes"]
-            if batched
-            else []
-        )
+        assert passes == ([touched_count] if batched else [])
 
     def test_untouched_violations_are_not_reported(self) -> None:
         assert self.run({ox.NamedNode("urn:n:1")}, batch_above=0) == (0, [])
@@ -637,16 +612,11 @@ class TestRequestsAreValidatedLikeTheServer:
             ("x" * 256, r"^invalid CreateGraphRequest: ref\.graph_id: must be at most 255 characters$"),
         ],
     )
-    async def test_a_graph_id_the_server_refuses_is_refused_here(
-        self, db, alice, logs: pytest.LogCaptureFixture, graph_id: str, message: str
-    ) -> None:
-        with logs.at_level(logging.INFO, logger="digitalkin"), pytest.raises(GraphInvalidRequestError, match=message):
+    async def test_a_graph_id_the_server_refuses_is_refused_here(self, db, alice, graph_id: str, message: str) -> None:
+        with pytest.raises(GraphInvalidRequestError, match=message):
             await alice.create_graph(
                 graph_dto_pb2.CreateGraphRequest(ref=Build.ref(graph_id), schema_mode=graph_enums_pb2.OPEN)
             )
-        assert Terms.lines(logs, "GRAPH-EMBEDDED-PREPARE") == [
-            "[VALIDATE GRAPH-EMBEDDED-PREPARE] CreateGraphRequest refused by the proto rules"
-        ]
         assert db.graphs == {}
 
     async def test_a_graph_id_of_255_characters_is_accepted(self, alice) -> None:
