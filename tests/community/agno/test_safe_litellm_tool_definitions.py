@@ -12,6 +12,7 @@ from typing import Annotated, Literal
 import jsonschema
 import pytest
 from agno.tools.function import Function
+from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import VertexGeminiConfig
 from pydantic import BaseModel, Field, TypeAdapter
 
 from digitalkin.community.agno.safe_litellm import SafeLiteLLM
@@ -155,6 +156,16 @@ class TestToolSchemaUnions:
             "$defs": {"Pick": {"anyOf": branch}},
         }
 
+    @pytest.mark.parametrize("keys", [("allOf", "oneOf", "anyOf"), ("oneOf", "anyOf", "allOf")], ids=["first", "last"])
+    def test_an_allof_that_is_not_a_list_is_read_as_its_one_member(self, keys: tuple[str, ...]) -> None:
+        """An MCP server can send one: raising here fails every model request while its connection is loaded."""
+        values = {"allOf": {"minLength": 1}, "oneOf": [{"type": "string"}], "anyOf": [{"type": "integer"}]}
+
+        sent = SafeLiteLLM._portable_schema({key: values[key] for key in keys}, "x")
+
+        assert sent["anyOf"] == [{"type": "integer"}]
+        assert sorted(sent["allOf"], key=str) == [{"anyOf": [{"type": "string"}]}, {"minLength": 1}]
+
     def test_a_node_with_both_anyof_and_oneof_loses_its_oneof_and_accepts_the_same_values(self) -> None:
         parameters = {
             "type": "object",
@@ -277,3 +288,111 @@ class TestToolDefinitionsElsewhere:
         jsonschema.Draft202012Validator.check_schema(parameters)
         assert not {"oneOf", "discriminator"} & _keys(parameters)
         assert parameters["properties"]["action"]["anyOf"] == original["oneOf"]
+
+
+@pytest.mark.regression
+class TestGeminiNestedSchemas:
+    """LiteLLM sends Gemini no nested ``allOf``, and nothing beside an ``anyOf``: see ``_gemini_schema``."""
+
+    OBJECT = {"type": "object", "properties": {"id": {"type": "string"}, "url": {"type": "string"}}}
+    EITHER = [{"required": ["id"]}, {"required": ["url"]}]
+
+    @staticmethod
+    def _received(node: dict, model_id: str = "gemini-3.8-flash") -> dict:
+        """Return the node as Gemini receives it, after the SDK then LiteLLM."""
+        parameters = {"type": "object", "properties": {"target": node}}
+        model = SafeLiteLLM(id=model_id)
+        tools = model.get_request_params(tools=model._format_tools([Function(name="t", parameters=parameters)]))[
+            "tools"
+        ]
+        (declarations,) = VertexGeminiConfig()._map_function(value=copy.deepcopy(tools), optional_params={})
+        return declarations["function_declarations"][0]["parameters"]["properties"]["target"]
+
+    @pytest.mark.parametrize("union", ["oneOf", "anyOf"])
+    def test_an_object_keeps_its_properties_beside_a_union(self, union: str) -> None:
+        assert self._received({**self.OBJECT, union: self.EITHER}) == self.OBJECT
+
+    def test_a_string_with_choices_stays_a_string(self) -> None:
+        node = {"type": "string", "oneOf": [{"const": "a", "title": "A"}, {"const": "b", "title": "B"}]}
+
+        assert self._received(node) == {"type": "string"}
+
+    def test_allof_members_are_merged_into_their_node(self) -> None:
+        nested = {"allOf": [{"properties": {"n": {"type": "integer"}}}], "required": ["url"]}
+        node = {"description": "own", "allOf": [{**self.OBJECT, "description": "member"}, {"required": ["id"]}, nested]}
+
+        assert self._received(node) == {
+            "type": "object",
+            "description": "own",
+            "properties": {**self.OBJECT["properties"], "n": {"type": "integer"}},
+            "required": ["id", "url"],
+        }
+
+    def test_a_union_of_complete_objects_is_kept(self) -> None:
+        branches = [{"type": "object", "properties": {name: {"type": "string"}}} for name in ("a", "b")]
+
+        assert self._received({"type": "object", "properties": {}, "oneOf": branches}) == {"anyOf": branches}
+
+    def test_an_optional_field_is_still_nullable(self) -> None:
+        assert self._received({"anyOf": [{"type": "string"}, {"type": "null"}], "default": None}) == {
+            "anyOf": [{"type": "string", "nullable": True}]
+        }
+
+    def test_a_required_name_without_a_property_is_dropped_and_logged(self, caplog: pytest.LogCaptureFixture) -> None:
+        with caplog.at_level(logging.DEBUG, logger="digitalkin"):
+            received = self._received({**self.OBJECT, "required": ["id", "ghost"]})
+
+        assert received == {**self.OBJECT, "required": ["id"]}
+        assert "[VALIDATE TOOL-SCHEMA-GEMINI] Tool t: dropped [\"required ['ghost']\"]" in caplog.messages
+
+    def test_malformed_keywords_do_not_fail_the_request(self) -> None:
+        node = {**self.OBJECT, "required": [{}, ["id"], "id"], "anyOf": {"a": 1}, "allOf": [True, None]}
+
+        assert self._received(node) == {**self.OBJECT, "required": ["id"]}
+
+    def test_a_property_named_like_a_keyword_is_kept(self) -> None:
+        node = {"type": "object", "properties": {"anyOf": {"type": "string"}, "allOf": {"type": "string"}}}
+
+        assert self._received(node) == node
+
+    @staticmethod
+    def _sent(parameters: dict) -> dict:
+        model = SafeLiteLLM(id="gemini-3.8-flash")
+        (sent,) = model.get_request_params(tools=model._format_tools([Function(name="t", parameters=parameters)]))[
+            "tools"
+        ]
+        return sent["function"]["parameters"]
+
+    @pytest.mark.parametrize("union", ["oneOf", "anyOf"])
+    def test_a_union_beside_the_root_properties_is_dropped(self, union: str) -> None:
+        """The deployed proxy sends a root union as is: Gemini then refuses every request that offers the tool."""
+        parameters = {**self.OBJECT, union: self.EITHER, "required": ["id", "ghost"]}
+        before = copy.deepcopy(parameters)
+
+        assert self._sent(parameters) == {**self.OBJECT, "required": ["id"]}
+        assert parameters == before
+
+    def test_a_root_allof_is_merged(self) -> None:
+        parameters = {"type": "object", "allOf": [self.OBJECT, {"required": ["id"]}]}
+
+        assert self._sent(parameters) == {**self.OBJECT, "required": ["id"]}
+
+    def test_the_branches_of_a_root_union_become_one_object(self) -> None:
+        shared = {"team": {"type": "string"}}
+        branches = [
+            {"type": "object", "properties": {**shared, "kind": {"const": kind}, kind: {}}, "required": ["team", kind]}
+            for kind in ("a", "b")
+        ]
+
+        assert self._sent({"oneOf": branches}) == {
+            "type": "object",
+            "properties": {**shared, "kind": {"anyOf": [{"const": "a"}, {"const": "b"}]}, "a": {}, "b": {}},
+            "required": ["team"],
+        }
+
+    def test_another_model_still_gets_the_union_and_the_properties(self) -> None:
+        node = {**self.OBJECT, "oneOf": self.EITHER}
+
+        (sent,) = _sent_tools(Function(name="t", parameters={"type": "object", "properties": {"target": node}}))
+
+        assert sent["function"]["parameters"]["properties"]["target"] == {**self.OBJECT, "anyOf": self.EITHER}

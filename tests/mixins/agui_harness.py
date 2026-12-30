@@ -478,6 +478,7 @@ class Contexts:
             filesystem=filesystem,  # type: ignore[arg-type]
             graph=None,  # type: ignore[arg-type]
             identity=None,  # type: ignore[arg-type]
+            knowledge=None,  # type: ignore[arg-type]
             registry=None,  # type: ignore[arg-type]
             secret=None,  # type: ignore[arg-type]
             storage=storage or StructStorage(mission_id),

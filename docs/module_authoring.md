@@ -196,6 +196,7 @@ Secrets are not injected. Read them on demand with `await context.secret.get_sec
 | `filesystem` | File storage. |
 | `graph` | `KnowledgeGraph` over the graph strategy (`GrpcGraph` remote, `DefaultGraph` local); the strategy itself is `context.graph.port`. See [Knowledge graph](#knowledge-graph). |
 | `identity` | Identity strategy; `DefaultIdentity` in both modes. |
+| `knowledge` | The user's connected documents (`search`) and MCP connections (`get_connection_tools`, `call_connection_tool`). Always set; on a deployment whose Service Provider has no ContextService its calls raise `KnowledgeServiceError`. |
 | `registry` | Module and setup discovery (`discover_by_id`). |
 | `secret` | `get_secret()` for the current setup (see [Setup and secrets](#setup-and-secrets)). |
 | `storage` | Typed record storage; collections declared in `services_config_params["storage"]["config"]`. See [Storage scopes and listing](#storage-scopes-and-listing). |
@@ -226,6 +227,7 @@ Sources: `models/module/module_context.py` · `ModuleContext`, `Session`; `grpc_
 | `filesystem` | `DefaultFilesystem` | `GrpcFilesystem` |
 | `graph` | `DefaultGraph` | `GrpcGraph` |
 | `identity` | `DefaultIdentity` | `DefaultIdentity` |
+| `knowledge` | `DefaultKnowledge` | `GrpcKnowledge` |
 | `communication` | `DefaultCommunication` | `GrpcCommunication` |
 | `user_profile` | `DefaultUserProfile` | `GrpcUserProfile` |
 | `secret` | `DefaultSecret` | `GrpcSecret` |
@@ -443,11 +445,11 @@ dependency, and `digitalkin.community.agno` (with `module_toolkit` and `toolkits
 | `AgUiStreamInput` | `agui_stream` input trigger for AG-UI 1.0 `RunAgentInput`; upgrades legacy `binary` parts to media parts. |
 | `ModuleToolkit(context, tool_module_info, timeout_seconds=3600, allowed_tools=None)` | Exposes a resolved tool module as Agno tools. A failure or a timeout raises `ToolCallError` carrying the error envelope. |
 | `DkToolkit` | Base toolkit with a fixed result envelope and optional AG-UI notifications. |
-| `DefaultToolkits.build(context, session_id=None, *, tools=None, chat_history=True, graph=False, graph_options=None)` | See below; `tools` is a list the defaults are appended to. |
+| `DefaultToolkits.build(context, session_id=None, *, tools=None, chat_history=True, knowledge=False, graph=False, graph_options=None)` | See below; `tools` is a list the defaults are appended to. |
 | `StorageDb(context.storage)` (`digitalkin.community.agno.db`) | Agno db over the module's storage: needs `AGNO_STORAGE_CONFIG` in the storage config. |
 
 `DefaultToolkits.build` returns, in order: `ChatHistoryTools` (unless `chat_history=False`), `UserProfileTools` (when
-`context.user_profile` is set), the registry managers `ToolsManager`, `ServicesManager` and `KinsManager` (when
+`context.user_profile` is set), `KnowledgeTools` (when `knowledge=True`: one tool, `search_knowledge_base`), the registry managers `ToolsManager`, `ServicesManager` and `KinsManager` (when
 `context.setup` is set), `GraphTools` (when `graph=True`; options in `graph_options`) and `LoadManager`, always last.
 `GraphTools` exposes ten knowledge-graph tools over `context.graph`: `describe`, `search`, `edit`, `validate`,
 `inspect`, `import_graph`, `export_graph`, `schema`, `define_rules` and `drop_graph` (source:

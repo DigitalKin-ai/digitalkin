@@ -46,7 +46,7 @@ class LlmReadySchema:
     """Generate and inline JSON schemas for LLM consumption."""
 
     @staticmethod
-    def inline_refs(schema: dict) -> dict:  # ruff: ignore[complex-structure]
+    def inline_refs(schema: dict, max_chars: int | None = None) -> dict:  # ruff: ignore[complex-structure]
         """Recursively resolve and inline all $ref in the schema.
 
         A ``$ref`` is read only where a subschema is expected (``properties`` values, ``items``, ``anyOf``
@@ -57,19 +57,30 @@ class LlmReadySchema:
 
         Args:
             schema: The JSON schema to inline.
+            max_chars: Characters the inlined definitions may add up to, for a schema from a third party: definitions
+                that each hold two ``$ref`` to the next double the result at every level. ``None``: no bound.
 
         Returns:
             The inlined JSON schema.
+
+        Raises:
+            ValueError: When the inlined definitions exceed ``max_chars``.
         """
         schema = copy.deepcopy(schema)
         defs = schema.pop("$defs", {})
+        sizes = {} if max_chars is None else {name: len(str(definition)) for name, definition in defs.items()}
+        inlined = 0
 
-        def _resolve(obj: Any, seen: frozenset[str]) -> Any:
+        def _resolve(obj: Any, seen: frozenset[str]) -> Any:  # ruff: ignore[complex-structure]
             """Resolve the ``$ref`` of a subschema; data keywords (default, const, examples...) are left alone.
 
             Returns:
                 The subschema with its references inlined.
+
+            Raises:
+                ValueError: When the inlined definitions exceed ``max_chars``.
             """
+            nonlocal inlined
             if isinstance(obj, list):
                 return [_resolve(item, seen) for item in obj]
             if not isinstance(obj, dict):
@@ -108,6 +119,12 @@ class LlmReadySchema:
                     walked[keyword] = value
             if ref_key is None:
                 return walked
+            # Before the cycle check: a self-reference is not inlined, but the log below holds its whole definition.
+            if max_chars is not None:
+                inlined += sizes[ref_key]
+                if inlined > max_chars:
+                    msg = f"inlined definitions exceed {max_chars} characters"
+                    raise ValueError(msg)
             if ref_key in seen:
                 # TODO(validate): LLM-SCHEMA-REF-CYCLE a self-referencing model gets a schema
                 logger.info(

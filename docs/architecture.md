@@ -79,6 +79,7 @@ flowchart LR
 | `mixins/` | Context helpers for modules: AG-UI (`AgUiMixin`), cost, storage, filesystem, file history, logger |
 | `services/` | One strategy per service (local `Default*`, deprecated except `DefaultGraph` and `DefaultIdentity`; remote `Grpc*`), `ServicesConfig`, `GrpcCommunication` (module-to-module) |
 | `services/graph/` | Knowledge graph: `GraphStrategy`; `GrpcGraph` (remote); `DefaultGraph` over `EmbeddedGraphDb`, a pyoxigraph engine (`embedded/`); the typed client `KnowledgeGraph` behind `context.graph` (`client/`); the SHACL-to-gate compiler (`rules/`) |
+| `services/knowledge/` | The user's connected sources and MCP connections behind `context.knowledge`: `KnowledgeStrategy` (`search`, `get_connection_tools`, `call_connection_tool`); `GrpcKnowledge` (remote, the Service Provider's `ContextService`); `DefaultKnowledge` (local, an in-memory corpus, no connection) |
 | `core/job_manager/` | `SingleJobManager`: preloads and runs module instances in-process, tracks config-setup sessions apart from task slots |
 | `core/task_manager/` | `BaseTaskManager` (slots and admission queue), `LocalTaskManager`, `TaskExecutor`, `TaskSession`, `ModuleRunner` |
 | `core/task_manager/redis/` | `RedisClient` (split pools), `ProtoStreamReader`, `RedisIdempotency`, `SharedRedisListener`, `RedisOutbox` |
@@ -290,6 +291,13 @@ invalidation local and still answers `success=true` (source: `grpc_servers/modul
 | `stop(cancel_reason)` | Idempotent. `cleanup()`, flush of file history and parked costs, then `stream.cancelled` when cancelled, and `stream.end`. No `stream.end` when `send_message` was never set (config setup) | `modules/_base_module.py` · `BaseModule.stop` |
 
 `TaskSession.cleanup()` calls `module.stop()` before `context.cleanup()`; a second `stop()` is a no-op.
+
+Runtime loads outlive the turn through the mission's `loaded_tools` storage collection (`LoadedToolStore`): a tool
+module (`load_manager` action `tool`) comes back in `prepare()` through `rehydrate_loaded_tools()`; a user's connection
+(action `connection`) comes back in `AgnoHitlRunner.handle_agui_input`, before every run and resume, through
+`LoadManager.restore_connections()`, which rebuilds only the connections the run's `connection_tools` entry still
+lists. Neither adds a message to the history. `load_manager` action `unload_connection` drops a connection and its
+record.
 
 ### 4.2 Statuses
 

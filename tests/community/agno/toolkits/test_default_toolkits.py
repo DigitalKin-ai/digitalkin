@@ -22,6 +22,7 @@ from digitalkin.community.agno.toolkits import (
     DefaultToolkits,
     GraphTools,
     KinsManager,
+    KnowledgeTools,
     LoadManager,
     ServicesManager,
     ToolsManager,
@@ -72,7 +73,7 @@ class Mission:
 
 @pytest.mark.contract
 class TestBuild:
-    """``build`` returns ``[*tools, ChatHistoryTools?, UserProfileTools?, (three managers)?, LoadManager]``."""
+    """``build`` returns ``[*tools, ChatHistoryTools?, UserProfileTools?, KnowledgeTools?, (three managers)?, LoadManager]``."""
 
     @pytest.mark.parametrize(
         ("setup", "user_profile", "chat_history", "expected"),
@@ -99,6 +100,31 @@ class TestBuild:
         tools = DefaultToolkits.build(context, session_id="s1", chat_history=chat_history)
 
         assert [type(tool) for tool in tools] == expected
+
+    @pytest.mark.parametrize(
+        ("setup", "expected"),
+        [
+            (False, [ChatHistoryTools, UserProfileTools, KnowledgeTools, LoadManager]),
+            (
+                True,
+                [
+                    ChatHistoryTools,
+                    UserProfileTools,
+                    KnowledgeTools,
+                    ToolsManager,
+                    ServicesManager,
+                    KinsManager,
+                    LoadManager,
+                ],
+            ),
+        ],
+        ids=["no-setup", "everything"],
+    )
+    def test_the_knowledge_toolkit_is_opt_in_and_sits_after_the_profile(self, setup: bool, expected: list[type]) -> None:
+        context = Mission.context(setup=setup)
+
+        assert KnowledgeTools not in [type(tool) for tool in DefaultToolkits.build(context, session_id="s1")]
+        assert [type(tool) for tool in DefaultToolkits.build(context, session_id="s1", knowledge=True)] == expected
 
     def test_defaults_are_appended_in_place_and_the_loader_is_bound_to_that_very_list(self) -> None:
         """Dynamically loaded tools must land in the exact list the agent's factory splats."""

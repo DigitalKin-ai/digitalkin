@@ -11,6 +11,7 @@ from digitalkin.models.settings.certificate import get_certificate_settings
 from digitalkin.models.settings.client.channel import get_client_channel_settings
 from digitalkin.models.settings.client.client import get_client_settings
 from digitalkin.models.settings.gateway import get_gateway_settings
+from digitalkin.models.settings.knowledge import get_knowledge_settings
 from digitalkin.models.settings.log import get_logging_settings
 from digitalkin.models.settings.module import get_module_settings
 from digitalkin.models.settings.profiling import get_profiling_settings
@@ -40,6 +41,7 @@ _SETTINGS_FACTORIES = (
     get_client_settings,
     get_gateway_settings,
     get_job_manager_settings,
+    get_knowledge_settings,
     get_logging_settings,
     get_module_servicer_settings,
     get_module_settings,
