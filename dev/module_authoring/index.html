@@ -1141,6 +1141,34 @@
   
   
     <li class="md-nav__item">
+      <a href="../changelog/1.2.0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    1.2.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../changelog/1.1.0/" class="md-nav__link">
         
   
@@ -2293,6 +2321,10 @@ documentation length, the schema's bounds): the list is in <a href="../limits/">
 <td>Identity strategy; <code>DefaultIdentity</code> in both modes.</td>
 </tr>
 <tr>
+<td><code>knowledge</code></td>
+<td>The user's connected documents (<code>search</code>) and MCP connections (<code>get_connection_tools</code>, <code>call_connection_tool</code>). Always set; on a deployment whose Service Provider has no ContextService its calls raise <code>KnowledgeServiceError</code>.</td>
+</tr>
+<tr>
 <td><code>registry</code></td>
 <td>Module and setup discovery (<code>discover_by_id</code>).</td>
 </tr>
@@ -2392,6 +2424,11 @@ documentation length, the schema's bounds): the list is in <a href="../limits/">
 <td><code>identity</code></td>
 <td><code>DefaultIdentity</code></td>
 <td><code>DefaultIdentity</code></td>
+</tr>
+<tr>
+<td><code>knowledge</code></td>
+<td><code>DefaultKnowledge</code></td>
+<td><code>GrpcKnowledge</code></td>
 </tr>
 <tr>
 <td><code>communication</code></td>
@@ -2775,7 +2812,7 @@ dependency, and <code>digitalkin.community.agno</code> (with <code>module_toolki
 <td>Base toolkit with a fixed result envelope and optional AG-UI notifications.</td>
 </tr>
 <tr>
-<td><code>DefaultToolkits.build(context, session_id=None, *, tools=None, chat_history=True, graph=False, graph_options=None)</code></td>
+<td><code>DefaultToolkits.build(context, session_id=None, *, tools=None, chat_history=True, knowledge=False, graph=False, graph_options=None)</code></td>
 <td>See below; <code>tools</code> is a list the defaults are appended to.</td>
 </tr>
 <tr>
@@ -2785,7 +2822,7 @@ dependency, and <code>digitalkin.community.agno</code> (with <code>module_toolki
 </tbody>
 </table>
 <p><code>DefaultToolkits.build</code> returns, in order: <code>ChatHistoryTools</code> (unless <code>chat_history=False</code>), <code>UserProfileTools</code> (when
-<code>context.user_profile</code> is set), the registry managers <code>ToolsManager</code>, <code>ServicesManager</code> and <code>KinsManager</code> (when
+<code>context.user_profile</code> is set), <code>KnowledgeTools</code> (when <code>knowledge=True</code>: one tool, <code>search_knowledge_base</code>), the registry managers <code>ToolsManager</code>, <code>ServicesManager</code> and <code>KinsManager</code> (when
 <code>context.setup</code> is set), <code>GraphTools</code> (when <code>graph=True</code>; options in <code>graph_options</code>) and <code>LoadManager</code>, always last.
 <code>GraphTools</code> exposes ten knowledge-graph tools over <code>context.graph</code>: <code>describe</code>, <code>search</code>, <code>edit</code>, <code>validate</code>,
 <code>inspect</code>, <code>import_graph</code>, <code>export_graph</code>, <code>schema</code>, <code>define_rules</code> and <code>drop_graph</code> (source:

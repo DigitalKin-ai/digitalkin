@@ -1246,6 +1246,34 @@
   
   
     <li class="md-nav__item">
+      <a href="../changelog/1.2.0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    1.2.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../changelog/1.1.0/" class="md-nav__link">
         
   
@@ -3639,6 +3667,58 @@ composes <code>stream</code>, <code>queue</code>, <code>m2m</code> and <code>dia
 <td>per-call deadline of agent-facing registry searches</td>
 <td>the error is logged "(deadline …s)"</td>
 <td><code>RegistrySettings</code> · <code>search_timeout_s</code></td>
+</tr>
+</tbody>
+</table>
+<p><code>KnowledgeSettings</code> (<code>models/settings/knowledge.py</code>, prefix <code>DIGITALKIN_KNOWLEDGE_</code>).</p>
+<table>
+<thead>
+<tr>
+<th>Variable</th>
+<th>Default</th>
+<th>Bounds</th>
+<th>Unit</th>
+<th>Governs</th>
+<th>At the bound</th>
+<th>Source</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>DIGITALKIN_KNOWLEDGE_SEARCH_TIMEOUT_S</code></td>
+<td><code>10.0</code></td>
+<td>&gt; 0</td>
+<td>s</td>
+<td>deadline of a knowledge search, retries included</td>
+<td><code>KnowledgeServiceError</code>; the agent reads that the knowledge base could not be reached</td>
+<td><code>KnowledgeSettings</code> · <code>search_timeout_s</code></td>
+</tr>
+<tr>
+<td><code>DIGITALKIN_KNOWLEDGE_TOOLS_TIMEOUT_S</code></td>
+<td><code>10.0</code></td>
+<td>&gt; 0</td>
+<td>s</td>
+<td>deadline for reading a connection's stored tools, retries included; read before every run that restores the connection</td>
+<td>the connection is not restored this turn, warning</td>
+<td><code>KnowledgeSettings</code> · <code>tools_timeout_s</code></td>
+</tr>
+<tr>
+<td><code>DIGITALKIN_KNOWLEDGE_CALL_TIMEOUT_S</code></td>
+<td><code>90.0</code></td>
+<td>&gt; 0</td>
+<td>s</td>
+<td>deadline of one connection tool call, sent once; keep above the back's 60 s</td>
+<td>the agent reads that the tool may have run</td>
+<td><code>KnowledgeSettings</code> · <code>call_timeout_s</code></td>
+</tr>
+<tr>
+<td><code>DIGITALKIN_KNOWLEDGE_DEFAULT_LIMIT</code></td>
+<td><code>10</code></td>
+<td>≥ 1</td>
+<td>documents</td>
+<td>documents returned when a search names no limit</td>
+<td>capped at 50</td>
+<td><code>KnowledgeSettings</code> · <code>default_limit</code></td>
 </tr>
 </tbody>
 </table>

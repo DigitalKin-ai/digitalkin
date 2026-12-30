@@ -302,6 +302,15 @@ One table per settings class, grouped by component. Columns: the variable, its d
 | -------------------------------------- | ------- | ------ | ---- | --------------------------------------------------- | ----------------------------------- | --------------------------------------- |
 | `DIGITALKIN_REGISTRY_SEARCH_TIMEOUT_S` | `10.0`  | —      | s    | per-call deadline of agent-facing registry searches | the error is logged "(deadline …s)" | `RegistrySettings` · `search_timeout_s` |
 
+`KnowledgeSettings` (`models/settings/knowledge.py`, prefix `DIGITALKIN_KNOWLEDGE_`).
+
+| Variable                                | Default | Bounds | Unit      | Governs                                                                                                                | At the bound                                                                          | Source                                   |
+| --------------------------------------- | ------- | ------ | --------- | ---------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------- | ---------------------------------------- |
+| `DIGITALKIN_KNOWLEDGE_SEARCH_TIMEOUT_S` | `10.0`  | > 0    | s         | deadline of a knowledge search, retries included                                                                       | `KnowledgeServiceError`; the agent reads that the knowledge base could not be reached | `KnowledgeSettings` · `search_timeout_s` |
+| `DIGITALKIN_KNOWLEDGE_TOOLS_TIMEOUT_S`  | `10.0`  | > 0    | s         | deadline for reading a connection's stored tools, retries included; read before every run that restores the connection | the connection is not restored this turn, warning                                     | `KnowledgeSettings` · `tools_timeout_s`  |
+| `DIGITALKIN_KNOWLEDGE_CALL_TIMEOUT_S`   | `90.0`  | > 0    | s         | deadline of one connection tool call, sent once; keep above the back's 60 s                                            | the agent reads that the tool may have run                                            | `KnowledgeSettings` · `call_timeout_s`   |
+| `DIGITALKIN_KNOWLEDGE_DEFAULT_LIMIT`    | `10`    | ≥ 1    | documents | documents returned when a search names no limit                                                                        | capped at 50                                                                          | `KnowledgeSettings` · `default_limit`    |
+
 `AgUiSettings` (`models/settings/agui.py`, prefix `DIGITALKIN_AGUI_`).
 
 | Variable                                       | Default                           | Bounds | Unit    | Governs                                                                      | At the bound                         | Source                                          |

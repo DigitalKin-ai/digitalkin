@@ -1282,6 +1282,7 @@ ModuleContext(
     filesystem: FilesystemStrategy,
     graph: GraphStrategy,
     identity: IdentityStrategy,
+    knowledge: KnowledgeStrategy,
     registry: RegistryStrategy,
     secret: SecretStrategy,
     storage: StorageStrategy,
@@ -1324,6 +1325,10 @@ Parameters:
 - ### **`identity`**
 
   (`IdentityStrategy`) – IdentityStrategy.
+
+- ### **`knowledge`**
+
+  (`KnowledgeStrategy`) – KnowledgeStrategy.
 
 - ### **`registry`**
 
@@ -1386,8 +1391,11 @@ Methods:
 - **`cleanup`** – Close owned service strategies and release their resources.
 - **`create_openai_style_tools`** – Create OpenAI-style function calling schemas for a tool module.
 - **`create_tool_functions`** – Create tool functions for all protocols in a tool setup.
+- **`forget_loaded_connection`** – Stop restoring a connection at this mission's next turns.
 - **`get_module_config_schema`** – Get a module's config-setup JSON schema by id (discovers address/port, then queries it).
 - **`get_module_schemas_by_id`** – Get module schemas by ID, discovering address/port from registry.
+- **`loaded_connection_ids`** – The connections loaded so far in this mission, as :meth:rehydrate_loaded_tools read them this turn.
+- **`persist_loaded_connection`** – Record a loaded connection so its tools come back at this mission's next turns.
 - **`persist_loaded_tool`** – Record a runtime-loaded tool so it survives into this mission's next turn.
 - **`rehydrate_loaded_tools`** – Re-resolve this mission's previously-loaded tools into the dynamic layer.
 - **`resolve_tool`** – Resolve a registry setup_id into a ToolModuleInfo and cache it.
@@ -1446,6 +1454,20 @@ Returns:
 
 - `list[tuple[ToolDefinition, Callable[..., AsyncGenerator[dict, None]]]]` – List of (ToolDefinition, async_generator_function) tuples. Empty if not found.
 
+### forget_loaded_connection
+
+```python
+forget_loaded_connection(connection_id: str) -> None
+```
+
+Stop restoring a connection at this mission's next turns.
+
+Parameters:
+
+- #### **`connection_id`**
+
+  (`str`) – The unloaded connection.
+
 ### get_module_config_schema
 
 ```python
@@ -1497,6 +1519,36 @@ Parameters:
 Returns:
 
 - `dict[str, dict]` – Dictionary containing schemas: {"input": ..., "output": ..., "setup": ..., "secret": ..., "cost": ...}
+
+### loaded_connection_ids
+
+```python
+loaded_connection_ids() -> list[str]
+```
+
+The connections loaded so far in this mission, as :meth:`rehydrate_loaded_tools` read them this turn.
+
+Returns:
+
+- `list[str]` – Their ids, empty without the loaded_tools collection.
+
+### persist_loaded_connection
+
+```python
+persist_loaded_connection(connection_id: str) -> bool
+```
+
+Record a loaded connection so its tools come back at this mission's next turns.
+
+Parameters:
+
+- #### **`connection_id`**
+
+  (`str`) – The loaded connection.
+
+Returns:
+
+- `bool` – True if persisted; False without the loaded_tools collection, the load then lasting the turn.
 
 ### persist_loaded_tool
 
@@ -1629,6 +1681,7 @@ Attributes:
 - **`filesystem`** (`type[FilesystemStrategy]`) – The filesystem service strategy class for the current mode.
 - **`graph`** (`type[GraphStrategy]`) – The graph service strategy class for the current mode.
 - **`identity`** (`type[IdentityStrategy]`) – The identity service strategy class for the current mode.
+- **`knowledge`** (`type[KnowledgeStrategy]`) – The knowledge service strategy class for the current mode.
 - **`registry`** (`type[RegistryStrategy]`) – The registry service strategy class for the current mode.
 - **`secret`** (`type[SecretStrategy]`) – The secret service strategy class for the current mode.
 - **`storage`** (`type[StorageStrategy]`) – The storage service strategy class for the current mode.
@@ -1673,6 +1726,14 @@ identity: type[IdentityStrategy]
 ```
 
 The identity service strategy class for the current mode.
+
+### knowledge
+
+```python
+knowledge: type[KnowledgeStrategy]
+```
+
+The knowledge service strategy class for the current mode.
 
 ### registry
 
@@ -3059,10 +3120,19 @@ The `RunAgentInput` fields the HITL runner reads; `ag_ui.core.RunAgentInput` sat
 
 Attributes:
 
+- **`context`** (`list[Context]`) – Context entries; the back's connection_tools among them.
 - **`messages`** (`list[Message]`) – Conversation messages.
 - **`run_id`** (`str`) – AG-UI run identifier.
 - **`thread_id`** (`str`) – AG-UI thread identifier.
 - **`tools`** (`list[Tool] | None`) – Frontend tools available to the agent.
+
+##### context
+
+```python
+context: list[Context]
+```
+
+Context entries; the back's `connection_tools` among them.
 
 ##### messages
 
@@ -5654,10 +5724,19 @@ The `RunAgentInput` fields the HITL runner reads; `ag_ui.core.RunAgentInput` sat
 
 Attributes:
 
+- **`context`** (`list[Context]`) – Context entries; the back's connection_tools among them.
 - **`messages`** (`list[Message]`) – Conversation messages.
 - **`run_id`** (`str`) – AG-UI run identifier.
 - **`thread_id`** (`str`) – AG-UI thread identifier.
 - **`tools`** (`list[Tool] | None`) – Frontend tools available to the agent.
+
+###### context
+
+```python
+context: list[Context]
+```
+
+Context entries; the back's `connection_tools` among them.
 
 ###### messages
 
@@ -6066,7 +6145,7 @@ Returns:
 Agno LiteLLM model carrying the request-shaping fixes neither agno nor the LiteLLM proxy applies.
 
 - Empty content: agno serializes a tool-call-only assistant message with `content: ""`, which litellm (before 1.111) rewrote to a `[System: Empty message content sanitised ...]` placeholder that leaks into the conversation. Empty content never reaches litellm.
-- Parameters: the Claude 5 family rejects `temperature`; Claude Opus/Fable 5 thinking is requested summarized (else it streams empty); Anthropic `cache_control` breakpoints mark the last tool definition, the system prompt and the newest turn.
+- Parameters: the Claude 5 family rejects `temperature`; Claude Opus/Fable 5 thinking is requested summarized (else it streams empty); `cache_control` breakpoints mark the last tool definition, the system prompt and the newest turn (Claude; Gemini 3 keeps the first two).
 - Bounds: a tool result is cut to `max_tool_result_chars`, then the oldest turns (a message and the tool results after it) are dropped whole until the request fits 95% of the model's input window, and the kept turns open with a user note. litellm's `trim_messages` is not used: it cuts between a call and its results, and on a call without text it fails and sends the request untrimmed.
 - History: with a `compactor` the replayed history is folded at its token threshold and a request rejected as too long is folded and resent once. A history window opening mid-exchange is prefixed with a note, giving Claude the user-first transcript it expects.
 - Recovery: an empty reply is retried once with a continuation prompt, then replaced by a notice; a 400 blaming the request's images is retried once without them and later requests drop images; a transient failure (connection error, 429, 5xx) is resent once, a timeout, a spent budget or a denied permission never (litellm resends nothing itself: a request the proxy cut at 120 s would take as long again). An SSE error frame sent after a keepalive ping is classified by its `code` the same way, an overflow frame folded like an overflow answer.
@@ -6172,7 +6251,7 @@ Agno LiteLLM model carrying every request-shaping fix of the module docstring.
 Attributes:
 
 - **`send_temperature`** (`bool`) – Send temperature; False for models that reject it.
-- **`enable_prompt_caching`** (`bool`) – Place Anthropic cache_control breakpoints.
+- **`enable_prompt_caching`** (`bool`) – Place cache_control breakpoints.
 - **`cancel_event`** (`Event | None`) – Once set, no further request starts.
 - **`max_tool_result_chars`** (`int`) – Cap on one tool result (~37k tokens: a long page fits, six parallel results still leave most of a 1M window).
 - **`empty_response_notice`** (`str | None`) – Shown when the continuation retry is empty too; None keeps the empty reply.
@@ -6190,7 +6269,7 @@ Methods:
 - **`from_spec`** – Build a model routed through the LiteLLM proxy of LiteLLMRegistry.shared().
 - **`get_request_params`** – Build the litellm kwargs, minus the parameters this model rejects.
 - **`supports_temperature`** – Report whether a model group accepts temperature.
-- **`uses_anthropic_cache`** – Report whether a model group honours Anthropic cache_control markers.
+- **`uses_cache_markers`** – Report whether a model group honours cache_control markers.
 - **`wants_summarized_thinking`** – Report whether a model group must request its native thinking summarized.
 
 ###### ainvoke
@@ -6367,7 +6446,7 @@ Parameters:
 
 - ###### **`prompt_caching`**
 
-  (`bool`, default: `True` ) – Place Anthropic cache breakpoints on a model that takes them. False for a one-shot call, whose cache would be written and never read back. Defaults to True.
+  (`bool`, default: `True` ) – Place cache breakpoints on a model that takes them. False for a one-shot call, whose cache would be written and never read back. Defaults to True.
 
 Returns:
 
@@ -6417,13 +6496,15 @@ Returns:
 
 - `bool` – False for the Claude 5 family (rejected on Vertex), True otherwise.
 
-###### uses_anthropic_cache
+###### uses_cache_markers
 
 ```python
-uses_anthropic_cache(model_id: str) -> bool
+uses_cache_markers(model_id: str) -> bool
 ```
 
-Report whether a model group honours Anthropic `cache_control` markers.
+Report whether a model group honours `cache_control` markers.
+
+Claude reads every marker. For Gemini 3, LiteLLM turns the leading marked block (system prompt and tools) into a Vertex `cachedContent` and ignores the newest message's marker. Gemini 4 refuses explicit caching (400).
 
 Parameters:
 
@@ -6433,7 +6514,7 @@ Parameters:
 
 Returns:
 
-- `bool` – True for Claude models on any route.
+- `bool` – True for Claude and Gemini 3 groups.
 
 ###### wants_summarized_thinking
 
@@ -6555,8 +6636,10 @@ Modules:
 
 - **`base`** – Shared base for DigitalKin agno toolkits.
 - **`chat_history`** – Toolkit for progressive chat-history access (outline first, then read by id).
+- **`connection`** – Toolkit exposing the allowed tools of one of the user's MCP connections to the agent.
 - **`defaults`** – One-call assembler for the default DigitalKin toolkits.
 - **`graph`** – Knowledge-graph toolkit: describe, search, edit, validate, inspect, import, export, schema, rules, drop.
+- **`knowledge`** – Toolkit exposing the user's connected knowledge base to the agent.
 - **`media_viewer`** – Toolkit letting the agent perceive uploaded media (images, audio, video).
 - **`module_toolkits`** – Build :class:ModuleToolkit instances from a module context's tool cache.
 - **`registry`** – Registry Toolkit: three agent-facing managers (Tools / Services / Kins).
@@ -6565,10 +6648,11 @@ Modules:
 Classes:
 
 - **`ChatHistoryTools`** – Two-tool chat-history surface bound to a constructed Agent or Team.
-- **`DefaultToolkits`** – Assemble the default DigitalKin toolkits (chat history, user profile, registry; graph on request).
+- **`DefaultToolkits`** – Assemble the default DigitalKin toolkits (chat history, user profile, registry; knowledge and graph opt-in).
 - **`DkToolkit`** – Base class for DigitalKin agno toolkits.
 - **`GraphTools`** – Knowledge graph, ten protocols: describe, search, edit, validate, inspect, import, export, schema, rules, drop.
 - **`KinsManager`** – Manage Kin setups (ARCHETYPE): search, update, delete, change visibility, roll back a version.
+- **`KnowledgeTools`** – Toolkit that lets the agent search the enterprise knowledge base.
 - **`LoadManager`** – Expose load_manager — an external-execution tool that loads objects into the agent.
 - **`MediaViewerTools`** – Load uploaded media from the filesystem so the model perceives it.
 - **`ModuleToolkits`** – Turn tool selections and runtime-loaded tools into agent toolkits.
@@ -6774,7 +6858,7 @@ Returns:
 
 ##### DefaultToolkits
 
-Assemble the default DigitalKin toolkits (chat history, user profile, registry; graph on request).
+Assemble the default DigitalKin toolkits (chat history, user profile, registry; knowledge and graph opt-in).
 
 Two-phase usage — ChatHistoryTools and LoadManager need the constructed Agent/Team::
 
@@ -6820,6 +6904,7 @@ build(
     *,
     tools: list[Any] | None = None,
     chat_history: bool = True,
+    knowledge: bool = False,
     graph: bool = False,
     graph_options: Mapping[str, Any] | None = None,
 ) -> list[Any]
@@ -6847,6 +6932,10 @@ Parameters:
 
   (`bool`, default: `True` ) – False for sub-agents (team members, workflow steps), which have no session of their own to read.
 
+- ###### **`knowledge`**
+
+  (`bool`, default: `False` ) – True adds :class:KnowledgeTools over context.knowledge (opt-in: the service is always wired, but its search fails on a deployment whose Service Provider has no ContextService).
+
 - ###### **`graph`**
 
   (`bool`, default: `False` ) – True adds :class:GraphTools over context.graph, the KnowledgeGraph (opt-in: it gives the agent write access to the knowledge graph).
@@ -6857,7 +6946,7 @@ Parameters:
 
 Returns:
 
-- `list[Any]` – [\*tools, ChatHistoryTools?, UserProfileTools?, (ToolsManager, ServicesManager, KinsManager)?, GraphTools?, LoadManager].
+- `list[Any]` – [\*tools, ChatHistoryTools?, UserProfileTools?, KnowledgeTools?, (ToolsManager, ServicesManager, KinsManager)?, GraphTools?, LoadManager].
 
 ##### DkToolkit
 
@@ -7816,6 +7905,152 @@ Returns:
 
 - `str` – The canonical success envelope, or a fail envelope on rejection/invalid input.
 
+##### KnowledgeTools
+
+```python
+KnowledgeTools(knowledge: KnowledgeStrategy, context: ModuleContext | None = None)
+```
+
+```
+              flowchart TD
+              digitalkin.community.agno.toolkits.KnowledgeTools[KnowledgeTools]
+              digitalkin.community.agno.toolkits.base.DkToolkit[DkToolkit]
+
+                              digitalkin.community.agno.toolkits.base.DkToolkit --> digitalkin.community.agno.toolkits.KnowledgeTools
+                
+
+
+              click digitalkin.community.agno.toolkits.KnowledgeTools href "" "digitalkin.community.agno.toolkits.KnowledgeTools"
+              click digitalkin.community.agno.toolkits.base.DkToolkit href "" "digitalkin.community.agno.toolkits.base.DkToolkit"
+```
+
+Toolkit that lets the agent search the enterprise knowledge base.
+
+What the search reaches is what the *current user* connected and may read: the permission filter is compiled into the query by the platform, so there is no identity to pass and no result to filter afterwards.
+
+An empty answer is a legitimate answer — nothing matched, or nothing is connected — and is reported as a success with zero results so the agent says so rather than retrying.
+
+Parameters:
+
+- ###### **`knowledge`**
+
+  (`KnowledgeStrategy`) – The module's knowledge service strategy.
+
+- ###### **`context`**
+
+  (`ModuleContext | None`, default: `None` ) – Module context; enables AG-UI notifications via the base toolkit.
+
+Methods:
+
+- **`action_label`** – Label of the action a manager call selects through its action discriminator.
+- **`action_members`** – Action classes of a manager: the class itself, or the members of its discriminated union.
+- **`display_labels`** – Resolve the human labels of one call to this toolkit.
+- **`search_knowledge_base`** – Search the user's own documents — their connected Google Drive, Notion, and the like.
+
+###### action_label
+
+```python
+action_label(tool_args: dict[str, Any] | str | None, actions: Any) -> str | None
+```
+
+Label of the action a manager call selects through its `action` discriminator.
+
+The action arrives as a dict, a JSON string of that dict, or a bare discriminator when the model flattened the call. Only a clean identifier is ever labelled, never a raw payload.
+
+Parameters:
+
+- ###### **`tool_args`**
+
+  (`dict[str, Any] | str | None`) – Call arguments of a manager tool.
+
+- ###### **`actions`**
+
+  (`Any`) – The manager's action class, or the Annotated discriminated union of them.
+
+Returns:
+
+- `str | None` – The matching action's display_name, the humanized discriminator for an unknown or
+- `str | None` – unlabelled action, or None when no discriminator resolves.
+
+###### action_members
+
+```python
+action_members(actions: Any) -> tuple[Any, ...]
+```
+
+Action classes of a manager: the class itself, or the members of its discriminated union.
+
+Parameters:
+
+- ###### **`actions`**
+
+  (`Any`) – One action class, or Annotated[A | B, Field(discriminator="action")].
+
+Returns:
+
+- `tuple[Any, ...]` – The action classes.
+
+###### display_labels
+
+```python
+display_labels(
+    function_name: str, tool_args: dict[str, Any] | str | None
+) -> tuple[str, str | None]
+```
+
+Resolve the human labels of one call to this toolkit.
+
+Parameters:
+
+- ###### **`function_name`**
+
+  (`str`) – Technical name of the called function.
+
+- ###### **`tool_args`**
+
+  (`dict[str, Any] | str | None`) – Call arguments; used by toolkits whose label depends on them.
+
+Returns:
+
+- `str` – (tool label, function label). The function label is the function's title, else its
+- `str | None` – humanized name when the toolkit has several functions, else None.
+
+###### search_knowledge_base
+
+```python
+search_knowledge_base(
+    query: str, sources: list[str] | None = None, limit: int | None = None
+) -> str
+```
+
+Search the user's own documents — their connected Google Drive, Notion, and the like.
+
+Use this whenever the answer could live in the user's company documents rather than in your general knowledge: internal decisions, meeting notes, specifications, contracts, processes, numbers. Prefer one precise question in natural language over keywords; the search is semantic as well as lexical.
+
+Each result is a whole passage, not an excerpt, plus the URL of the document it came from — quote the passage and cite the `source_url` rather than paraphrasing blindly. Only documents this user is allowed to read are ever returned, so anything you get back is safe to show them.
+
+An empty result list means nothing matched or nothing is connected: say so, and do not call the tool again with the same question.
+
+Parameters:
+
+- ###### **`query`**
+
+  (`str`) – The question to answer, in natural language (1-4000 characters).
+
+- ###### **`sources`**
+
+  (`list[str] | None`, default: `None` ) – Restrict the search to these connectors, e.g. ["google_drive"] or ["notion"]. Lowercase connector names only, never a display name like "Google Drive". Omit it to search everything the user connected, which is almost always what you want.
+
+- ###### **`limit`**
+
+  (`int | None`, default: `None` ) – How many documents to return, 1-50; omit it for the default. Several passages of one document collapse into a single result, so this counts documents.
+
+Returns:
+
+- `str` – JSON string: \`\`{"output": {"results": \[{"document_id", "title", "passage",
+- `str` – "source", "source_url", "section"?}\], "returned": N}}, or\`\`
+- `str` – when the knowledge base could not be reached.
+
 ##### LoadManager
 
 ```python
@@ -7854,7 +8089,9 @@ Methods:
 - **`display_labels`** – Label the loader and the load action this call selects.
 - **`find`** – Locate the LoadManager in an agent's tools.
 - **`load_manager`** – Load a discovered object into the agent so it becomes usable right now.
+- **`offer_connections`** – List the connections this run may load in the loader's instructions, which agno reads on every run.
 - **`resolve_requirement`** – Run a paused load_manager requirement with this loader and record its result.
+- **`restore_connections`** – Rebuild the connections loaded at earlier turns of this conversation, with this turn's allowed tools.
 - **`run_paused`** – Validate a paused load_manager call and run the load (runner entry point).
 
 Attributes:
@@ -7992,18 +8229,38 @@ load_manager(action: LoadActions) -> str
 
 Load a discovered object into the agent so it becomes usable right now.
 
-Loading is a two-step flow, and this is step two: first DISCOVER the object with its manager (e.g. use `tools_manager` to `search`/`get` a tool and obtain its `setup_id`), THEN call `load_manager` with that id to load it. For a tool, use the `tool` action — this is the ONLY way to make a discovered tool actually callable; the managers merely administer setups, they never run them. You do NOT need to ask the user, and you can call the loaded tool in your very next step.
+`tool`: first DISCOVER a tool with `tools_manager` (`search`/`get`) to obtain its `setup_id`, then load it here — the ONLY way to make a discovered tool callable, since the managers administer setups and never run them.
+
+`connection`: the `connection_tools` context lists the user's connected apps (Linear, Notion…) with their tools; load one by its `connection_id` when the request needs it, and its tools become callable functions named `<provider>__<tool>_<hash>`, kept at later turns while the user keeps the connection on in this conversation; one switched off disappears, and loading it says so.
+
+`unload_connection`: drop a loaded connection whose tools you no longer need.
+
+You do NOT need to ask the user, and you can call what you loaded in your very next step.
 
 Parameters:
 
 - ###### **`action`**
 
-  (`LoadActions`) – The load action — currently tool with a setup_id taken from a tools_manager search or get result.
+  (`LoadActions`) – The load action — tool with a setup_id from a tools_manager search or get result, connection with a connection_id from the connection_tools context, or unload_connection with a loaded connection_id.
 
 Returns:
 
 - `str` – The canonical envelope; on success output names the now-callable functions, on
 - `str` – failure error carries a distinct message. Check metadata.success.
+
+###### offer_connections
+
+```python
+offer_connections(entries: list[ConnectionEntry]) -> None
+```
+
+List the connections this run may load in the loader's instructions, which agno reads on every run.
+
+Parameters:
+
+- ###### **`entries`**
+
+  (`list[ConnectionEntry]`) – The run's connection_tools entries; empty clears what an earlier run offered.
 
 ###### resolve_requirement
 
@@ -8024,6 +8281,22 @@ Parameters:
 Returns:
 
 - `bool` – True when the requirement was a pending load_manager call and is now resolved.
+
+###### restore_connections
+
+```python
+restore_connections(entries: list[ConnectionEntry]) -> None
+```
+
+Rebuild the connections loaded at earlier turns of this conversation, with this turn's allowed tools.
+
+Silent — no history message, no notification — so the tool list the model reads stays the same from turn to turn, and its prompt cache with it. Only a connection the run still offers comes back; one that cannot is skipped for this turn and kept on the mission. One the run no longer offers (switched off in the conversation, not ready, disconnected) is named in the loader's instructions, so the model does not look for its functions.
+
+Parameters:
+
+- ###### **`entries`**
+
+  (`list[ConnectionEntry]`) – The run's connection_tools entries.
 
 ###### run_paused
 
@@ -9020,17 +9293,246 @@ Returns:
 - `str` – plus a "note" when a limit was capped. Any requested id that no longer exists is
 - `str` – listed under "missing".
 
+##### connection
+
+Toolkit exposing the allowed tools of one of the user's MCP connections to the agent.
+
+Built by `load_manager(action="connection")` from the toolset the Service Provider returns, then rebuilt at every later turn of the conversation by :meth:`LoadManager.restore_connections`, from that turn's allowed tools.
+
+Classes:
+
+- **`ConnectionCatalog`** – Reads the connection_tools entry the back adds to every run (and strips from what a client sends).
+- **`ConnectionEntry`** – One line of the connection_tools context entry: a connection the agent may load this turn.
+- **`ConnectionToolkit`** – One agno function per allowed tool of one connection; every call is one CallConnectionTool.
+- **`FunctionName`** – The name an agent calls a connection tool by, within the function-name rules of every model API.
+
+###### ConnectionCatalog
+
+Reads the `connection_tools` entry the back adds to every run (and strips from what a client sends).
+
+Methods:
+
+- **`from_context`** – The connections offered to this run.
+
+###### from_context
+
+```python
+from_context(context: Sequence[Context]) -> list[ConnectionEntry]
+```
+
+The connections offered to this run.
+
+Parameters:
+
+- ###### **`context`**
+
+  (`Sequence[Context]`) – The run's AG-UI context entries.
+
+Returns:
+
+- `list[ConnectionEntry]` – The entries; empty without the entry, or with one that does not parse — the run then simply
+- `list[ConnectionEntry]` – offers no connection.
+
+###### ConnectionEntry
+
+```
+              flowchart TD
+              digitalkin.community.agno.toolkits.connection.ConnectionEntry[ConnectionEntry]
+
+              
+
+              click digitalkin.community.agno.toolkits.connection.ConnectionEntry href "" "digitalkin.community.agno.toolkits.connection.ConnectionEntry"
+```
+
+One line of the `connection_tools` context entry: a connection the agent may load this turn.
+
+Attributes:
+
+- **`tools`** (`list[str]`) – The first allowed tool names (the back sends at most 20).
+
+###### tools
+
+```python
+tools: list[str] = Field(default_factory=list)
+```
+
+The first allowed tool names (the back sends at most 20).
+
+###### ConnectionToolkit
+
+```python
+ConnectionToolkit(toolset: ConnectionToolset, knowledge: KnowledgeStrategy)
+```
+
+```
+              flowchart TD
+              digitalkin.community.agno.toolkits.connection.ConnectionToolkit[ConnectionToolkit]
+              digitalkin.community.agno.toolkits.base.DkToolkit[DkToolkit]
+
+                              digitalkin.community.agno.toolkits.base.DkToolkit --> digitalkin.community.agno.toolkits.connection.ConnectionToolkit
+                
+
+
+              click digitalkin.community.agno.toolkits.connection.ConnectionToolkit href "" "digitalkin.community.agno.toolkits.connection.ConnectionToolkit"
+              click digitalkin.community.agno.toolkits.base.DkToolkit href "" "digitalkin.community.agno.toolkits.base.DkToolkit"
+```
+
+One agno function per allowed tool of one connection; every call is one `CallConnectionTool`.
+
+A function never raises: the tool's text is the success, and the tool's own error, a refusal (`CONNECTION_DISABLED`…) or an unreachable service are failure envelopes the agent reads.
+
+Parameters:
+
+- ###### **`toolset`**
+
+  (`ConnectionToolset`) – The connection's allowed tools.
+
+- ###### **`knowledge`**
+
+  (`KnowledgeStrategy`) – The strategy the calls go through.
+
+Methods:
+
+- **`action_label`** – Label of the action a manager call selects through its action discriminator.
+- **`action_members`** – Action classes of a manager: the class itself, or the members of its discriminated union.
+- **`display_labels`** – Resolve the human labels of one call to this toolkit.
+- **`failure_text`** – The part of a third party's failure text the agent may read: bounded, without a credential.
+
+###### action_label
+
+```python
+action_label(tool_args: dict[str, Any] | str | None, actions: Any) -> str | None
+```
+
+Label of the action a manager call selects through its `action` discriminator.
+
+The action arrives as a dict, a JSON string of that dict, or a bare discriminator when the model flattened the call. Only a clean identifier is ever labelled, never a raw payload.
+
+Parameters:
+
+- ###### **`tool_args`**
+
+  (`dict[str, Any] | str | None`) – Call arguments of a manager tool.
+
+- ###### **`actions`**
+
+  (`Any`) – The manager's action class, or the Annotated discriminated union of them.
+
+Returns:
+
+- `str | None` – The matching action's display_name, the humanized discriminator for an unknown or
+- `str | None` – unlabelled action, or None when no discriminator resolves.
+
+###### action_members
+
+```python
+action_members(actions: Any) -> tuple[Any, ...]
+```
+
+Action classes of a manager: the class itself, or the members of its discriminated union.
+
+Parameters:
+
+- ###### **`actions`**
+
+  (`Any`) – One action class, or Annotated[A | B, Field(discriminator="action")].
+
+Returns:
+
+- `tuple[Any, ...]` – The action classes.
+
+###### display_labels
+
+```python
+display_labels(
+    function_name: str, tool_args: dict[str, Any] | str | None
+) -> tuple[str, str | None]
+```
+
+Resolve the human labels of one call to this toolkit.
+
+Parameters:
+
+- ###### **`function_name`**
+
+  (`str`) – Technical name of the called function.
+
+- ###### **`tool_args`**
+
+  (`dict[str, Any] | str | None`) – Call arguments; used by toolkits whose label depends on them.
+
+Returns:
+
+- `str` – (tool label, function label). The function label is the function's title, else its
+- `str | None` – humanized name when the toolkit has several functions, else None.
+
+###### failure_text
+
+```python
+failure_text(text: str) -> str
+```
+
+The part of a third party's failure text the agent may read: bounded, without a credential.
+
+Cut before the redaction, whose patterns take quadratic time on a hostile text (over a minute at the protocol's 200000 characters, 20 ms at 2000), and at a space, so no half credential escapes its pattern.
+
+Parameters:
+
+- ###### **`text`**
+
+  (`str`) – What the MCP server or the Service Provider said.
+
+Returns:
+
+- `str` – The text to put in a failure envelope or a log.
+
+###### FunctionName
+
+The name an agent calls a connection tool by, within the function-name rules of every model API.
+
+Methods:
+
+- **`for_tool`** – Name tool as <provider>\_\_<tool>\_<hash>, sanitized and at most 64 characters.
+
+###### for_tool
+
+```python
+for_tool(provider: str, tool: str, connection_id: str) -> str
+```
+
+Name `tool` as `<provider>__<tool>_<hash>`, sanitized and at most 64 characters.
+
+The hash, 6 hex of the SHA-1 of `connection_id + tool`, is always there: the name then depends on nothing else, so the calls kept in the history name functions that still exist when a second connection of the same provider is offered at a later turn. It also keeps apart two names equal once sanitized or cut.
+
+Parameters:
+
+- ###### **`provider`**
+
+  (`str`) – The connection's provider, e.g. linear_mcp.
+
+- ###### **`tool`**
+
+  (`str`) – The tool's name on the MCP server.
+
+- ###### **`connection_id`**
+
+  (`str`) – The connection, distinguishing two connections of one provider.
+
+Returns:
+
+- `str` – The function name.
+
 ##### defaults
 
 One-call assembler for the default DigitalKin toolkits.
 
 Classes:
 
-- **`DefaultToolkits`** – Assemble the default DigitalKin toolkits (chat history, user profile, registry; graph on request).
+- **`DefaultToolkits`** – Assemble the default DigitalKin toolkits (chat history, user profile, registry; knowledge and graph opt-in).
 
 ###### DefaultToolkits
 
-Assemble the default DigitalKin toolkits (chat history, user profile, registry; graph on request).
+Assemble the default DigitalKin toolkits (chat history, user profile, registry; knowledge and graph opt-in).
 
 Two-phase usage — ChatHistoryTools and LoadManager need the constructed Agent/Team::
 
@@ -9076,6 +9578,7 @@ build(
     *,
     tools: list[Any] | None = None,
     chat_history: bool = True,
+    knowledge: bool = False,
     graph: bool = False,
     graph_options: Mapping[str, Any] | None = None,
 ) -> list[Any]
@@ -9103,6 +9606,10 @@ Parameters:
 
   (`bool`, default: `True` ) – False for sub-agents (team members, workflow steps), which have no session of their own to read.
 
+- ###### **`knowledge`**
+
+  (`bool`, default: `False` ) – True adds :class:KnowledgeTools over context.knowledge (opt-in: the service is always wired, but its search fails on a deployment whose Service Provider has no ContextService).
+
 - ###### **`graph`**
 
   (`bool`, default: `False` ) – True adds :class:GraphTools over context.graph, the KnowledgeGraph (opt-in: it gives the agent write access to the knowledge graph).
@@ -9113,7 +9620,7 @@ Parameters:
 
 Returns:
 
-- `list[Any]` – [\*tools, ChatHistoryTools?, UserProfileTools?, (ToolsManager, ServicesManager, KinsManager)?, GraphTools?, LoadManager].
+- `list[Any]` – [\*tools, ChatHistoryTools?, UserProfileTools?, KnowledgeTools?, (ToolsManager, ServicesManager, KinsManager)?, GraphTools?, LoadManager].
 
 ##### graph
 
@@ -16481,6 +16988,160 @@ Returns:
 
 - `dict[str, Any]` – Version, counts, warnings; on a dry run the verdict and the findings.
 
+##### knowledge
+
+Toolkit exposing the user's connected knowledge base to the agent.
+
+Classes:
+
+- **`KnowledgeTools`** – Toolkit that lets the agent search the enterprise knowledge base.
+
+###### KnowledgeTools
+
+```python
+KnowledgeTools(knowledge: KnowledgeStrategy, context: ModuleContext | None = None)
+```
+
+```
+              flowchart TD
+              digitalkin.community.agno.toolkits.knowledge.KnowledgeTools[KnowledgeTools]
+              digitalkin.community.agno.toolkits.base.DkToolkit[DkToolkit]
+
+                              digitalkin.community.agno.toolkits.base.DkToolkit --> digitalkin.community.agno.toolkits.knowledge.KnowledgeTools
+                
+
+
+              click digitalkin.community.agno.toolkits.knowledge.KnowledgeTools href "" "digitalkin.community.agno.toolkits.knowledge.KnowledgeTools"
+              click digitalkin.community.agno.toolkits.base.DkToolkit href "" "digitalkin.community.agno.toolkits.base.DkToolkit"
+```
+
+Toolkit that lets the agent search the enterprise knowledge base.
+
+What the search reaches is what the *current user* connected and may read: the permission filter is compiled into the query by the platform, so there is no identity to pass and no result to filter afterwards.
+
+An empty answer is a legitimate answer — nothing matched, or nothing is connected — and is reported as a success with zero results so the agent says so rather than retrying.
+
+Parameters:
+
+- ###### **`knowledge`**
+
+  (`KnowledgeStrategy`) – The module's knowledge service strategy.
+
+- ###### **`context`**
+
+  (`ModuleContext | None`, default: `None` ) – Module context; enables AG-UI notifications via the base toolkit.
+
+Methods:
+
+- **`action_label`** – Label of the action a manager call selects through its action discriminator.
+- **`action_members`** – Action classes of a manager: the class itself, or the members of its discriminated union.
+- **`display_labels`** – Resolve the human labels of one call to this toolkit.
+- **`search_knowledge_base`** – Search the user's own documents — their connected Google Drive, Notion, and the like.
+
+###### action_label
+
+```python
+action_label(tool_args: dict[str, Any] | str | None, actions: Any) -> str | None
+```
+
+Label of the action a manager call selects through its `action` discriminator.
+
+The action arrives as a dict, a JSON string of that dict, or a bare discriminator when the model flattened the call. Only a clean identifier is ever labelled, never a raw payload.
+
+Parameters:
+
+- ###### **`tool_args`**
+
+  (`dict[str, Any] | str | None`) – Call arguments of a manager tool.
+
+- ###### **`actions`**
+
+  (`Any`) – The manager's action class, or the Annotated discriminated union of them.
+
+Returns:
+
+- `str | None` – The matching action's display_name, the humanized discriminator for an unknown or
+- `str | None` – unlabelled action, or None when no discriminator resolves.
+
+###### action_members
+
+```python
+action_members(actions: Any) -> tuple[Any, ...]
+```
+
+Action classes of a manager: the class itself, or the members of its discriminated union.
+
+Parameters:
+
+- ###### **`actions`**
+
+  (`Any`) – One action class, or Annotated[A | B, Field(discriminator="action")].
+
+Returns:
+
+- `tuple[Any, ...]` – The action classes.
+
+###### display_labels
+
+```python
+display_labels(
+    function_name: str, tool_args: dict[str, Any] | str | None
+) -> tuple[str, str | None]
+```
+
+Resolve the human labels of one call to this toolkit.
+
+Parameters:
+
+- ###### **`function_name`**
+
+  (`str`) – Technical name of the called function.
+
+- ###### **`tool_args`**
+
+  (`dict[str, Any] | str | None`) – Call arguments; used by toolkits whose label depends on them.
+
+Returns:
+
+- `str` – (tool label, function label). The function label is the function's title, else its
+- `str | None` – humanized name when the toolkit has several functions, else None.
+
+###### search_knowledge_base
+
+```python
+search_knowledge_base(
+    query: str, sources: list[str] | None = None, limit: int | None = None
+) -> str
+```
+
+Search the user's own documents — their connected Google Drive, Notion, and the like.
+
+Use this whenever the answer could live in the user's company documents rather than in your general knowledge: internal decisions, meeting notes, specifications, contracts, processes, numbers. Prefer one precise question in natural language over keywords; the search is semantic as well as lexical.
+
+Each result is a whole passage, not an excerpt, plus the URL of the document it came from — quote the passage and cite the `source_url` rather than paraphrasing blindly. Only documents this user is allowed to read are ever returned, so anything you get back is safe to show them.
+
+An empty result list means nothing matched or nothing is connected: say so, and do not call the tool again with the same question.
+
+Parameters:
+
+- ###### **`query`**
+
+  (`str`) – The question to answer, in natural language (1-4000 characters).
+
+- ###### **`sources`**
+
+  (`list[str] | None`, default: `None` ) – Restrict the search to these connectors, e.g. ["google_drive"] or ["notion"]. Lowercase connector names only, never a display name like "Google Drive". Omit it to search everything the user connected, which is almost always what you want.
+
+- ###### **`limit`**
+
+  (`int | None`, default: `None` ) – How many documents to return, 1-50; omit it for the default. Several passages of one document collapse into a single result, so this counts documents.
+
+Returns:
+
+- `str` – JSON string: \`\`{"output": {"results": \[{"document_id", "title", "passage",
+- `str` – "source", "source_url", "section"?}\], "returned": N}}, or\`\`
+- `str` – when the knowledge base could not be reached.
+
 ##### media_viewer
 
 Toolkit letting the agent perceive uploaded media (images, audio, video).
@@ -17639,14 +18300,16 @@ Modules:
 
 Discriminated actions for the `load_manager` dispatcher.
 
-Each concrete :class:`LoadAction` carries its parameters and implements :meth:`execute`, which performs the actual load against the agent's live tool list (via :class:`LoadActionCtx`) and returns a structured :class:`LoadOutcome` — the manager wraps it in the canonical response envelope, exactly like the CRUD managers. The runner (:meth:`LoadManager.run_paused`) validates a paused call into one of these and calls `execute` — so adding a new loader (service, kin) is just a new action class, no new plumbing. For now the only action is `tool`.
+Each concrete :class:`LoadAction` carries its parameters and implements :meth:`execute`, which performs the actual load against the agent's live tool list (via :class:`LoadActionCtx`) and returns a structured :class:`LoadOutcome` — the manager wraps it in the canonical response envelope, exactly like the CRUD managers. The runner (:meth:`LoadManager.run_paused`) validates a paused call into one of these and calls `execute` — so adding a new loader (service, kin) is just a new action class, no new plumbing. `tool` loads a discovered tool module, `connection` loads the allowed tools of one of the user's MCP connections, `unload_connection` drops them.
 
 Classes:
 
 - **`LoadAction`** – Base for the discriminated load_manager actions.
 - **`LoadActionCtx`** – What a load action needs to run.
+- **`LoadConnectionAction`** – Load one of the user's connections (a connection_tools entry) so its allowed tools are callable.
 - **`LoadOutcome`** – Structured result of a load action, enveloped by the manager.
 - **`LoadToolAction`** – Load a discovered tool into the agent so you can call it right away.
+- **`UnloadConnectionAction`** – Unload a connection loaded earlier in this conversation, when its tools are no longer needed.
 
 ###### LoadAction
 
@@ -17669,7 +18332,22 @@ Inherits the abstract :meth:`~BaseAction.execute` and binds it to :class:`LoadAc
 
 Methods:
 
+- **`__get_pydantic_json_schema__`** – Mark action as required: its default reads as optional, and Kimi then leaves out the discriminator.
 - **`execute`** – Run this action against its manager's context and return the raw result.
+
+###### __get_pydantic_json_schema__
+
+```python
+__get_pydantic_json_schema__(
+    core_schema: CoreSchema, handler: GetJsonSchemaHandler
+) -> JsonSchemaValue
+```
+
+Mark `action` as required: its default reads as optional, and Kimi then leaves out the discriminator.
+
+Returns:
+
+- `JsonSchemaValue` – The action's JSON schema.
 
 ###### execute
 
@@ -17696,6 +18374,7 @@ LoadActionCtx(
     context: ModuleContext,
     base_tools: list[Any],
     notify: Callable[[str, dict[str, Any]], Awaitable[None]],
+    offered_connections: frozenset[str] | None = None,
 )
 ```
 
@@ -17719,6 +18398,62 @@ Attributes:
 - **`context`** (`ModuleContext`) – The module context — supplies registry/resolve_tool and wraps the ModuleToolkit.
 - **`base_tools`** (`list[Any]`) – The live tool list the agent's factory closes over; loads append to it in place.
 - **`notify`** (`Callable[[str, dict[str, Any]], Awaitable[None]]`) – Best-effort AG-UI notifier (the toolkit's \_notify).
+- **`offered_connections`** (`frozenset[str] | None`) – Ids of the connections offered to this run; None when the loader was never told (a sub-agent's), the Service Provider then being the only check.
+
+###### LoadConnectionAction
+
+```
+              flowchart TD
+              digitalkin.community.agno.toolkits.registry.loader.action.LoadConnectionAction[LoadConnectionAction]
+              digitalkin.community.agno.toolkits.registry.loader.action.LoadAction[LoadAction]
+              digitalkin.community.agno.toolkits.registry.base.BaseAction[BaseAction]
+
+                              digitalkin.community.agno.toolkits.registry.loader.action.LoadAction --> digitalkin.community.agno.toolkits.registry.loader.action.LoadConnectionAction
+                                digitalkin.community.agno.toolkits.registry.base.BaseAction --> digitalkin.community.agno.toolkits.registry.loader.action.LoadAction
+                
+
+
+
+              click digitalkin.community.agno.toolkits.registry.loader.action.LoadConnectionAction href "" "digitalkin.community.agno.toolkits.registry.loader.action.LoadConnectionAction"
+              click digitalkin.community.agno.toolkits.registry.loader.action.LoadAction href "" "digitalkin.community.agno.toolkits.registry.loader.action.LoadAction"
+              click digitalkin.community.agno.toolkits.registry.base.BaseAction href "" "digitalkin.community.agno.toolkits.registry.base.BaseAction"
+```
+
+Load one of the user's connections (a `connection_tools` entry) so its allowed tools are callable.
+
+Methods:
+
+- **`__get_pydantic_json_schema__`** – Mark action as required: its default reads as optional, and Kimi then leaves out the discriminator.
+- **`execute`** – Fetch the connection's allowed tools and append them, as one toolkit, to the live tool list.
+
+###### __get_pydantic_json_schema__
+
+```python
+__get_pydantic_json_schema__(
+    core_schema: CoreSchema, handler: GetJsonSchemaHandler
+) -> JsonSchemaValue
+```
+
+Mark `action` as required: its default reads as optional, and Kimi then leaves out the discriminator.
+
+Returns:
+
+- `JsonSchemaValue` – The action's JSON schema.
+
+###### execute
+
+```python
+execute(ctx: LoadActionCtx) -> LoadOutcome
+```
+
+Fetch the connection's allowed tools and append them, as one toolkit, to the live tool list.
+
+Idempotent per `connection_id`; never raises. The connection is kept on the mission and restored at every later turn while the run still offers it, with the allowed tools of that turn.
+
+Returns:
+
+- **`A`** ( `LoadOutcome` ) – class:LoadOutcome naming the now-callable functions, or a failure message the
+- `LoadOutcome` – agent can relay (switched off, not ready, unknown, no tool allowed, unreachable).
 
 ###### LoadOutcome
 
@@ -17738,7 +18473,7 @@ Attributes:
 
 - **`ok`** (`bool`) – Whether the tool is now loaded (True also for an idempotent re-load).
 - **`message`** (`str`) – The LLM-readable status / error line.
-- **`status`** (`str`) – On success, "loaded" or "already_loaded"; empty on failure.
+- **`status`** (`str`) – On success, "loaded", "already_loaded" or "unloaded"; empty on failure.
 - **`tool_name`** (`str | None`) – The loaded tool's display name, when known.
 - **`loaded_functions`** (`list[str]`) – The now-callable function names (empty unless a fresh load).
 
@@ -17765,7 +18500,22 @@ Load a discovered tool into the agent so you can call it right away.
 
 Methods:
 
+- **`__get_pydantic_json_schema__`** – Mark action as required: its default reads as optional, and Kimi then leaves out the discriminator.
 - **`execute`** – Resolve the setup into a ModuleToolkit and append it to the live tool list.
+
+###### __get_pydantic_json_schema__
+
+```python
+__get_pydantic_json_schema__(
+    core_schema: CoreSchema, handler: GetJsonSchemaHandler
+) -> JsonSchemaValue
+```
+
+Mark `action` as required: its default reads as optional, and Kimi then leaves out the discriminator.
+
+Returns:
+
+- `JsonSchemaValue` – The action's JSON schema.
 
 ###### execute
 
@@ -17782,11 +18532,63 @@ Returns:
 - **`A`** ( `LoadOutcome` ) – class:LoadOutcome: on success it names the now-callable functions so the load is
 - `LoadOutcome` – verifiable; otherwise a distinct failure message with ok=False.
 
+###### UnloadConnectionAction
+
+```
+              flowchart TD
+              digitalkin.community.agno.toolkits.registry.loader.action.UnloadConnectionAction[UnloadConnectionAction]
+              digitalkin.community.agno.toolkits.registry.loader.action.LoadAction[LoadAction]
+              digitalkin.community.agno.toolkits.registry.base.BaseAction[BaseAction]
+
+                              digitalkin.community.agno.toolkits.registry.loader.action.LoadAction --> digitalkin.community.agno.toolkits.registry.loader.action.UnloadConnectionAction
+                                digitalkin.community.agno.toolkits.registry.base.BaseAction --> digitalkin.community.agno.toolkits.registry.loader.action.LoadAction
+                
+
+
+
+              click digitalkin.community.agno.toolkits.registry.loader.action.UnloadConnectionAction href "" "digitalkin.community.agno.toolkits.registry.loader.action.UnloadConnectionAction"
+              click digitalkin.community.agno.toolkits.registry.loader.action.LoadAction href "" "digitalkin.community.agno.toolkits.registry.loader.action.LoadAction"
+              click digitalkin.community.agno.toolkits.registry.base.BaseAction href "" "digitalkin.community.agno.toolkits.registry.base.BaseAction"
+```
+
+Unload a connection loaded earlier in this conversation, when its tools are no longer needed.
+
+Methods:
+
+- **`__get_pydantic_json_schema__`** – Mark action as required: its default reads as optional, and Kimi then leaves out the discriminator.
+- **`execute`** – Drop the connection's functions and stop restoring them at later turns; never raises.
+
+###### __get_pydantic_json_schema__
+
+```python
+__get_pydantic_json_schema__(
+    core_schema: CoreSchema, handler: GetJsonSchemaHandler
+) -> JsonSchemaValue
+```
+
+Mark `action` as required: its default reads as optional, and Kimi then leaves out the discriminator.
+
+Returns:
+
+- `JsonSchemaValue` – The action's JSON schema.
+
+###### execute
+
+```python
+execute(ctx: LoadActionCtx) -> LoadOutcome
+```
+
+Drop the connection's functions and stop restoring them at later turns; never raises.
+
+Returns:
+
+- `LoadOutcome` – An unloaded success, or a failure message when the connection is not loaded.
+
 ###### kit
 
 `load_manager` — external-execution tool that loads discovered objects into the agent.
 
-Unlike the CRUD managers (`tools_manager`/`services_manager`/`kins_manager`, which run in-process), `load_manager` is an **external-execution** tool: Agno pauses when the model calls it, and the bound :class:`~digitalkin.community.agno.hitl.AgnoHitlRunner` runs the load (:meth:`LoadManager.run_paused`) and auto-continues — so the loaded object is callable in the same turn. For now the only action is `tool`: the model discovers a tool via `tools_manager` (search / get), then loads it here to make it callable.
+Unlike the CRUD managers (`tools_manager`/`services_manager`/`kins_manager`, which run in-process), `load_manager` is an **external-execution** tool: Agno pauses when the model calls it, and the bound :class:`~digitalkin.community.agno.hitl.AgnoHitlRunner` runs the load (:meth:`LoadManager.run_paused`) and auto-continues — so the loaded object is callable in the same turn. `tool` loads a tool discovered via `tools_manager` (search / get); `connection` loads the allowed tools of a connection listed in the `connection_tools` context, restored at each later turn by :meth:`LoadManager.restore_connections` while the run still offers it; `unload_connection` drops one.
 
 Every result — the loaded confirmation, a failure, or the "unavailable"/invalid-payload guards — goes through the same `{output|error, metadata: {success, tool}}` envelope as the CRUD managers, so a caller reads `metadata.success` instead of pattern-matching the message text.
 
@@ -17832,7 +18634,9 @@ Methods:
 - **`display_labels`** – Label the loader and the load action this call selects.
 - **`find`** – Locate the LoadManager in an agent's tools.
 - **`load_manager`** – Load a discovered object into the agent so it becomes usable right now.
+- **`offer_connections`** – List the connections this run may load in the loader's instructions, which agno reads on every run.
 - **`resolve_requirement`** – Run a paused load_manager requirement with this loader and record its result.
+- **`restore_connections`** – Rebuild the connections loaded at earlier turns of this conversation, with this turn's allowed tools.
 - **`run_paused`** – Validate a paused load_manager call and run the load (runner entry point).
 
 Attributes:
@@ -17970,18 +18774,38 @@ load_manager(action: LoadActions) -> str
 
 Load a discovered object into the agent so it becomes usable right now.
 
-Loading is a two-step flow, and this is step two: first DISCOVER the object with its manager (e.g. use `tools_manager` to `search`/`get` a tool and obtain its `setup_id`), THEN call `load_manager` with that id to load it. For a tool, use the `tool` action — this is the ONLY way to make a discovered tool actually callable; the managers merely administer setups, they never run them. You do NOT need to ask the user, and you can call the loaded tool in your very next step.
+`tool`: first DISCOVER a tool with `tools_manager` (`search`/`get`) to obtain its `setup_id`, then load it here — the ONLY way to make a discovered tool callable, since the managers administer setups and never run them.
+
+`connection`: the `connection_tools` context lists the user's connected apps (Linear, Notion…) with their tools; load one by its `connection_id` when the request needs it, and its tools become callable functions named `<provider>__<tool>_<hash>`, kept at later turns while the user keeps the connection on in this conversation; one switched off disappears, and loading it says so.
+
+`unload_connection`: drop a loaded connection whose tools you no longer need.
+
+You do NOT need to ask the user, and you can call what you loaded in your very next step.
 
 Parameters:
 
 - ###### **`action`**
 
-  (`LoadActions`) – The load action — currently tool with a setup_id taken from a tools_manager search or get result.
+  (`LoadActions`) – The load action — tool with a setup_id from a tools_manager search or get result, connection with a connection_id from the connection_tools context, or unload_connection with a loaded connection_id.
 
 Returns:
 
 - `str` – The canonical envelope; on success output names the now-callable functions, on
 - `str` – failure error carries a distinct message. Check metadata.success.
+
+###### offer_connections
+
+```python
+offer_connections(entries: list[ConnectionEntry]) -> None
+```
+
+List the connections this run may load in the loader's instructions, which agno reads on every run.
+
+Parameters:
+
+- ###### **`entries`**
+
+  (`list[ConnectionEntry]`) – The run's connection_tools entries; empty clears what an earlier run offered.
 
 ###### resolve_requirement
 
@@ -18002,6 +18826,22 @@ Parameters:
 Returns:
 
 - `bool` – True when the requirement was a pending load_manager call and is now resolved.
+
+###### restore_connections
+
+```python
+restore_connections(entries: list[ConnectionEntry]) -> None
+```
+
+Rebuild the connections loaded at earlier turns of this conversation, with this turn's allowed tools.
+
+Silent — no history message, no notification — so the tool list the model reads stays the same from turn to turn, and its prompt cache with it. Only a connection the run still offers comes back; one that cannot is skipped for this turn and kept on the mission. One the run no longer offers (switched off in the conversation, not ready, disconnected) is named in the loader's instructions, so the model does not look for its functions.
+
+Parameters:
+
+- ###### **`entries`**
+
+  (`list[ConnectionEntry]`) – The run's connection_tools entries.
 
 ###### run_paused
 
@@ -33770,7 +34610,7 @@ Classes:
 - **`DataTrigger`** – Defines the root input/output model exposing the protocol.
 - **`EndOfStreamOutput`** – Signal that the stream has ended.
 - **`KnowledgeFileFormatError`** – A submitted file is not in a format the module accepts.
-- **`LoadedToolRecord`** – A tool the agent loaded at runtime during this mission.
+- **`LoadedToolRecord`** – A tool, or one of the user's connections, the agent loaded at runtime during this mission.
 - **`LoadedToolStore`** – Storage wrapper for the mission-scoped loaded_tools collection.
 - **`ModuleContext`** – ModuleContext provides a container for strategies and resources used by a module.
 - **`RequestMetadata`** – Immutable container for gRPC request metadata (headers).
@@ -33981,7 +34821,9 @@ A submitted file is not in a format the module accepts.
               click digitalkin.models.module.LoadedToolRecord href "" "digitalkin.models.module.LoadedToolRecord"
 ```
 
-A tool the agent loaded at runtime during this mission.
+A tool, or one of the user's connections, the agent loaded at runtime during this mission.
+
+Exactly one id is set. Connections share the collection so a module registers nothing new for them.
 
 #### LoadedToolStore
 
@@ -34001,23 +34843,51 @@ Parameters:
 
 Methods:
 
-- **`forget`** – Drop a persisted id that no longer resolves, so it is not retried every turn.
+- **`forget`** – Drop a persisted id — a setup that no longer resolves, or an unloaded connection.
+- **`list_connection_ids`** – List the connections loaded so far in this mission.
+- **`list_ids`** – List what is loaded so far in this mission, in one read of the collection.
 - **`list_setup_ids`** – List the tool setup ids loaded so far in this mission.
 - **`save`** – Record setup_id as loaded for this mission (idempotent).
+- **`save_connection`** – Record a loaded connection for this mission (idempotent).
 
 ##### forget
 
 ```python
-forget(setup_id: str) -> None
+forget(record_id: str) -> None
 ```
 
-Drop a persisted id that no longer resolves, so it is not retried every turn.
+Drop a persisted id — a setup that no longer resolves, or an unloaded connection.
 
 Parameters:
 
-- ###### **`setup_id`**
+- ###### **`record_id`**
 
-  (`str`) – The setup id to remove from the mission's loaded set.
+  (`str`) – The setup id or connection id to remove from the mission's loaded set.
+
+##### list_connection_ids
+
+```python
+list_connection_ids() -> list[str]
+```
+
+List the connections loaded so far in this mission.
+
+Returns:
+
+- `list[str]` – The persisted connection ids, or an empty list if none exist or the collection is not registered.
+
+##### list_ids
+
+```python
+list_ids() -> tuple[list[str], list[str]]
+```
+
+List what is loaded so far in this mission, in one read of the collection.
+
+Returns:
+
+- `list[str]` – The persisted tool setup ids and connection ids, both empty if none exist or the
+- `list[str]` – collection is not registered.
 
 ##### list_setup_ids
 
@@ -34026,8 +34896,6 @@ list_setup_ids() -> list[str]
 ```
 
 List the tool setup ids loaded so far in this mission.
-
-Pages are read until `list_page` reports no next page: a page of records this client cannot read comes back short, or empty, and still has a next one.
 
 Returns:
 
@@ -34053,6 +34921,24 @@ Returns:
 - `bool` – True if the id is now persisted, False if persistence is
 - `bool` – unavailable — the caller keeps the tool for the current turn either way.
 
+##### save_connection
+
+```python
+save_connection(connection_id: str) -> bool
+```
+
+Record a loaded connection for this mission (idempotent).
+
+Parameters:
+
+- ###### **`connection_id`**
+
+  (`str`) – The loaded connection.
+
+Returns:
+
+- `bool` – True if the id is now persisted, False if persistence is unavailable.
+
 #### ModuleContext
 
 ```python
@@ -34062,6 +34948,7 @@ ModuleContext(
     filesystem: FilesystemStrategy,
     graph: GraphStrategy,
     identity: IdentityStrategy,
+    knowledge: KnowledgeStrategy,
     registry: RegistryStrategy,
     secret: SecretStrategy,
     storage: StorageStrategy,
@@ -34104,6 +34991,10 @@ Parameters:
 - ##### **`identity`**
 
   (`IdentityStrategy`) – IdentityStrategy.
+
+- ##### **`knowledge`**
+
+  (`KnowledgeStrategy`) – KnowledgeStrategy.
 
 - ##### **`registry`**
 
@@ -34166,8 +35057,11 @@ Methods:
 - **`cleanup`** – Close owned service strategies and release their resources.
 - **`create_openai_style_tools`** – Create OpenAI-style function calling schemas for a tool module.
 - **`create_tool_functions`** – Create tool functions for all protocols in a tool setup.
+- **`forget_loaded_connection`** – Stop restoring a connection at this mission's next turns.
 - **`get_module_config_schema`** – Get a module's config-setup JSON schema by id (discovers address/port, then queries it).
 - **`get_module_schemas_by_id`** – Get module schemas by ID, discovering address/port from registry.
+- **`loaded_connection_ids`** – The connections loaded so far in this mission, as :meth:rehydrate_loaded_tools read them this turn.
+- **`persist_loaded_connection`** – Record a loaded connection so its tools come back at this mission's next turns.
 - **`persist_loaded_tool`** – Record a runtime-loaded tool so it survives into this mission's next turn.
 - **`rehydrate_loaded_tools`** – Re-resolve this mission's previously-loaded tools into the dynamic layer.
 - **`resolve_tool`** – Resolve a registry setup_id into a ToolModuleInfo and cache it.
@@ -34226,6 +35120,20 @@ Returns:
 
 - `list[tuple[ToolDefinition, Callable[..., AsyncGenerator[dict, None]]]]` – List of (ToolDefinition, async_generator_function) tuples. Empty if not found.
 
+##### forget_loaded_connection
+
+```python
+forget_loaded_connection(connection_id: str) -> None
+```
+
+Stop restoring a connection at this mission's next turns.
+
+Parameters:
+
+- ###### **`connection_id`**
+
+  (`str`) – The unloaded connection.
+
 ##### get_module_config_schema
 
 ```python
@@ -34277,6 +35185,36 @@ Parameters:
 Returns:
 
 - `dict[str, dict]` – Dictionary containing schemas: {"input": ..., "output": ..., "setup": ..., "secret": ..., "cost": ...}
+
+##### loaded_connection_ids
+
+```python
+loaded_connection_ids() -> list[str]
+```
+
+The connections loaded so far in this mission, as :meth:`rehydrate_loaded_tools` read them this turn.
+
+Returns:
+
+- `list[str]` – Their ids, empty without the loaded_tools collection.
+
+##### persist_loaded_connection
+
+```python
+persist_loaded_connection(connection_id: str) -> bool
+```
+
+Record a loaded connection so its tools come back at this mission's next turns.
+
+Parameters:
+
+- ###### **`connection_id`**
+
+  (`str`) – The loaded connection.
+
+Returns:
+
+- `bool` – True if persisted; False without the loaded_tools collection, the load then lasting the turn.
 
 ##### persist_loaded_tool
 
@@ -37093,7 +38031,7 @@ Returns:
 
 Mission-scoped persistence for tools the agent loaded at runtime.
 
-A dynamic tool load (`load_manager` → :meth:`ModuleContext.resolve_tool`) has to outlive the turn that made it: every user message builds a fresh module instance, so the in-memory toolkit list and the `dynamic` layer of the :class:`~digitalkin.models.module.tool_cache.ToolCache` are both gone by the next message. This module owns the only thing that survives — the list of loaded `setup_id`s, written to the mission-scoped `loaded_tools` storage collection.
+A dynamic tool load (`load_manager` → :meth:`ModuleContext.resolve_tool`) has to outlive the turn that made it: every user message builds a fresh module instance, so the in-memory toolkit list and the `dynamic` layer of the :class:`~digitalkin.models.module.tool_cache.ToolCache` are both gone by the next message. This module owns the only thing that survives — the list of loaded `setup_id`s and `connection_id`s, written to the mission-scoped `loaded_tools` storage collection.
 
 Only ids are stored, never resolved schemas: rehydration re-runs `resolve_tool`, which re-checks authorization and picks up any schema change, so a tool revoked or altered between two turns is handled correctly instead of being replayed from a stale snapshot.
 
@@ -37105,7 +38043,7 @@ services_config_params = {"storage": {"config": {**LOADED_TOOLS_STORAGE_CONFIG}}
 
 Classes:
 
-- **`LoadedToolRecord`** – A tool the agent loaded at runtime during this mission.
+- **`LoadedToolRecord`** – A tool, or one of the user's connections, the agent loaded at runtime during this mission.
 - **`LoadedToolStore`** – Storage wrapper for the mission-scoped loaded_tools collection.
 
 Attributes:
@@ -37133,7 +38071,9 @@ Storage config fragment for the `loaded_tools` collection.
               click digitalkin.models.module.loaded_tools.LoadedToolRecord href "" "digitalkin.models.module.loaded_tools.LoadedToolRecord"
 ```
 
-A tool the agent loaded at runtime during this mission.
+A tool, or one of the user's connections, the agent loaded at runtime during this mission.
+
+Exactly one id is set. Connections share the collection so a module registers nothing new for them.
 
 ##### LoadedToolStore
 
@@ -37153,23 +38093,51 @@ Parameters:
 
 Methods:
 
-- **`forget`** – Drop a persisted id that no longer resolves, so it is not retried every turn.
+- **`forget`** – Drop a persisted id — a setup that no longer resolves, or an unloaded connection.
+- **`list_connection_ids`** – List the connections loaded so far in this mission.
+- **`list_ids`** – List what is loaded so far in this mission, in one read of the collection.
 - **`list_setup_ids`** – List the tool setup ids loaded so far in this mission.
 - **`save`** – Record setup_id as loaded for this mission (idempotent).
+- **`save_connection`** – Record a loaded connection for this mission (idempotent).
 
 ###### forget
 
 ```python
-forget(setup_id: str) -> None
+forget(record_id: str) -> None
 ```
 
-Drop a persisted id that no longer resolves, so it is not retried every turn.
+Drop a persisted id — a setup that no longer resolves, or an unloaded connection.
 
 Parameters:
 
-- ###### **`setup_id`**
+- ###### **`record_id`**
 
-  (`str`) – The setup id to remove from the mission's loaded set.
+  (`str`) – The setup id or connection id to remove from the mission's loaded set.
+
+###### list_connection_ids
+
+```python
+list_connection_ids() -> list[str]
+```
+
+List the connections loaded so far in this mission.
+
+Returns:
+
+- `list[str]` – The persisted connection ids, or an empty list if none exist or the collection is not registered.
+
+###### list_ids
+
+```python
+list_ids() -> tuple[list[str], list[str]]
+```
+
+List what is loaded so far in this mission, in one read of the collection.
+
+Returns:
+
+- `list[str]` – The persisted tool setup ids and connection ids, both empty if none exist or the
+- `list[str]` – collection is not registered.
 
 ###### list_setup_ids
 
@@ -37178,8 +38146,6 @@ list_setup_ids() -> list[str]
 ```
 
 List the tool setup ids loaded so far in this mission.
-
-Pages are read until `list_page` reports no next page: a page of records this client cannot read comes back short, or empty, and still has a next one.
 
 Returns:
 
@@ -37204,6 +38170,24 @@ Returns:
 
 - `bool` – True if the id is now persisted, False if persistence is
 - `bool` – unavailable — the caller keeps the tool for the current turn either way.
+
+###### save_connection
+
+```python
+save_connection(connection_id: str) -> bool
+```
+
+Record a loaded connection for this mission (idempotent).
+
+Parameters:
+
+- ###### **`connection_id`**
+
+  (`str`) – The loaded connection.
+
+Returns:
+
+- `bool` – True if the id is now persisted, False if persistence is unavailable.
 
 #### module
 
@@ -37288,6 +38272,7 @@ ModuleContext(
     filesystem: FilesystemStrategy,
     graph: GraphStrategy,
     identity: IdentityStrategy,
+    knowledge: KnowledgeStrategy,
     registry: RegistryStrategy,
     secret: SecretStrategy,
     storage: StorageStrategy,
@@ -37330,6 +38315,10 @@ Parameters:
 - ###### **`identity`**
 
   (`IdentityStrategy`) – IdentityStrategy.
+
+- ###### **`knowledge`**
+
+  (`KnowledgeStrategy`) – KnowledgeStrategy.
 
 - ###### **`registry`**
 
@@ -37392,8 +38381,11 @@ Methods:
 - **`cleanup`** – Close owned service strategies and release their resources.
 - **`create_openai_style_tools`** – Create OpenAI-style function calling schemas for a tool module.
 - **`create_tool_functions`** – Create tool functions for all protocols in a tool setup.
+- **`forget_loaded_connection`** – Stop restoring a connection at this mission's next turns.
 - **`get_module_config_schema`** – Get a module's config-setup JSON schema by id (discovers address/port, then queries it).
 - **`get_module_schemas_by_id`** – Get module schemas by ID, discovering address/port from registry.
+- **`loaded_connection_ids`** – The connections loaded so far in this mission, as :meth:rehydrate_loaded_tools read them this turn.
+- **`persist_loaded_connection`** – Record a loaded connection so its tools come back at this mission's next turns.
 - **`persist_loaded_tool`** – Record a runtime-loaded tool so it survives into this mission's next turn.
 - **`rehydrate_loaded_tools`** – Re-resolve this mission's previously-loaded tools into the dynamic layer.
 - **`resolve_tool`** – Resolve a registry setup_id into a ToolModuleInfo and cache it.
@@ -37452,6 +38444,20 @@ Returns:
 
 - `list[tuple[ToolDefinition, Callable[..., AsyncGenerator[dict, None]]]]` – List of (ToolDefinition, async_generator_function) tuples. Empty if not found.
 
+###### forget_loaded_connection
+
+```python
+forget_loaded_connection(connection_id: str) -> None
+```
+
+Stop restoring a connection at this mission's next turns.
+
+Parameters:
+
+- ###### **`connection_id`**
+
+  (`str`) – The unloaded connection.
+
 ###### get_module_config_schema
 
 ```python
@@ -37503,6 +38509,36 @@ Parameters:
 Returns:
 
 - `dict[str, dict]` – Dictionary containing schemas: {"input": ..., "output": ..., "setup": ..., "secret": ..., "cost": ...}
+
+###### loaded_connection_ids
+
+```python
+loaded_connection_ids() -> list[str]
+```
+
+The connections loaded so far in this mission, as :meth:`rehydrate_loaded_tools` read them this turn.
+
+Returns:
+
+- `list[str]` – Their ids, empty without the loaded_tools collection.
+
+###### persist_loaded_connection
+
+```python
+persist_loaded_connection(connection_id: str) -> bool
+```
+
+Record a loaded connection so its tools come back at this mission's next turns.
+
+Parameters:
+
+- ###### **`connection_id`**
+
+  (`str`) – The loaded connection.
+
+Returns:
+
+- `bool` – True if persisted; False without the loaded_tools collection, the load then lasting the turn.
 
 ###### persist_loaded_tool
 
@@ -39733,6 +40769,7 @@ Modules:
 
 - **`cost`** – Pydantic models for cost service.
 - **`filesystem`** – Canonical file models shared by every producer and consumer of a file.
+- **`knowledge`** – Knowledge-service data models.
 - **`registry`** – Registry data models.
 - **`services`** – Service-strategy execution-mode model.
 - **`storage`** – Storage model.
@@ -39742,9 +40779,11 @@ Classes:
 - **`BaseMessage`** – Base Model representing a simple message in the chat history.
 - **`BaseRole`** – Officially supported Role Enum for chat messages.
 - **`ChatHistory`** – Storage chat history model for the OpenAI Archetype module.
+- **`Citation`** – One document the search matched, with the passage that matched it.
 - **`FileMetadata`** – A filesystem-service file, as stored in setup forms and streamed to modules.
 - **`FileType`** – File category, mirroring the filesystem proto FileType by value.
 - **`FileUploadMetadata`** – Default schema for the metadata carried on an upload.
+- **`Modality`** – What kind of content a citation's passage is.
 
 #### BaseMessage
 
@@ -39784,6 +40823,64 @@ Officially supported Role Enum for chat messages.
 ```
 
 Storage chat history model for the OpenAI Archetype module.
+
+#### Citation
+
+```
+              flowchart TD
+              digitalkin.models.services.Citation[Citation]
+
+              
+
+              click digitalkin.models.services.Citation href "" "digitalkin.models.services.Citation"
+```
+
+One document the search matched, with the passage that matched it.
+
+A document contributes a single citation however many of its passages matched, which is why `limit` counts documents and not passages.
+
+Attributes:
+
+- **`heading_path`** (`list[str]`) – The document headings leading to the passage, outermost first.
+- **`locator`** (`dict[str, Any]`) – Where the passage sits in the document: index, start, end, heading_path.
+- **`score`** (`float`) – Fused rank, NOT a similarity: comparable only against the other citations of the
+- **`source`** (`str`) – The connector the document came from, e.g. google_drive or notion.
+
+##### heading_path
+
+```python
+heading_path: list[str]
+```
+
+The document headings leading to the passage, outermost first.
+
+Returns:
+
+- `list[str]` – The heading path, or an empty list when the locator carries none.
+
+##### locator
+
+```python
+locator: dict[str, Any] = Field(default_factory=dict)
+```
+
+Where the passage sits in the document: `index`, `start`, `end`, `heading_path`.
+
+##### score
+
+```python
+score: float = 0.0
+```
+
+Fused rank, NOT a similarity: comparable only against the other citations of the same answer, and never to be shown as a confidence.
+
+##### source
+
+```python
+source: str = ''
+```
+
+The connector the document came from, e.g. `google_drive` or `notion`.
 
 #### FileMetadata
 
@@ -39849,6 +40946,21 @@ Returns:
 Default schema for the `metadata` carried on an upload.
 
 Modules needing a stricter contract register their own model under `services_config_params["filesystem"]["config"]["metadata_model"]`.
+
+#### Modality
+
+```
+              flowchart TD
+              digitalkin.models.services.Modality[Modality]
+
+              
+
+              click digitalkin.models.services.Modality href "" "digitalkin.models.services.Modality"
+```
+
+What kind of content a citation's passage is.
+
+Member names mirror the proto `Modality` enum, whose values are bare since protocol 1.2.0 (`TEXT`, `IMAGE`, ...) except `MODALITY_UNSPECIFIED`: they are looked up by name from the wire value, so they must match.
 
 #### cost
 
@@ -40021,6 +41133,225 @@ Returns:
 Default schema for the `metadata` carried on an upload.
 
 Modules needing a stricter contract register their own model under `services_config_params["filesystem"]["config"]["metadata_model"]`.
+
+#### knowledge
+
+Knowledge-service data models.
+
+The knowledge service searches the enterprise knowledge base a user has connected (Google Drive, Notion, ...) through the Context Platform. It answers with citations: one per document, carrying the passage that matched and the URL to the original.
+
+Classes:
+
+- **`Citation`** – One document the search matched, with the passage that matched it.
+- **`ConnectionErrorCode`** – Why a connection's tools could not be loaded or called.
+- **`ConnectionTool`** – One tool an MCP connection allows, as its server describes it.
+- **`ConnectionToolOutput`** – What a tool answered.
+- **`ConnectionToolset`** – The tools a user allowed on one of their MCP connections.
+- **`Modality`** – What kind of content a citation's passage is.
+
+##### Citation
+
+```
+              flowchart TD
+              digitalkin.models.services.knowledge.Citation[Citation]
+
+              
+
+              click digitalkin.models.services.knowledge.Citation href "" "digitalkin.models.services.knowledge.Citation"
+```
+
+One document the search matched, with the passage that matched it.
+
+A document contributes a single citation however many of its passages matched, which is why `limit` counts documents and not passages.
+
+Attributes:
+
+- **`heading_path`** (`list[str]`) – The document headings leading to the passage, outermost first.
+- **`locator`** (`dict[str, Any]`) – Where the passage sits in the document: index, start, end, heading_path.
+- **`score`** (`float`) – Fused rank, NOT a similarity: comparable only against the other citations of the
+- **`source`** (`str`) – The connector the document came from, e.g. google_drive or notion.
+
+###### heading_path
+
+```python
+heading_path: list[str]
+```
+
+The document headings leading to the passage, outermost first.
+
+Returns:
+
+- `list[str]` – The heading path, or an empty list when the locator carries none.
+
+###### locator
+
+```python
+locator: dict[str, Any] = Field(default_factory=dict)
+```
+
+Where the passage sits in the document: `index`, `start`, `end`, `heading_path`.
+
+###### score
+
+```python
+score: float = 0.0
+```
+
+Fused rank, NOT a similarity: comparable only against the other citations of the same answer, and never to be shown as a confidence.
+
+###### source
+
+```python
+source: str = ''
+```
+
+The connector the document came from, e.g. `google_drive` or `notion`.
+
+##### ConnectionErrorCode
+
+```
+              flowchart TD
+              digitalkin.models.services.knowledge.ConnectionErrorCode[ConnectionErrorCode]
+
+              
+
+              click digitalkin.models.services.knowledge.ConnectionErrorCode href "" "digitalkin.models.services.knowledge.ConnectionErrorCode"
+```
+
+Why a connection's tools could not be loaded or called.
+
+Attributes:
+
+- **`PROVIDER_TIMEOUT`** – The call got no answer: the tool may have run.
+- **`PROVIDER_UNAVAILABLE`** – Nothing ran: the call can be sent again later.
+- **`UNKNOWN`** – A code added to the protocol after this SDK.
+
+###### PROVIDER_TIMEOUT
+
+```python
+PROVIDER_TIMEOUT = 'PROVIDER_TIMEOUT'
+```
+
+The call got no answer: the tool may have run.
+
+###### PROVIDER_UNAVAILABLE
+
+```python
+PROVIDER_UNAVAILABLE = 'PROVIDER_UNAVAILABLE'
+```
+
+Nothing ran: the call can be sent again later.
+
+###### UNKNOWN
+
+```python
+UNKNOWN = 'UNKNOWN'
+```
+
+A code added to the protocol after this SDK.
+
+##### ConnectionTool
+
+```
+              flowchart TD
+              digitalkin.models.services.knowledge.ConnectionTool[ConnectionTool]
+
+              
+
+              click digitalkin.models.services.knowledge.ConnectionTool href "" "digitalkin.models.services.knowledge.ConnectionTool"
+```
+
+One tool an MCP connection allows, as its server describes it.
+
+Attributes:
+
+- **`input_schema`** (`dict[str, Any]`) – The JSON Schema of the tool's arguments, checked by the MCP server, not here.
+
+###### input_schema
+
+```python
+input_schema: dict[str, Any] = Field(default_factory=dict)
+```
+
+The JSON Schema of the tool's arguments, checked by the MCP server, not here.
+
+##### ConnectionToolOutput
+
+```
+              flowchart TD
+              digitalkin.models.services.knowledge.ConnectionToolOutput[ConnectionToolOutput]
+
+              
+
+              click digitalkin.models.services.knowledge.ConnectionToolOutput href "" "digitalkin.models.services.knowledge.ConnectionToolOutput"
+```
+
+What a tool answered.
+
+`is_error` is the tool's own failure (bad arguments, nothing found): the agent reads it like any answer. A refusal to run at all raises `ConnectionToolError` instead.
+
+Attributes:
+
+- **`structured_content`** (`dict[str, Any] | None`) – Set only without a text: MCP servers repeat a structured result as text.
+- **`truncated`** (`bool`) – The platform cut the text to fit the protocol's bound.
+
+###### structured_content
+
+```python
+structured_content: dict[str, Any] | None = None
+```
+
+Set only without a `text`: MCP servers repeat a structured result as text.
+
+###### truncated
+
+```python
+truncated: bool = False
+```
+
+The platform cut the text to fit the protocol's bound.
+
+##### ConnectionToolset
+
+```
+              flowchart TD
+              digitalkin.models.services.knowledge.ConnectionToolset[ConnectionToolset]
+
+              
+
+              click digitalkin.models.services.knowledge.ConnectionToolset href "" "digitalkin.models.services.knowledge.ConnectionToolset"
+```
+
+The tools a user allowed on one of their MCP connections.
+
+Only the allowed ones: a tool the user did not tick never reaches the agent.
+
+Attributes:
+
+- **`instructions`** (`str`) – What the server tells its clients about using it, to put before the agent.
+
+###### instructions
+
+```python
+instructions: str = ''
+```
+
+What the server tells its clients about using it, to put before the agent.
+
+##### Modality
+
+```
+              flowchart TD
+              digitalkin.models.services.knowledge.Modality[Modality]
+
+              
+
+              click digitalkin.models.services.knowledge.Modality href "" "digitalkin.models.services.knowledge.Modality"
+```
+
+What kind of content a citation's passage is.
+
+Member names mirror the proto `Modality` enum, whose values are bare since protocol 1.2.0 (`TEXT`, `IMAGE`, ...) except `MODALITY_UNSPECIFIED`: they are looked up by name from the wire value, so they must match.
 
 #### registry
 
@@ -40305,6 +41636,7 @@ Modules:
 - **`certificate`** – TLS/mTLS certificate volume settings.
 - **`client`** – Package for client settings.
 - **`gateway`** – Gateway settings — stream management, backpressure, queues, reaper.
+- **`knowledge`** – Knowledge-scope runtime settings.
 - **`log`** – Logging configuration settings.
 - **`module`** – Module-scope runtime settings.
 - **`profiling`** – Profiling settings for task execution and asyncio inspection.
@@ -40826,6 +42158,45 @@ Nested settings accessed via composition: `.stream`, `.queue`, `.m2m`. Tests mus
 Returns:
 
 - `GatewaySettings` – The shared GatewaySettings instance.
+
+#### knowledge
+
+Knowledge-scope runtime settings.
+
+Classes:
+
+- **`KnowledgeSettings`** – Knowledge client runtime configuration.
+
+Functions:
+
+- **`get_knowledge_settings`** – Process-wide KnowledgeSettings singleton.
+
+##### KnowledgeSettings
+
+```
+              flowchart TD
+              digitalkin.models.settings.knowledge.KnowledgeSettings[KnowledgeSettings]
+
+              
+
+              click digitalkin.models.settings.knowledge.KnowledgeSettings href "" "digitalkin.models.settings.knowledge.KnowledgeSettings"
+```
+
+Knowledge client runtime configuration.
+
+##### get_knowledge_settings
+
+```python
+get_knowledge_settings() -> KnowledgeSettings
+```
+
+Process-wide `KnowledgeSettings` singleton.
+
+Tests must call `get_knowledge_settings.cache_clear()` after mutating env.
+
+Returns:
+
+- `KnowledgeSettings` – The shared KnowledgeSettings instance.
 
 #### log
 
@@ -47802,6 +49173,7 @@ Modules:
 - **`filesystem`** – This module is responsible for handling the filesystem services.
 - **`graph`** – Graph service package.
 - **`identity`** – This module is responsible for handling the identity service.
+- **`knowledge`** – This module is responsible for handling the knowledge service.
 - **`registry`** – This module is responsible for handling the registry service.
 - **`secret`** – Secret service package.
 - **`services_config`** – Service Provider definitions.
@@ -98475,6 +99847,2294 @@ get_identity() -> str
 
 Get the identity.
 
+### knowledge
+
+This module is responsible for handling the knowledge service.
+
+Modules:
+
+- **`default_knowledge`** – Default knowledge implementation.
+- **`exceptions`** – Knowledge-specific exceptions.
+- **`grpc_knowledge`** – gRPC knowledge client implementation.
+- **`knowledge_strategy`** – Abstract base class for knowledge strategies.
+
+Classes:
+
+- **`Citation`** – One document the search matched, with the passage that matched it.
+- **`ConnectionErrorCode`** – Why a connection's tools could not be loaded or called.
+- **`ConnectionTool`** – One tool an MCP connection allows, as its server describes it.
+- **`ConnectionToolError`** – Raised when a connection's tools cannot be loaded or called, for a reason the agent can act on.
+- **`ConnectionToolOutput`** – What a tool answered.
+- **`ConnectionToolset`** – The tools a user allowed on one of their MCP connections.
+- **`DefaultKnowledge`** – Local knowledge strategy backed by an in-memory corpus.
+- **`GrpcKnowledge`** – gRPC-based knowledge client talking to the Service Provider's ContextService.
+- **`KnowledgeServiceError`** – Raised when a knowledge search could not be answered.
+- **`KnowledgeStrategy`** – Abstract base class for knowledge strategies.
+- **`Modality`** – What kind of content a citation's passage is.
+
+#### Citation
+
+```
+              flowchart TD
+              digitalkin.services.knowledge.Citation[Citation]
+
+              
+
+              click digitalkin.services.knowledge.Citation href "" "digitalkin.services.knowledge.Citation"
+```
+
+One document the search matched, with the passage that matched it.
+
+A document contributes a single citation however many of its passages matched, which is why `limit` counts documents and not passages.
+
+Attributes:
+
+- **`heading_path`** (`list[str]`) – The document headings leading to the passage, outermost first.
+- **`locator`** (`dict[str, Any]`) – Where the passage sits in the document: index, start, end, heading_path.
+- **`score`** (`float`) – Fused rank, NOT a similarity: comparable only against the other citations of the
+- **`source`** (`str`) – The connector the document came from, e.g. google_drive or notion.
+
+##### heading_path
+
+```python
+heading_path: list[str]
+```
+
+The document headings leading to the passage, outermost first.
+
+Returns:
+
+- `list[str]` – The heading path, or an empty list when the locator carries none.
+
+##### locator
+
+```python
+locator: dict[str, Any] = Field(default_factory=dict)
+```
+
+Where the passage sits in the document: `index`, `start`, `end`, `heading_path`.
+
+##### score
+
+```python
+score: float = 0.0
+```
+
+Fused rank, NOT a similarity: comparable only against the other citations of the same answer, and never to be shown as a confidence.
+
+##### source
+
+```python
+source: str = ''
+```
+
+The connector the document came from, e.g. `google_drive` or `notion`.
+
+#### ConnectionErrorCode
+
+```
+              flowchart TD
+              digitalkin.services.knowledge.ConnectionErrorCode[ConnectionErrorCode]
+
+              
+
+              click digitalkin.services.knowledge.ConnectionErrorCode href "" "digitalkin.services.knowledge.ConnectionErrorCode"
+```
+
+Why a connection's tools could not be loaded or called.
+
+Attributes:
+
+- **`PROVIDER_TIMEOUT`** – The call got no answer: the tool may have run.
+- **`PROVIDER_UNAVAILABLE`** – Nothing ran: the call can be sent again later.
+- **`UNKNOWN`** – A code added to the protocol after this SDK.
+
+##### PROVIDER_TIMEOUT
+
+```python
+PROVIDER_TIMEOUT = 'PROVIDER_TIMEOUT'
+```
+
+The call got no answer: the tool may have run.
+
+##### PROVIDER_UNAVAILABLE
+
+```python
+PROVIDER_UNAVAILABLE = 'PROVIDER_UNAVAILABLE'
+```
+
+Nothing ran: the call can be sent again later.
+
+##### UNKNOWN
+
+```python
+UNKNOWN = 'UNKNOWN'
+```
+
+A code added to the protocol after this SDK.
+
+#### ConnectionTool
+
+```
+              flowchart TD
+              digitalkin.services.knowledge.ConnectionTool[ConnectionTool]
+
+              
+
+              click digitalkin.services.knowledge.ConnectionTool href "" "digitalkin.services.knowledge.ConnectionTool"
+```
+
+One tool an MCP connection allows, as its server describes it.
+
+Attributes:
+
+- **`input_schema`** (`dict[str, Any]`) – The JSON Schema of the tool's arguments, checked by the MCP server, not here.
+
+##### input_schema
+
+```python
+input_schema: dict[str, Any] = Field(default_factory=dict)
+```
+
+The JSON Schema of the tool's arguments, checked by the MCP server, not here.
+
+#### ConnectionToolError
+
+```python
+ConnectionToolError(code: str, message: str)
+```
+
+```
+              flowchart TD
+              digitalkin.services.knowledge.ConnectionToolError[ConnectionToolError]
+              digitalkin.services.knowledge.exceptions.KnowledgeServiceError[KnowledgeServiceError]
+              digitalkin.exceptions.DigitalKinError[DigitalKinError]
+
+                              digitalkin.services.knowledge.exceptions.KnowledgeServiceError --> digitalkin.services.knowledge.ConnectionToolError
+                                digitalkin.exceptions.DigitalKinError --> digitalkin.services.knowledge.exceptions.KnowledgeServiceError
+                
+
+
+
+              click digitalkin.services.knowledge.ConnectionToolError href "" "digitalkin.services.knowledge.ConnectionToolError"
+              click digitalkin.services.knowledge.exceptions.KnowledgeServiceError href "" "digitalkin.services.knowledge.exceptions.KnowledgeServiceError"
+              click digitalkin.exceptions.DigitalKinError href "" "digitalkin.exceptions.DigitalKinError"
+```
+
+Raised when a connection's tools cannot be loaded or called, for a reason the agent can act on.
+
+A tool that ran and failed is not one of the codes: that is an output with `is_error` set.
+
+Parameters:
+
+- ##### **`code`**
+
+  (`str`) – The protocol's outcome code; one this SDK does not know reads UNKNOWN, the message keeping it.
+
+- ##### **`message`**
+
+  (`str`) – What the service said, readable by the agent.
+
+#### ConnectionToolOutput
+
+```
+              flowchart TD
+              digitalkin.services.knowledge.ConnectionToolOutput[ConnectionToolOutput]
+
+              
+
+              click digitalkin.services.knowledge.ConnectionToolOutput href "" "digitalkin.services.knowledge.ConnectionToolOutput"
+```
+
+What a tool answered.
+
+`is_error` is the tool's own failure (bad arguments, nothing found): the agent reads it like any answer. A refusal to run at all raises `ConnectionToolError` instead.
+
+Attributes:
+
+- **`structured_content`** (`dict[str, Any] | None`) – Set only without a text: MCP servers repeat a structured result as text.
+- **`truncated`** (`bool`) – The platform cut the text to fit the protocol's bound.
+
+##### structured_content
+
+```python
+structured_content: dict[str, Any] | None = None
+```
+
+Set only without a `text`: MCP servers repeat a structured result as text.
+
+##### truncated
+
+```python
+truncated: bool = False
+```
+
+The platform cut the text to fit the protocol's bound.
+
+#### ConnectionToolset
+
+```
+              flowchart TD
+              digitalkin.services.knowledge.ConnectionToolset[ConnectionToolset]
+
+              
+
+              click digitalkin.services.knowledge.ConnectionToolset href "" "digitalkin.services.knowledge.ConnectionToolset"
+```
+
+The tools a user allowed on one of their MCP connections.
+
+Only the allowed ones: a tool the user did not tick never reaches the agent.
+
+Attributes:
+
+- **`instructions`** (`str`) – What the server tells its clients about using it, to put before the agent.
+
+##### instructions
+
+```python
+instructions: str = ''
+```
+
+What the server tells its clients about using it, to put before the agent.
+
+#### DefaultKnowledge
+
+```python
+DefaultKnowledge(*args: Any, **kwargs: Any)
+```
+
+```
+              flowchart TD
+              digitalkin.services.knowledge.DefaultKnowledge[DefaultKnowledge]
+              digitalkin.services.knowledge.knowledge_strategy.KnowledgeStrategy[KnowledgeStrategy]
+              digitalkin.services.base_strategy.BaseStrategy[BaseStrategy]
+
+                              digitalkin.services.knowledge.knowledge_strategy.KnowledgeStrategy --> digitalkin.services.knowledge.DefaultKnowledge
+                                digitalkin.services.base_strategy.BaseStrategy --> digitalkin.services.knowledge.knowledge_strategy.KnowledgeStrategy
+                
+
+
+
+              click digitalkin.services.knowledge.DefaultKnowledge href "" "digitalkin.services.knowledge.DefaultKnowledge"
+              click digitalkin.services.knowledge.knowledge_strategy.KnowledgeStrategy href "" "digitalkin.services.knowledge.knowledge_strategy.KnowledgeStrategy"
+              click digitalkin.services.base_strategy.BaseStrategy href "" "digitalkin.services.base_strategy.BaseStrategy"
+```
+
+Local knowledge strategy backed by an in-memory corpus.
+
+Keeps `mode=LOCAL` usable without the Context Platform: a sandbox or a test seeds documents through the strategy config and gets deterministic answers offline::
+
+```text
+services_config_params = {
+    "knowledge": {
+        "config": {
+            "documents": [
+                {
+                    "document_id": "doc_1",
+                    "title": "Pricing",
+                    "snippet": "Apollo moved to per-seat.",
+                    "source": "google_drive",
+                    "source_url": "https://...",
+                },
+            ]
+        }
+    }
+}
+```
+
+Matching is word overlap over title and snippet — enough to exercise a caller, never a substitute for the real hybrid search.
+
+Methods:
+
+- **`call_connection_tool`** – Refuse: there are no connections without the Context Platform.
+- **`check_connection_call`** – Refuse an id or a name the protocol would reject (protovalidate), before any round-trip.
+- **`close`** – Release resources held by this strategy. No-op by default.
+- **`get_connection_tools`** – Refuse: there are no connections without the Context Platform.
+- **`normalize`** – Clamp a search request to what the protocol accepts.
+- **`search`** – Search the in-memory corpus.
+- **`wait_for_ready`** – Check whether the knowledge backend is reachable.
+
+##### call_connection_tool
+
+```python
+call_connection_tool(
+    connection_id: str, tool_name: str, arguments: dict[str, Any]
+) -> ConnectionToolOutput
+```
+
+Refuse: there are no connections without the Context Platform.
+
+Parameters:
+
+- ###### **`connection_id`**
+
+  (`str`) – The connection asked for.
+
+- ###### **`tool_name`**
+
+  (`str`) – The tool asked for.
+
+- ###### **`arguments`**
+
+  (`dict[str, Any]`) – Unused.
+
+Raises:
+
+- `ConnectionToolError` – Always, CONNECTION_NOT_FOUND.
+
+##### check_connection_call
+
+```python
+check_connection_call(connection_id: str, tool_name: str | None = None) -> None
+```
+
+Refuse an id or a name the protocol would reject (protovalidate), before any round-trip.
+
+Parameters:
+
+- ###### **`connection_id`**
+
+  (`str`) – The connection id.
+
+- ###### **`tool_name`**
+
+  (`str | None`, default: `None` ) – The tool name, when there is one.
+
+Raises:
+
+- `ValueError` – If either is unusable; permanent, so never wrapped as a service error.
+
+##### close
+
+```python
+close() -> None
+```
+
+Release resources held by this strategy. No-op by default.
+
+##### get_connection_tools
+
+```python
+get_connection_tools(connection_id: str) -> ConnectionToolset
+```
+
+Refuse: there are no connections without the Context Platform.
+
+Parameters:
+
+- ###### **`connection_id`**
+
+  (`str`) – The connection asked for.
+
+Raises:
+
+- `ConnectionToolError` – Always, CONNECTION_NOT_FOUND.
+
+##### normalize
+
+```python
+normalize(
+    query: str, sources: list[str] | None, limit: int | None
+) -> tuple[str, list[str], int]
+```
+
+Clamp a search request to what the protocol accepts.
+
+The bounds are the ones protovalidate enforces on `SearchDocumentsRequest`, applied here so a caller gets a usable answer instead of an `INVALID_ARGUMENT` round-trip.
+
+Parameters:
+
+- ###### **`query`**
+
+  (`str`) – The raw query.
+
+- ###### **`sources`**
+
+  (`list[str] | None`) – The requested connectors, if any.
+
+- ###### **`limit`**
+
+  (`int | None`) – The requested number of documents, if any.
+
+Returns:
+
+- `tuple[str, list[str], int]` – The trimmed query, the capped source list, and the bounded limit.
+
+Raises:
+
+- `ValueError` – If the query holds nothing to search for, or a source is not a connector name.
+
+##### search
+
+```python
+search(
+    query: str, sources: list[str] | None = None, limit: int | None = None
+) -> list[Citation]
+```
+
+Search the in-memory corpus.
+
+Parameters:
+
+- ###### **`query`**
+
+  (`str`) – What to look for.
+
+- ###### **`sources`**
+
+  (`list[str] | None`, default: `None` ) – Restrict to these connectors; None searches the whole corpus.
+
+- ###### **`limit`**
+
+  (`int | None`, default: `None` ) – Maximum number of documents to return.
+
+Returns:
+
+- `list[Citation]` – The matching documents, best first.
+
+##### wait_for_ready
+
+```python
+wait_for_ready(deadline: float = 1.0) -> bool
+```
+
+Check whether the knowledge backend is reachable.
+
+Parameters:
+
+- ###### **`deadline`**
+
+  (`float`, default: `1.0` ) – gRPC deadline of the health check, in seconds (sent to the server).
+
+Returns:
+
+- `bool` – True if ready. Default implementation always returns True.
+
+#### GrpcKnowledge
+
+```python
+GrpcKnowledge(
+    mission_id: str,
+    setup_id: str,
+    setup_version_id: str,
+    client_config: ClientConfig,
+    config: dict[str, Any] | None = None,
+)
+```
+
+```
+              flowchart TD
+              digitalkin.services.knowledge.GrpcKnowledge[GrpcKnowledge]
+              digitalkin.services.knowledge.knowledge_strategy.KnowledgeStrategy[KnowledgeStrategy]
+              digitalkin.services.base_strategy.BaseStrategy[BaseStrategy]
+              digitalkin.grpc_servers.utils.grpc_client_wrapper.GrpcClientWrapper[GrpcClientWrapper]
+              digitalkin.grpc_servers.utils.grpc_error_handler.GrpcErrorHandlerMixin[GrpcErrorHandlerMixin]
+
+                              digitalkin.services.knowledge.knowledge_strategy.KnowledgeStrategy --> digitalkin.services.knowledge.GrpcKnowledge
+                                digitalkin.services.base_strategy.BaseStrategy --> digitalkin.services.knowledge.knowledge_strategy.KnowledgeStrategy
+                
+
+                digitalkin.grpc_servers.utils.grpc_client_wrapper.GrpcClientWrapper --> digitalkin.services.knowledge.GrpcKnowledge
+                
+                digitalkin.grpc_servers.utils.grpc_error_handler.GrpcErrorHandlerMixin --> digitalkin.services.knowledge.GrpcKnowledge
+                
+
+
+              click digitalkin.services.knowledge.GrpcKnowledge href "" "digitalkin.services.knowledge.GrpcKnowledge"
+              click digitalkin.services.knowledge.knowledge_strategy.KnowledgeStrategy href "" "digitalkin.services.knowledge.knowledge_strategy.KnowledgeStrategy"
+              click digitalkin.services.base_strategy.BaseStrategy href "" "digitalkin.services.base_strategy.BaseStrategy"
+              click digitalkin.grpc_servers.utils.grpc_client_wrapper.GrpcClientWrapper href "" "digitalkin.grpc_servers.utils.grpc_client_wrapper.GrpcClientWrapper"
+              click digitalkin.grpc_servers.utils.grpc_error_handler.GrpcErrorHandlerMixin href "" "digitalkin.grpc_servers.utils.grpc_error_handler.GrpcErrorHandlerMixin"
+```
+
+gRPC-based knowledge client talking to the Service Provider's ContextService.
+
+Methods:
+
+- **`call_connection_tool`** – Call one allowed tool, once.
+- **`channel_cache_key`** – Return the channel cache key for a config.
+- **`check_connection_call`** – Refuse an id or a name the protocol would reject (protovalidate), before any round-trip.
+- **`close`** – Release this instance's pooled gRPC channel ref.
+- **`close_all_cached_channels`** – Close all cached channels, reset cache, and clear circuit breakers.
+- **`close_channel`** – Release this instance's ref on the cached channel.
+- **`evict_cached_channel`** – Drop a cached channel so the next dial to key opens a fresh connection.
+- **`exec_grpc_client_stream`** – Run a client-streaming RPC with circuit breaker protection and no retry.
+- **`exec_grpc_query`** – Execute a gRPC query with circuit breaker protection and retry.
+- **`exec_grpc_stream`** – Run a server-streaming RPC with circuit breaker protection and pre-first-frame retry.
+- **`get_connection_tools`** – The tools the user allowed on one of their connections.
+- **`handle_grpc_errors`** – Handle gRPC errors for the given operation.
+- **`normalize`** – Clamp a search request to what the protocol accepts.
+- **`raise_on_error`** – Raise when a <Domain>Result outcome holds an OperationError.
+- **`release_cached_channel`** – Release one ref on channel and close it when the last ref is released.
+- **`search`** – Search the knowledge base the current user may read.
+- **`successful_results`** – Keep the <Domain>Result items of a bulk response that hold an item.
+- **`wait_for_ready`** – Probe the backend via the standard gRPC Health Check service.
+
+##### call_connection_tool
+
+```python
+call_connection_tool(
+    connection_id: str, tool_name: str, arguments: dict[str, Any]
+) -> ConnectionToolOutput
+```
+
+Call one allowed tool, once.
+
+Parameters:
+
+- ###### **`connection_id`**
+
+  (`str`) – The connection the tool belongs to.
+
+- ###### **`tool_name`**
+
+  (`str`) – The tool's name on the MCP server.
+
+- ###### **`arguments`**
+
+  (`dict[str, Any]`) – The tool's arguments; JSON numbers travel as doubles (Struct).
+
+Returns:
+
+- `ConnectionToolOutput` – What the tool answered.
+
+Raises:
+
+- `ValueError` – If the id or the name is not one the protocol accepts.
+- `ConnectionToolError` – If the call was refused before the tool ran; code says why.
+- `KnowledgeServiceError` – If the gRPC call fails.
+
+##### channel_cache_key
+
+```python
+channel_cache_key(config: ClientConfig) -> str
+```
+
+Return the channel cache key for a config.
+
+Parameters:
+
+- ###### **`config`**
+
+  (`ClientConfig`) – Client configuration for the channel.
+
+Returns:
+
+- `str` – address:security:compression.
+
+##### check_connection_call
+
+```python
+check_connection_call(connection_id: str, tool_name: str | None = None) -> None
+```
+
+Refuse an id or a name the protocol would reject (protovalidate), before any round-trip.
+
+Parameters:
+
+- ###### **`connection_id`**
+
+  (`str`) – The connection id.
+
+- ###### **`tool_name`**
+
+  (`str | None`, default: `None` ) – The tool name, when there is one.
+
+Raises:
+
+- `ValueError` – If either is unusable; permanent, so never wrapped as a service error.
+
+##### close
+
+```python
+close() -> None
+```
+
+Release this instance's pooled gRPC channel ref.
+
+##### close_all_cached_channels
+
+```python
+close_all_cached_channels() -> None
+```
+
+Close all cached channels, reset cache, and clear circuit breakers.
+
+Intended for server shutdown to ensure clean resource release. Clears circuit breaker singletons to prevent unbounded growth from dynamically discovered services.
+
+##### close_channel
+
+```python
+close_channel() -> None
+```
+
+Release this instance's ref on the cached channel.
+
+The underlying channel is only closed when the last ref is released. The service's circuit breaker is removed with it, unless another holder of the same `service_name` (on another channel) still serves the service.
+
+##### evict_cached_channel
+
+```python
+evict_cached_channel(key: str) -> None
+```
+
+Drop a cached channel so the next dial to `key` opens a fresh connection.
+
+A channel left cached after a peer died can be wedged mid-reconnect, so a resume must not reuse it. Current holders keep the evicted channel until they release it; it is closed on their last release. A missing key is a no-op.
+
+Parameters:
+
+- ###### **`key`**
+
+  (`str`) – Channel cache key to evict.
+
+##### exec_grpc_client_stream
+
+```python
+exec_grpc_client_stream(
+    query_endpoint: str,
+    rpc_method: Callable[..., Any],
+    requests: AsyncIterator[Any],
+    timeout: float | None = None,
+    metadata: tuple[tuple[str, str], ...] | None = None,
+) -> Any
+```
+
+Run a client-streaming RPC with circuit breaker protection and no retry.
+
+The request iterator is consumed by the first attempt, so a failed upload is never replayed here: the caller restarts it (the idempotency key makes that safe).
+
+Parameters:
+
+- ###### **`query_endpoint`**
+
+  (`str`) – rpc name, for logs and error messages.
+
+- ###### **`rpc_method`**
+
+  (`Callable[..., Any]`) – the stub's client-streaming method.
+
+- ###### **`requests`**
+
+  (`AsyncIterator[Any]`) – async iterator of request frames.
+
+- ###### **`timeout`**
+
+  (`float | None`, default: `None` ) – Deadline of the whole call in seconds. None applies the client default.
+
+- ###### **`metadata`**
+
+  (`tuple[tuple[str, str], ...] | None`, default: `None` ) – Optional gRPC metadata pairs.
+
+Returns:
+
+- `Any` – gRPC protobuf response object.
+
+Raises:
+
+- `ServerError` – Circuit open, or gRPC error with status code and details.
+
+##### exec_grpc_query
+
+```python
+exec_grpc_query(
+    query_endpoint: str,
+    request: Any,
+    timeout: float | None = None,
+    metadata: tuple[tuple[str, str], ...] | None = None,
+    *,
+    retry: bool = True,
+) -> Any
+```
+
+Execute a gRPC query with circuit breaker protection and retry.
+
+The circuit breaker is per-service (keyed on `service_name`). When the circuit is OPEN, calls fail immediately with `TransientServerError` — no network round-trip, no timeout wait. The breaker counts one outcome per call, not per attempt.
+
+Retries on transient errors (UNAVAILABLE, INTERNAL, DEADLINE_EXCEEDED) with exponential backoff. Retry count and backoff base are configurable via CLIENT_MAX_RETRIES (defaults to 2) and CLIENT_BACKOFF_BASE_MS (defaults to 50 ms).
+
+Parameters:
+
+- ###### **`query_endpoint`**
+
+  (`str`) – rpc query name (e.g., "GetSetup", "CreateSetupVersion")
+
+- ###### **`request`**
+
+  (`Any`) – gRPC protobuf request object
+
+- ###### **`timeout`**
+
+  (`float | None`, default: `None` ) – Deadline of each attempt, in seconds. None applies CLIENT_TIMEOUT (defaults to 30 s).
+
+- ###### **`metadata`**
+
+  (`tuple[tuple[str, str], ...] | None`, default: `None` ) – Optional gRPC metadata pairs; the same metadata is sent on every retry attempt. Without an x-idempotency-key among them, one is minted for this call: a resend the server already applied is recognised by a backend that reads it. A caller that sends the same write again later (a parked cost) passes its own.
+
+- ###### **`retry`**
+
+  (`bool`, default: `True` ) – Resend on a transient status. False sends the call once: for a write the backend cannot recognise as a resend.
+
+Returns:
+
+- `Any` – gRPC protobuf response object.
+
+Raises:
+
+- `PermissionDeniedError` – The peer answered PERMISSION_DENIED (counted as an answer by the breaker).
+- `TransientServerError` – The circuit is open, or every attempt ended on a retryable status.
+- `ServerError` – The peer answered any other status, final for this request.
+
+##### exec_grpc_stream
+
+```python
+exec_grpc_stream(
+    query_endpoint: str,
+    rpc_method: Callable[..., Any],
+    request: Any,
+    timeout: float | None = None,
+    metadata: tuple[tuple[str, str], ...] | None = None,
+) -> AsyncGenerator[Any, None]
+```
+
+Run a server-streaming RPC with circuit breaker protection and pre-first-frame retry.
+
+The call is retried on transient errors only while no frame was yielded: once the first frame is out, an error ends the stream with `ServerError` (the caller already holds part of the result). The first frame proves the service alive and counts as a success in the breaker; a stream that fails later counts as a failure. The gRPC call is cancelled in `finally`, so closing the generator (`aclosing`), an error or a task cancel releases it.
+
+Parameters:
+
+- ###### **`query_endpoint`**
+
+  (`str`) – rpc name, for logs and error messages.
+
+- ###### **`rpc_method`**
+
+  (`Callable[..., Any]`) – the stub's server-streaming method.
+
+- ###### **`request`**
+
+  (`Any`) – gRPC protobuf request object.
+
+- ###### **`timeout`**
+
+  (`float | None`, default: `None` ) – Deadline of the whole stream in seconds. None applies the client default.
+
+- ###### **`metadata`**
+
+  (`tuple[tuple[str, str], ...] | None`, default: `None` ) – Optional gRPC metadata pairs.
+
+Yields:
+
+- `AsyncGenerator[Any, None]` – The response frames, in order.
+
+Raises:
+
+- `ServerError` – Circuit open, or gRPC error with status code and details.
+
+##### get_connection_tools
+
+```python
+get_connection_tools(connection_id: str) -> ConnectionToolset
+```
+
+The tools the user allowed on one of their connections.
+
+Like a search, the request names the connection and nothing about who asks: the Service Provider reads user, organization and mission from the task, and refuses a connection the mission switched off.
+
+Parameters:
+
+- ###### **`connection_id`**
+
+  (`str`) – The connection.
+
+Returns:
+
+- `ConnectionToolset` – The connection's toolset.
+
+Raises:
+
+- `ValueError` – If the id is not one the protocol accepts.
+- `ConnectionToolError` – If the connection was refused; code says why.
+- `KnowledgeServiceError` – If the gRPC call fails.
+
+##### handle_grpc_errors
+
+```python
+handle_grpc_errors(
+    operation: str, service_error_class: type[Exception] | None = None
+) -> AsyncGenerator[Any, Any]
+```
+
+Handle gRPC errors for the given operation.
+
+Parameters:
+
+- ###### **`operation`**
+
+  (`str`) – Name of the operation being performed.
+
+- ###### **`service_error_class`**
+
+  (`type[Exception] | None`, default: `None` ) – Optional specific service exception class to raise. If not provided, uses the generic ServerError.
+
+Yields:
+
+- `AsyncGenerator[Any, Any]` – Context for the operation.
+
+Raises:
+
+- `PermissionDeniedError` – Re-raised as-is so the authz status is never masked.
+- `TransientServerError` – No answer confirmed the call, unless failed_call_as_service_error is set.
+- `ServerError` – For gRPC-related errors, unless failed_call_as_service_error is set.
+- `service_error_class` – For service-specific errors if provided.
+
+##### normalize
+
+```python
+normalize(
+    query: str, sources: list[str] | None, limit: int | None
+) -> tuple[str, list[str], int]
+```
+
+Clamp a search request to what the protocol accepts.
+
+The bounds are the ones protovalidate enforces on `SearchDocumentsRequest`, applied here so a caller gets a usable answer instead of an `INVALID_ARGUMENT` round-trip.
+
+Parameters:
+
+- ###### **`query`**
+
+  (`str`) – The raw query.
+
+- ###### **`sources`**
+
+  (`list[str] | None`) – The requested connectors, if any.
+
+- ###### **`limit`**
+
+  (`int | None`) – The requested number of documents, if any.
+
+Returns:
+
+- `tuple[str, list[str], int]` – The trimmed query, the capped source list, and the bounded limit.
+
+Raises:
+
+- `ValueError` – If the query holds nothing to search for, or a source is not a connector name.
+
+##### raise_on_error
+
+```python
+raise_on_error(result: Any, service_error_class: type[Exception]) -> None
+```
+
+Raise when a `<Domain>Result` outcome holds an `OperationError`.
+
+Parameters:
+
+- ###### **`result`**
+
+  (`Any`) – A <Domain>Result message (oneof outcome with an error branch).
+
+- ###### **`service_error_class`**
+
+  (`type[Exception]`) – Exception raised with the error code and message.
+
+Raises:
+
+- `service_error_class` – When the outcome is an OperationError.
+
+##### release_cached_channel
+
+```python
+release_cached_channel(key: str, channel: Channel) -> bool
+```
+
+Release one ref on `channel` and close it when the last ref is released.
+
+The ref is matched by channel identity: a holder of a channel that was evicted (and replaced under the same key) never decrements the replacement's refcount.
+
+Parameters:
+
+- ###### **`key`**
+
+  (`str`) – Channel cache key the channel was acquired under.
+
+- ###### **`channel`**
+
+  (`Channel`) – The channel the caller holds.
+
+Returns:
+
+- `bool` – True when this released the last ref and the channel was closed.
+
+##### search
+
+```python
+search(
+    query: str, sources: list[str] | None = None, limit: int | None = None
+) -> list[Citation]
+```
+
+Search the knowledge base the current user may read.
+
+Parameters:
+
+- ###### **`query`**
+
+  (`str`) – What to look for, in natural language.
+
+- ###### **`sources`**
+
+  (`list[str] | None`, default: `None` ) – Restrict the search to these connectors; None searches every source.
+
+- ###### **`limit`**
+
+  (`int | None`, default: `None` ) – Maximum number of documents to return; None uses the configured default.
+
+Returns:
+
+- `list[Citation]` – One citation per matching document, best first.
+
+Raises:
+
+- `ValueError` – If the query holds nothing to search for, or a source is not a connector name.
+- `PermissionDeniedError` – If the caller is not permitted.
+- `KnowledgeServiceError` – If the gRPC call fails.
+
+##### successful_results
+
+```python
+successful_results(operation: str, results: Iterable[Any]) -> list[Any]
+```
+
+Keep the `<Domain>Result` items of a bulk response that hold an item.
+
+Every item holding an `OperationError` is dropped and logged with its content.
+
+Parameters:
+
+- ###### **`operation`**
+
+  (`str`) – RPC name, for the log line.
+
+- ###### **`results`**
+
+  (`Iterable[Any]`) – The results of a list or batch response.
+
+Returns:
+
+- `list[Any]` – The results whose outcome is not an OperationError, in order.
+
+##### wait_for_ready
+
+```python
+wait_for_ready(deadline: float = 1.0) -> bool
+```
+
+Probe the backend via the standard gRPC Health Check service.
+
+Parameters:
+
+- ###### **`deadline`**
+
+  (`float`, default: `1.0` ) – gRPC deadline of the health check, in seconds (sent to the server).
+
+Returns:
+
+- `bool` – True if the server responded SERVING, False otherwise.
+
+#### KnowledgeServiceError
+
+```
+              flowchart TD
+              digitalkin.services.knowledge.KnowledgeServiceError[KnowledgeServiceError]
+              digitalkin.exceptions.DigitalKinError[DigitalKinError]
+
+                              digitalkin.exceptions.DigitalKinError --> digitalkin.services.knowledge.KnowledgeServiceError
+                
+
+
+              click digitalkin.services.knowledge.KnowledgeServiceError href "" "digitalkin.services.knowledge.KnowledgeServiceError"
+              click digitalkin.exceptions.DigitalKinError href "" "digitalkin.exceptions.DigitalKinError"
+```
+
+Raised when a knowledge search could not be answered.
+
+#### KnowledgeStrategy
+
+```python
+KnowledgeStrategy(
+    mission_id: str,
+    setup_id: str,
+    setup_version_id: str,
+    config: dict[str, Any] | None = None,
+)
+```
+
+```
+              flowchart TD
+              digitalkin.services.knowledge.KnowledgeStrategy[KnowledgeStrategy]
+              digitalkin.services.base_strategy.BaseStrategy[BaseStrategy]
+
+                              digitalkin.services.base_strategy.BaseStrategy --> digitalkin.services.knowledge.KnowledgeStrategy
+                
+
+
+              click digitalkin.services.knowledge.KnowledgeStrategy href "" "digitalkin.services.knowledge.KnowledgeStrategy"
+              click digitalkin.services.base_strategy.BaseStrategy href "" "digitalkin.services.base_strategy.BaseStrategy"
+```
+
+Abstract base class for knowledge strategies.
+
+Defines the read-only interface onto the enterprise knowledge base a user has connected: sources are connected by the customer through the product, never by an agent, so searching is all a module can do.
+
+Methods:
+
+- **`call_connection_tool`** – Call one allowed tool, once: it may have side effects, so nothing here retries it.
+- **`check_connection_call`** – Refuse an id or a name the protocol would reject (protovalidate), before any round-trip.
+- **`close`** – Release resources held by this strategy. No-op by default.
+- **`get_connection_tools`** – The tools the user allowed on one of their connections.
+- **`normalize`** – Clamp a search request to what the protocol accepts.
+- **`search`** – Search the knowledge base the current user may read.
+- **`wait_for_ready`** – Check whether the knowledge backend is reachable.
+
+##### call_connection_tool
+
+```python
+call_connection_tool(
+    connection_id: str, tool_name: str, arguments: dict[str, Any]
+) -> ConnectionToolOutput
+```
+
+Call one allowed tool, once: it may have side effects, so nothing here retries it.
+
+Parameters:
+
+- ###### **`connection_id`**
+
+  (`str`) – The connection the tool belongs to.
+
+- ###### **`tool_name`**
+
+  (`str`) – The tool's name on the MCP server.
+
+- ###### **`arguments`**
+
+  (`dict[str, Any]`) – The tool's arguments, checked by the server against its input schema.
+
+Returns:
+
+- `ConnectionToolOutput` – What the tool answered, is_error set when the tool itself failed.
+
+Raises:
+
+- `ConnectionToolError` – If the call was refused before the tool ran; code says why.
+- `KnowledgeServiceError` – If the service could not be reached.
+
+##### check_connection_call
+
+```python
+check_connection_call(connection_id: str, tool_name: str | None = None) -> None
+```
+
+Refuse an id or a name the protocol would reject (protovalidate), before any round-trip.
+
+Parameters:
+
+- ###### **`connection_id`**
+
+  (`str`) – The connection id.
+
+- ###### **`tool_name`**
+
+  (`str | None`, default: `None` ) – The tool name, when there is one.
+
+Raises:
+
+- `ValueError` – If either is unusable; permanent, so never wrapped as a service error.
+
+##### close
+
+```python
+close() -> None
+```
+
+Release resources held by this strategy. No-op by default.
+
+##### get_connection_tools
+
+```python
+get_connection_tools(connection_id: str) -> ConnectionToolset
+```
+
+The tools the user allowed on one of their connections.
+
+Parameters:
+
+- ###### **`connection_id`**
+
+  (`str`) – The connection, as the connection_tools context entry names it.
+
+Returns:
+
+- `ConnectionToolset` – The connection's toolset, allowed tools only.
+
+Raises:
+
+- `ConnectionToolError` – If the connection cannot serve tools now (off in this mission, not ready, unknown); code says which.
+- `KnowledgeServiceError` – If the service could not be reached.
+
+##### normalize
+
+```python
+normalize(
+    query: str, sources: list[str] | None, limit: int | None
+) -> tuple[str, list[str], int]
+```
+
+Clamp a search request to what the protocol accepts.
+
+The bounds are the ones protovalidate enforces on `SearchDocumentsRequest`, applied here so a caller gets a usable answer instead of an `INVALID_ARGUMENT` round-trip.
+
+Parameters:
+
+- ###### **`query`**
+
+  (`str`) – The raw query.
+
+- ###### **`sources`**
+
+  (`list[str] | None`) – The requested connectors, if any.
+
+- ###### **`limit`**
+
+  (`int | None`) – The requested number of documents, if any.
+
+Returns:
+
+- `tuple[str, list[str], int]` – The trimmed query, the capped source list, and the bounded limit.
+
+Raises:
+
+- `ValueError` – If the query holds nothing to search for, or a source is not a connector name.
+
+##### search
+
+```python
+search(
+    query: str, sources: list[str] | None = None, limit: int | None = None
+) -> list[Citation]
+```
+
+Search the knowledge base the current user may read.
+
+The results are already restricted to what this user is allowed to see — the permission filter is compiled into the query, never applied afterwards — so a caller has nothing to filter and no identity to pass.
+
+Parameters:
+
+- ###### **`query`**
+
+  (`str`) – What to look for, in natural language.
+
+- ###### **`sources`**
+
+  (`list[str] | None`, default: `None` ) – Restrict the search to these connectors (e.g. ["google_drive"]); None searches every connected source.
+
+- ###### **`limit`**
+
+  (`int | None`, default: `None` ) – Maximum number of documents to return; None uses the configured default.
+
+Returns:
+
+- `list[Citation]` – One citation per matching document, best first. Empty when nothing matched.
+
+Raises:
+
+- `KnowledgeServiceError` – If the search could not be answered.
+
+##### wait_for_ready
+
+```python
+wait_for_ready(deadline: float = 1.0) -> bool
+```
+
+Check whether the knowledge backend is reachable.
+
+Parameters:
+
+- ###### **`deadline`**
+
+  (`float`, default: `1.0` ) – gRPC deadline of the health check, in seconds (sent to the server).
+
+Returns:
+
+- `bool` – True if ready. Default implementation always returns True.
+
+#### Modality
+
+```
+              flowchart TD
+              digitalkin.services.knowledge.Modality[Modality]
+
+              
+
+              click digitalkin.services.knowledge.Modality href "" "digitalkin.services.knowledge.Modality"
+```
+
+What kind of content a citation's passage is.
+
+Member names mirror the proto `Modality` enum, whose values are bare since protocol 1.2.0 (`TEXT`, `IMAGE`, ...) except `MODALITY_UNSPECIFIED`: they are looked up by name from the wire value, so they must match.
+
+#### default_knowledge
+
+Default knowledge implementation.
+
+Classes:
+
+- **`DefaultKnowledge`** – Local knowledge strategy backed by an in-memory corpus.
+
+##### DefaultKnowledge
+
+```python
+DefaultKnowledge(*args: Any, **kwargs: Any)
+```
+
+```
+              flowchart TD
+              digitalkin.services.knowledge.default_knowledge.DefaultKnowledge[DefaultKnowledge]
+              digitalkin.services.knowledge.knowledge_strategy.KnowledgeStrategy[KnowledgeStrategy]
+              digitalkin.services.base_strategy.BaseStrategy[BaseStrategy]
+
+                              digitalkin.services.knowledge.knowledge_strategy.KnowledgeStrategy --> digitalkin.services.knowledge.default_knowledge.DefaultKnowledge
+                                digitalkin.services.base_strategy.BaseStrategy --> digitalkin.services.knowledge.knowledge_strategy.KnowledgeStrategy
+                
+
+
+
+              click digitalkin.services.knowledge.default_knowledge.DefaultKnowledge href "" "digitalkin.services.knowledge.default_knowledge.DefaultKnowledge"
+              click digitalkin.services.knowledge.knowledge_strategy.KnowledgeStrategy href "" "digitalkin.services.knowledge.knowledge_strategy.KnowledgeStrategy"
+              click digitalkin.services.base_strategy.BaseStrategy href "" "digitalkin.services.base_strategy.BaseStrategy"
+```
+
+Local knowledge strategy backed by an in-memory corpus.
+
+Keeps `mode=LOCAL` usable without the Context Platform: a sandbox or a test seeds documents through the strategy config and gets deterministic answers offline::
+
+```text
+services_config_params = {
+    "knowledge": {
+        "config": {
+            "documents": [
+                {
+                    "document_id": "doc_1",
+                    "title": "Pricing",
+                    "snippet": "Apollo moved to per-seat.",
+                    "source": "google_drive",
+                    "source_url": "https://...",
+                },
+            ]
+        }
+    }
+}
+```
+
+Matching is word overlap over title and snippet — enough to exercise a caller, never a substitute for the real hybrid search.
+
+Methods:
+
+- **`call_connection_tool`** – Refuse: there are no connections without the Context Platform.
+- **`check_connection_call`** – Refuse an id or a name the protocol would reject (protovalidate), before any round-trip.
+- **`close`** – Release resources held by this strategy. No-op by default.
+- **`get_connection_tools`** – Refuse: there are no connections without the Context Platform.
+- **`normalize`** – Clamp a search request to what the protocol accepts.
+- **`search`** – Search the in-memory corpus.
+- **`wait_for_ready`** – Check whether the knowledge backend is reachable.
+
+###### call_connection_tool
+
+```python
+call_connection_tool(
+    connection_id: str, tool_name: str, arguments: dict[str, Any]
+) -> ConnectionToolOutput
+```
+
+Refuse: there are no connections without the Context Platform.
+
+Parameters:
+
+- ###### **`connection_id`**
+
+  (`str`) – The connection asked for.
+
+- ###### **`tool_name`**
+
+  (`str`) – The tool asked for.
+
+- ###### **`arguments`**
+
+  (`dict[str, Any]`) – Unused.
+
+Raises:
+
+- `ConnectionToolError` – Always, CONNECTION_NOT_FOUND.
+
+###### check_connection_call
+
+```python
+check_connection_call(connection_id: str, tool_name: str | None = None) -> None
+```
+
+Refuse an id or a name the protocol would reject (protovalidate), before any round-trip.
+
+Parameters:
+
+- ###### **`connection_id`**
+
+  (`str`) – The connection id.
+
+- ###### **`tool_name`**
+
+  (`str | None`, default: `None` ) – The tool name, when there is one.
+
+Raises:
+
+- `ValueError` – If either is unusable; permanent, so never wrapped as a service error.
+
+###### close
+
+```python
+close() -> None
+```
+
+Release resources held by this strategy. No-op by default.
+
+###### get_connection_tools
+
+```python
+get_connection_tools(connection_id: str) -> ConnectionToolset
+```
+
+Refuse: there are no connections without the Context Platform.
+
+Parameters:
+
+- ###### **`connection_id`**
+
+  (`str`) – The connection asked for.
+
+Raises:
+
+- `ConnectionToolError` – Always, CONNECTION_NOT_FOUND.
+
+###### normalize
+
+```python
+normalize(
+    query: str, sources: list[str] | None, limit: int | None
+) -> tuple[str, list[str], int]
+```
+
+Clamp a search request to what the protocol accepts.
+
+The bounds are the ones protovalidate enforces on `SearchDocumentsRequest`, applied here so a caller gets a usable answer instead of an `INVALID_ARGUMENT` round-trip.
+
+Parameters:
+
+- ###### **`query`**
+
+  (`str`) – The raw query.
+
+- ###### **`sources`**
+
+  (`list[str] | None`) – The requested connectors, if any.
+
+- ###### **`limit`**
+
+  (`int | None`) – The requested number of documents, if any.
+
+Returns:
+
+- `tuple[str, list[str], int]` – The trimmed query, the capped source list, and the bounded limit.
+
+Raises:
+
+- `ValueError` – If the query holds nothing to search for, or a source is not a connector name.
+
+###### search
+
+```python
+search(
+    query: str, sources: list[str] | None = None, limit: int | None = None
+) -> list[Citation]
+```
+
+Search the in-memory corpus.
+
+Parameters:
+
+- ###### **`query`**
+
+  (`str`) – What to look for.
+
+- ###### **`sources`**
+
+  (`list[str] | None`, default: `None` ) – Restrict to these connectors; None searches the whole corpus.
+
+- ###### **`limit`**
+
+  (`int | None`, default: `None` ) – Maximum number of documents to return.
+
+Returns:
+
+- `list[Citation]` – The matching documents, best first.
+
+###### wait_for_ready
+
+```python
+wait_for_ready(deadline: float = 1.0) -> bool
+```
+
+Check whether the knowledge backend is reachable.
+
+Parameters:
+
+- ###### **`deadline`**
+
+  (`float`, default: `1.0` ) – gRPC deadline of the health check, in seconds (sent to the server).
+
+Returns:
+
+- `bool` – True if ready. Default implementation always returns True.
+
+#### exceptions
+
+Knowledge-specific exceptions.
+
+Classes:
+
+- **`ConnectionToolError`** – Raised when a connection's tools cannot be loaded or called, for a reason the agent can act on.
+- **`KnowledgeServiceError`** – Raised when a knowledge search could not be answered.
+
+##### ConnectionToolError
+
+```python
+ConnectionToolError(code: str, message: str)
+```
+
+```
+              flowchart TD
+              digitalkin.services.knowledge.exceptions.ConnectionToolError[ConnectionToolError]
+              digitalkin.services.knowledge.exceptions.KnowledgeServiceError[KnowledgeServiceError]
+              digitalkin.exceptions.DigitalKinError[DigitalKinError]
+
+                              digitalkin.services.knowledge.exceptions.KnowledgeServiceError --> digitalkin.services.knowledge.exceptions.ConnectionToolError
+                                digitalkin.exceptions.DigitalKinError --> digitalkin.services.knowledge.exceptions.KnowledgeServiceError
+                
+
+
+
+              click digitalkin.services.knowledge.exceptions.ConnectionToolError href "" "digitalkin.services.knowledge.exceptions.ConnectionToolError"
+              click digitalkin.services.knowledge.exceptions.KnowledgeServiceError href "" "digitalkin.services.knowledge.exceptions.KnowledgeServiceError"
+              click digitalkin.exceptions.DigitalKinError href "" "digitalkin.exceptions.DigitalKinError"
+```
+
+Raised when a connection's tools cannot be loaded or called, for a reason the agent can act on.
+
+A tool that ran and failed is not one of the codes: that is an output with `is_error` set.
+
+Parameters:
+
+- ###### **`code`**
+
+  (`str`) – The protocol's outcome code; one this SDK does not know reads UNKNOWN, the message keeping it.
+
+- ###### **`message`**
+
+  (`str`) – What the service said, readable by the agent.
+
+##### KnowledgeServiceError
+
+```
+              flowchart TD
+              digitalkin.services.knowledge.exceptions.KnowledgeServiceError[KnowledgeServiceError]
+              digitalkin.exceptions.DigitalKinError[DigitalKinError]
+
+                              digitalkin.exceptions.DigitalKinError --> digitalkin.services.knowledge.exceptions.KnowledgeServiceError
+                
+
+
+              click digitalkin.services.knowledge.exceptions.KnowledgeServiceError href "" "digitalkin.services.knowledge.exceptions.KnowledgeServiceError"
+              click digitalkin.exceptions.DigitalKinError href "" "digitalkin.exceptions.DigitalKinError"
+```
+
+Raised when a knowledge search could not be answered.
+
+#### grpc_knowledge
+
+gRPC knowledge client implementation.
+
+Searches the enterprise knowledge base through the Service Provider's ContextService, which relays to the Context Platform.
+
+`SearchDocumentsRequest` carries no identity: *who* is searching travels as the ambient `x-mission-id` metadata every outbound call already gets (:class:`~digitalkin.grpc_servers.interceptors.request_ids.RequestIdClientInterceptor`), and the Service Provider resolves it into the user and organization the search runs for. A module therefore cannot widen its own scope, and cannot forget to narrow it.
+
+Classes:
+
+- **`GrpcKnowledge`** – gRPC-based knowledge client talking to the Service Provider's ContextService.
+
+##### GrpcKnowledge
+
+```python
+GrpcKnowledge(
+    mission_id: str,
+    setup_id: str,
+    setup_version_id: str,
+    client_config: ClientConfig,
+    config: dict[str, Any] | None = None,
+)
+```
+
+```
+              flowchart TD
+              digitalkin.services.knowledge.grpc_knowledge.GrpcKnowledge[GrpcKnowledge]
+              digitalkin.services.knowledge.knowledge_strategy.KnowledgeStrategy[KnowledgeStrategy]
+              digitalkin.services.base_strategy.BaseStrategy[BaseStrategy]
+              digitalkin.grpc_servers.utils.grpc_client_wrapper.GrpcClientWrapper[GrpcClientWrapper]
+              digitalkin.grpc_servers.utils.grpc_error_handler.GrpcErrorHandlerMixin[GrpcErrorHandlerMixin]
+
+                              digitalkin.services.knowledge.knowledge_strategy.KnowledgeStrategy --> digitalkin.services.knowledge.grpc_knowledge.GrpcKnowledge
+                                digitalkin.services.base_strategy.BaseStrategy --> digitalkin.services.knowledge.knowledge_strategy.KnowledgeStrategy
+                
+
+                digitalkin.grpc_servers.utils.grpc_client_wrapper.GrpcClientWrapper --> digitalkin.services.knowledge.grpc_knowledge.GrpcKnowledge
+                
+                digitalkin.grpc_servers.utils.grpc_error_handler.GrpcErrorHandlerMixin --> digitalkin.services.knowledge.grpc_knowledge.GrpcKnowledge
+                
+
+
+              click digitalkin.services.knowledge.grpc_knowledge.GrpcKnowledge href "" "digitalkin.services.knowledge.grpc_knowledge.GrpcKnowledge"
+              click digitalkin.services.knowledge.knowledge_strategy.KnowledgeStrategy href "" "digitalkin.services.knowledge.knowledge_strategy.KnowledgeStrategy"
+              click digitalkin.services.base_strategy.BaseStrategy href "" "digitalkin.services.base_strategy.BaseStrategy"
+              click digitalkin.grpc_servers.utils.grpc_client_wrapper.GrpcClientWrapper href "" "digitalkin.grpc_servers.utils.grpc_client_wrapper.GrpcClientWrapper"
+              click digitalkin.grpc_servers.utils.grpc_error_handler.GrpcErrorHandlerMixin href "" "digitalkin.grpc_servers.utils.grpc_error_handler.GrpcErrorHandlerMixin"
+```
+
+gRPC-based knowledge client talking to the Service Provider's ContextService.
+
+Methods:
+
+- **`call_connection_tool`** – Call one allowed tool, once.
+- **`channel_cache_key`** – Return the channel cache key for a config.
+- **`check_connection_call`** – Refuse an id or a name the protocol would reject (protovalidate), before any round-trip.
+- **`close`** – Release this instance's pooled gRPC channel ref.
+- **`close_all_cached_channels`** – Close all cached channels, reset cache, and clear circuit breakers.
+- **`close_channel`** – Release this instance's ref on the cached channel.
+- **`evict_cached_channel`** – Drop a cached channel so the next dial to key opens a fresh connection.
+- **`exec_grpc_client_stream`** – Run a client-streaming RPC with circuit breaker protection and no retry.
+- **`exec_grpc_query`** – Execute a gRPC query with circuit breaker protection and retry.
+- **`exec_grpc_stream`** – Run a server-streaming RPC with circuit breaker protection and pre-first-frame retry.
+- **`get_connection_tools`** – The tools the user allowed on one of their connections.
+- **`handle_grpc_errors`** – Handle gRPC errors for the given operation.
+- **`normalize`** – Clamp a search request to what the protocol accepts.
+- **`raise_on_error`** – Raise when a <Domain>Result outcome holds an OperationError.
+- **`release_cached_channel`** – Release one ref on channel and close it when the last ref is released.
+- **`search`** – Search the knowledge base the current user may read.
+- **`successful_results`** – Keep the <Domain>Result items of a bulk response that hold an item.
+- **`wait_for_ready`** – Probe the backend via the standard gRPC Health Check service.
+
+###### call_connection_tool
+
+```python
+call_connection_tool(
+    connection_id: str, tool_name: str, arguments: dict[str, Any]
+) -> ConnectionToolOutput
+```
+
+Call one allowed tool, once.
+
+Parameters:
+
+- ###### **`connection_id`**
+
+  (`str`) – The connection the tool belongs to.
+
+- ###### **`tool_name`**
+
+  (`str`) – The tool's name on the MCP server.
+
+- ###### **`arguments`**
+
+  (`dict[str, Any]`) – The tool's arguments; JSON numbers travel as doubles (Struct).
+
+Returns:
+
+- `ConnectionToolOutput` – What the tool answered.
+
+Raises:
+
+- `ValueError` – If the id or the name is not one the protocol accepts.
+- `ConnectionToolError` – If the call was refused before the tool ran; code says why.
+- `KnowledgeServiceError` – If the gRPC call fails.
+
+###### channel_cache_key
+
+```python
+channel_cache_key(config: ClientConfig) -> str
+```
+
+Return the channel cache key for a config.
+
+Parameters:
+
+- ###### **`config`**
+
+  (`ClientConfig`) – Client configuration for the channel.
+
+Returns:
+
+- `str` – address:security:compression.
+
+###### check_connection_call
+
+```python
+check_connection_call(connection_id: str, tool_name: str | None = None) -> None
+```
+
+Refuse an id or a name the protocol would reject (protovalidate), before any round-trip.
+
+Parameters:
+
+- ###### **`connection_id`**
+
+  (`str`) – The connection id.
+
+- ###### **`tool_name`**
+
+  (`str | None`, default: `None` ) – The tool name, when there is one.
+
+Raises:
+
+- `ValueError` – If either is unusable; permanent, so never wrapped as a service error.
+
+###### close
+
+```python
+close() -> None
+```
+
+Release this instance's pooled gRPC channel ref.
+
+###### close_all_cached_channels
+
+```python
+close_all_cached_channels() -> None
+```
+
+Close all cached channels, reset cache, and clear circuit breakers.
+
+Intended for server shutdown to ensure clean resource release. Clears circuit breaker singletons to prevent unbounded growth from dynamically discovered services.
+
+###### close_channel
+
+```python
+close_channel() -> None
+```
+
+Release this instance's ref on the cached channel.
+
+The underlying channel is only closed when the last ref is released. The service's circuit breaker is removed with it, unless another holder of the same `service_name` (on another channel) still serves the service.
+
+###### evict_cached_channel
+
+```python
+evict_cached_channel(key: str) -> None
+```
+
+Drop a cached channel so the next dial to `key` opens a fresh connection.
+
+A channel left cached after a peer died can be wedged mid-reconnect, so a resume must not reuse it. Current holders keep the evicted channel until they release it; it is closed on their last release. A missing key is a no-op.
+
+Parameters:
+
+- ###### **`key`**
+
+  (`str`) – Channel cache key to evict.
+
+###### exec_grpc_client_stream
+
+```python
+exec_grpc_client_stream(
+    query_endpoint: str,
+    rpc_method: Callable[..., Any],
+    requests: AsyncIterator[Any],
+    timeout: float | None = None,
+    metadata: tuple[tuple[str, str], ...] | None = None,
+) -> Any
+```
+
+Run a client-streaming RPC with circuit breaker protection and no retry.
+
+The request iterator is consumed by the first attempt, so a failed upload is never replayed here: the caller restarts it (the idempotency key makes that safe).
+
+Parameters:
+
+- ###### **`query_endpoint`**
+
+  (`str`) – rpc name, for logs and error messages.
+
+- ###### **`rpc_method`**
+
+  (`Callable[..., Any]`) – the stub's client-streaming method.
+
+- ###### **`requests`**
+
+  (`AsyncIterator[Any]`) – async iterator of request frames.
+
+- ###### **`timeout`**
+
+  (`float | None`, default: `None` ) – Deadline of the whole call in seconds. None applies the client default.
+
+- ###### **`metadata`**
+
+  (`tuple[tuple[str, str], ...] | None`, default: `None` ) – Optional gRPC metadata pairs.
+
+Returns:
+
+- `Any` – gRPC protobuf response object.
+
+Raises:
+
+- `ServerError` – Circuit open, or gRPC error with status code and details.
+
+###### exec_grpc_query
+
+```python
+exec_grpc_query(
+    query_endpoint: str,
+    request: Any,
+    timeout: float | None = None,
+    metadata: tuple[tuple[str, str], ...] | None = None,
+    *,
+    retry: bool = True,
+) -> Any
+```
+
+Execute a gRPC query with circuit breaker protection and retry.
+
+The circuit breaker is per-service (keyed on `service_name`). When the circuit is OPEN, calls fail immediately with `TransientServerError` — no network round-trip, no timeout wait. The breaker counts one outcome per call, not per attempt.
+
+Retries on transient errors (UNAVAILABLE, INTERNAL, DEADLINE_EXCEEDED) with exponential backoff. Retry count and backoff base are configurable via CLIENT_MAX_RETRIES (defaults to 2) and CLIENT_BACKOFF_BASE_MS (defaults to 50 ms).
+
+Parameters:
+
+- ###### **`query_endpoint`**
+
+  (`str`) – rpc query name (e.g., "GetSetup", "CreateSetupVersion")
+
+- ###### **`request`**
+
+  (`Any`) – gRPC protobuf request object
+
+- ###### **`timeout`**
+
+  (`float | None`, default: `None` ) – Deadline of each attempt, in seconds. None applies CLIENT_TIMEOUT (defaults to 30 s).
+
+- ###### **`metadata`**
+
+  (`tuple[tuple[str, str], ...] | None`, default: `None` ) – Optional gRPC metadata pairs; the same metadata is sent on every retry attempt. Without an x-idempotency-key among them, one is minted for this call: a resend the server already applied is recognised by a backend that reads it. A caller that sends the same write again later (a parked cost) passes its own.
+
+- ###### **`retry`**
+
+  (`bool`, default: `True` ) – Resend on a transient status. False sends the call once: for a write the backend cannot recognise as a resend.
+
+Returns:
+
+- `Any` – gRPC protobuf response object.
+
+Raises:
+
+- `PermissionDeniedError` – The peer answered PERMISSION_DENIED (counted as an answer by the breaker).
+- `TransientServerError` – The circuit is open, or every attempt ended on a retryable status.
+- `ServerError` – The peer answered any other status, final for this request.
+
+###### exec_grpc_stream
+
+```python
+exec_grpc_stream(
+    query_endpoint: str,
+    rpc_method: Callable[..., Any],
+    request: Any,
+    timeout: float | None = None,
+    metadata: tuple[tuple[str, str], ...] | None = None,
+) -> AsyncGenerator[Any, None]
+```
+
+Run a server-streaming RPC with circuit breaker protection and pre-first-frame retry.
+
+The call is retried on transient errors only while no frame was yielded: once the first frame is out, an error ends the stream with `ServerError` (the caller already holds part of the result). The first frame proves the service alive and counts as a success in the breaker; a stream that fails later counts as a failure. The gRPC call is cancelled in `finally`, so closing the generator (`aclosing`), an error or a task cancel releases it.
+
+Parameters:
+
+- ###### **`query_endpoint`**
+
+  (`str`) – rpc name, for logs and error messages.
+
+- ###### **`rpc_method`**
+
+  (`Callable[..., Any]`) – the stub's server-streaming method.
+
+- ###### **`request`**
+
+  (`Any`) – gRPC protobuf request object.
+
+- ###### **`timeout`**
+
+  (`float | None`, default: `None` ) – Deadline of the whole stream in seconds. None applies the client default.
+
+- ###### **`metadata`**
+
+  (`tuple[tuple[str, str], ...] | None`, default: `None` ) – Optional gRPC metadata pairs.
+
+Yields:
+
+- `AsyncGenerator[Any, None]` – The response frames, in order.
+
+Raises:
+
+- `ServerError` – Circuit open, or gRPC error with status code and details.
+
+###### get_connection_tools
+
+```python
+get_connection_tools(connection_id: str) -> ConnectionToolset
+```
+
+The tools the user allowed on one of their connections.
+
+Like a search, the request names the connection and nothing about who asks: the Service Provider reads user, organization and mission from the task, and refuses a connection the mission switched off.
+
+Parameters:
+
+- ###### **`connection_id`**
+
+  (`str`) – The connection.
+
+Returns:
+
+- `ConnectionToolset` – The connection's toolset.
+
+Raises:
+
+- `ValueError` – If the id is not one the protocol accepts.
+- `ConnectionToolError` – If the connection was refused; code says why.
+- `KnowledgeServiceError` – If the gRPC call fails.
+
+###### handle_grpc_errors
+
+```python
+handle_grpc_errors(
+    operation: str, service_error_class: type[Exception] | None = None
+) -> AsyncGenerator[Any, Any]
+```
+
+Handle gRPC errors for the given operation.
+
+Parameters:
+
+- ###### **`operation`**
+
+  (`str`) – Name of the operation being performed.
+
+- ###### **`service_error_class`**
+
+  (`type[Exception] | None`, default: `None` ) – Optional specific service exception class to raise. If not provided, uses the generic ServerError.
+
+Yields:
+
+- `AsyncGenerator[Any, Any]` – Context for the operation.
+
+Raises:
+
+- `PermissionDeniedError` – Re-raised as-is so the authz status is never masked.
+- `TransientServerError` – No answer confirmed the call, unless failed_call_as_service_error is set.
+- `ServerError` – For gRPC-related errors, unless failed_call_as_service_error is set.
+- `service_error_class` – For service-specific errors if provided.
+
+###### normalize
+
+```python
+normalize(
+    query: str, sources: list[str] | None, limit: int | None
+) -> tuple[str, list[str], int]
+```
+
+Clamp a search request to what the protocol accepts.
+
+The bounds are the ones protovalidate enforces on `SearchDocumentsRequest`, applied here so a caller gets a usable answer instead of an `INVALID_ARGUMENT` round-trip.
+
+Parameters:
+
+- ###### **`query`**
+
+  (`str`) – The raw query.
+
+- ###### **`sources`**
+
+  (`list[str] | None`) – The requested connectors, if any.
+
+- ###### **`limit`**
+
+  (`int | None`) – The requested number of documents, if any.
+
+Returns:
+
+- `tuple[str, list[str], int]` – The trimmed query, the capped source list, and the bounded limit.
+
+Raises:
+
+- `ValueError` – If the query holds nothing to search for, or a source is not a connector name.
+
+###### raise_on_error
+
+```python
+raise_on_error(result: Any, service_error_class: type[Exception]) -> None
+```
+
+Raise when a `<Domain>Result` outcome holds an `OperationError`.
+
+Parameters:
+
+- ###### **`result`**
+
+  (`Any`) – A <Domain>Result message (oneof outcome with an error branch).
+
+- ###### **`service_error_class`**
+
+  (`type[Exception]`) – Exception raised with the error code and message.
+
+Raises:
+
+- `service_error_class` – When the outcome is an OperationError.
+
+###### release_cached_channel
+
+```python
+release_cached_channel(key: str, channel: Channel) -> bool
+```
+
+Release one ref on `channel` and close it when the last ref is released.
+
+The ref is matched by channel identity: a holder of a channel that was evicted (and replaced under the same key) never decrements the replacement's refcount.
+
+Parameters:
+
+- ###### **`key`**
+
+  (`str`) – Channel cache key the channel was acquired under.
+
+- ###### **`channel`**
+
+  (`Channel`) – The channel the caller holds.
+
+Returns:
+
+- `bool` – True when this released the last ref and the channel was closed.
+
+###### search
+
+```python
+search(
+    query: str, sources: list[str] | None = None, limit: int | None = None
+) -> list[Citation]
+```
+
+Search the knowledge base the current user may read.
+
+Parameters:
+
+- ###### **`query`**
+
+  (`str`) – What to look for, in natural language.
+
+- ###### **`sources`**
+
+  (`list[str] | None`, default: `None` ) – Restrict the search to these connectors; None searches every source.
+
+- ###### **`limit`**
+
+  (`int | None`, default: `None` ) – Maximum number of documents to return; None uses the configured default.
+
+Returns:
+
+- `list[Citation]` – One citation per matching document, best first.
+
+Raises:
+
+- `ValueError` – If the query holds nothing to search for, or a source is not a connector name.
+- `PermissionDeniedError` – If the caller is not permitted.
+- `KnowledgeServiceError` – If the gRPC call fails.
+
+###### successful_results
+
+```python
+successful_results(operation: str, results: Iterable[Any]) -> list[Any]
+```
+
+Keep the `<Domain>Result` items of a bulk response that hold an item.
+
+Every item holding an `OperationError` is dropped and logged with its content.
+
+Parameters:
+
+- ###### **`operation`**
+
+  (`str`) – RPC name, for the log line.
+
+- ###### **`results`**
+
+  (`Iterable[Any]`) – The results of a list or batch response.
+
+Returns:
+
+- `list[Any]` – The results whose outcome is not an OperationError, in order.
+
+###### wait_for_ready
+
+```python
+wait_for_ready(deadline: float = 1.0) -> bool
+```
+
+Probe the backend via the standard gRPC Health Check service.
+
+Parameters:
+
+- ###### **`deadline`**
+
+  (`float`, default: `1.0` ) – gRPC deadline of the health check, in seconds (sent to the server).
+
+Returns:
+
+- `bool` – True if the server responded SERVING, False otherwise.
+
+#### knowledge_strategy
+
+Abstract base class for knowledge strategies.
+
+Classes:
+
+- **`KnowledgeStrategy`** – Abstract base class for knowledge strategies.
+
+##### KnowledgeStrategy
+
+```python
+KnowledgeStrategy(
+    mission_id: str,
+    setup_id: str,
+    setup_version_id: str,
+    config: dict[str, Any] | None = None,
+)
+```
+
+```
+              flowchart TD
+              digitalkin.services.knowledge.knowledge_strategy.KnowledgeStrategy[KnowledgeStrategy]
+              digitalkin.services.base_strategy.BaseStrategy[BaseStrategy]
+
+                              digitalkin.services.base_strategy.BaseStrategy --> digitalkin.services.knowledge.knowledge_strategy.KnowledgeStrategy
+                
+
+
+              click digitalkin.services.knowledge.knowledge_strategy.KnowledgeStrategy href "" "digitalkin.services.knowledge.knowledge_strategy.KnowledgeStrategy"
+              click digitalkin.services.base_strategy.BaseStrategy href "" "digitalkin.services.base_strategy.BaseStrategy"
+```
+
+Abstract base class for knowledge strategies.
+
+Defines the read-only interface onto the enterprise knowledge base a user has connected: sources are connected by the customer through the product, never by an agent, so searching is all a module can do.
+
+Methods:
+
+- **`call_connection_tool`** – Call one allowed tool, once: it may have side effects, so nothing here retries it.
+- **`check_connection_call`** – Refuse an id or a name the protocol would reject (protovalidate), before any round-trip.
+- **`close`** – Release resources held by this strategy. No-op by default.
+- **`get_connection_tools`** – The tools the user allowed on one of their connections.
+- **`normalize`** – Clamp a search request to what the protocol accepts.
+- **`search`** – Search the knowledge base the current user may read.
+- **`wait_for_ready`** – Check whether the knowledge backend is reachable.
+
+###### call_connection_tool
+
+```python
+call_connection_tool(
+    connection_id: str, tool_name: str, arguments: dict[str, Any]
+) -> ConnectionToolOutput
+```
+
+Call one allowed tool, once: it may have side effects, so nothing here retries it.
+
+Parameters:
+
+- ###### **`connection_id`**
+
+  (`str`) – The connection the tool belongs to.
+
+- ###### **`tool_name`**
+
+  (`str`) – The tool's name on the MCP server.
+
+- ###### **`arguments`**
+
+  (`dict[str, Any]`) – The tool's arguments, checked by the server against its input schema.
+
+Returns:
+
+- `ConnectionToolOutput` – What the tool answered, is_error set when the tool itself failed.
+
+Raises:
+
+- `ConnectionToolError` – If the call was refused before the tool ran; code says why.
+- `KnowledgeServiceError` – If the service could not be reached.
+
+###### check_connection_call
+
+```python
+check_connection_call(connection_id: str, tool_name: str | None = None) -> None
+```
+
+Refuse an id or a name the protocol would reject (protovalidate), before any round-trip.
+
+Parameters:
+
+- ###### **`connection_id`**
+
+  (`str`) – The connection id.
+
+- ###### **`tool_name`**
+
+  (`str | None`, default: `None` ) – The tool name, when there is one.
+
+Raises:
+
+- `ValueError` – If either is unusable; permanent, so never wrapped as a service error.
+
+###### close
+
+```python
+close() -> None
+```
+
+Release resources held by this strategy. No-op by default.
+
+###### get_connection_tools
+
+```python
+get_connection_tools(connection_id: str) -> ConnectionToolset
+```
+
+The tools the user allowed on one of their connections.
+
+Parameters:
+
+- ###### **`connection_id`**
+
+  (`str`) – The connection, as the connection_tools context entry names it.
+
+Returns:
+
+- `ConnectionToolset` – The connection's toolset, allowed tools only.
+
+Raises:
+
+- `ConnectionToolError` – If the connection cannot serve tools now (off in this mission, not ready, unknown); code says which.
+- `KnowledgeServiceError` – If the service could not be reached.
+
+###### normalize
+
+```python
+normalize(
+    query: str, sources: list[str] | None, limit: int | None
+) -> tuple[str, list[str], int]
+```
+
+Clamp a search request to what the protocol accepts.
+
+The bounds are the ones protovalidate enforces on `SearchDocumentsRequest`, applied here so a caller gets a usable answer instead of an `INVALID_ARGUMENT` round-trip.
+
+Parameters:
+
+- ###### **`query`**
+
+  (`str`) – The raw query.
+
+- ###### **`sources`**
+
+  (`list[str] | None`) – The requested connectors, if any.
+
+- ###### **`limit`**
+
+  (`int | None`) – The requested number of documents, if any.
+
+Returns:
+
+- `tuple[str, list[str], int]` – The trimmed query, the capped source list, and the bounded limit.
+
+Raises:
+
+- `ValueError` – If the query holds nothing to search for, or a source is not a connector name.
+
+###### search
+
+```python
+search(
+    query: str, sources: list[str] | None = None, limit: int | None = None
+) -> list[Citation]
+```
+
+Search the knowledge base the current user may read.
+
+The results are already restricted to what this user is allowed to see — the permission filter is compiled into the query, never applied afterwards — so a caller has nothing to filter and no identity to pass.
+
+Parameters:
+
+- ###### **`query`**
+
+  (`str`) – What to look for, in natural language.
+
+- ###### **`sources`**
+
+  (`list[str] | None`, default: `None` ) – Restrict the search to these connectors (e.g. ["google_drive"]); None searches every connected source.
+
+- ###### **`limit`**
+
+  (`int | None`, default: `None` ) – Maximum number of documents to return; None uses the configured default.
+
+Returns:
+
+- `list[Citation]` – One citation per matching document, best first. Empty when nothing matched.
+
+Raises:
+
+- `KnowledgeServiceError` – If the search could not be answered.
+
+###### wait_for_ready
+
+```python
+wait_for_ready(deadline: float = 1.0) -> bool
+```
+
+Check whether the knowledge backend is reachable.
+
+Parameters:
+
+- ###### **`deadline`**
+
+  (`float`, default: `1.0` ) – gRPC deadline of the health check, in seconds (sent to the server).
+
+Returns:
+
+- `bool` – True if ready. Default implementation always returns True.
+
 ### registry
 
 This module is responsible for handling the registry service.
@@ -103639,6 +107299,7 @@ Attributes:
 - **`filesystem`** (`type[FilesystemStrategy]`) – The filesystem service strategy class for the current mode.
 - **`graph`** (`type[GraphStrategy]`) – The graph service strategy class for the current mode.
 - **`identity`** (`type[IdentityStrategy]`) – The identity service strategy class for the current mode.
+- **`knowledge`** (`type[KnowledgeStrategy]`) – The knowledge service strategy class for the current mode.
 - **`registry`** (`type[RegistryStrategy]`) – The registry service strategy class for the current mode.
 - **`secret`** (`type[SecretStrategy]`) – The secret service strategy class for the current mode.
 - **`storage`** (`type[StorageStrategy]`) – The storage service strategy class for the current mode.
@@ -103683,6 +107344,14 @@ identity: type[IdentityStrategy]
 ```
 
 The identity service strategy class for the current mode.
+
+##### knowledge
+
+```python
+knowledge: type[KnowledgeStrategy]
+```
+
+The knowledge service strategy class for the current mode.
 
 ##### registry
 
@@ -111925,7 +115594,7 @@ Methods:
 ##### inline_refs
 
 ```python
-inline_refs(schema: dict) -> dict
+inline_refs(schema: dict, max_chars: int | None = None) -> dict
 ```
 
 Recursively resolve and inline all $ref in the schema.
@@ -111938,9 +115607,17 @@ Parameters:
 
   (`dict`) – The JSON schema to inline.
 
+- ###### **`max_chars`**
+
+  (`int | None`, default: `None` ) – Characters the inlined definitions may add up to, for a schema from a third party: definitions that each hold two $ref to the next double the result at every level. None: no bound.
+
 Returns:
 
 - `dict` – The inlined JSON schema.
+
+Raises:
+
+- `ValueError` – When the inlined definitions exceed max_chars.
 
 ##### llm_ready_schema
 

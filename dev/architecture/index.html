@@ -1423,6 +1423,34 @@
   
   
     <li class="md-nav__item">
+      <a href="../changelog/1.2.0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    1.2.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../changelog/1.1.0/" class="md-nav__link">
         
   
@@ -2640,6 +2668,10 @@ when built or subclassed, and are no longer kept equal to the services. Use the 
 <td>Knowledge graph: <code>GraphStrategy</code>; <code>GrpcGraph</code> (remote); <code>DefaultGraph</code> over <code>EmbeddedGraphDb</code>, a pyoxigraph engine (<code>embedded/</code>); the typed client <code>KnowledgeGraph</code> behind <code>context.graph</code> (<code>client/</code>); the SHACL-to-gate compiler (<code>rules/</code>)</td>
 </tr>
 <tr>
+<td><code>services/knowledge/</code></td>
+<td>The user's connected sources and MCP connections behind <code>context.knowledge</code>: <code>KnowledgeStrategy</code> (<code>search</code>, <code>get_connection_tools</code>, <code>call_connection_tool</code>); <code>GrpcKnowledge</code> (remote, the Service Provider's <code>ContextService</code>); <code>DefaultKnowledge</code> (local, an in-memory corpus, no connection)</td>
+</tr>
+<tr>
 <td><code>core/job_manager/</code></td>
 <td><code>SingleJobManager</code>: preloads and runs module instances in-process, tracks config-setup sessions apart from task slots</td>
 </tr>
@@ -2905,6 +2937,12 @@ invalidation local and still answers <code>success=true</code> (source: <code>gr
 </tbody>
 </table>
 <p><code>TaskSession.cleanup()</code> calls <code>module.stop()</code> before <code>context.cleanup()</code>; a second <code>stop()</code> is a no-op.</p>
+<p>Runtime loads outlive the turn through the mission's <code>loaded_tools</code> storage collection (<code>LoadedToolStore</code>): a tool
+module (<code>load_manager</code> action <code>tool</code>) comes back in <code>prepare()</code> through <code>rehydrate_loaded_tools()</code>; a user's connection
+(action <code>connection</code>) comes back in <code>AgnoHitlRunner.handle_agui_input</code>, before every run and resume, through
+<code>LoadManager.restore_connections()</code>, which rebuilds only the connections the run's <code>connection_tools</code> entry still
+lists. Neither adds a message to the history. <code>load_manager</code> action <code>unload_connection</code> drops a connection and its
+record.</p>
 <h3 id="42-statuses">4.2 Statuses<a class="headerlink" href="#42-statuses" title="Permanent link">¤</a></h3>
 <p><code>ModuleStatus</code>: <code>CREATED</code>, <code>STARTING</code>, <code>RUNNING</code>, <code>STOPPING</code>, <code>STOPPED</code>, <code>FAILED</code>, <code>CANCELLED</code>, <code>NOT_FOUND</code>. On the
 run path: a run that ends goes <code>CREATED → STOPPING → STOPPED</code>; a cancel sets <code>CANCELLED</code>, which <code>stop()</code> moves to
