@@ -1,6 +1,6 @@
 """Registry data models."""
 
-from enum import Enum
+from enum import Enum, StrEnum
 from typing import Any
 
 from pydantic import BaseModel, field_validator
@@ -8,7 +8,7 @@ from pydantic import BaseModel, field_validator
 from digitalkin.logger import logger
 
 
-class RegistryModuleStatus(str, Enum):
+class RegistryModuleStatus(StrEnum):
     """Module status in the registry."""
 
     UNSPECIFIED = "unspecified"
@@ -17,7 +17,7 @@ class RegistryModuleStatus(str, Enum):
     ARCHIVED = "archived"
 
 
-class RegistryModuleType(str, Enum):
+class RegistryModuleType(StrEnum):
     """Module type in the registry.
 
     Member names mirror the proto ``module.v1.ModuleType`` enum: they are looked up by
@@ -68,7 +68,7 @@ class ModuleInfo(BaseModel):
         return value
 
 
-class RegistrySetupStatus(str, Enum):
+class RegistrySetupStatus(StrEnum):
     """Setup status in the registry.
 
     Member names mirror the proto ``setup.v1.SetupStatus`` enum: they are looked up by
@@ -102,7 +102,7 @@ class RegistrySetupStatus(str, Enum):
         return cls.UNSPECIFIED
 
 
-class RegistrySortBy(str, Enum):
+class RegistrySortBy(StrEnum):
     """Sort key for registry searches.
 
     Member values are the ``PaginationRequest.order`` keys the registry accepts. UNSPECIFIED
@@ -116,7 +116,7 @@ class RegistrySortBy(str, Enum):
     UPDATED_AT = "updated_at"
 
 
-class RegistryVisibility(str, Enum):
+class RegistryVisibility(StrEnum):
     """Visibility in the registry."""
 
     UNSPECIFIED = "unspecified"

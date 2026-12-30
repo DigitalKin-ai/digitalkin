@@ -22,7 +22,7 @@ class ArchetypeModule(
     ],
     ABC,
 ):
-    """ArchetypeModule extends BaseModule to implement specific module types."""
+    """Module registered as ``ARCHETYPE``; resolves its setup's ``ToolReference`` fields before ``initialize()``."""
 
     # Archetype modules compose tools — they resolve a tool cache. See BaseModule.
     _builds_tool_cache: ClassVar[bool] = True

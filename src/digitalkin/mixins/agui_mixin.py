@@ -107,7 +107,8 @@ class AgUiRunState:
     """SDK-owned pipeline state of one task's AG-UI run.
 
     The front only renders it: ``snapshot`` replaces its state, ``update`` sends the
-    matching JSON Patch. Shape: ``run`` (status, error, heartbeatAt), ``tools`` and
+    matching JSON Patch. Shape: ``run`` (status, error, heartbeatAt), ``tools`` keyed by id
+    (name, toolDisplayName, functionDisplayName, status, subagentRunId, startedAt, error),
     ``subagents`` keyed by id (name, status, startedAt, error), ``interrupts``.
 
     It is also the single writer of the run's ``sources`` activity messages: one per owner
@@ -187,9 +188,10 @@ class AgUiRunState:
         """Title the mission once: emit a ``mission_title`` custom event and record it.
 
         A mission that has a title, or has used all its attempts, is left alone. An empty result,
-        an invalid title, a raising hook or one slower than ``mission_title_timeout`` counts as
-        one attempt; the attempt that reaches ``mission_title_attempts`` emits a null title so the
-        back knows none will come. Runs as ``title_task`` alongside the run and never raises.
+        an invalid title, a raising hook or one slower than ``mission_title_timeout`` (15 s) counts
+        as one attempt; the attempt that reaches ``mission_title_attempts`` (3) emits a null title so
+        the back knows none will come. A title, or that null, found after the run closed is neither
+        emitted nor recorded. Runs as ``title_task`` alongside the run and never raises.
 
         Args:
             context: Module context whose callbacks carry the event.
@@ -284,8 +286,7 @@ class AgUiRunState:
     def error_fields(code: RunErrorCode, fields: dict[str, Any]) -> dict[str, Any]:
         """Add the ``retryable`` hint of ``code`` to a ``RUN_ERROR``'s ``metadata``.
 
-        ``RUN_ERROR`` is a closed object in AG-UI 1.0, so the hint rides in ``metadata``, beside
-        the ``digitalkin`` key and the model labels.
+        The hint rides in ``metadata``, beside the ``digitalkin`` key and the model labels.
 
         Args:
             code: The error code; no hint is added when the SDK cannot tell.
@@ -448,8 +449,9 @@ class AgUiRunState:
         """Merge one source into ``owner``'s list and re-snapshot that list when it changed.
 
         Deduplicated on the URL without fragment; a later citation of a known URL only fills
-        the fields it lacked. Over the per-run cap, or once the run has ended, the source is
-        dropped; overlong text is truncated.
+        the fields it lacked. Over ``max_sources`` (50) per run, all owners counted, or once the
+        run has ended, the source is dropped; a title is cut to ``max_source_title_chars`` (300)
+        and a description to ``max_source_description_chars`` (1000) characters.
 
         Args:
             context: Module context whose callbacks carry the event.
@@ -540,13 +542,7 @@ class AgUiMixin:
     Each handler reads IDs from the event and emits the corresponding AG-UI event(s),
     plus the ``STATE_DELTA`` that keeps ``context.agui_run`` in sync. The adapter is
     responsible for generating IDs and managing event lifecycle (start/complete sequences).
-
-    Usage::
-
-        class MyTrigger(BaseTrigger, AgUiMixin):
-            async def execute(self, context, input_data):
-                async for event in agent.run(input_data.message, stream=True):
-                    await self.send_message(context, event)
+    ``TriggerHandler`` includes it through ``BaseMixin``.
     """
 
     def __init__(self) -> None:
@@ -594,9 +590,11 @@ class AgUiMixin:
 
         Override it in the trigger to name the mission; without an override no title task runs.
         Called as a background task on each ``RUN_STARTED`` until the mission has a title, so it
-        runs alongside the agent; ``RUN_FINISHED`` waits for it and ``RUN_ERROR`` cancels it.
+        runs alongside the agent; the ``RUN_FINISHED`` of a completed run waits for it, a HITL
+        pause does not, and ``RUN_ERROR``, a user stop or the next ``RUN_STARTED`` cancels it.
         Return None while the conversation does not say enough: after ``mission_title_attempts``
-        such runs the SDK emits a null title and stops asking.
+        (3) such runs the SDK emits a null title and stops asking. A call slower than
+        ``mission_title_timeout`` (15 s) counts as None.
 
         Args:
             context: Module context of the run being started.

@@ -1,6 +1,6 @@
 """Profiling settings for task execution and asyncio inspection."""
 
-from enum import Enum
+from enum import Enum, StrEnum
 from functools import lru_cache
 
 from pydantic import Field
@@ -16,13 +16,18 @@ class ProfilingSettings(BaseSettings):
 
     model_config = SettingsConfigDict(env_prefix="DIGITALKIN_", case_sensitive=False)
 
-    profiler: str = Field(default="none", description="Profiler backend (none, pyinstrument, yappi, viztracer)")
+    profiler: str = Field(
+        default="none", description="Profiler backend (none, pyinstrument, yappi, viztracer); any other value is none"
+    )
     profile_output_dir: str = Field(default="./profiles", description="Directory for profile output files")
-    uvloop: bool = Field(default=False, description="Enable uvloop event loop policy")
+    uvloop: bool = Field(
+        default=False,
+        description="Install the uvloop event loop policy at server import; skipped without the performance extra",
+    )
     profiler_keep_n: int = Field(default=100, description="Number of recent profile files to keep before rotation")
 
 
-class ProfilerMode(str, Enum):
+class ProfilerMode(StrEnum):
     """Profiler backend selection."""
 
     NONE = "none"

@@ -17,7 +17,7 @@ class CommunicationStrategy(BaseStrategy, ABC):
     - Tool → Tool communication
     - Any module → Any module communication
 
-    The service wraps the Module Service protocol from agentic-mesh-protocol.
+    It calls the target's ModuleService for schemas and its GatewayService for ``call_module``.
     """
 
     @abstractmethod
@@ -100,7 +100,8 @@ class CommunicationStrategy(BaseStrategy, ABC):
         """Call a remote module via its GatewayService and stream outputs.
 
         Opens a dial-back BiDi against the target's gateway (`StartStream` +
-        `Stream`). Filters ``stream.start``; stops on ``stream.end``.
+        `Stream`). Filters ``stream.start`` and heartbeats; yields ``stream.end``, or a
+        fatal ``stream.error``, then stops.
 
         Args:
             module_address: Target module's gateway host.

@@ -235,6 +235,46 @@ class TestSweeper:
         assert Rig.queued(stale_b) == [None]
         assert [registry.breaker_for(key)._failure_count for key in ("live:1", "stale-a:1", "stale-b:1")] == [0, 1, 1]
 
+    @pytest.mark.regression
+    async def test_a_reaped_call_of_an_older_epoch_does_not_extend_the_open_window(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Admitted while closed, reaped after another call's failure opened the circuit: the reap is not counted."""
+        registry = Rig.sweeping(
+            monkeypatch, DIGITALKIN_M2M_CALL_BREAKER_FAIL_MAX="1", DIGITALKIN_M2M_CALL_BREAKER_RESET_TIMEOUT_S="0.4"
+        )
+        breaker = registry.breaker_for("tgt:1")
+        old = Rig.entry("t-old", expires_in=0.15)
+        old.breaker_epoch = breaker.epoch
+        registry.register(old)
+        breaker.record_failure()
+        opened = time.monotonic()
+        await registry.start()
+        try:
+            await M2MNet.until(lambda: not registry.entries, timeout=2.0)
+            assert time.monotonic() - opened < 0.4
+            await asyncio.sleep(max(0.0, opened + 0.45 - time.monotonic()))
+            assert breaker.state == CBState.HALF_OPEN
+        finally:
+            await registry.stop()
+
+        assert Rig.queued(old) == [None]
+        assert breaker._failure_count == 1
+
+    async def test_a_reaped_call_of_the_current_epoch_is_charged(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        registry = Rig.sweeping(monkeypatch)
+        breaker = registry.breaker_for("tgt:1")
+        stale = Rig.entry("t-stale", expires_in=-1.0)
+        stale.breaker_epoch = breaker.epoch
+        registry.register(stale)
+        await registry.start()
+        try:
+            await M2MNet.until(lambda: not registry.entries, timeout=2.0)
+        finally:
+            await registry.stop()
+
+        assert (breaker._failure_count, breaker.state) == (1, CBState.CLOSED)
+
     async def test_one_tick_reaps_every_expired_entry_not_one_per_tick(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """A sweeper reaping one entry per tick would leave a backlog of dead calls behind every tick."""
         registry = Rig.sweeping(monkeypatch, DIGITALKIN_M2M_CALL_SWEEPER_INTERVAL_S="0.2")

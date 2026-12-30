@@ -5,11 +5,12 @@ import os
 import re
 import tempfile
 import uuid
-from datetime import datetime, timezone
+from datetime import UTC, datetime, timezone
 from typing import Any
 
 from agentic_mesh_protocol.filesystem.v1 import filesystem_enums_pb2
 from anyio import Path as AsyncPath
+from typing_extensions import deprecated
 
 from digitalkin.logger import logger
 from digitalkin.models.services.filesystem import FileType
@@ -24,8 +25,14 @@ from digitalkin.services.filesystem.filesystem_strategy import (
 )
 
 
+@deprecated(
+    "DefaultFilesystem is deprecated: the local strategies are no longer kept equal to the services; "
+    "use the remote strategy (GrpcFilesystem)"
+)
 class DefaultFilesystem(FilesystemStrategy):
-    """Default filesystem implementation.
+    """Deprecated: no longer kept equal to the filesystem service; use GrpcFilesystem.
+
+    Default filesystem implementation.
 
     This implementation provides a local filesystem-based storage solution
     with support for all filesystem operations defined in the strategy.
@@ -33,6 +40,8 @@ class DefaultFilesystem(FilesystemStrategy):
     A stored record is never changed in place: an update stores a new one, so a
     record already handed out keeps what it said, as with the service. As on the
     wire, an empty file is refused and a status reads ``FILE_STATUS_<NAME>``.
+    Each instance writes to its own new temporary directory, and every upload is stamped
+    with the mission context, so a SETUP context finds no file.
     """
 
     def __init__(self, mission_id: str, setup_id: str, setup_version_id: str) -> None:
@@ -131,7 +140,7 @@ class DefaultFilesystem(FilesystemStrategy):
         logger.debug("Filtering db with filters: %s", filters)
         status = (filters.status or "").upper().removeprefix("FILE_STATUS_")
         created_after, created_before, updated_after, updated_before = (
-            None if bound is None else bound.replace(tzinfo=bound.tzinfo or timezone.utc)
+            None if bound is None else bound.replace(tzinfo=bound.tzinfo or UTC)
             for bound in (filters.created_after, filters.created_before, filters.updated_after, filters.updated_before)
         )
         # TODO(validate): FS-LOCAL-CONTEXT a mission or setup context lists and reads the files of that owner only
@@ -239,14 +248,14 @@ class DefaultFilesystem(FilesystemStrategy):
                     visibility=Visibility.PRIVATE if file.visibility is Visibility.UNSPECIFIED else file.visibility,
                 )
 
-                now = datetime.now(timezone.utc)
+                now = datetime.now(UTC)
                 self.times[file_id] = (self.times.get(file_id, (now, now))[0], now)
                 self.db[file_id] = file_data
                 uploaded_files.append(file_data)
                 total_uploaded += 1
                 # TODO(validate): FS-LOCAL-STATUS-PREFIX local records report FILE_STATUS_* like GrpcFilesystem
                 logger.debug("[VALIDATE FS-LOCAL-STATUS-PREFIX] Uploaded file %s as %s", file_id, file_data.status)
-            except Exception as e:  # Exception in loop: per-file error isolation in batch upload # ruff: ignore[try-except-in-loop]
+            except Exception as e:  # Exception in loop: per-file error isolation in batch upload
                 logger.exception("Error uploading file %s: %s", file.name, e)
                 total_failed += 1
                 if len(files) == 1:
@@ -527,7 +536,7 @@ class DefaultFilesystem(FilesystemStrategy):
             )
             updated_file = existing_file.model_copy(update=changes)
             self.db[file_id] = updated_file
-            self.times[file_id] = (self.times[file_id][0], datetime.now(timezone.utc))
+            self.times[file_id] = (self.times[file_id][0], datetime.now(UTC))
 
         except Exception as e:
             msg = f"Error updating file {file_id}: {e!s}"
@@ -600,7 +609,7 @@ class DefaultFilesystem(FilesystemStrategy):
                             del self.times[file_id]
                         else:
                             self.db[file_id] = file_data.model_copy(update={"status": "FILE_STATUS_DELETED"})
-                            self.times[file_id] = (self.times[file_id][0], datetime.now(timezone.utc))
+                            self.times[file_id] = (self.times[file_id][0], datetime.now(UTC))
                         results[file_id] = True
                         total_deleted += 1
                     else:

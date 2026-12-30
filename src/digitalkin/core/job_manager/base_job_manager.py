@@ -7,7 +7,7 @@ from typing import Any, Generic
 from digitalkin.core.task_manager.base_task_manager import BaseTaskManager
 from digitalkin.core.task_manager.task_session import TaskSession
 from digitalkin.models.module.module import ModuleCodeModel
-from digitalkin.models.module.module_types import DataModel, InputModelT, OutputModelT, SetupModelT
+from digitalkin.models.module.module_types import InputModelT, OutputModelT, SetupModelT
 from digitalkin.models.services.services import ServicesMode
 from digitalkin.modules._base_module import BaseModule
 from digitalkin.services.services_config import ServicesConfig
@@ -33,7 +33,7 @@ class BaseJobManager(abc.ABC, Generic[InputModelT, OutputModelT, SetupModelT]):
 
         Args:
             module_class: The class of the module to be managed.
-            services_mode: The mode of operation for the services (e.g., ASYNC or SYNC).
+            services_mode: The mode of operation for the services (LOCAL or REMOTE).
             task_manager: The task manager instance to use for task lifecycle management.
         """
         self.module_class = module_class
@@ -79,20 +79,20 @@ class BaseJobManager(abc.ABC, Generic[InputModelT, OutputModelT, SetupModelT]):
         """
         await self._task_manager.create_task(task_id, mission_id, module, coro, **kwargs)
 
-    async def cancel_task(self, task_id: str, mission_id: str, timeout: float | None = None) -> bool:
+    async def cancel_task(self, task_id: str, mission_id: str, grace_period: float | None = None) -> bool:
         """Cancel a task.
 
         Args:
             task_id: Unique identifier for the task.
             mission_id: Mission identifier.
-            timeout: Optional timeout in seconds of each of the two waits (graceful, then forced), so the call
+            grace_period: Optional seconds of each of the two waits (graceful, then forced), so the call
                 lasts at most twice this.
 
         Returns:
             bool: True if the task ended and its session and slot were released; False if it still runs after
                 the forced cancel (it swallows the cancel): its session and slot stay until its own end.
         """
-        return await self._task_manager.cancel_task(task_id, mission_id, timeout)
+        return await self._task_manager.cancel_task(task_id, mission_id, grace_period)
 
     async def send_signal(self, task_id: str, mission_id: str, signal_type: str, payload: dict) -> bool:
         """Send signal to a task.
@@ -108,9 +108,9 @@ class BaseJobManager(abc.ABC, Generic[InputModelT, OutputModelT, SetupModelT]):
         """
         return await self._task_manager.send_signal(task_id, mission_id, signal_type, payload)
 
-    async def shutdown(self, mission_id: str, timeout: float = 30.0) -> None:
+    async def shutdown(self, mission_id: str, grace_period: float = 30.0) -> None:
         """Shutdown all tasks."""
-        await self._task_manager.shutdown(mission_id, timeout)
+        await self._task_manager.shutdown(mission_id, grace_period)
 
     @abc.abstractmethod
     async def start(self) -> None:
@@ -125,34 +125,6 @@ class BaseJobManager(abc.ABC, Generic[InputModelT, OutputModelT, SetupModelT]):
 
         Default no-op. Subclasses with external connections override.
         """
-
-    @staticmethod
-    async def job_specific_callback(
-        callback: Callable[[str, DataModel | ModuleCodeModel], Coroutine[Any, Any, None]],
-        job_id: str,
-    ) -> Callable[[DataModel | ModuleCodeModel], Coroutine[Any, Any, None]]:
-        """Generate a job-specific callback function.
-
-        Args:
-            callback: The callback function to be executed when the job completes.
-            job_id: The unique identifier of the job.
-
-        Returns:
-            Callable: A wrapped callback function that includes the job ID.
-        """
-
-        def callback_wrapper(output_data: DataModel | ModuleCodeModel) -> Coroutine[Any, Any, None]:
-            """Wrapper for the callback function.
-
-            Args:
-                output_data: The output data produced by the job.
-
-            Returns:
-                Coroutine: The wrapped callback function.
-            """
-            return callback(job_id, output_data)
-
-        return callback_wrapper
 
     @abc.abstractmethod
     async def generate_config_setup_module_response(self, job_id: str) -> SetupModelT | ModuleCodeModel:
@@ -212,10 +184,10 @@ class BaseJobManager(abc.ABC, Generic[InputModelT, OutputModelT, SetupModelT]):
         mission_id: str,
         setup_id: str,
         setup_version_id: str,
+        callback: Callable,
         request_metadata: dict[str, str] | None = None,
         job_id: str | None = None,
         tool_cache: Any = None,
-        callback: Callable | None = None,
         setup: Any = None,
         invalidate_setup: Callable[[], None] | None = None,
     ) -> tuple[Any, str, Callable]:

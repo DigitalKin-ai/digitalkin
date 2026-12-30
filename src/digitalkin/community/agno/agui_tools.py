@@ -8,8 +8,8 @@ by the agent process. :class:`AguiTools` exposes them to an Agno agent as
 instead of executing an entrypoint, letting the caller stream the tool-call
 events to the front and resume later.
 
-See ``examples/`` and the :class:`~digitalkin.community.agno.AgnoHitlRunner`
-docstring for end-to-end usage.
+See :class:`~digitalkin.community.agno.toolkits.DefaultToolkits` and
+:class:`~digitalkin.community.agno.AgnoHitlRunner` for end-to-end usage.
 """
 
 from __future__ import annotations

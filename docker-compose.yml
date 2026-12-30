@@ -21,24 +21,12 @@ services:
       timeout: 3s
       retries: 5
 
-  tests-toxiproxy:
-    profiles: ["chaos"]
-    image: ghcr.io/shopify/toxiproxy:2.9.0
-    ports:
-      - "8474:8474"
-      - "26379:26379"
-    networks:
-      - services-network
-    depends_on:
-      tests-redis:
-        condition: service_healthy
-
   tests:
     build:
       context: .
       dockerfile: docker/Dockerfile.test
       args:
-        PYTHON_VERSION: ${PYTHON_VERSION:-3.10}
+        PYTHON_VERSION: ${PYTHON_VERSION:-3.11}
     networks:
       - services-network
     environment:

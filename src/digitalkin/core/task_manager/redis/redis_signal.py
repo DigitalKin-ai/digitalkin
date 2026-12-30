@@ -124,7 +124,8 @@ class SharedRedisListener:
         """Store session + task refs; sub-millisecond, never awaits.
 
         Raises:
-            RuntimeError: If max registered tasks is exceeded or ``start()`` was never called.
+            RuntimeError: When ``DIGITALKIN_SIGNAL_MAX_TASKS`` tasks (defaults to 10000) are registered, or the
+                listener is not running (``start()`` never called, or its loop ended).
         """
         if self._listen_task is None or self._listen_task.done():
             msg = "SharedRedisListener.register called before start()"

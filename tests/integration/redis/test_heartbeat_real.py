@@ -12,7 +12,7 @@ from __future__ import annotations
 import asyncio
 import itertools
 import time
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
@@ -180,6 +180,63 @@ class TestSilentTask:
         error = frames[3][2]["root"]
         assert (error["code"], error["fatal"]) == (StreamErrorCode.STREAM_IDLE_TIMEOUT.value, True)
         assert 0.6 <= elapsed < 2.0
+
+
+@pytest.mark.lifecycle
+class TestBeatBeforeTheTask:
+    """The dial-back idle guard runs from the seed: a run slow to resolve its setup beats like a silent task."""
+
+    @staticmethod
+    def slow_setup(stack: SdkStack, delay: float, failure: Exception | None = None) -> None:
+        """Answer the setup lookup ``delay`` seconds late, or fail it then with ``failure``."""
+        resolve = stack.setup.resolve_setup
+
+        async def resolve_setup(setup_id: str, mission_id: str) -> Any:
+            await asyncio.sleep(delay)
+            if failure is not None:
+                raise failure
+            return await resolve(setup_id, mission_id)
+
+        stack.setup.resolve_setup = resolve_setup  # type: ignore[method-assign]
+
+    async def test_beats_carry_a_slow_setup_past_the_dial_back_idle_guard(
+        self, redis_client: RedisClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _Timers.fast(monkeypatch, heartbeat_s="0.15")
+        query = {"root": {"protocol": "rt_emit", "count": 1}}
+        async with SdkStack.running(redis_client) as stack, Consumer.serving(query) as consumer:
+            self.slow_setup(stack, 1.5)  # two and a half times the 0.6 s guard
+            await stack.run_to_end("slow-setup", consumer)
+            entries = await Wire.entries(redis_client, "slow-setup")
+
+        pushed = consumer.protocols()
+        assert pushed[0] == "stream.start"
+        assert pushed[-2:] == ["rt_chunk", "stream.end"]
+        assert set(pushed[1:-2]) == {"stream.heartbeat"}
+        assert 6 <= len(pushed) - 3 <= 11
+        assert consumer.seqs() == list(range(1, len(pushed) + 1))
+        assert [p for _, p, _ in entries][-1] == "<eos>"
+
+    async def test_a_setup_that_fails_after_beating_ends_on_its_error_and_beats_no_more(
+        self, redis_client: RedisClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _Timers.fast(monkeypatch, heartbeat_s="0.15")
+        query = {"root": {"protocol": "rt_emit", "count": 1}}
+        async with SdkStack.running(redis_client) as stack, Consumer.serving(query) as consumer:
+            self.slow_setup(stack, 0.5, RuntimeError("setup backend exploded"))
+            await stack.run_to_end("slow-fail", consumer)
+            length_at_end = await redis_client.xlen("task:slow-fail:stream")
+            await asyncio.sleep(0.5)
+            length_later = await redis_client.xlen("task:slow-fail:stream")
+
+        pushed = consumer.protocols()
+        assert pushed[0] == "stream.start"
+        assert pushed[-2:] == ["stream.error", "stream.end"]
+        assert set(pushed[1:-2]) == {"stream.heartbeat"}
+        assert len(pushed) >= 5
+        error = consumer.frames[-2][2]["root"]
+        assert (error["code"], error["fatal"]) == (StreamErrorCode.MODULE_RUNTIME_ERROR.value, True)
+        assert length_later == length_at_end
 
 
 @pytest.mark.regression

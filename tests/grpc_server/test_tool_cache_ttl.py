@@ -16,7 +16,6 @@ from typing import TYPE_CHECKING, Any
 import grpc
 import pytest
 
-from digitalkin.core.resilience.bulkhead import Bulkhead
 from digitalkin.grpc_servers import module_servicer as module_servicer_module
 from digitalkin.grpc_servers.module_server import ModuleServer
 from digitalkin.grpc_servers.module_servicer import ModuleServicer
@@ -305,7 +304,6 @@ class _Caches:
         self.clean_model: Any = None
         self.channel: Any = None
         self.breaker: Any = None
-        self.bulkhead: Any = None
 
     async def seed(self) -> None:
         for setup_id in ("setups:a", "setups:b"):
@@ -320,7 +318,6 @@ class _Caches:
         wrapper = GrpcClientWrapper()
         self.channel = wrapper._init_channel(ProbeServer.config(50071))
         self.breaker = CircuitBreaker.get_or_create("StorageService")
-        self.bulkhead = Bulkhead.for_service("StorageService")
 
     async def surviving(self) -> set[str]:
         alive = set()
@@ -339,8 +336,6 @@ class _Caches:
             alive.add("channels")
         if CircuitBreaker.get_or_create("StorageService") is self.breaker:
             alive.add("breakers")
-        if Bulkhead.for_service("StorageService") is self.bulkhead:
-            alive.add("bulkheads")
         return alive
 
 
@@ -352,7 +347,6 @@ async def caches(servicer: ModuleServicer) -> AsyncIterator[_Caches]:
     await seeded.seed()
     yield seeded
     await GrpcClientWrapper.close_all_cached_channels()
-    Bulkhead.clear_all()
     ProbeModule.clear_shared()
 
 
@@ -362,7 +356,7 @@ class TestInvalidationScopes:
 
     EVERYTHING = frozenset({
         "setup:a", "setup:b", "inflight:a", "inflight:b", "tools:a", "tools:b",
-        "shared", "models", "channels", "breakers", "bulkheads",
+        "shared", "models", "channels", "breakers",
     })  # fmt: skip
 
     @pytest.mark.parametrize(
@@ -375,7 +369,7 @@ class TestInvalidationScopes:
             ("SETUP", "setups:unknown", set()),
             ("SHARED", "setups:a", {"shared"}),
             ("MODELS", "setups:a", {"models"}),
-            ("CHANNELS", "", {"channels", "breakers", "bulkheads"}),
+            ("CHANNELS", "", {"channels", "breakers"}),
             ("ALL", "setups:a", set(EVERYTHING)),
             ("ALL", "", set(EVERYTHING)),
             ("setup", "setups:a", set()),

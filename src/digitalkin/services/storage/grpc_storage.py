@@ -1,4 +1,4 @@
-"""This module implements the default storage strategy."""
+"""gRPC client strategy for the storage service."""
 
 import datetime as dt
 from typing import Any
@@ -146,8 +146,8 @@ class GrpcStorage(StorageStrategy, GrpcClientWrapper, GrpcErrorHandlerMixin):
         logger.debug("[VALIDATE STORAGE-INT-ROUNDTRIP] read %s:%s with whole numbers as int", coll, rid)
 
         # Timestamps are UTC instants: read them as aware datetimes, like DefaultStorage and the rest of the SDK
-        creation_date = proto.created_at.ToDatetime(tzinfo=dt.timezone.utc) if proto.HasField("created_at") else None
-        update_date = proto.updated_at.ToDatetime(tzinfo=dt.timezone.utc) if proto.HasField("updated_at") else None
+        creation_date = proto.created_at.ToDatetime(tzinfo=dt.UTC) if proto.HasField("created_at") else None
+        update_date = proto.updated_at.ToDatetime(tzinfo=dt.UTC) if proto.HasField("updated_at") else None
         # TODO(validate): STORAGE-UTC-DATES creation_date/update_date of a gRPC record are UTC-aware, not naive
         logger.debug("[VALIDATE STORAGE-UTC-DATES] read %s:%s dates as UTC-aware", coll, rid)
 
@@ -377,7 +377,8 @@ class GrpcStorage(StorageStrategy, GrpcClientWrapper, GrpcErrorHandlerMixin):
         """Delete a document via gRPC scoped to a specific context.
 
         Returns:
-            bool: True if the record was deleted, False otherwise.
+            bool: True if the record was deleted; False when it is absent or the call fails (timeout,
+                open circuit), logged and never raised.
 
         Raises:
             PermissionDeniedError: If the service rejects the call with PERMISSION_DENIED.
@@ -434,10 +435,11 @@ class GrpcStorage(StorageStrategy, GrpcClientWrapper, GrpcErrorHandlerMixin):
     ) -> tuple[list[StorageRecord], int | None]:
         """List one page of a collection via gRPC, its end decided from the page the service cut.
 
-        A result holding an OperationError, or a record failing validation, is logged with its
-        content and left out; it still counts in the page, so a page this client could not read
-        at all does not end the listing. The listing ends at the total the service counts, or,
-        when the service leaves that total at 0, at the first page shorter than the limit.
+        A result holding an OperationError, or a record failing validation, is logged by identifier
+        (a record with its size and the reason, never its data) and left out; it still counts in the
+        page, so a page this client could not read at all does not end the listing. The listing ends
+        at the total the service counts, or, when the service leaves that total at 0, at the first
+        page shorter than the limit.
 
         Returns:
             The records read, and the offset of the next page (None when the service has no more).

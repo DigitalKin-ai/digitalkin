@@ -2,11 +2,9 @@
 
 from __future__ import annotations
 
-import asyncio
 from typing import TYPE_CHECKING
 
 from digitalkin.logger import logger
-from digitalkin.models.settings.queue import get_queue_settings
 
 if TYPE_CHECKING:
     from digitalkin.models.module.tool_cache import ToolCache
@@ -78,37 +76,3 @@ class ModuleFactory:
             request_metadata=request_metadata,
             tool_cache=tool_cache,
         )
-
-
-class QueueFactory:
-    """Factory for creating asyncio queues with consistent configuration."""
-
-    @staticmethod
-    def create_bounded_queue(maxsize: int | None = None) -> asyncio.Queue:
-        """Create a bounded asyncio queue with standard configuration.
-
-        Args:
-            maxsize: Maximum queue size. ``None`` uses QueueSettings.max_size
-                (default 1000); 0 means unlimited.
-
-        Returns:
-            Bounded asyncio.Queue instance
-
-        Raises:
-            ValueError: If maxsize is negative
-
-        Example:
-            queue = QueueFactory.create_bounded_queue()
-            # or with custom size
-            queue = QueueFactory.create_bounded_queue(maxsize=500)
-            # unlimited queue
-            queue = QueueFactory.create_bounded_queue(maxsize=0)
-        """
-        if maxsize is None:
-            maxsize = get_queue_settings().max_size
-        if maxsize < 0:
-            msg = "maxsize must be >= 0"
-            raise ValueError(msg)
-
-        logger.debug("Creating bounded queue with maxsize: %d", maxsize)
-        return asyncio.Queue(maxsize=maxsize)

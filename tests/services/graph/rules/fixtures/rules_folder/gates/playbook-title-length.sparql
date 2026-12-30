@@ -1,0 +1,14 @@
+# @id TELOS-TITLE-LENGTH
+# @version 1
+# @kind gate
+# @severity warn
+# @class local
+# @code PLAYBOOK_SHORT_TITLE
+# @message A playbook title should have at least 3 characters.
+PREFIX tl: <http://example.org/telos/>
+SELECT ?focus ?title WHERE {
+  GRAPH {{data}} {
+    $focus a tl:Playbook ; tl:title ?title .
+    FILTER(STRLEN(?title) < 3)
+  }
+}

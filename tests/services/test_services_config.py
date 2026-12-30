@@ -24,13 +24,14 @@ from digitalkin.models.settings.utils.channel import ControlFlow, SecurityMode
 from digitalkin.services.communication import DefaultCommunication, GrpcCommunication
 from digitalkin.services.cost import DefaultCost, GrpcCost
 from digitalkin.services.filesystem import DefaultFilesystem, GrpcFilesystem
+from digitalkin.services.graph import DefaultGraph, GrpcGraph
 from digitalkin.services.identity import DefaultIdentity
 from digitalkin.services.registry import DefaultRegistry, GrpcRegistry
 from digitalkin.services.secret import DefaultSecret, GrpcSecret
 from digitalkin.services.services_config import ServicesConfig
 from digitalkin.services.services_models import ServicesStrategy
 from digitalkin.services.storage import DefaultStorage, GrpcStorage
-from digitalkin.services.task_manager.default_task_manager import DefaultTaskManager
+from digitalkin.services.task_manager.task_manager_strategy import TaskManagerStrategy
 from digitalkin.services.user_profile import DefaultUserProfile, GrpcUserProfile
 from digitalkin.utils.env_manager import EnvManager
 
@@ -50,6 +51,7 @@ class Wiring:
         ("cost", DefaultCost, GrpcCost),
         ("registry", DefaultRegistry, GrpcRegistry),
         ("filesystem", DefaultFilesystem, GrpcFilesystem),
+        ("graph", DefaultGraph, GrpcGraph),
         ("identity", DefaultIdentity, DefaultIdentity),
         ("communication", DefaultCommunication, GrpcCommunication),
         ("user_profile", DefaultUserProfile, GrpcUserProfile),
@@ -103,6 +105,19 @@ class CloseLedger:
             table[name] = ServicesStrategy(local=recording, remote=recording)
         return table
 
+    def task_manager(self) -> TaskManagerStrategy:
+        """The job manager's shared signal transport; its ``close()`` is recorded as ``task_manager``."""
+        ledger = self
+
+        class RecordingTaskManager(TaskManagerStrategy):
+            async def send_signal(self, task_id: str, data: dict[str, Any]) -> dict[str, Any]:
+                return data
+
+            async def close(self) -> None:
+                ledger.closed.append("task_manager")
+
+        return RecordingTaskManager()
+
     def context(self, config: ServicesConfig, ids: tuple[str, str, str], **extra: Any) -> ModuleContext:
         """A real ``ModuleContext`` holding one strategy per service, built as ``BaseModule`` builds it."""
         return ModuleContext(
@@ -139,6 +154,7 @@ class TestStrategyTable:
             "cost": config.cost,
             "registry": config.registry,
             "filesystem": config.filesystem,
+            "graph": config.graph,
             "identity": config.identity,
             "communication": config.communication,
             "user_profile": config.user_profile,
@@ -148,7 +164,7 @@ class TestStrategyTable:
         assert (strategy.mission_id, strategy.setup_id, strategy.setup_version_id) == Wiring.IDS
         await strategy.close()
 
-    def test_the_valid_names_are_the_eight_documented_services(self) -> None:
+    def test_the_valid_names_are_the_nine_documented_services(self) -> None:
         assert ServicesConfig.valid_strategy_names() == {row[0] for row in Wiring.TABLE}
 
 
@@ -176,7 +192,7 @@ class TestOverridesAndRefusals:
             local.init_strategy("telemetry", *Wiring.IDS)
 
     @pytest.mark.parametrize("name", ["", "costs", "Cost", "task_manager", "setup"])
-    def test_a_name_outside_the_eight_services_is_refused(self, name: str) -> None:
+    def test_a_name_outside_the_nine_services_is_refused(self, name: str) -> None:
         """``task_manager`` and ``setup`` are context attributes but live outside ``ServicesConfig``."""
         config = ServicesConfig(services_config_params=Wiring.params())
 
@@ -492,23 +508,22 @@ class TestClosing:
         """The pipeline of ``BaseModule``: strategies from ``init_strategy``, ``borrowed`` from the config."""
         ledger = CloseLedger()
         config = ServicesConfig(ledger.strategies(), Wiring.params(), ServicesMode.LOCAL)
-        signals = DefaultTaskManager()
-        await signals.send_signal("tasks:1", {"action": "start"})
+        signals = ledger.task_manager()
         first = ledger.context(config, Wiring.IDS, borrowed=config._stateless_strategies, task_manager=signals)
         second = ledger.context(config, Wiring.OTHER_IDS, borrowed=config._stateless_strategies, task_manager=signals)
 
         await first.cleanup()
 
-        assert sorted(ledger.closed) == ["cost", "filesystem", "identity", "secret", "storage", "user_profile"]
+        assert sorted(ledger.closed) == ["cost", "filesystem", "graph", "identity", "secret", "storage", "user_profile"]
         assert second.registry is first.registry
         assert second.communication is first.communication
-        assert dict(signals._signals) == {"tasks:1": {"action": "start"}}
 
         await second.cleanup()
         await config.update_mode(ServicesMode.LOCAL)
 
         assert sorted(ledger.closed) == sorted(
-            2 * ["cost", "filesystem", "identity", "secret", "storage", "user_profile"] + ["communication", "registry"]
+            2 * ["cost", "filesystem", "graph", "identity", "secret", "storage", "user_profile"]
+            + ["communication", "registry"]
         )
 
     async def test_one_strategy_failing_to_close_does_not_leak_the_others(self) -> None:
@@ -520,21 +535,18 @@ class TestClosing:
         with patch("digitalkin.models.module.module_context.logger") as log:
             await context.cleanup()
 
-        assert sorted(ledger.closed) == ["cost", "filesystem", "identity", "secret", "storage", "user_profile"]
+        assert sorted(ledger.closed) == ["cost", "filesystem", "graph", "identity", "secret", "storage", "user_profile"]
         assert sorted(call.args for call in log.exception.call_args_list) == [
             ("Error closing %s", "RecordingDefaultCost"),
             ("Error closing %s", "RecordingDefaultStorage"),
         ]
 
-    async def test_a_context_borrowing_nothing_closes_all_eight_services_but_never_the_task_manager(self) -> None:
+    async def test_a_context_borrowing_nothing_closes_all_nine_services_but_never_the_task_manager(self) -> None:
         """``task_manager`` belongs to the job manager: a task cleanup closing it would cut every other task off."""
         ledger = CloseLedger()
         config = ServicesConfig(ledger.strategies(), Wiring.params(), ServicesMode.LOCAL)
-        signals = DefaultTaskManager()
-        await signals.send_signal("tasks:1", {"action": "start"})
-        context = ledger.context(config, Wiring.IDS, task_manager=signals)
+        context = ledger.context(config, Wiring.IDS, task_manager=ledger.task_manager())
 
         await context.cleanup()
 
         assert sorted(ledger.closed) == sorted(row[0] for row in Wiring.TABLE)
-        assert dict(signals._signals) == {"tasks:1": {"action": "start"}}

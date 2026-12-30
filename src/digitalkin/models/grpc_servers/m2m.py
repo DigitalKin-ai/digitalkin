@@ -19,4 +19,6 @@ class _M2MCallEntry(BaseModel):
     target_key: str
     setup_id: str = ""
     mission_id: str = ""
+    # Epoch of the target's breaker when the call was admitted: a reap after a state change is not counted.
+    breaker_epoch: int | None = None
     extra: dict[str, Any] = Field(default_factory=dict)

@@ -10,7 +10,7 @@ Run it over this package, plus a module's own settings package when it has one::
     python -m digitalkin.utils.env_template --package digitalkin.models.settings \
         --output .env.exemple
     python -m digitalkin.utils.env_template --package digitalkin.models.settings \
-        --minimum --output .env.minimum.exemple
+        --minimum --output .env.minimum
 
 Mark the variables a deployment must set with
 ``Field(..., json_schema_extra={"env_required": True})``; ``--minimum`` keeps

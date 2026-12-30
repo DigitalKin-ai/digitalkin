@@ -6,7 +6,7 @@ used across different AI frameworks (Agno, LangChain, custom agents, etc.).
 
 from __future__ import annotations
 
-from enum import Enum
+from enum import Enum, StrEnum
 from typing import Any, ClassVar, Literal
 
 from pydantic import BaseModel, Field, HttpUrl
@@ -14,7 +14,7 @@ from pydantic import BaseModel, Field, HttpUrl
 from digitalkin.models.events.run_error_code import RunErrorCode
 
 
-class AgentRunEvent(str, Enum):
+class AgentRunEvent(StrEnum):
     """Agent run event types."""
 
     RUN_STARTED = "run_started"
@@ -268,7 +268,11 @@ class CustomEvent(BaseAgentRunEvent):
 
 
 class SourceCitation(BaseModel):
-    """A source the agent used to answer; ``url``/``title`` mirror agno's ``UrlCitation``."""
+    """A source the agent used to answer; ``url``/``title`` mirror agno's ``UrlCitation``.
+
+    ``url`` is http or https; a run keeps at most 300 characters of ``title`` and 1000 of
+    ``description`` (``DIGITALKIN_AGUI_MAX_SOURCE_TITLE_CHARS`` / ``_DESCRIPTION_CHARS``).
+    """
 
     url: HttpUrl = Field(..., description="Link to the source")
     title: str | None = Field(default=None, description="Short label of the source")
@@ -283,7 +287,7 @@ class SourceCitationEvent(CustomEvent):
 
 
 class MissionTitle(BaseModel):
-    """Title proposed for the current mission."""
+    """Title proposed for the current mission; an empty string is refused (``ValidationError``)."""
 
     title: str | None = Field(
         ..., min_length=1, description="Mission title, null when every attempt found too little context"

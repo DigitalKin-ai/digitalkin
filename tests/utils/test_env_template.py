@@ -874,8 +874,7 @@ class TestSdkTemplates:
         live, commented = self.assignments(rendered)
         for name in (*live, *commented):
             monkeypatch.delenv(name, raising=False)
-        # BulkheadServiceSettings takes its prefix as a constructor argument: nothing to instantiate bare.
-        classes = [c for c in EnvTemplate._settings_classes([self.PACKAGE]) if c.__name__ != "BulkheadServiceSettings"]
+        classes = EnvTemplate._settings_classes([self.PACKAGE])
         defaults = {settings_class: settings_class().model_dump() for settings_class in classes}
 
         for name, value in dotenv_values(stream=io.StringIO(rendered)).items():

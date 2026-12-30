@@ -26,7 +26,7 @@ class LiteLLMSettings(BaseSettings):
     )
     prompt_cache_ttl: Literal["", "5m", "1h"] = Field(
         default="",
-        description="Anthropic prompt-cache TTL on the cache markers (1h); empty keeps the provider's 5 minutes.",
+        description="Anthropic prompt-cache TTL on the cache markers, '5m' or '1h'; empty sends none (provider's 5m).",
     )
 
 

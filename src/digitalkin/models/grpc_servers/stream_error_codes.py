@@ -1,17 +1,17 @@
 """Stable codes for in-band ``stream.error`` sentinels.
 
-Every code identifies a distinct failure point in the dial-back protocol.
 Consumers can switch on the code without parsing the free-form ``message``
-field; bench/observability tools aggregate by code.
+field; bench/observability tools aggregate by code. ``NOT_FOUND`` covers both an
+unknown setup and an unknown task.
 """
 
 from __future__ import annotations
 
-from enum import Enum
+from enum import Enum, StrEnum
 
 
-class StreamErrorCode(str, Enum):
-    """Codes carried in ``stream.error.code``; append-only."""
+class StreamErrorCode(StrEnum):
+    """Codes carried in ``stream.error.code``; a value is never renamed or given another meaning."""
 
     DIAL_BACK_UNREACHABLE = "DIAL_BACK_UNREACHABLE"
     DIAL_BACK_RPC_ERROR = "DIAL_BACK_RPC_ERROR"
@@ -23,7 +23,6 @@ class StreamErrorCode(str, Enum):
     MODULE_RUNTIME_ERROR = "MODULE_RUNTIME_ERROR"
     INPUT_VALIDATION_ERROR = "INPUT_VALIDATION_ERROR"
     SETUP_VALIDATION_ERROR = "SETUP_VALIDATION_ERROR"
-    BACKPRESSURE_TIMEOUT = "BACKPRESSURE_TIMEOUT"
     SETUP_ACCESS_DENIED = "SETUP_ACCESS_DENIED"
     INVALID_ARGUMENT = "INVALID_ARGUMENT"
     NOT_FOUND = "NOT_FOUND"

@@ -367,9 +367,12 @@ class TestTimeout:
         gate = Gate(parties=0)
 
         with pytest.raises(asyncio.TimeoutError):
-            await DynamicSchemaResolver.resolve(
-                {"fast": lambda: 1, "slow": gate.hanging("slow"), "slower": gate.hanging("slower")}, timeout=0.05
-            )
+            async with asyncio.timeout(0.05):
+                await DynamicSchemaResolver.resolve({
+                    "fast": lambda: 1,
+                    "slow": gate.hanging("slow"),
+                    "slower": gate.hanging("slower"),
+                })
 
         assert sorted(gate.cancelled) == ["slow", "slower"]
 
@@ -384,22 +387,24 @@ class TestTimeout:
             return "late"
 
         with pytest.raises(asyncio.TimeoutError):
-            await DynamicSchemaResolver.resolve({"fast": lambda: 1, "late": late}, timeout=0.05)
+            async with asyncio.timeout(0.05):
+                await DynamicSchemaResolver.resolve({"fast": lambda: 1, "late": late})
 
-        result = await DynamicSchemaResolver.resolve_safe({"fast": lambda: 1, "late": late}, timeout=0.05)
+        result = await DynamicSchemaResolver.resolve_safe({"fast": lambda: 1, "late": late}, budget=0.05)
 
         assert result.values == {"fast": 1}
         assert list(result.errors) == ["late"]
         assert isinstance(result.errors["late"], asyncio.TimeoutError)
 
     async def test_zero_is_a_timeout_not_the_absence_of_one(self) -> None:
-        """``timeout=0`` is falsy: a truthiness check would wait for the fetcher forever."""
+        """``budget=0`` is falsy: a truthiness check would wait for the fetcher forever."""
         gate = Gate(parties=0)
 
         with pytest.raises(asyncio.TimeoutError):
-            await DynamicSchemaResolver.resolve({"slow": gate.hanging("slow")}, timeout=0)
+            async with asyncio.timeout(0):
+                await DynamicSchemaResolver.resolve({"slow": gate.hanging("slow")})
 
-        result = await DynamicSchemaResolver.resolve_safe({"slow": gate.hanging("slow")}, timeout=0)
+        result = await DynamicSchemaResolver.resolve_safe({"slow": gate.hanging("slow")}, budget=0)
         assert result.values == {}
         assert isinstance(result.errors["slow"], asyncio.TimeoutError)
 
@@ -409,7 +414,7 @@ class TestTimeout:
             return "done"
 
         assert await DynamicSchemaResolver.resolve({"key": fetcher}) == {"key": "done"}
-        assert await DynamicSchemaResolver.resolve({"key": fetcher}, timeout=5) == {"key": "done"}
+        assert (await DynamicSchemaResolver.resolve_safe({"key": fetcher}, budget=5)).values == {"key": "done"}
 
     async def test_resolve_safe_tells_timeouts_from_failures_and_successes(self) -> None:
         gate = Gate(parties=0)
@@ -424,7 +429,7 @@ class TestTimeout:
             return "fast"
 
         result = await DynamicSchemaResolver.resolve_safe(
-            {"slow": gate.hanging("slow"), "bad": failing, "fast": fast, "sync": lambda: 7}, timeout=0.1
+            {"slow": gate.hanging("slow"), "bad": failing, "fast": fast, "sync": lambda: 7}, budget=0.1
         )
 
         assert result.values == {"fast": "fast", "sync": 7}
@@ -438,9 +443,7 @@ class TestTimeout:
     async def test_resolve_safe_with_only_timeouts_is_a_total_failure(self) -> None:
         gate = Gate(parties=0)
 
-        result = await DynamicSchemaResolver.resolve_safe(
-            {"a": gate.hanging("a"), "b": gate.hanging("b")}, timeout=0.05
-        )
+        result = await DynamicSchemaResolver.resolve_safe({"a": gate.hanging("a"), "b": gate.hanging("b")}, budget=0.05)
 
         assert result.values == {}
         assert sorted(result.errors) == ["a", "b"]

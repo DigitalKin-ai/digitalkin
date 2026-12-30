@@ -13,13 +13,19 @@ class GatewayStreamSettings(BaseSettings):
 
     redis_stream_ttl: int = Field(
         default=360,
-        description="Stream TTL (s) after EOS; >= reconnect window so a completed stream survives a reboot",
+        description=(
+            "Stream and idem claim TTL (s) after EOS; >= reconnect window so a completed stream survives a reboot"
+        ),
     )
     redis_stream_initial_ttl: int = Field(
-        default=600, description="Sliding stream TTL (s) before EOS, re-armed on every output"
+        default=600,
+        description="Sliding stream TTL (s) before EOS, re-armed on every output; also the cancel tombstone TTL",
     )
     redis_stream_maxlen: int = Field(default=1000, gt=0, description="Approximate max entries before trimming")
-    stream_read_block_ms: int = Field(default=50, description="XREAD block timeout in milliseconds")
+    stream_read_block_ms: int = Field(
+        default=50,
+        description="XREAD block timeout in milliseconds; > 0 (0 blocks indefinitely) and below the socket timeout",
+    )
     read_idle_timeout_s: float = Field(
         default=300.0,
         description=(
@@ -46,8 +52,8 @@ class GatewayM2MSettings(BaseSettings):
         description=(
             "Maximum time an outbound call may go with no reader: the lease is renewed every time the caller "
             "consumes an item (heartbeats included), so a live call is never reaped whatever its duration. A "
-            "periodic sweeper drops the entry and cancels the target once the lease lapsed, even if the call's "
-            "finally block never ran."
+            "periodic sweeper drops the entry once the lease lapsed and ends the call; the target is cancelled "
+            "only when the caller reads that end."
         ),
     )
     call_sweeper_interval_s: float = Field(
@@ -80,11 +86,11 @@ class GatewayM2MSettings(BaseSettings):
     )
     call_breaker_fail_max: int = Field(
         default=5,
-        description="Failures (per target host:port) before the per-target circuit breaker opens.",
+        description="Consecutive failures (per target host:port) before the per-target circuit breaker opens; > 0.",
     )
     call_breaker_reset_timeout_s: float = Field(
         default=30.0,
-        description="How long a breaker stays open before a half-open probe.",
+        description="How long a breaker stays open before a half-open probe; > 0.",
     )
     call_cancel_signal_timeout_s: float = Field(
         default=2.0,
@@ -102,7 +108,7 @@ class GatewayM2MSettings(BaseSettings):
 
 
 class GatewayQueueSettings(BaseSettings):
-    """Queue and timeout settings for gateway sessions."""
+    """TTL of the per-setup tool cache."""
 
     model_config = SettingsConfigDict(env_prefix="DIGITALKIN_GATEWAY_QUEUE_", case_sensitive=False)
 
@@ -131,8 +137,12 @@ class GatewayDialReconnectSettings(BaseSettings):
             "cut gets a whole window. Keep <= the post-EOS stream TTL."
         ),
     )
-    backoff_base_s: float = Field(default=3.0, description="Base delay between re-dial attempts (full-jittered).")
-    backoff_max_s: float = Field(default=5.0, description="Cap on the re-dial backoff delay.")
+    backoff_base_s: float = Field(
+        default=3.0, description="Lower bound of the re-dial delay, drawn uniformly up to backoff_max_s."
+    )
+    backoff_max_s: float = Field(
+        default=5.0, description="Upper bound of the re-dial delay; the window's remaining time caps it."
+    )
 
 
 class GatewaySettings(BaseSettings):
@@ -183,7 +193,7 @@ class GatewaySettings(BaseSettings):
             "Grace period after the gateway emits the terminal stream.end on the "
             "dial-back BiDi before forcibly closing the inbound side. Guards "
             "against a consumer that ignores stream.end and would otherwise hold "
-            "the BiDi open until keepalive (~2 min) surfaces UNAVAILABLE."
+            "the BiDi open up to dial_back_max_lifetime_s."
         ),
     )
 

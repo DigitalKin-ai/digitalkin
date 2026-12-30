@@ -17,7 +17,8 @@ from digitalkin.modules.trigger_handler import TriggerHandler
 class HealthcheckStatusTrigger(TriggerHandler, BaseMixin):
     """Handler for comprehensive status healthcheck.
 
-    Reports detailed module status including uptime, active jobs, and metadata.
+    Reports uptime since this class was imported and the task's ids; ``module_status`` is always ``RUNNING`` and
+    ``active_jobs`` always 1.
     """
 
     protocol: Literal["healthcheck_status"] = "healthcheck_status"

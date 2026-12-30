@@ -1,257 +1,270 @@
 # Operations
 
-Deploy, size and tune a module process. Every variable below is a pydantic-settings field under `src/digitalkin/models/settings/`; [environment_variables.md](environment_variables.md) is the full reference and `.env.exemple` the generated template (`task env-template`). This page names only the variables each decision needs.
+Deploy, secure, size and tune a module process. Every variable here is a pydantic-settings field; [environment_variables.md](environment_variables.md) lists them all with bounds and sources, and [limits.md](limits.md) lists every limit and refusal by component. Paths are relative to `src/digitalkin/`.
 
 ## Deployment checklist
 
-| Item | Requirement |
-|---|---|
-| Minimum env | `.env.minimum`: `CLIENT_CHANNEL_HOST`, `CLIENT_CHANNEL_PORT` (services provider), `DIGITALKIN_MODULE_ID`, `DIGITALKIN_REDIS_URL`, `SERVER_CHANNEL_ADVERTISE_HOST`. |
-| Redis | Mandatory. The gateway raises `RuntimeError` at startup when `DIGITALKIN_REDIS_URL` is empty. Every key carries a TTL; run HA Redis, it is a single point of failure. Redis must be standalone or Sentinel: **Redis Cluster is not supported**, because the gateway's Lua scripts (`SendSignal`, the `stream.error` writer) touch several keys of one task (`idem:`, `cancel:`, `task:{id}:stream`, the signal channel) that a Cluster places on different slots (`CROSSSLOT`). |
-| Advertise host | `SERVER_CHANNEL_ADVERTISE_HOST` is the address sent to the registry. It falls back to `SERVER_CHANNEL_HOST` (`[::]` by default), which other services cannot dial. Always set it. |
-| Bind | `SERVER_CHANNEL_HOST` / `SERVER_CHANNEL_PORT` (default `[::]:50055`). |
-| Service mode | `SERVICE_MODE=remote` (default) uses the gRPC strategies against the services provider; `local` uses the in-process `Default*` stubs. Redis is required in both modes. |
-| TLS | `SERVER_CHANNEL_SECURITY` / `CLIENT_CHANNEL_SECURITY` = `secure` or `insecure` (default). Enable mutual TLS with `*_CHANNEL_MTLS=true`. |
-| Certificates | Explicit paths via `*_CHANNEL_CREDENTIALS__KEY_PATH` / `__CERT_PATH` / `__ROOT_CERT_PATH`, otherwise read from directories: server `server.key`, `server.crt`, `ca.crt` in `CERTIFICATE_CERT_VOLUME`; client `ca.crt` (+ `client.key`, `client.crt` under mTLS) in `CERTIFICATE_SERVICES_PROVIDER_CERT_VOLUME`. Both default to `/certificates`. A missing file raises `SecurityError` at startup. |
-| Event loop | `DIGITALKIN_UVLOOP=true` installs the uvloop policy at import of the server module. |
+| Item | Requirement | Source |
+|---|---|---|
+| Minimum env | `.env.minimum`: `CLIENT_CHANNEL_HOST`, `CLIENT_CHANNEL_PORT` (services provider), `DIGITALKIN_MODULE_ID`, `DIGITALKIN_REDIS_URL`, `SERVER_CHANNEL_ADVERTISE_HOST`. A module that uses `digitalkin.community.litellm` also needs `LITELLM_BASE_URL` and `LITELLM_API_KEY`, which no SDK template lists. | `utils/env_template.py` · `EnvTemplate` |
+| Redis | Mandatory in both service modes. An explicitly empty `DIGITALKIN_REDIS_URL` raises `RuntimeError` when the server is built. Unset, it defaults to `redis://localhost:6379/0`. At start the gateway PINGs both pools within `DIGITALKIN_REDIS_HEALTH_CHECK_TIMEOUT` (5 s) and refuses to start (`RedisUnreachableError`) when Redis does not answer. | `grpc_servers/module_server.py` · `ModuleServer._register_gateway_servicer`; `grpc_servers/gateway_servicer.py` · `GatewayServicer.start` |
+| Redis topology | One endpoint, passed to redis-py as is. Redis Cluster is not supported: the gateway's Lua scripts (`SendSignal`, the `stream.error` writer) touch several keys of one task (`idem:`, `cancel:`, `task:{id}:stream`) that a Cluster places on different slots (`CROSSSLOT`). Every task depends on Redis: run it highly available behind one stable address. | `GatewayServicer.SendSignal`, `GatewayServicer._emit_fatal_to_redis` |
+| Advertise host | `SERVER_CHANNEL_ADVERTISE_HOST` is the address sent to the registry and given to targets as the dial-back address of this module's tool calls. Unset, it falls back to `SERVER_CHANNEL_HOST` (`[::]`), a wildcard no peer can dial. Always set it; set `SERVER_CHANNEL_ADVERTISE_PORT` too when a NAT or tunnel changes the port. | `models/settings/server/channel.py` · `ServerChannelSettings.advertise_address` |
+| Bind | `SERVER_CHANNEL_HOST` / `SERVER_CHANNEL_PORT`, default `[::]:50055`. | `ServerChannelSettings` |
+| Service mode | `SERVICE_MODE=remote` (default) uses the gRPC strategies against the services provider; `local` uses the in-process `Default*` stubs, deprecated except `DefaultGraph` and `DefaultIdentity` (a `DeprecationWarning` when built). The `-d/--dev-mode` flag wins over the variable. | `utils/env_manager.py` · `EnvManager.services_mode` |
+| TLS | `SERVER_CHANNEL_SECURITY` / `CLIENT_CHANNEL_SECURITY` = `secure` or `insecure` (default). Any other value refuses to start. Mutual TLS: `*_CHANNEL_MTLS=true`. | `models/settings/utils/channel.py` · `BaseChannelSettings` |
+| Certificates | Server: explicit `SERVER_CHANNEL_CREDENTIALS__KEY_PATH` and `__CERT_PATH` are used only when both are set; otherwise `server.key`, `server.crt` (and `ca.crt` under mTLS) are read from `CERTIFICATE_CERT_VOLUME`. Client: explicit `CLIENT_CHANNEL_CREDENTIALS__*` paths are used only when `__ROOT_CERT_PATH` is set; otherwise `ca.crt` (and `client.key`, `client.crt` under mTLS) are read from `CERTIFICATE_SERVICES_PROVIDER_CERT_VOLUME`. Both volumes default to `/certificates`. A missing file raises `SecurityError` at startup. | `EnvManager.client_config`, `EnvManager.server_credentials`; `models/settings/certificate.py` · `CertificateSettings` |
+| Server mode | Keep `SERVER_CHANNEL_COMMUNICATION_MODE=async` (default). `sync` drops the `buf.validate` request checks and the request-ID interceptor. | `ModuleServer.__init__`; `grpc_servers/_base_server.py` · `BaseServer._create_server` |
+| Event loop | `DIGITALKIN_UVLOOP=true` installs the uvloop policy when the server module is imported. Without the `performance` extra it is skipped silently. | `grpc_servers/_base_server.py` (module import) |
+| Shutdown | The SDK installs no `SIGTERM` handler: call `ModuleServer.stop_async(grace)` from the entry point, and give the orchestrator a termination grace of at least `grace` + 30 s ([Shutdown](#shutdown)). | `ModuleServer.stop_async` |
+
+## Security posture
+
+The gateway leaves caller authentication to the network. Each line states what the SDK does and what the deployment must provide.
+
+| The SDK | The deployment must | Source |
+|---|---|---|
+| Authenticates no caller: `StartStream`, `Stream` and `SendSignal` serve any client that reaches the port. | Expose the module port only on a private network, to the backend and the consumers that call it, or require client certificates: `SERVER_CHANNEL_SECURITY=secure` with `SERVER_CHANNEL_MTLS=true`. | `grpc_servers/gateway_servicer.py` · `GatewayServicer` |
+| `Stream` replays any task whose `task_id` the caller knows; it checks no owner. | Treat a `task_id` as readable by anyone who can reach the port. | `GatewayServicer.Stream` |
+| `SendSignal(invalidate)` is accepted from any caller and fans out to every replica through `signal_ch:_global_`. A cancel is checked against the task's mission only when the caller sends `x-mission-id`; without it, the cancel is accepted and logged. | Keep `SendSignal` behind the same isolation. | `GatewayServicer.SendSignal` |
+| Dials back the `host:port` the caller puts in `x-client-address` (wildcards refused). `ToolHttpClient` refuses private and loopback hosts only with `ssrf_guard=True` (default off). | Restrict the module's egress to the consumers and services it must reach. | `GatewayServicer.StartStream`; `grpc_servers/utils/validators.py` · `GatewayValidator.validate_address`; `modules/tool_http.py` · `ToolHttpClient` |
+| Serves and dials in plaintext by default (`*_CHANNEL_SECURITY=insecure`). Secure mode fails closed: a missing certificate raises `SecurityError`. | Set `secure` (and `*_MTLS=true`) on any network you do not control. | `BaseChannelSettings`; `EnvManager` |
+| Does not require TLS to Redis: `DIGITALKIN_REDIS_URL` is passed to redis-py as is. Logs mask its password. | Use a `rediss://` URL with credentials, on a private network. | `core/task_manager/redis/redis_client.py` · `RedisClient`; `GatewayValidator.mask_redis_url` |
+| Accepts and sends messages up to 100 MiB (104857600 B) each way, server and client. | Lower `SERVER_GRPC_OPTIONS_MAX_RECEIVE_MESSAGE_LENGTH` to the largest input your modules take. | `models/settings/server/grpc.py` · `GrpcServerSettings` |
+| Accepts keepalive pings on idle connections (`SERVER_GRPC_OPTIONS_KEEPALIVE_PERMIT_WITHOUT_CALLS=true`, `SERVER_GRPC_OPTIONS_MAX_PINGS_WITHOUT_DATA=0`), so an idle client holds its connection. The SDK's own clients ping idle connections every 15 s. | Bound connections per client and idle time at the load balancer. | `GrpcServerSettings`; `models/settings/client/grpc.py` · `GrpcClientSettings` |
+| Serves gRPC reflection by default (`SERVER_REFLECTION=true`). | Set `SERVER_REFLECTION=false` where the port is reachable beyond your own services. | `BaseServer._add_reflection` |
 
 ## Capacity model
 
-A request passes these gates in order. Defaults are per process.
+A task passes these gates in order. Limits are per process.
 
-| Limit | Variable | Default | When hit |
-|---|---|---|---|
-| Concurrent inbound RPCs | `SERVER_MAX_CONCURRENT_RPCS` | `cpu_count × 200` | gRPC rejects the RPC with `RESOURCE_EXHAUSTED` before SDK code runs. |
-| Gateway sessions | `DIGITALKIN_GATEWAY_MAX_STREAMS` | `20000` | `StartStream` returns `accepted=false`; the `idem:{id}` claim is released so the same `task_id` can be retried. |
-| Admission gate (running + queued) | `DIGITALKIN_TASK_MANAGER_MAX_CONCURRENT_TASKS` + `DIGITALKIN_TASK_MANAGER_MAX_QUEUED_TASKS` | `500` + `5000` | Waits `DIGITALKIN_TASK_MANAGER_ADMISSION_TIMEOUT` (`5.0` s), then fails the task: `stream.error MODULE_RUNTIME_ERROR`. |
-| Execution slot (queued task) | `DIGITALKIN_TASK_MANAGER_QUEUE_SLOT_TIMEOUT` | `600.0` s | Admitted task gave up waiting for a slot: `MODULE_RUNTIME_ERROR`. |
-| Execution slot (queue disabled) | `DIGITALKIN_TASK_MANAGER_TASK_WAIT_TIMEOUT` | `30.0` s | Used only when `MAX_QUEUED_TASKS=0`: single semaphore, fails after the timeout. |
-| Signal listener registrations | `DIGITALKIN_SIGNAL_MAX_TASKS` | `10000` | Registering one more task raises `RuntimeError`. Keep ≥ running tasks. |
-| Redis default pool (XADD, SET, …) | `DIGITALKIN_REDIS_POOL_SIZE_DEFAULT` | `0` → `POOL_SIZE // 2` = `1000` | redis-py raises a connection error: `REDIS_UNAVAILABLE`. |
-| Redis blocking pool (XREAD) | `DIGITALKIN_REDIS_POOL_SIZE_BLOCKING` | `0` → `POOL_SIZE // 2` = `1000` | Same. Separate pool so blocked readers never starve writers. |
-| Outbound M2M calls (`call_module`) | `DIGITALKIN_M2M_CALL_MAX_CONCURRENT` | `200` | Waits `DIGITALKIN_M2M_CALL_ACQUIRE_TIMEOUT_S` (`30.0`), then raises `M2MAtCapacityError`. |
-| M2M per-call output queue | `DIGITALKIN_M2M_CALL_QUEUE_MAXSIZE` | `1024` | Producer output is held until the caller drains. |
-| Per-service bulkhead | `DIGITALKIN_BULKHEAD_DEFAULT_MAX`, `DIGITALKIN_BULKHEAD_{SERVICE}_MAX` | `50` | Opt-in: only code that enters `Bulkhead.for_service(id)` is limited. Raises `BulkheadFullError` after `DIGITALKIN_BULKHEAD_TIMEOUT` (`2.0` s). The SDK's own clients do not use it. |
-| Setup cache | `DIGITALKIN_MODULE_SERVICER_SETUP_CACHE_MAX` / `_TTL` | `100` / `600.0` s | Oldest entry evicted; next task for that setup re-fetches it. |
+| Limit | Variable | Default | When hit | Source |
+|---|---|---|---|---|
+| Concurrent inbound RPCs | `SERVER_MAX_CONCURRENT_RPCS` | `os.cpu_count() × 200`: host CPUs, not the container quota | gRPC refuses the RPC `RESOURCE_EXHAUSTED` "Concurrent RPC limit exceeded!" before SDK code runs. `0` fails async server creation (`ConfigurationError`). | `grpc_servers/_base_server.py` · `BaseServer._create_server` |
+| Gateway sessions | `DIGITALKIN_GATEWAY_MAX_STREAMS` | `20000` | `StartStream` answers `accepted=false` and releases the `idem:{id}` claim, so the same `task_id` can be sent again. | `grpc_servers/gateway_servicer.py` · `GatewayServicer.StartStream` |
+| Admission (running + queued) | `DIGITALKIN_TASK_MANAGER_MAX_CONCURRENT_TASKS` + `DIGITALKIN_TASK_MANAGER_MAX_QUEUED_TASKS` | `500` + `5000` | Waits `DIGITALKIN_TASK_MANAGER_ADMISSION_TIMEOUT` (`5.0` s), then `RuntimeError` "System at full capacity": `stream.error` `MODULE_RUNTIME_ERROR`. | `core/task_manager/base_task_manager.py` · `BaseTaskManager._acquire_with_queue` |
+| Execution slot, queued task | `DIGITALKIN_TASK_MANAGER_QUEUE_SLOT_TIMEOUT` | `600.0` s | `RuntimeError` "Queued task waited …s for execution slot, giving up": `MODULE_RUNTIME_ERROR`. | `BaseTaskManager._acquire_with_queue` |
+| Execution slot, queue off (`MAX_QUEUED_TASKS=0`) | `DIGITALKIN_TASK_MANAGER_TASK_WAIT_TIMEOUT` | `30.0` s | `RuntimeError` "Maximum concurrent tasks (N) reached": `MODULE_RUNTIME_ERROR`. | `BaseTaskManager._acquire_direct` |
+| Signal listener registrations | `DIGITALKIN_SIGNAL_MAX_TASKS` | `10000` | Registering one more task raises `RuntimeError`; that task runs without cancel delivery (warning "Signal registration failed — signals disabled"). Keep it ≥ `MAX_CONCURRENT_TASKS`. | `core/task_manager/task_executor.py` · `TaskExecutor.execute_task` |
+| Redis connections | `DIGITALKIN_REDIS_POOL_SIZE` | `2000` per client, halved: `1000` default pool (`XADD`, `EVAL`, pub/sub) + `1000` blocking pool (`XREAD`) | redis-py "Too many connections": `stream.error` `REDIS_UNAVAILABLE`. | `core/task_manager/redis/redis_client.py` · `RedisClient` |
+| Outbound tool calls (`call_module`) | `DIGITALKIN_M2M_CALL_MAX_CONCURRENT` | `200` | Waits `DIGITALKIN_M2M_CALL_ACQUIRE_TIMEOUT_S` (`30.0` s), then `M2MAtCapacityError`. | `grpc_servers/m2m_call_registry.py` · `M2MCallRegistry.acquire_slot` |
+| Output queue of one tool call | `DIGITALKIN_M2M_CALL_QUEUE_MAXSIZE` | `1024` | The producer waits up to `DIGITALKIN_M2M_CALL_TIMEOUT_S` (`120.0` s), then the output is dropped and logged `[VALIDATE M2M-DROP-BY-SIZE]`. | `M2MCallRegistry._hold` |
+| Setup and tool caches | `DIGITALKIN_MODULE_SERVICER_SETUP_CACHE_MAX` / `_SETUP_CACHE_TTL` | `100` / `600.0` s | Oldest entry evicted; the next task for that setup fetches it again. The same maximum bounds the per-setup tool cache (TTL `DIGITALKIN_GATEWAY_QUEUE_TOOLKIT_CACHE_TTL_S`, `600.0` s). `0` breaks both caches. | `grpc_servers/module_servicer.py` · `ModuleServicer._cache_setup`, `ModuleServicer.set_tool_cache` |
 
-`DIGITALKIN_JOB_MANAGER_BACKPRESSURE_STRATEGY` (`block` / `drop_oldest` / `reject`) and `_TIMEOUT` (`300.0` s) govern the in-memory session queue, which only config-setup uses. Task output goes straight to Redis and is not affected.
+Config-setup sessions (`ConfigSetupModule`) take no task slot (source: `core/job_manager/single_job_manager.py` · `SingleJobManager.create_config_setup_instance_job`).
+
+A queued task is not free. It holds its prepared module instance and pending coroutine, its `ModuleRunner` coroutine, the outbound dial-back BiDi to its consumer and a gateway session (counted in `MAX_STREAMS`). It holds no inbound RPC, and its `TaskSession` and signal registration are created only when a slot is granted (source: `core/task_manager/local_task_manager.py` · `LocalTaskManager.create_task`; `core/task_manager/module_runner.py` · `ModuleRunner.run`).
 
 ## Sizing guidance
 
-1. **Execution slots are bounded by one event loop.** Each process runs one asyncio loop; every running task competes for it. A moderate `MAX_CONCURRENT_TASKS` with a deep queue sustains more throughput than a high one with no queue, because individual tasks finish faster without scheduling contention. Scale out with more processes, not more slots.
-2. **Queue = expected burst − running slots.** A queued task holds no CPU, only a session entry.
-3. **`SERVER_MAX_CONCURRENT_RPCS` ≥ open `Stream` reads + headroom.** `StartStream` and `SendSignal` are unary. Tasks start only through the dial-back, an outbound RPC, but two kinds of inbound `Stream` hold an RPC for a whole task: a client attached with `Stream` (replay/attach) and the dial-back of each of this module's own tool calls (up to `DIGITALKIN_M2M_CALL_MAX_CONCURRENT`). With consumers that attach to every task, set it ≥ `MAX_CONCURRENT_TASKS + MAX_QUEUED_TASKS`. The default (`cpu × 200`, e.g. 800 on 4 vCPU) is below the default task capacity (5500).
+1. **One event loop per process.** Every running task of a process shares one asyncio loop: more slots add concurrency, not CPU. Add processes for CPU-bound load.
+2. **Queue depth needs a matching slot timeout.** A queued task gives up after `DIGITALKIN_TASK_MANAGER_QUEUE_SLOT_TIMEOUT`. Keep it ≥ (`MAX_QUEUED_TASKS` / `MAX_CONCURRENT_TASKS`) × typical task duration, or a deep queue fails its tail with `MODULE_RUNTIME_ERROR`.
+3. **`SERVER_MAX_CONCURRENT_RPCS` ≥ open inbound `Stream` RPCs + headroom.** `StartStream` and `SendSignal` are unary, and a task's output leaves on the outbound dial-back. Two kinds of inbound `Stream` hold an RPC for a whole task: a client attached with `Stream` (replay or attach), and the dial-back of each of this module's own tool calls (up to `DIGITALKIN_M2M_CALL_MAX_CONCURRENT`). With consumers attached to every task, set it ≥ `MAX_CONCURRENT_TASKS + MAX_QUEUED_TASKS`. The default reads the host's CPU count, so set it explicitly in a container, as `SERVER_THREAD_POOL_WORKERS` (`min(4, os.cpu_count())`).
 4. **`DIGITALKIN_GATEWAY_MAX_STREAMS` ≥ running + queued**, or `StartStream` refuses work the task manager could have queued.
-5. **Redis connections.** Pools grow lazily up to `DIGITALKIN_REDIS_POOL_SIZE` (`2000`) per process. Keep `replicas × POOL_SIZE` under Redis `maxclients`. Size the blocking pool ≥ concurrent `Stream` readers.
-6. **Keep the timer chain ordered**: `DIGITALKIN_MODULE_HEARTBEAT_INTERVAL_S` < `DIGITALKIN_GATEWAY_STREAM_READ_IDLE_TIMEOUT_S` and `DIGITALKIN_GATEWAY_DIAL_BACK_IDLE_TIMEOUT_S`; `DIGITALKIN_GATEWAY_DIAL_BACK_RECONNECT_WINDOW_S` ≤ `DIGITALKIN_GATEWAY_STREAM_REDIS_STREAM_TTL`.
-7. **Containers with ephemeral IPs**: keep `CLIENT_GRPC_OPTIONS_DNS_RESOLUTION_MS` low (default `500`) and lower `CLIENT_GRPC_OPTIONS_MAX_RECONNECT_MS` to recover faster after a peer restart.
+5. **Redis connections.** A module server runs two Redis clients, the module servicer's and the gateway's, each up to `DIGITALKIN_REDIS_POOL_SIZE` split between its two pools: up to 2 × `POOL_SIZE` (4000 by default) per process. Keep replicas × 2 × `POOL_SIZE` under Redis `maxclients`. An explicit `_POOL_SIZE_DEFAULT` or `_POOL_SIZE_BLOCKING` replaces its half and is not capped by `POOL_SIZE`. Size the blocking pool ≥ concurrent `Stream` readers and dial-back drains (source: `grpc_servers/module_servicer.py` · `ModuleServicer.__init__`; `grpc_servers/module_server.py` · `ModuleServer._register_gateway_servicer`).
+6. **Keep the timer chain ordered.** `DIGITALKIN_MODULE_HEARTBEAT_INTERVAL_S` (30 s) < `DIGITALKIN_GATEWAY_STREAM_READ_IDLE_TIMEOUT_S` and `DIGITALKIN_GATEWAY_DIAL_BACK_IDLE_TIMEOUT_S` (300 s). Every output, heartbeats included, re-arms the stream TTL (600 s) and the `idem:{id}` claim: a run silent past 600 s loses its stream unless heartbeats flow. `DIGITALKIN_GATEWAY_DIAL_BACK_RECONNECT_WINDOW_S` ≤ `DIGITALKIN_GATEWAY_STREAM_REDIS_STREAM_TTL`. `DIGITALKIN_M2M_CALL_RESUME_GRACE_S` < `DIGITALKIN_M2M_CALL_TIMEOUT_S`.
+7. **Containers with ephemeral IPs.** Keep `CLIENT_GRPC_OPTIONS_DNS_RESOLUTION_MS` low (default `500`) and lower `CLIENT_GRPC_OPTIONS_MAX_RECONNECT_MS` (default `10000`) to recover faster after a peer restart.
 
-Example for a burst of ~3,600 tasks on one process with consumers attached through `Stream`:
+Example for a burst of about 3,600 tasks of about 60 s on one process, with consumers attached through `Stream` (18 waves × 60 s = 1080 s of queue):
 
 ```env
 DIGITALKIN_TASK_MANAGER_MAX_CONCURRENT_TASKS=200
 DIGITALKIN_TASK_MANAGER_MAX_QUEUED_TASKS=3600
+DIGITALKIN_TASK_MANAGER_QUEUE_SLOT_TIMEOUT=1200
 SERVER_MAX_CONCURRENT_RPCS=4000
-DIGITALKIN_UVLOOP=true
+SERVER_THREAD_POOL_WORKERS=4
 ```
 
 ## Timeouts and keepalives
 
-| What | Variable | Default |
-|---|---|---|
-| Unary client call deadline | `CLIENT_TIMEOUT` | `30.0` s |
-| Registry search deadline | `DIGITALKIN_REGISTRY_SEARCH_TIMEOUT_S` | `10.0` s |
-| Per-tool resolution | `DIGITALKIN_MODULE_TOOL_RESOLVE_TIMEOUT` | `10.0` s |
-| Config-setup | `DIGITALKIN_JOB_MANAGER_CONFIG_SETUP_TIMEOUT` | `30.0` s |
-| Liveness frame on silence | `DIGITALKIN_MODULE_HEARTBEAT_INTERVAL_S` | `30.0` s |
-| `Stream` read with no new entry | `DIGITALKIN_GATEWAY_STREAM_READ_IDLE_TIMEOUT_S` | `300.0` s |
-| XREAD block | `DIGITALKIN_GATEWAY_STREAM_STREAM_READ_BLOCK_MS` | `50` ms |
-| Dial-back idle (reset on each chunk) | `DIGITALKIN_GATEWAY_DIAL_BACK_IDLE_TIMEOUT_S` | `300.0` s |
-| Dial-back absolute ceiling | `DIGITALKIN_GATEWAY_DIAL_BACK_MAX_LIFETIME_S` | `3600.0` s |
-| Grace after `stream.end` on dial-back | `DIGITALKIN_GATEWAY_DIAL_BACK_CLOSE_GRACE_S` | `2.0` s |
-| Dial-back first reply (query, or resume cursor) | `DIGITALKIN_GATEWAY_DIAL_BACK_HANDSHAKE_TIMEOUT_S` | `30.0` s |
-| Unanswered resumes re-dialed before a replay from the start | `DIGITALKIN_GATEWAY_DIAL_BACK_SILENT_RESUME_REDIALS` | `1` |
-| Dial-back re-dial window / backoff base / cap | `DIGITALKIN_GATEWAY_DIAL_BACK_RECONNECT_WINDOW_S` / `_BACKOFF_BASE_S` / `_BACKOFF_MAX_S` | `300.0` / `3.0` / `5.0` s |
-| M2M call lease (max time with no reader, renewed by every output read) | `DIGITALKIN_M2M_CALL_TTL_S` | `300.0` s |
-| M2M per-output deadline | `DIGITALKIN_M2M_CALL_TIMEOUT_S` | `120.0` s |
-| M2M resume window after a cut dial-back (keep < the per-output deadline) | `DIGITALKIN_M2M_CALL_RESUME_GRACE_S` | `10.0` s |
-| M2M AssociateTask mint | `DIGITALKIN_M2M_CALL_ASSOCIATE_TIMEOUT_S` | `5.0` s |
-| Redis per-command read | `DIGITALKIN_REDIS_SOCKET_TIMEOUT` | `15.0` s |
-| Redis connection PING interval | `DIGITALKIN_REDIS_HEALTH_CHECK_INTERVAL` | `15` s |
-| Client keepalive ping / ack timeout | `CLIENT_GRPC_OPTIONS_KEEPALIVE_TIME` / `_KEEPALIVE_TIMEOUT` | `15000` / `5000` ms |
-| Server keepalive ping / ack timeout | `SERVER_GRPC_OPTIONS_KEEPALIVE_TIME` / `_KEEPALIVE_TIMEOUT` | `120000` / `20000` ms |
-| Min ping interval (client must be ≥ server) | `CLIENT_GRPC_OPTIONS_MIN_PING_INTERVAL` / `SERVER_GRPC_OPTIONS_MIN_PING_INTERVAL` | `10000` / `10000` ms |
-| Message size (each direction, both sides) | `*_GRPC_OPTIONS_MAX_RECEIVE_MESSAGE_LENGTH` / `_MAX_SEND_MESSAGE_LENGTH` | `104857600` B |
+| What | Variable | Default | Source |
+|---|---|---|---|
+| Unary client call deadline, per attempt: a retry gets a fresh one, so one call can last about 3 × 30 s | `CLIENT_TIMEOUT` | `30.0` s | `grpc_servers/utils/grpc_client_wrapper.py` · `GrpcClientWrapper.exec_grpc_query` |
+| One `UploadFiles` call (up to 100 files, never resent) | `CLIENT_UPLOAD_TIMEOUT` | `300.0` s | `services/filesystem/grpc_filesystem.py` · `GrpcFilesystem.upload_files` |
+| Parked-cost resend in `stop()`, and again in `close()` | `CLIENT_COST_FLUSH_TIMEOUT` | `10.0` s | `services/cost/grpc_cost.py` · `GrpcCost.flush`, `GrpcCost.close` |
+| Registry search | `DIGITALKIN_REGISTRY_SEARCH_TIMEOUT_S` | `10.0` s | `models/settings/registry.py` · `RegistrySettings.search_timeout_s` |
+| Per-tool resolution | `DIGITALKIN_MODULE_TOOL_RESOLVE_TIMEOUT` | `10.0` s | `models/settings/module.py` · `ModuleSettings.tool_resolve_timeout` |
+| Config-setup answer | `DIGITALKIN_JOB_MANAGER_CONFIG_SETUP_TIMEOUT` | `30.0` s | `SingleJobManager.create_config_setup_instance_job` |
+| Liveness frame on silence | `DIGITALKIN_MODULE_HEARTBEAT_INTERVAL_S` | `30.0` s | `ModuleSettings.heartbeat_interval_s` |
+| `Stream` read with no new entry | `DIGITALKIN_GATEWAY_STREAM_READ_IDLE_TIMEOUT_S` | `300.0` s | `GatewayServicer._consume_guarded` |
+| `XREAD` block (`0` blocks indefinitely) | `DIGITALKIN_GATEWAY_STREAM_STREAM_READ_BLOCK_MS` | `50` ms | `models/settings/gateway.py` · `GatewayStreamSettings.stream_read_block_ms` |
+| Dial-back with no output (reset on each chunk) | `DIGITALKIN_GATEWAY_DIAL_BACK_IDLE_TIMEOUT_S` | `300.0` s | `GatewayServicer._run_dial_attempt` |
+| Dial-back RPC deadline | `DIGITALKIN_GATEWAY_DIAL_BACK_MAX_LIFETIME_S` | `3600.0` s | `GatewayServicer._run_dial_attempt` |
+| Grace after `stream.end` on the dial-back | `DIGITALKIN_GATEWAY_DIAL_BACK_CLOSE_GRACE_S` | `2.0` s | `GatewaySettings.dial_back_close_grace_s` |
+| Dial-back first reply (query, or resume cursor) | `DIGITALKIN_GATEWAY_DIAL_BACK_HANDSHAKE_TIMEOUT_S` | `30.0` s | `GatewaySettings.dial_back_handshake_timeout_s` |
+| Unanswered resumes re-dialed before a replay from seq 0 | `DIGITALKIN_GATEWAY_DIAL_BACK_SILENT_RESUME_REDIALS` | `1` | `GatewaySettings.dial_back_silent_resume_redials` |
+| Re-dial window from the first cut; delay drawn uniformly between base and max, capped by the window's remaining time | `DIGITALKIN_GATEWAY_DIAL_BACK_RECONNECT_WINDOW_S` / `_BACKOFF_BASE_S` / `_BACKOFF_MAX_S` | `300.0` / `3.0` / `5.0` s | `GatewayServicer._dial_consumer` |
+| Tool-call lease (time with no reader, renewed by every output read) / sweep period | `DIGITALKIN_M2M_CALL_TTL_S` / `_SWEEPER_INTERVAL_S` | `300.0` / `30.0` s | `M2MCallRegistry._sweep_loop` |
+| Tool call, per output | `DIGITALKIN_M2M_CALL_TIMEOUT_S` | `120.0` s | `services/communication/grpc_communication.py` · `GrpcCommunication.call_module` |
+| Tool-call resume window after a cut dial-back | `DIGITALKIN_M2M_CALL_RESUME_GRACE_S` | `10.0` s | `M2MCallRegistry._close_unresumed` |
+| `AssociateTask` mint, per attempt / cancel `SendSignal` of a cancelled tool call | `DIGITALKIN_M2M_CALL_ASSOCIATE_TIMEOUT_S` / `_CANCEL_SIGNAL_TIMEOUT_S` | `5.0` / `2.0` s | `GrpcCommunication.call_module` |
+| Redis PING at gateway start | `DIGITALKIN_REDIS_HEALTH_CHECK_TIMEOUT` | `5.0` s | `RedisClient.verify` |
+| Redis per-command read (client-side timer) | `DIGITALKIN_REDIS_SOCKET_TIMEOUT` | `15.0` s | `RedisClient` |
+| Redis connection PING interval (`0` disables) | `DIGITALKIN_REDIS_HEALTH_CHECK_INTERVAL` | `15` s | `RedisClient` |
+| Client keepalive ping / ack | `CLIENT_GRPC_OPTIONS_KEEPALIVE_TIME` / `_KEEPALIVE_TIMEOUT` | `15000` / `5000` ms | `GrpcClientSettings.options` |
+| Server keepalive ping / ack | `SERVER_GRPC_OPTIONS_KEEPALIVE_TIME` / `_KEEPALIVE_TIMEOUT` | `120000` / `20000` ms | `GrpcServerSettings.options` |
+| Min ping interval: client `grpc.http2.min_time_between_pings_ms` must be ≥ server `grpc.http2.min_ping_interval_without_data_ms` | `CLIENT_GRPC_OPTIONS_MIN_PING_INTERVAL` / `SERVER_GRPC_OPTIONS_MIN_PING_INTERVAL` | `10000` / `10000` ms | `GrpcClientSettings.options`, `GrpcServerSettings.options` |
+| Message size, each direction, both sides | `*_GRPC_OPTIONS_MAX_RECEIVE_MESSAGE_LENGTH` / `_MAX_SEND_MESSAGE_LENGTH` | `104857600` B | same |
 
-`DIGITALKIN_REDIS_SOCKET_TIMEOUT` is a client-side asyncio timer: a stalled event loop trips it and logs "Timeout reading from …" while Redis is healthy. Keep it above the XREAD block time and any tolerable loop stall.
+`DIGITALKIN_REDIS_SOCKET_TIMEOUT` is a client-side asyncio timer: a stalled event loop trips it and logs "Timeout reading from …" while Redis is healthy. Keep it above the `XREAD` block time and any tolerable loop stall.
 
 ## Retries and circuit breaker
 
-| Layer | Where | Retries | Default | Variables |
-|---|---|---|---|---|
-| A. Channel retry (gRPC C++) | service config on each client channel | `UNAVAILABLE`, `RESOURCE_EXHAUSTED`, `DEADLINE_EXCEEDED` | **off** | `CLIENT_GRPC_OPTIONS_ENABLE_RETRIES=false`; `CLIENT_GRPC_RETRY_MAX_ATTEMPTS` (`5`), `_INITIAL_BACKOFF` (`0.1s`), `_MAX_BACKOFF` (`10s`), `_BACKOFF_MULTIPLIER` (`2.0`) |
-| B. `exec_grpc_query` loop | every SDK unary client call | `UNAVAILABLE`, `INTERNAL`, `DEADLINE_EXCEEDED` | on | `CLIENT_MAX_RETRIES` (`2`, so 3 attempts), `CLIENT_BACKOFF_BASE_MS` (`50`, doubles per attempt) |
-| Circuit breaker | per service, around layer B | opens on `UNAVAILABLE`, `INTERNAL`, `DEADLINE_EXCEEDED`, `UNKNOWN` (`RESOURCE_EXHAUSTED` is an answer: the storage service uses it for its quota) | on | `CLIENT_CIRCUIT_BREAKER_FAIL_MAX` (`5`), `CLIENT_CIRCUIT_BREAKER_RESET_TIMEOUT` (`30.0` s) |
-| M2M breaker | per target `host:port` for `call_module` | — | on | `DIGITALKIN_M2M_CALL_BREAKER_FAIL_MAX` (`5`), `_RESET_TIMEOUT_S` (`30.0`) |
-| XREAD retry | blocking Redis pool only | connection / timeout errors | on | `DIGITALKIN_REDIS_BLOCKING_READ_RETRIES` (`3`). The write pool never retries: a retried XADD duplicates a frame. |
+| Layer | Where | Retries on | Default | Variables | Source |
+|---|---|---|---|---|---|
+| A. Channel retry (gRPC C++) | service config of every client channel | `UNAVAILABLE`, `RESOURCE_EXHAUSTED`, `DEADLINE_EXCEEDED` | **off** | `CLIENT_GRPC_OPTIONS_ENABLE_RETRIES=false`; `CLIENT_GRPC_RETRY_MAX_ATTEMPTS` (`5`), `_INITIAL_BACKOFF` (`0.1s`), `_MAX_BACKOFF` (`10s`), `_BACKOFF_MULTIPLIER` (`2.0`) | `models/grpc_servers/models.py` · `RetryPolicy` |
+| B. `exec_grpc_query` loop | SDK unary client calls | `UNAVAILABLE`, `INTERNAL`, `DEADLINE_EXCEEDED` | on | `CLIENT_MAX_RETRIES` (`2`, so 3 attempts), `CLIENT_BACKOFF_BASE_MS` (`50`, doubled per retry) | `GrpcClientWrapper.exec_grpc_query` |
+| Service breaker | per service name, around layer B | opens after consecutive `UNAVAILABLE`, `INTERNAL`, `DEADLINE_EXCEEDED`, `UNKNOWN` | on | `CLIENT_CIRCUIT_BREAKER_FAIL_MAX` (`5`), `CLIENT_CIRCUIT_BREAKER_RESET_TIMEOUT` (`30.0` s) | `grpc_servers/utils/circuit_breaker.py` · `CircuitBreaker` |
+| Tool-call breaker | per target `host:port` of `call_module`, at most 256 kept (LRU) | — | on | `DIGITALKIN_M2M_CALL_BREAKER_FAIL_MAX` (`5`), `_RESET_TIMEOUT_S` (`30.0`) | `M2MCallRegistry.breaker_for` |
+| `XREAD` retry | blocking Redis pool only | connection and timeout errors, backoff 0.01 → 0.5 s | on | `DIGITALKIN_REDIS_BLOCKING_READ_RETRIES` (`3`). The write pool never retries: a retried `XADD` duplicates a frame. | `RedisClient` |
 
-An open breaker fails calls immediately with `TransientServerError` (a `ServerError`), without a network round-trip. Application codes (`NOT_FOUND`, `INVALID_ARGUMENT`, …) never trip it.
+- Layer B does not cover the tool-call `StartStream`, the tool-call cancel `SendSignal` and the schema reads of another module (`GetModuleInput`, `GetModuleOutput`, `GetModuleSetup`, `GetModuleSecret`, `GetModuleCost`, `GetConfigSetupModule`): they call the stub directly, with no retry and no service breaker (source: `GrpcCommunication.call_module`, `GrpcCommunication.get_module_schemas`, `GrpcCommunication.get_module_config_schema`).
+- The service breaker counts one outcome per call, after its retries. Any other status (`NOT_FOUND`, `INVALID_ARGUMENT`, `PERMISSION_DENIED`, `RESOURCE_EXHAUSTED`, which the storage service uses for its quota) is an answer: it counts as a success and resets the streak.
+- An open breaker fails at once, without a network round-trip: `TransientServerError` (a `ServerError`) for a unary call, `ServerError` for a streaming call, `M2MTargetUnavailable` "circuit breaker open for {host:port}" for a tool call. Half-open lets one probe through; concurrent calls fail with "probe in progress".
+- Breakers are dropped when a service's last channel closes, and all of them on a `CHANNELS` or `ALL` invalidation.
+
+Leave layer A off. Enabling it stacks it under layer B, up to 5 × 3 attempts per call. Both variables are process-wide; to enable it for one client only, give that client a `ClientConfig` whose `channel_options` carry `("grpc.enable_retries", 1)`.
 
 ### Writes under retry
 
-Layer B resends a write whose answer was lost, so the server may apply it twice. `exec_grpc_query` raises
-`TransientServerError` when no answer confirmed a call (every attempt ended on a retryable status, or the circuit was
-open): for a write, the outcome is unknown, and only a resend under the same `x-idempotency-key` is safe.
+Layer B resends a write whose answer was lost, so the server may apply it twice. `exec_grpc_query` raises `TransientServerError` when no answer confirmed a call (every attempt ended on a retryable status, or the circuit was open): for a write the outcome is unknown, and only a resend under the same `x-idempotency-key` is safe. `exec_grpc_query` mints one key per call when the metadata has none and sends it on every attempt; a caller's key wins. A caller that resends one write later, in another call, passes the key of its first send (a parked cost). Mint one key per logical write, never per attempt and never from the content: two equal costs are two costs (source: `services/cost/grpc_cost.py` · `GrpcCost.add`).
 
-An idempotent write follows five steps: check the request locally, mint one `x-idempotency-key` per logical write
-(never per attempt, never from the content: two equal costs are two costs), send it on every attempt, check the
-answer is this write, and degrade on `TransientServerError`. A backend that does not read the key behaves as before.
+`handle_grpc_errors` keeps `TransientServerError` apart from a refusal, except in the strategies that set `failed_call_as_service_error` (secret, filesystem, user profile), which raise their own error class (source: `grpc_servers/utils/grpc_error_handler.py` · `GrpcErrorHandlerMixin`).
 
-`exec_grpc_query` mints the key for every unary call whose metadata has none, and sends it on all the attempts of that
-call: any service can deduplicate a resend once its backend reads the header. A caller that resends one write later,
-in another call, passes the key of its first send (a parked cost). `handle_grpc_errors` keeps `TransientServerError`
-apart from a refusal, unless the strategy sets `failed_call_as_service_error`.
-
-| Write | Key | A resent write after a lost answer | On `TransientServerError` |
+| Write | Resent by the SDK | When no answer confirmed it | Source |
 |---|---|---|---|
-| `CreateCost` | one per `add()` | answered the cost first recorded, debited once (horizon-back #463) | parked, resent under its key and the task ids of its first send: after the next confirmed cost, in `stop()` before `stream.end`, and at `close()`; one still unconfirmed at `close()` stays in the Redis outbox for the next start (`[VALIDATE COST-HANDED-OFF]`), or is logged with its request (name, type, quantity, ids) when Redis is unreachable too (`[VALIDATE COST-LOST]`) |
-| `AssociateTask` | one per `call_module` | names the same sub-task, listed once by the parent (horizon-back #463) | the call fails before `StartStream`: nothing ran on the target |
-| `CreateSetup` | one per call, not read by the backend | a second setup: names are not unique | raised |
-| `UploadFiles` | one per call, not read by the backend | never resent: sent once per 100 files under `CLIENT_UPLOAD_TIMEOUT` (300 s), since a resent batch would be stored twice | raised; the chunks already sent stay uploaded |
-| `CreateRecord` | the record id | `ALREADY_EXISTS` for a record this call created, when the unique index `storage_owner_record_uq` is applied | raised |
-| `DeleteRecord` | the record id | `NOT_FOUND` for a record this call deleted | raised |
-| `Update*`, `Set*`, `ChangeVisibility`, `RegisterModule`, `Heartbeat` | the target id | the same state again | raised |
+| `CreateCost` | layer B; then parked and resent under its first key with the task ids of its first send: after the next confirmed cost, in `stop()` before `stream.end`, and in `close()` | parked in memory and in the Redis outbox (below) | `GrpcCost.add` |
+| `AssociateTask` (`call_module`) | layer B | `call_module` fails before `StartStream`: nothing ran on the target | `GrpcCommunication.call_module` |
+| `CreateSetup`, `ChangeVisibility` and the other setup writes | layer B | raised as `TransientServerError` | `services/setup/grpc_setup.py` · `GrpcSetup` |
+| `UploadFiles` | never (`retry=False`): one call per 100 files | the first call's failure raises `FilesystemServiceError`; a later call's failure counts its files failed (`[VALIDATE FS-UPLOAD-CHUNK-FAILED]`) and the next calls are still sent; files already sent stay uploaded | `GrpcFilesystem.upload_files` |
+| `CreateRecord`, `UpdateRecord` | layer B | raised as `StorageServiceError` (cause `TransientServerError`) | `services/storage/grpc_storage.py` · `GrpcStorage._store`, `GrpcStorage._update` |
+| `DeleteRecord` | layer B | never raised: logged, returns `False`, as for a record already gone | `GrpcStorage._remove` |
+| `RegisterModule` and the registry writes | layer B | raised as `RegistryServiceError` | `services/registry/grpc_registry.py` · `GrpcRegistry` |
 
-#### Why the backend refuses a cost
+#### Cost answers
 
-| Answer | Cause | SDK |
-|---|---|---|
-| `INVALID_ARGUMENT` | the request breaks a `buf.validate` rule, or carries no mission id | raised: the same request is refused again |
-| `UNAUTHENTICATED` "Missing x-task-id metadata" | no task bound to the call | raised; a parked cost carries the ids of its first send, so a resend at shutdown has them |
-| `UNAUTHENTICATED` "Invalid or inactive task" | the task's message is no longer `streaming`: the run ended (Horizon caches a task's authentication for 2 min) | raised; parked costs are resent before `stream.end` so they land while the run is live. A resend refused this way is unbillable: `[VALIDATE COST-UNBILLABLE]`, kept in `outbox:dead:cost` |
-| `PERMISSION_DENIED` "Access denied" | the request's mission is not the task's | raised |
-| `INTERNAL` "Authentication error" | the backend could not read the task | retried, then parked |
-| `INTERNAL` "Error creating cost" | a database error, or the first attempt under the key still running (`Once` pending) | retried, then parked: a later resend under the key answers the recorded cost. After a failed insert the backend answers the stored error for the key until its sweep (about 6 min; DEV-1116) |
-| `UNAVAILABLE`, `DEADLINE_EXCEEDED`, open circuit | no answer | retried, then parked |
+| Answer to `CreateCost` | SDK |
+|---|---|
+| `UNAVAILABLE`, `DEADLINE_EXCEEDED`, `INTERNAL` | retried by layer B, then parked |
+| Open circuit | not sent: parked at once |
+| `UNAUTHENTICATED` "Missing x-task-id metadata" | raised. A parked cost carries the task ids of its first send, so a resend at shutdown has them |
+| `INVALID_ARGUMENT`, `PERMISSION_DENIED` | raised. On a resend, the entry moves to `outbox:dead:cost` (`[VALIDATE COST-LOST]`, then `[VALIDATE OUTBOX-DEAD]`, ERROR) |
+| `UNAUTHENTICATED` on a resend | logged per cost with its name, quantity, task and mission ids as unbillable (`[VALIDATE COST-UNBILLABLE]`, ERROR), kept in `outbox:dead:cost` with the reason `task not live, unbillable: …` |
+| Another cost in the answer | `CostServiceError` (`[VALIDATE COST-ANSWER-MISMATCH]`) |
 
-The flush in `stop()` is bounded by `CLIENT_COST_FLUSH_TIMEOUT` (default 10 s), so a cost service that hangs
-cannot hold back `stream.end`; what is still parked is tried once more at `close()`, within the same budget, then
-left in the outbox.
+The resend in `stop()` is bounded by `CLIENT_COST_FLUSH_TIMEOUT` (10 s), so a cost service that hangs cannot hold back `stream.end` (`[VALIDATE COST-FLUSH-BUDGET]` when the budget runs out). What is still parked is tried once more in `close()`, within the same budget, then handed to the outbox (`[VALIDATE COST-HANDED-OFF]`), or logged with its request when no outbox is wired or Redis is unreachable (`[VALIDATE COST-LOST]`) (source: `GrpcCost.flush`, `GrpcCost.close`).
 
 #### Durable outbox
 
-A parked cost is also written to Redis, so a stopped or crashed process does not lose it:
+A parked cost is also written to Redis, so a stopped or crashed process does not lose it.
 
-| Key | Holds | TTL |
-|---|---|---|
-| `outbox:cost` (hash) | one field per unconfirmed cost: its idempotency key → the request, the task ids of its first send and the cost config | `DIGITALKIN_REDIS_OUTBOX_TTL` (604800 s, 7 days) from the last write |
-| `outbox:dead:cost` (hash) | a cost the backend refused for good, or an entry that cannot be read back: the entry, the refusal and the time | same |
+| Key | Holds | TTL | Source |
+|---|---|---|---|
+| `outbox:cost` (hash) | one field per unconfirmed cost: its idempotency key → the request, the task ids of its first send and the cost config | `DIGITALKIN_REDIS_OUTBOX_TTL` (604800 s, 7 days) from the last write | `core/task_manager/redis/redis_outbox.py` · `RedisOutbox.keep` |
+| `outbox:dead:cost` (hash) | a cost refused for good, or an entry that cannot be read back: the entry, the refusal, the time | same | `RedisOutbox.bury` |
 
 - A confirmed resend deletes the field (`[VALIDATE COST-RESENT]`).
-- `SingleJobManager.start()` resends, in a background task, what the hash holds (`[VALIDATE COST-RECOVERED]`). The key
-  and the task ids of the first send travel with the resend, so a cost the backend recorded before the crash is
-  answered, not counted twice. Two processes recovering the same entry are safe for the same reason.
-- The outbox recovers only the costs of a task still live. Horizon's `CreateCost` authenticates the call's task and
-  accepts it only while the task's message is `streaming` (plus a 2-minute cache). A crashed module leaves its run
-  `streaming` until Horizon's reconciler fails it after 10 minutes without output: a restart within that window bills
-  the costs. A cost left at `close()` (after `stream.end`) or recovered later is refused.
-- A resend refused for good (`INVALID_ARGUMENT`, `PERMISSION_DENIED`) moves to `outbox:dead:cost`
-  (`[VALIDATE COST-LOST]`, then `[VALIDATE OUTBOX-DEAD]`, ERROR). A resend refused `UNAUTHENTICATED` (its task is no
-  longer live) is logged per cost with its name, quantity, task and mission ids as unbillable
-  (`[VALIDATE COST-UNBILLABLE]`, ERROR), and kept there with the reason `task not live, unbillable: …`. Bill those by
-  hand from that hash, within its TTL: `HGETALL outbox:dead:cost`. Until Horizon accepts a keyed cost after its run
-  closed, a cost that reaches it only after the run ended ends up there.
-- Redis failing never fails the cost: the in-memory copy still holds it (`[VALIDATE OUTBOX-UNAVAILABLE]`).
+- `SingleJobManager.start()` resends what the hash holds once per server start, in the background task `cost-outbox-recovery` (`[VALIDATE COST-RECOVERED]`). The key and the task ids of the first send travel with the resend. `job_manager.stop()` cancels the task first. In local services mode it recovers nothing (source: `SingleJobManager.start`; `GrpcCost.recover`).
+- Bill the dead entries by hand within the TTL: `HGETALL outbox:dead:cost`.
+- Redis failing never fails the cost: the in-memory copy still holds it (`[VALIDATE OUTBOX-UNAVAILABLE]`). A failed delete or move is logged; the copy left behind is resent at the next start.
 
-Only costs go through the outbox. A storage or setup write is read back by the module that made it, so parking it
-would answer a later read with stale data; those writes raise `TransientServerError` and the module decides. A
-fire-and-forget write that nothing reads back (an audit or a metric record) is the next candidate.
+Only costs go through the outbox. A storage or setup write is read back by the module that made it, so parking it would answer a later read with stale data: setup writes raise `TransientServerError`, storage writes raise `StorageServiceError` (cause `TransientServerError`) and `DeleteRecord` returns `False`, and the module decides.
 
-`ToolHttpClient` resends only `GET`, `HEAD`, `OPTIONS`, `PUT` and `DELETE`. `StartStream` is never resent: the target's
-`idem:{task_id}` claim refuses a second dial of one task.
+`ToolHttpClient` resends a `429` for every method, and a `502`, `503`, `504` or a transport error only for `GET`, `HEAD`, `OPTIONS`, `PUT` and `DELETE`, at most `retries` times (default 2) (source: `ToolHttpClient.request`). `StartStream` is never resent: the target's `idem:{task_id}` claim refuses a second dial of one task.
 
-Leave layer A off. Enabling it stacks it under layer B (up to `5 × 3` attempts per call) and on a cold channel returning `UNAVAILABLE` produced multi-second stalls. Enable it only for a client whose calls bypass `exec_grpc_query`, and then lower `CLIENT_MAX_RETRIES`.
-
-Signals have no retry layer: `SendSignal` is one Redis script (tombstone `SET cancel:{id}` + `PUBLISH signal_ch:{id}`). If Redis is down it returns `success=false` and the client retries.
+Signals have no retry layer. `SendSignal` is one Redis Lua script: it refuses a cancel from another mission, then sets the tombstone `cancel:{id}` and publishes on `signal_ch:{id}`. With Redis down it answers `success=false` (source: `GatewayServicer.SendSignal`).
 
 ## Stream retention
 
-| Key | TTL / bound | Variable | Default |
-|---|---|---|---|
-| `task:{id}:stream` before EOS | sliding, re-armed on every output | `DIGITALKIN_GATEWAY_STREAM_REDIS_STREAM_INITIAL_TTL` | `600` s |
-| `task:{id}:stream` after EOS | fixed | `DIGITALKIN_GATEWAY_STREAM_REDIS_STREAM_TTL` | `360` s |
-| `task:{id}:stream` length | approximate `MAXLEN ~` trim | `DIGITALKIN_GATEWAY_STREAM_REDIS_STREAM_MAXLEN` | `1000` entries |
-| `idem:{id}` claim | until EOS, then the post-EOS stream TTL | `DIGITALKIN_REDIS_IDEM_TTL` | `3600` s |
-| `cancel:{id}` tombstone | fixed | same as `REDIS_STREAM_INITIAL_TTL` | `600` s |
-| Resume `seq` upper bound | the stream's real last seq (read with `XREVRANGE`, only when `from_seq > 0`) | none | — |
+| Key | Lifetime | Variable | Default | Source |
+|---|---|---|---|---|
+| `task:{id}:stream` before EOS | sliding, re-armed on every output | `DIGITALKIN_GATEWAY_STREAM_REDIS_STREAM_INITIAL_TTL` | `600` s | `ModuleRunner.run`; `GatewayServicer.StartStream` |
+| `task:{id}:stream` after EOS | fixed | `DIGITALKIN_GATEWAY_STREAM_REDIS_STREAM_TTL` | `360` s | `ModuleRunner.run`; `GatewayServicer._emit_fatal_to_redis` |
+| `task:{id}:stream` length | approximate `MAXLEN ~` on each output `XADD`; the seed and EOS writes trim nothing, and the seeded `stream.start` is trimmed with the head like any entry | `DIGITALKIN_GATEWAY_STREAM_REDIS_STREAM_MAXLEN` | `1000` entries | `ModuleRunner.run` |
+| `idem:{id}` claim | sliding, re-armed on every output; at EOS or a fatal error, the post-EOS stream TTL | `DIGITALKIN_REDIS_IDEM_TTL` | `3600` s | `core/task_manager/redis/redis_idempotency.py` · `RedisIdempotency.claim`; `ModuleRunner.run` |
+| `cancel:{id}` tombstone | fixed | `DIGITALKIN_GATEWAY_STREAM_REDIS_STREAM_INITIAL_TTL` | `600` s | `GatewayServicer.SendSignal` |
+| `outbox:cost`, `outbox:dead:cost` | from the last write | `DIGITALKIN_REDIS_OUTBOX_TTL` | `604800` s | `RedisOutbox` |
 
-A resume cursor (`from_seq` on a client `Stream`, the cursor of a `stream.resume`) is accepted up to the stream's real last label and refused past it (`INVALID_ARGUMENT`, `seq out of range`); a stream whose newest entries carry no seq cannot be measured, so any cursor is served. `DIGITALKIN_M2M_CALL_TTL_S` is a lease: the time an outbound call may go with no reader, renewed by every output the caller consumes, heartbeats included; a lapsed lease reaps the call and cancels its target. A task emitting more than `MAXLEN` frames loses its oldest frames for late readers or resumes. Raise `MAXLEN` for chatty modules that must be fully replayable. Keep the post-EOS TTL ≥ the dial-back reconnect window so a finished stream survives a consumer reboot.
+- **Resume cursor.** The bound is read with `XREVRANGE` (3 newest entries) only when `from_seq > 0`. A client `Stream` cursor past the stream's last seq is refused in-band: `stream.error` `INVALID_ARGUMENT` "seq out of range". A `stream.resume` cursor past the end closes the dial-back BiDi without a `stream.error`; a Redis error while reading the bound serves the resume unbounded. A stream whose newest entries carry no seq cannot be measured, so any cursor is served (source: `GatewayServicer.Stream`, `GatewayServicer._run_dial_attempt`, `GatewayServicer._label_ceiling`).
+- **Trimmed frames.** A task emitting more than `MAXLEN` frames loses its oldest ones for late readers and resumes, which see a seq gap. Raise `MAXLEN` for chatty modules that must be fully replayable.
+- **Tool-call lease.** `DIGITALKIN_M2M_CALL_TTL_S` is the time an outbound call may go with no reader, renewed by every output the caller consumes, heartbeats included. Once it lapses, the sweeper drops the call, counts a breaker failure and ends the call's queue; the target is cancelled only when the caller next reads, and gets `RuntimeError` "reaped past its TTL before stream.end". A caller that never reads again never cancels the target (source: `M2MCallRegistry._sweep_loop`; `GrpcCommunication.call_module`).
+- Keep the post-EOS TTL ≥ the dial-back reconnect window, so a finished stream survives a consumer reboot.
 
-## Shutdown order
+## Shutdown
 
-`ModuleServer.stop_async(grace)` (`src/digitalkin/grpc_servers/module_server.py`):
+`ModuleServer.stop_async(grace)` runs the steps below. `grace` defaults to `None`, which aborts in-flight RPCs at once. The SDK installs no `SIGTERM` handler: the module's entry point calls `stop_async(grace)` (source: `grpc_servers/module_server.py` · `ModuleServer.stop_async`).
 
-| Step | Action |
-|---|---|
-| 1 | Health service enters graceful shutdown (`NOT_SERVING`). |
-| 2 | Deregister the module from the registry. |
-| 3 | Stop the gRPC server; in-flight RPCs get `grace` seconds. |
-| 4 | `job_manager.stop()`: cancel running tasks (reason `shutdown`), release the Redis signal listener. Each task gets the 10 s signal wait, then a forced cancel and 10 s more; a task that still runs (it swallows `CancelledError`) is abandoned (`[VALIDATE CANCEL-ABANDONED]`) and the shutdown goes on, its session cleanup bounded the same way. |
-| 5 | Gateway servicer stop. |
-| 6 | Module servicer resource shutdown. |
-| 7 | Close the gateway Redis client. |
-| 8 | Clear module shared state, close the registry client, close all cached gRPC channels. |
+| Step | Action | On an exception |
+|---|---|---|
+| 1 | Health service enters graceful shutdown (`NOT_SERVING`). | not guarded: the shutdown ends |
+| 2 | Deregister the module from the registry. | logged, goes on |
+| 3 | Stop the gRPC server; in-flight RPCs get `grace` seconds. | not guarded |
+| 4 | `job_manager.stop()`: cancel the cost-outbox recovery, then cancel every task in parallel (reason `shutdown`): 10 s for the cancel signal, then a forced cancel and 10 s more. A task still running (it swallows `CancelledError`) is abandoned (`[VALIDATE CANCEL-ABANDONED]`) and the shutdown goes on. Leftover sessions get 10 s of cleanup, then are left behind. The cleanup a cancelled task awaits is shielded and not bounded. Then release the Redis signal listener. | logged, goes on |
+| 5 | Gateway servicer stop: tool-call sweeper and open resume windows cancelled, session registry shut down. | logged, goes on |
+| 6 | Module servicer shutdown: its `GrpcSetup`, `GrpcUserProfile` and registry-cache channels and its Redis client closed, setup and tool caches cleared. | logged, goes on |
+| 7 | Close the gateway Redis client. | logged, goes on |
+| 8 | Clear the module's shared state, close the registry client, close every cached gRPC channel. | only the registry close is guarded |
 
-Each step logs and continues on failure. Give the orchestrator's termination grace period more than `grace` plus a few seconds for steps 4-8.
+Step 4 alone can take 30 s with a stuck task (10 s + 10 s, then 10 s of leftover cleanup). Give the orchestrator a termination grace period of at least `grace` + 30 s (source: `SingleJobManager.stop`; `BaseTaskManager.cancel_task`, `BaseTaskManager.shutdown`).
 
 ## Observability
 
-| Signal | Source |
-|---|---|
-| Console level | `DIGITALKIN_LOG_LEVEL` (`INFO`) |
-| Rotating file | `DIGITALKIN_LOG_DIR` (empty = off) or `DIGITALKIN_LOG_FILE`; level `DIGITALKIN_LOG_FILE_LEVEL` (`DEBUG`) |
-| Production format | When `RAILWAY_SERVICE_NAME` is set, logs are compact single-line JSON; otherwise indented, coloured JSON. |
-| Correlation IDs | Every SDK gRPC call carries `x-task-id`, `x-setup-id`, `x-mission-id` metadata (client interceptor); the server interceptor binds them to the context so every log record includes them. |
-| Validation markers | `[VALIDATE <ID>]` log lines mark fixes awaiting production confirmation; see [validation_checklist.md](validation_checklist.md). |
-| Profiling | `DIGITALKIN_PROFILER` (`none`, `pyinstrument`, `yappi`, `viztracer`), output in `DIGITALKIN_PROFILE_OUTPUT_DIR`. |
-
-There is no built-in metrics or tracing in `src/digitalkin`. `examples/monitoring/` is an optional add-on to copy into a project: a metrics collector, a gRPC interceptor, a `/metrics` HTTP exporter, and a Prometheus + Grafana compose stack with a dashboard.
+| Signal | Behaviour | Source |
+|---|---|---|
+| Console log | Level `DIGITALKIN_LOG_LEVEL` (`INFO`), read once when `digitalkin.logger` is imported; an unknown name means `INFO`. | `logger.py` · `LoggerFactory.setup_logger` |
+| File log | Only when `DIGITALKIN_LOG_DIR` names an existing directory: plain JSON to `DIGITALKIN_LOG_FILE` (default `<dir>/<logger name>.log`), rotated at 10 MiB × 5 backups, level `DIGITALKIN_LOG_FILE_LEVEL` (`DEBUG`). `DIGITALKIN_LOG_FILE` alone enables nothing. | `LoggerFactory.add_file_handler` |
+| Production format | `RAILWAY_SERVICE_NAME` set, to any value even empty: compact one-line JSON, whose `message` still carries ANSI colour codes. Unset: indented, coloured JSON. | `LoggerFactory.setup_logger`; `ColorJSONFormatter.format` |
+| Correlation IDs | SDK client calls carry the non-empty `x-task-id`, `x-setup-id` and `x-mission-id` bound in `RequestContext`. An async server binds them for each RPC, and the loggers built by `setup_logger` add them to every record. A sync server binds nothing. | `grpc_servers/interceptors/request_ids.py` · `RequestIdClientInterceptor`, `RequestIdServerInterceptor` |
+| Cancel latency | DEBUG `[perf] signal_dispatch: e2e_ms=…`, from `SendSignal` publish to dispatch. | `core/task_manager/redis/redis_signal.py` · `SharedRedisListener` |
+| Validation markers | `[VALIDATE <ID>]` lines mark fixes awaiting production confirmation; `docs/validation_checklist.md` (not published) lists them. | — |
+| Profiling | `DIGITALKIN_PROFILER` = `none`, `pyinstrument`, `yappi` or `viztracer` (any other value: none) profiles each task into `DIGITALKIN_PROFILE_OUTPUT_DIR` (`./profiles`), keeping the newest `DIGITALKIN_PROFILER_KEEP_N` (`100`) files. | `ModuleRunner.run`; `core/profiling/task_profiler.py` · `TaskProfiler` |
+| Tracing | `LangfuseTracing.init_tracer_provider()` (`langfuse` extra) exports OpenTelemetry traces of agno runs to `{LANGFUSE_BASE_URL}/api/public/otel/v1/traces`. A module calls it; it is a no-op for the life of the process when `LANGFUSE_PUBLIC_KEY` or `LANGFUSE_SECRET_KEY` is empty at the first call. | `community/langfuse/tracing.py` · `LangfuseTracing.init_tracer_provider` |
+| Metrics | None: the SDK exports no metrics and ships no metrics add-on. | — |
 
 ## Failure modes
 
-| Symptom | `stream.error` code | Likely cause | Knob |
-|---|---|---|---|
-| `StartStream` → `accepted=false` | none | No or invalid `x-client-address` (the dial-back is the only start), gateway at `MAX_STREAMS`, invalid IDs, or `task_id` already claimed | `DIGITALKIN_GATEWAY_MAX_STREAMS` |
-| RPC fails `RESOURCE_EXHAUSTED` | none | `SERVER_MAX_CONCURRENT_RPCS` reached | `SERVER_MAX_CONCURRENT_RPCS` |
-| Task fails ~5 s after start under load | `MODULE_RUNTIME_ERROR` (admission rejected) | Running + queued at capacity | `DIGITALKIN_TASK_MANAGER_MAX_QUEUED_TASKS`, more replicas |
-| Task fails after a long wait | `MODULE_RUNTIME_ERROR` (queue slot timeout) | Slots held by long tasks | `DIGITALKIN_TASK_MANAGER_MAX_CONCURRENT_TASKS`, `_QUEUE_SLOT_TIMEOUT` |
-| Module raised | `MODULE_RUNTIME_ERROR` | Module code | — |
-| Bad input / setup | `INPUT_VALIDATION_ERROR` / `SETUP_VALIDATION_ERROR` | Payload does not match the module models | — |
-| Setup refused | `SETUP_ACCESS_DENIED` | Caller lacks access to the setup | — |
-| Setup not found | `NOT_FOUND` (`setup not found: <setup_id>`) | The setup is missing or archived in the setup service | — |
-| Setup access unknown | `SETUP_ACCESS_CHECK_FAILED` | The user-profile service failed or refused `CheckResourceAccess` (`UNAUTHENTICATED` for a task it does not know); the status is in the module log | — |
-| Redis errors, "Too many connections" | `REDIS_UNAVAILABLE` | Redis down, pool exhausted, loop stall tripping the socket timer | `DIGITALKIN_REDIS_POOL_SIZE*`, `DIGITALKIN_REDIS_SOCKET_TIMEOUT` |
-| Reader stops after silence | `STREAM_IDLE_TIMEOUT` | Producer died without EOS, or a module silent past the timeout | `DIGITALKIN_GATEWAY_STREAM_READ_IDLE_TIMEOUT_S`, heartbeat |
-| Dial-back stops after silence | `DIAL_BACK_IDLE_TIMEOUT` | No output for the idle window | `DIGITALKIN_GATEWAY_DIAL_BACK_IDLE_TIMEOUT_S`, heartbeat |
-| Consumer never reached | `DIAL_BACK_UNREACHABLE` | Bad callback address, firewall/NAT | — |
-| Dial-back BiDi broke before output | `DIAL_BACK_RPC_ERROR` | Consumer server error or channel closed | keepalives |
-| Consumer accepted but never replied | `DIAL_BACK_NO_QUERY` | Consumer sent no first reply within the handshake timeout, or answered with a `stream.*` sentinel (a refusal) | `DIGITALKIN_GATEWAY_DIAL_BACK_HANDSHAKE_TIMEOUT_S` |
-| Unexpected gateway error | `DIAL_BACK_INTERNAL` | Bug; see gateway logs. Also the answer to a dial-back (`stream.init` or `stream.resume`) for a tool call this process no longer holds | — |
-| Tool call fails `cut and not resumed before stream.end` | none (`RuntimeError` in `call_module`) | The target's dial-back dropped and no `stream.resume` came within the resume window; the target task is cancelled | `DIGITALKIN_M2M_CALL_RESUME_GRACE_S` |
-| Multi-second gap on first calls to a cold service | none | Channel retry (layer A) enabled | `CLIENT_GRPC_OPTIONS_ENABLE_RETRIES=false` |
-| Calls fail instantly with `ServerError` | none | Circuit breaker open | `CLIENT_CIRCUIT_BREAKER_*` |
+| Symptom | `stream.error` code | Cause | Knob | Source |
+|---|---|---|---|---|
+| `StartStream` → `accepted=false` | — | missing or invalid `x-client-address` (the dial-back is the only start), invalid ids, `task_id` already claimed, gateway at `MAX_STREAMS`, Redis error during the claim or the seed | `DIGITALKIN_GATEWAY_MAX_STREAMS` | `GatewayServicer.StartStream` |
+| RPC aborted `INVALID_ARGUMENT` | — | a request breaks the protocol's validation rules (async server only) | — | `grpc_servers/interceptors/validation.py` · `ValidationServerInterceptor` |
+| RPC fails `RESOURCE_EXHAUSTED` | — | `SERVER_MAX_CONCURRENT_RPCS` reached, or a message over the size limit | `SERVER_MAX_CONCURRENT_RPCS`, `*_MAX_*_MESSAGE_LENGTH` | `BaseServer._create_server` |
+| Task fails about 5 s after start under load | `MODULE_RUNTIME_ERROR` | admission refused: running + queued at capacity | `DIGITALKIN_TASK_MANAGER_MAX_QUEUED_TASKS`, more replicas | `BaseTaskManager._acquire_with_queue` |
+| Task fails after a long wait | `MODULE_RUNTIME_ERROR` | queued past `QUEUE_SLOT_TIMEOUT`: slots held by long tasks | `DIGITALKIN_TASK_MANAGER_MAX_CONCURRENT_TASKS`, `_QUEUE_SLOT_TIMEOUT` | same |
+| Module raised in `prepare()` / `initialize()` | `MODULE_RUNTIME_ERROR` | module code | — | `ModuleRunner.run` |
+| Module raised during the run | none: a `ModuleCodeModel` frame `MODULE_FAILED`, then `stream.end` | module code | — | `modules/_base_module.py` · `BaseModule._run_lifecycle` |
+| Bad input or setup | `INPUT_VALIDATION_ERROR` / `SETUP_VALIDATION_ERROR` | payload does not match the module's models | — | `ModuleRunner.run` |
+| Setup refused | `SETUP_ACCESS_DENIED` | the caller lacks access to the setup | — | `ModuleRunner.run` |
+| Setup not found | `NOT_FOUND` (`setup not found: <setup_id>`) | the setup is missing or archived in the setup service | — | `ModuleRunner.run` |
+| Setup access unknown | `SETUP_ACCESS_CHECK_FAILED` | the user-profile service failed or refused `CheckResourceAccess` (`UNAUTHENTICATED` for a task it does not know); the status is in the module log | — | `ModuleRunner.run` |
+| `Stream` on an unknown task | `NOT_FOUND` (`task not found`) | no session and no stream in Redis: never started, or expired | stream TTLs | `GatewayServicer.Stream` |
+| `Stream` refused | `INVALID_ARGUMENT` | invalid `task_id`, or `from_seq` past the stream's last seq (`seq out of range`) | — | `GatewayServicer.Stream` |
+| Redis errors, "Too many connections" | `REDIS_UNAVAILABLE` | Redis down, pool exhausted, a loop stall tripping the socket timer | `DIGITALKIN_REDIS_POOL_SIZE*`, `DIGITALKIN_REDIS_SOCKET_TIMEOUT` | `ModuleRunner.run`; `GatewayServicer` |
+| Reader stops after silence | `STREAM_IDLE_TIMEOUT` | producer died without EOS, or a module silent past the timeout | `DIGITALKIN_GATEWAY_STREAM_READ_IDLE_TIMEOUT_S`, heartbeat | `GatewayServicer._consume_guarded` |
+| Dial-back stops after silence | `DIAL_BACK_IDLE_TIMEOUT` (module cancelled) | no output for the idle window | `DIGITALKIN_GATEWAY_DIAL_BACK_IDLE_TIMEOUT_S`, heartbeat | `GatewayServicer._run_dial_attempt` |
+| Dial-back channel not built | `DIAL_BACK_UNREACHABLE` | the callback address is invalid, or a certificate file of the client config cannot be read (`OSError`); never a down or refusing consumer (next row) | client channel credentials | `GatewayServicer._run_dial_attempt` |
+| Dial-back failed before any output | `DIAL_BACK_RPC_ERROR` | the consumer refuses the connection or cannot be reached (nothing listening, firewall, NAT: `UNAVAILABLE`), refused or failed the BiDi, the channel closed, or `DIGITALKIN_GATEWAY_DIAL_BACK_MAX_LIFETIME_S` fired | network, keepalives | `GatewayServicer._run_dial_attempt` |
+| Consumer accepted but never replied | `DIAL_BACK_NO_QUERY` | no first reply within the handshake timeout, or a `stream.*` sentinel as first reply (a refusal) | `DIGITALKIN_GATEWAY_DIAL_BACK_HANDSHAKE_TIMEOUT_S` | `GatewayServicer._run_dial_attempt` |
+| Unexpected gateway error | `DIAL_BACK_INTERNAL` | a bug (see the gateway logs); a dial-back (`stream.init` or `stream.resume`) for a tool call this process no longer holds; a gateway without client configuration | — | `GatewayServicer.Stream`, `GatewayServicer._run_dial_attempt` |
+| Consumer lost for the whole re-dial window | — | the gateway gives up and cancels the task (reason `GRPC_SERVICE_ERROR`), unless a client `Stream` reader is attached; a consumer answering `FAILED_PRECONDITION`, `NOT_FOUND` or `INVALID_ARGUMENT` is never re-dialed | `DIGITALKIN_GATEWAY_DIAL_BACK_RECONNECT_WINDOW_S` | `GatewayServicer._dial_consumer` |
+| Tool call: `M2MAtCapacityError` | — | `DIGITALKIN_M2M_CALL_MAX_CONCURRENT` calls in flight for `_ACQUIRE_TIMEOUT_S` | `DIGITALKIN_M2M_CALL_MAX_CONCURRENT` | `M2MCallRegistry.acquire_slot` |
+| Tool call: `M2MTargetUnavailable` | — | the target's breaker is open | `DIGITALKIN_M2M_CALL_BREAKER_*` | `M2MCallRegistry.breaker_for` |
+| Tool call: `M2MCallTimeout` | — | no output for `DIGITALKIN_M2M_CALL_TIMEOUT_S`; the target is cancelled | `DIGITALKIN_M2M_CALL_TIMEOUT_S`, target heartbeat | `GrpcCommunication.call_module` |
+| Tool call: `RuntimeError` "cut and not resumed before stream.end" | — | the target's dial-back dropped and no `stream.resume` came within the resume window; the target is cancelled | `DIGITALKIN_M2M_CALL_RESUME_GRACE_S` | `GrpcCommunication.call_module` |
+| Tool call: `RuntimeError` "reaped past its TTL before stream.end" | — | the caller read nothing for the lease | `DIGITALKIN_M2M_CALL_TTL_S` | `M2MCallRegistry._sweep_loop` |
+| Service calls fail at once | — | breaker open: `TransientServerError` (unary), `ServerError` (streams) | `CLIENT_CIRCUIT_BREAKER_*` | `GrpcClientWrapper.exec_grpc_query` |
+| A service call fails after about 90 s | — | 3 attempts × `CLIENT_TIMEOUT` | `CLIENT_TIMEOUT`, `CLIENT_MAX_RETRIES` | `GrpcClientWrapper.exec_grpc_query` |
 
-Codes are defined in `src/digitalkin/models/grpc_servers/stream_error_codes.py`; the wire format is in [gateway_protocol.md](gateway_protocol.md).
+Codes are defined in `models/grpc_servers/stream_error_codes.py` (`StreamErrorCode`). The wire format is in [gateway_protocol.md](gateway_protocol.md).
 
 ## Reference load test
 
-2026-06-18, hosted gateway, 50 workers for 1200 s, dial-back over ngrok, agentic module (~27 events per call), uvloop, client gzip off, 180 s call timeout.
+One-off run on 2026-06-18: 50 concurrent workers for 1200 s against a hosted gateway, plaintext, dial-back to the load client over an ngrok tunnel, an agentic module (27 messages per call), 180 s call timeout. The harness and its run files live in the separate `cloud-load-tests` repository; nothing in this repository reproduces the run.
 
 | Metric | p50 / p95 / p99 |
 |---|---|
-| `StartStream` → first message | 86 / 145 / 294 ms |
-| Second message | 181 / 273 / 843 ms |
+| `StartStream` → first message | 86 / 146 / 294 ms |
+| → second message | 181 / 274 / 843 ms |
 | → first model text | 13.8 / 21.0 / 25.4 s |
 | → `stream.end` | 21.5 / 30.2 / 34.7 s |
 
-2,734 calls, 0 failures, flat throughput. Call duration was dominated by the model, not transport.
+2,734 calls, 0 failures, 2.28 calls/s, flat over the run. The model, not the transport, made up the call time. The same day, 500 workers for 120 s: 180 calls succeeded and 47,469 failed, 46,656 of them refused by the load client's own circuit breaker. Behaviour at that concurrency is not characterised.

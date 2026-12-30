@@ -173,7 +173,8 @@ class FilesystemStrategy(BaseStrategy, ABC):
         The model is registered per module as
         ``services_config_params["filesystem"]["config"]["metadata_model"]``,
         mirroring how storage collections register theirs; ``FileUploadMetadata``
-        applies when none is.
+        applies when none is. Only ``GrpcFilesystem`` takes that ``config``:
+        ``DefaultFilesystem`` has no such argument.
 
         Args:
             file: The upload whose metadata to validate.
@@ -200,12 +201,12 @@ class FilesystemStrategy(BaseStrategy, ABC):
         """Upload multiple files to the system.
 
         This method allows batch uploading of files with validation and
-        error handling for each individual file. Files are processed
-        atomically - if one fails, others may still succeed. A batch naming
-        one file twice is refused whole, as the service refuses it.
+        error handling for each individual file. Each file succeeds or fails
+        on its own. A batch naming one file twice is refused whole, as the
+        service refuses it.
 
         Args:
-            files: List of tuples containing (content, name, file_type, content_type, metadata, replace_if_exists)
+            files: The files to upload.
 
         Returns:
             tuple[list[FilesystemRecord], int, int]: List of uploaded files, total uploaded count, total failed count
@@ -276,7 +277,8 @@ class FilesystemStrategy(BaseStrategy, ABC):
             tuple[list[FilesystemRecord], int]: List of files and total count
 
         Raises:
-            FilesystemServiceError: If the filter context is refused.
+            FilesystemServiceError: If the filter context is refused, or the page is outside 1-100 files or
+                starts at a negative offset.
         """
 
     async def iter_files(

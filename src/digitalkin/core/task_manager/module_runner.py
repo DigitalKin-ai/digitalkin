@@ -128,9 +128,144 @@ class ModuleRunner:
         profiler = TaskProfiler(task_id=task_id, mode=profiler_mode, output_dir=profiling.profile_output_dir)
 
         module: Any = None
+        module_task: asyncio.Task[Any] | None = None
         created = False
         eos_written = False
         cancel_reason: str | None = None
+        runner_start_ns = time.perf_counter_ns()
+        first_logged = False
+        seq = 0
+        stream_settings = get_gateway_settings().stream
+        stream_maxlen = stream_settings.redis_stream_maxlen
+        idem_key = f"idem:{task_id}"
+        idem_ttl = get_redis_settings().idem_ttl
+        last_write_ns = time.monotonic_ns()
+        # One write at a time: concurrent sends land in Redis in the order of their seq.
+        write_lock = asyncio.Lock()
+
+        async def _on_output(output_data: Any) -> None:
+            nonlocal first_logged, seq, eos_written, last_write_ns
+            last_write_ns = time.monotonic_ns()
+            data = output_data.model_dump(mode="json")
+            is_eos = isinstance(StreamFrame.classify(data), EndOfStreamOutput)
+            if write_lock.locked():
+                # TODO(validate): OUTPUT-WRITE-SERIALISED concurrent outputs are stored in the order of their seq
+                logger.info("[VALIDATE OUTPUT-WRITE-SERIALISED] output waits for the previous write", extra=log_extra)
+            async with write_lock:
+                if task_id in self._ended_streams:
+                    eos_written = True
+                if eos_written:
+                    if is_eos:
+                        logger.info("duplicate stream.end skipped", extra=log_extra)
+                    else:
+                        # A reader stops at stream.end: an entry written after it would never be read. Logged by
+                        # type and size: the output is module content.
+                        # TODO(validate): OUTPUT-AFTER-EOS-DROPPED stream.end stays the last entry of the stream
+                        logger.warning(
+                            "[VALIDATE OUTPUT-AFTER-EOS-DROPPED] output after stream.end dropped: %s bytes=%d",
+                            type(output_data).__name__,
+                            len(json.dumps(data, default=str)),
+                            extra=log_extra,
+                        )
+                    return
+                if is_eos:
+                    await self._redis_client.xadd(stream_key, {"eos": b"true"})
+                    eos_written = True
+                    await self._redis_client.expire(stream_key, stream_settings.redis_stream_ttl)
+                    await self._redis_client.expire(idem_key, stream_settings.redis_stream_ttl)
+                    t_eos_write_end = time.perf_counter_ns()
+                    run_s = (t_eos_write_end - runner_start_ns) / 1e9
+                    if run_s > stream_settings.redis_stream_initial_ttl:
+                        logger.info(
+                            "EOS written after %.0fs (> initial TTL %ds); stream + idem kept",
+                            run_s,
+                            stream_settings.redis_stream_initial_ttl,
+                            extra=log_extra,
+                        )
+                    return
+
+                seq += 1
+                s = struct_pb2.Struct()
+                s.update(data)
+                # Sliding TTLs: every output re-arms stream + idem in the same round trip until EOS.
+                pipe = self._redis_client.pipeline()
+                pipe.xadd(
+                    stream_key,
+                    {"pb": s.SerializeToString(), "seq": str(seq)},
+                    maxlen=stream_maxlen,
+                    approximate=True,
+                )
+                pipe.expire(stream_key, stream_settings.redis_stream_initial_ttl)
+                pipe.expire(idem_key, idem_ttl)
+                try:
+                    await pipe.execute()
+                except ResponseError:
+                    # Redis refused the transaction (EXECABORT, OOM, WRONGTYPE): nothing landed, so the seq is
+                    # given back and the stored seqs stay gapless.
+                    seq -= 1
+                    # TODO(validate): SEQ-AFTER-WRITE stored seqs stay gapless after a failed output write
+                    logger.info(
+                        "[VALIDATE SEQ-AFTER-WRITE] output write refused; seq %d left to the next output",
+                        seq + 1,
+                        extra=log_extra,
+                    )
+                    raise
+                except BaseException as exc:
+                    # A timeout, a dropped connection or a cancel may come after EXEC landed: the seq stays taken.
+                    # A gap reads as a trimmed stream; a reused seq would hide the next output from a resume.
+                    # TODO(validate): SEQ-KEPT-UNKNOWN-WRITE a write of unknown outcome never lets a seq be reused
+                    logger.info(
+                        "[VALIDATE SEQ-KEPT-UNKNOWN-WRITE] output write outcome unknown (%s); seq %d stays taken",
+                        type(exc).__name__,
+                        seq,
+                        extra=log_extra,
+                    )
+                    raise
+            if not first_logged:
+                logger.debug(
+                    "[perf] producer_first_byte_to_redis: %.1fms task_id=%s",
+                    (time.perf_counter_ns() - runner_start_ns) / 1e6,
+                    task_id,
+                    extra=log_extra,
+                )
+                first_logged = True
+
+        async def _heartbeat() -> None:
+            interval_s = get_module_settings().heartbeat_interval_s
+            while not eos_written:
+                # Sleep only the rest of the silence window, so no gap exceeds one interval.
+                remaining_s = interval_s - (time.monotonic_ns() - last_write_ns) / 1e9
+                if remaining_s > 0:
+                    await asyncio.sleep(remaining_s)
+                    continue
+                if not created:
+                    # TODO(validate): HEARTBEAT-FROM-START setup, preload and slot wait beat, no dial-back idle timeout
+                    logger.info(
+                        "[VALIDATE HEARTBEAT-FROM-START] beat before the task started (module preloaded=%s)",
+                        module is not None,
+                        extra=log_extra,
+                    )
+                run = None if module is None else module.context.agui_run
+                try:
+                    if run is not None and run.open:
+                        await run.update(module.context, (("run", "heartbeatAt"), run.now_ms()))
+                    else:
+                        await _on_output(
+                            DataModel[StreamHeartbeatOutput](
+                                root=StreamHeartbeatOutput(), annotations={"role": BaseRole.SYSTEM}
+                            )
+                        )
+                except Exception:
+                    # The beat task is never awaited: log here or the failure is lost. One failed write (a Redis
+                    # blip) must not silence the task for good: the next beat is a full interval later.
+                    # TODO(validate): HEARTBEAT-SURVIVES-FAILED-BEAT a failed beat is retried, the beat goes on
+                    logger.warning(
+                        "[VALIDATE HEARTBEAT-SURVIVES-FAILED-BEAT] heartbeat failed; next beat in %.1fs",
+                        interval_s,
+                        exc_info=True,
+                        extra=log_extra,
+                    )
+                    await asyncio.sleep(interval_s)
 
         async def _fatal(code: StreamErrorCode, message: str) -> None:
             redacted = ToolError.redact(message)
@@ -145,6 +280,9 @@ class ModuleRunner:
                     extra=log_extra,
                 )
                 return
+            # Under the lock: a beat being written lands before the stream.error + stream.end, none after them.
+            async with write_lock:
+                beat.cancel()
             if redacted != message:
                 # TODO(validate): RUNNER-FATAL-REDACT stream.error.message on the dial-back path carries no credential
                 logger.info(
@@ -152,6 +290,8 @@ class ModuleRunner:
                 )
             await on_fatal(code, redacted)
 
+        # The gateway's dial-back idle guard runs from the seed: setup, preload and the slot wait beat too.
+        beat = asyncio.create_task(_heartbeat(), name=f"{task_id}_heartbeat")
         try:  # ruff: ignore[too-many-statements-in-try-clause]
             timer.mark("entry")
             profiler.start()
@@ -217,106 +357,6 @@ class ModuleRunner:
                     f"setup validation failed for {setup_id}:{missing_summary or ' see logs'}",
                 )
                 return
-
-            runner_start_ns = time.perf_counter_ns()
-            first_logged = False
-            seq = 0
-            stream_settings = get_gateway_settings().stream
-            stream_maxlen = stream_settings.redis_stream_maxlen
-            idem_key = f"idem:{task_id}"
-            idem_ttl = get_redis_settings().idem_ttl
-            last_write_ns = time.monotonic_ns()
-            # One write at a time: concurrent sends land in Redis in the order of their seq.
-            write_lock = asyncio.Lock()
-
-            async def _on_output(output_data: Any) -> None:
-                nonlocal first_logged, seq, eos_written, last_write_ns
-                last_write_ns = time.monotonic_ns()
-                data = output_data.model_dump(mode="json")
-                is_eos = isinstance(StreamFrame.classify(data), EndOfStreamOutput)
-                if write_lock.locked():
-                    # TODO(validate): OUTPUT-WRITE-SERIALISED concurrent outputs are stored in the order of their seq
-                    logger.info(
-                        "[VALIDATE OUTPUT-WRITE-SERIALISED] output waits for the previous write", extra=log_extra
-                    )
-                async with write_lock:
-                    if task_id in self._ended_streams:
-                        eos_written = True
-                    if eos_written:
-                        if is_eos:
-                            logger.info("duplicate stream.end skipped", extra=log_extra)
-                        else:
-                            # A reader stops at stream.end: an entry written after it would never be read. Logged by
-                            # type and size: the output is module content.
-                            # TODO(validate): OUTPUT-AFTER-EOS-DROPPED stream.end stays the last entry of the stream
-                            logger.warning(
-                                "[VALIDATE OUTPUT-AFTER-EOS-DROPPED] output after stream.end dropped: %s bytes=%d",
-                                type(output_data).__name__,
-                                len(json.dumps(data, default=str)),
-                                extra=log_extra,
-                            )
-                        return
-                    if is_eos:
-                        await self._redis_client.xadd(stream_key, {"eos": b"true"})
-                        eos_written = True
-                        await self._redis_client.expire(stream_key, stream_settings.redis_stream_ttl)
-                        await self._redis_client.expire(idem_key, stream_settings.redis_stream_ttl)
-                        t_eos_write_end = time.perf_counter_ns()
-                        run_s = (t_eos_write_end - runner_start_ns) / 1e9
-                        if run_s > stream_settings.redis_stream_initial_ttl:
-                            logger.info(
-                                "EOS written after %.0fs (> initial TTL %ds); stream + idem kept",
-                                run_s,
-                                stream_settings.redis_stream_initial_ttl,
-                                extra=log_extra,
-                            )
-                        return
-
-                    seq += 1
-                    s = struct_pb2.Struct()
-                    s.update(data)
-                    # Sliding TTLs: every output re-arms stream + idem in the same round trip until EOS.
-                    pipe = self._redis_client.pipeline()
-                    pipe.xadd(
-                        stream_key,
-                        {"pb": s.SerializeToString(), "seq": str(seq)},
-                        maxlen=stream_maxlen,
-                        approximate=True,
-                    )
-                    pipe.expire(stream_key, stream_settings.redis_stream_initial_ttl)
-                    pipe.expire(idem_key, idem_ttl)
-                    try:
-                        await pipe.execute()
-                    except ResponseError:
-                        # Redis refused the transaction (EXECABORT, OOM, WRONGTYPE): nothing landed, so the seq is
-                        # given back and the stored seqs stay gapless.
-                        seq -= 1
-                        # TODO(validate): SEQ-AFTER-WRITE stored seqs stay gapless after a failed output write
-                        logger.info(
-                            "[VALIDATE SEQ-AFTER-WRITE] output write refused; seq %d left to the next output",
-                            seq + 1,
-                            extra=log_extra,
-                        )
-                        raise
-                    except BaseException as exc:
-                        # A timeout, a dropped connection or a cancel may come after EXEC landed: the seq stays taken.
-                        # A gap reads as a trimmed stream; a reused seq would hide the next output from a resume.
-                        # TODO(validate): SEQ-KEPT-UNKNOWN-WRITE a write of unknown outcome never lets a seq be reused
-                        logger.info(
-                            "[VALIDATE SEQ-KEPT-UNKNOWN-WRITE] output write outcome unknown (%s); seq %d stays taken",
-                            type(exc).__name__,
-                            seq,
-                            extra=log_extra,
-                        )
-                        raise
-                if not first_logged:
-                    logger.debug(
-                        "[perf] producer_first_byte_to_redis: %.1fms task_id=%s",
-                        (time.perf_counter_ns() - runner_start_ns) / 1e6,
-                        task_id,
-                        extra=log_extra,
-                    )
-                    first_logged = True
 
             input_dict = json_format.MessageToDict(query)
             timer.mark("struct_to_dict")
@@ -412,48 +452,12 @@ class ModuleRunner:
                 callback=callback,
             )
             created = True
+            module_task = self._servicer.job_manager.tasks.get(job_id)
+            if module_task is not None:
+                # From here the beat lives as long as the task: its done-callback stops it.
+                module_task.add_done_callback(lambda _: beat.cancel())
             timer.mark("create_job")
             timer.log("ModuleRunner", task_id)
-
-            async def _heartbeat() -> None:
-                interval_s = get_module_settings().heartbeat_interval_s
-                while not eos_written:
-                    # Sleep only the rest of the silence window, so no gap exceeds one interval.
-                    remaining_s = interval_s - (time.monotonic_ns() - last_write_ns) / 1e9
-                    if remaining_s > 0:
-                        await asyncio.sleep(remaining_s)
-                        continue
-                    run = module.context.agui_run
-                    try:
-                        if run is not None and run.open:
-                            await run.update(module.context, (("run", "heartbeatAt"), run.now_ms()))
-                        else:
-                            await _on_output(
-                                DataModel[StreamHeartbeatOutput](
-                                    root=StreamHeartbeatOutput(), annotations={"role": BaseRole.SYSTEM}
-                                )
-                            )
-                    except Exception:
-                        # The beat task is never awaited: log here or the failure is lost. One failed write (a Redis
-                        # blip) must not silence the task for good: the next beat is a full interval later.
-                        # TODO(validate): HEARTBEAT-SURVIVES-FAILED-BEAT a failed beat is retried, the beat goes on
-                        logger.warning(
-                            "[VALIDATE HEARTBEAT-SURVIVES-FAILED-BEAT] heartbeat failed; next beat in %.1fs",
-                            interval_s,
-                            exc_info=True,
-                            extra=log_extra,
-                        )
-                        await asyncio.sleep(interval_s)
-
-            module_task = self._servicer.job_manager.tasks.get(job_id)
-            if module_task is None or eos_written:
-                logger.debug(
-                    "ModuleRunner: no heartbeat (task registered=%s)", module_task is not None, extra=log_extra
-                )
-            else:
-                # The task's done-callback holds the only reference and stops the beat with it.
-                beat = asyncio.create_task(_heartbeat())
-                module_task.add_done_callback(lambda _: beat.cancel())
 
             if await self._redis_client.exists(cancel_key) and self.cancel(
                 job_id, CancellationReason.SIGNAL_SERVICE_CANCEL
@@ -494,6 +498,21 @@ class ModuleRunner:
                 f"module execution failed: {type(exc).__name__}: {exc}",
             )
         finally:
+            held: asyncio.CancelledError | None = None
+            if module_task is None:
+                # No task took the beat over: it ends with the run, after the write it may be making.
+                try:
+                    async with write_lock:
+                        beat.cancel()
+                except asyncio.CancelledError as exc:
+                    # A cancel landing in that wait must neither leave the beat running nor skip the stop below.
+                    beat.cancel()
+                    held = exc
+                    # TODO(validate): HEARTBEAT-STOP-ON-CANCEL a cancel during a beat write stops beat and module
+                    logger.info(
+                        "[VALIDATE HEARTBEAT-STOP-ON-CANCEL] runner cancelled during a beat write; beat stopped",
+                        extra=log_extra,
+                    )
             if module is not None and not created and module.status not in {ModuleStatus.STOPPED, ModuleStatus.FAILED}:
                 if cancel_reason is None:
                     logger.warning("task never created; stopping preloaded instance", extra=log_extra)
@@ -505,3 +524,5 @@ class ModuleRunner:
                     await module.context.cleanup()
             profiler.stop()
             RequestContext.reset(ctx_token)
+            if held is not None:
+                raise held

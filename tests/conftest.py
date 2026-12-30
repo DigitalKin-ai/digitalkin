@@ -14,9 +14,7 @@ from digitalkin.models.settings.gateway import get_gateway_settings
 from digitalkin.models.settings.log import get_logging_settings
 from digitalkin.models.settings.module import get_module_settings
 from digitalkin.models.settings.profiling import get_profiling_settings
-from digitalkin.models.settings.queue import get_queue_settings
 from digitalkin.models.settings.redis import get_redis_settings
-from digitalkin.models.settings.resilience import get_bulkhead_settings
 from digitalkin.models.settings.server.channel import get_server_channel_settings
 from digitalkin.models.settings.server.server import get_server_settings
 from digitalkin.models.settings.server.servicer import get_module_servicer_settings
@@ -37,7 +35,6 @@ logging.getLogger("grpc").setLevel(logging.WARNING)
 
 _SETTINGS_FACTORIES = (
     get_agui_settings,
-    get_bulkhead_settings,
     get_certificate_settings,
     get_client_channel_settings,
     get_client_settings,
@@ -47,7 +44,6 @@ _SETTINGS_FACTORIES = (
     get_module_servicer_settings,
     get_module_settings,
     get_profiling_settings,
-    get_queue_settings,
     get_redis_settings,
     get_server_channel_settings,
     get_server_settings,
@@ -57,6 +53,8 @@ _SETTINGS_FACTORIES = (
 
 def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
     """Refuse a test without exactly one component marker and at least one kind marker (``docs/testing.md``).
+
+    A knowledge-graph test also carries ``service_knowledge_graph``.
 
     Args:
         items: The collected tests.
@@ -86,14 +84,22 @@ def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
         "validation",
         "wire",
     }
+    graph = ("tests/services/graph/", "tests/benchmarks/graph/", "tests/community/agno/toolkits/test_graph")
     wrong = []
     for item in items:
         names = {mark.name for mark in item.iter_markers()}
         components = sorted(name for name in names if name.startswith("comp_"))
-        if len(components) != 1 or not names & kinds:
+        if (
+            len(components) != 1
+            or not names & kinds
+            or (item.nodeid.startswith(graph) and "service_knowledge_graph" not in names)
+        ):
             wrong.append(f"{item.nodeid}: components {components}, kinds {sorted(names & kinds)}")
     if wrong:
-        msg = "Every test needs one comp_* marker (file pytestmark) and a kind marker:\n" + "\n".join(wrong)
+        msg = (
+            "Every test needs one comp_* marker (file pytestmark) and a kind marker, a knowledge-graph test "
+            "also service_knowledge_graph:\n" + "\n".join(wrong)
+        )
         raise pytest.UsageError(msg)
 
 
@@ -185,11 +191,11 @@ def grpc_test_server(request: SubRequest) -> grpc_testing.Server:
     Args:
         request: The pytest request object containing module information.
 
-    Raises:
-        RuntimeError: If service_instance or service_name is not defined in the test module.
-
     Returns:
         grpc_testing.Server: Instance of gRPC testing server with the associated service.
+
+    Raises:
+        RuntimeError: If service_instance or service_name is not defined in the test module.
     """
     # Get the service instance from the test module
     service_instance = getattr(request.module, "service_instance", None)

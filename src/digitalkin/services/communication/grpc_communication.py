@@ -244,6 +244,7 @@ class GrpcCommunication(CommunicationStrategy, GrpcClientWrapper, GrpcErrorHandl
 
         Raises:
             CommunicationServiceError: A schema result holds an ``OperationError``.
+            grpc.aio.AioRpcError: A schema RPC fails or passes ``CLIENT_TIMEOUT`` (30 s); sent once, no breaker.
         """
         stub = self._create_stub(module_address, module_port)
         # A unary client call: CLIENT_TIMEOUT bounds each schema read.
@@ -310,6 +311,7 @@ class GrpcCommunication(CommunicationStrategy, GrpcClientWrapper, GrpcErrorHandl
 
         Raises:
             CommunicationServiceError: The result holds an ``OperationError``.
+            grpc.aio.AioRpcError: The RPC fails or passes ``CLIENT_TIMEOUT`` (30 s); sent once, no breaker.
         """
         stub = self._create_stub(module_address, module_port)
         response = await stub.GetConfigSetupModule(
@@ -352,12 +354,14 @@ class GrpcCommunication(CommunicationStrategy, GrpcClientWrapper, GrpcErrorHandl
 
         Raises:
             CancelledError: Task cancelled.
-            AioRpcError: gRPC errors.
-            RuntimeError: No GatewayServicer wired.
-            M2MAtCapacityError: Concurrency semaphore timed out.
-            M2MTargetUnavailable: Target's breaker is open.
+            AioRpcError: StartStream failed or passed ``call_timeout_s``.
+            RuntimeError: No ``M2MCallRegistry`` or ``gateway_backend_config`` wired, no running parent
+                task, an AssociateTask answer without task id or for another parent, or StartStream not accepted.
+            M2MAtCapacityError: No slot of ``call_max_concurrent`` (200) freed within ``call_acquire_timeout_s`` (30 s).
+            M2MTargetUnavailable: Target's breaker is open, or half-open with its probe in flight.
             TransientServerError: No answer confirmed AssociateTask; no call was started.
-            M2MCallTimeout: Output queue stalled past ``call_timeout_s``; the target task is cancelled.
+            ServerError: AssociateTask answered a final error status; no call was started.
+            M2MCallTimeout: No output for ``call_timeout_s`` (120 s); the target task is cancelled.
             RuntimeError: The dial-back ended before ``stream.end`` (cut and not resumed within
                 ``call_resume_grace_s``, or reaped after ``call_ttl_s`` with no reader).
             GeneratorExit: The caller closed the stream; a cancelled caller's close cancels the child task.
@@ -408,6 +412,8 @@ class GrpcCommunication(CommunicationStrategy, GrpcClientWrapper, GrpcErrorHandl
                 logger.warning("[m2m] breaker %s — fast-failing target=%s", exc, target_key, extra=log_extra)
                 msg = f"circuit breaker open for {target_key}"
                 raise M2MTargetUnavailable(msg) from exc
+            # Every outcome is tagged with the admission epoch: one landing after a state change is ignored.
+            epoch = breaker.epoch
             if probe:
                 # TODO(validate): M2M-HALF-OPEN-PROBE a half-open breaker lets a single probe call through
                 logger.info("[VALIDATE M2M-HALF-OPEN-PROBE] call is the half-open probe", extra=log_extra)
@@ -483,6 +489,7 @@ class GrpcCommunication(CommunicationStrategy, GrpcClientWrapper, GrpcErrorHandl
                 target_key=target_key,
                 setup_id=setup_id,
                 mission_id=mission_id,
+                breaker_epoch=epoch,
             )
             m2m.register(entry)
             registered = True
@@ -518,7 +525,7 @@ class GrpcCommunication(CommunicationStrategy, GrpcClientWrapper, GrpcErrorHandl
                         timeout=m2m_settings.call_timeout_s,
                     )
                 except grpc.aio.AioRpcError as exc:
-                    breaker.record_failure()
+                    breaker.record_failure(epoch)
                     if exc.code() == grpc.StatusCode.DEADLINE_EXCEEDED:
                         # TODO(validate): M2M-START-DEADLINE a target that never answers StartStream fails the call
                         logger.info(
@@ -537,7 +544,7 @@ class GrpcCommunication(CommunicationStrategy, GrpcClientWrapper, GrpcErrorHandl
                 last_mark = "start_stream"
 
                 if not start_resp.accepted:
-                    breaker.record_failure()
+                    breaker.record_failure(epoch)
                     msg = f"target {target_key} rejected StartStream task_id={task_id}"
                     raise RuntimeError(msg)
                 logger.info("[m2m] StartStream accepted task_id=%s", task_id, extra=log_extra)
@@ -550,8 +557,8 @@ class GrpcCommunication(CommunicationStrategy, GrpcClientWrapper, GrpcErrorHandl
                             output_queue.get(),
                             timeout=m2m_settings.call_timeout_s,
                         )
-                    except asyncio.TimeoutError as exc:
-                        breaker.record_failure()
+                    except TimeoutError as exc:
+                        breaker.record_failure(epoch)
                         # The target went silent but may still run: nobody reads its output any more.
                         cancel_target = True
                         # TODO(validate): M2M-TIMEOUT-CANCELS-TARGET a call silent past call_timeout_s cancels target
@@ -569,7 +576,7 @@ class GrpcCommunication(CommunicationStrategy, GrpcClientWrapper, GrpcErrorHandl
                         # charged a call it reaped (unregistered); a cut no re-dial resumed is charged here.
                         reaped = m2m.get(task_id) is not entry
                         if not reaped:
-                            breaker.record_failure()
+                            breaker.record_failure(epoch)
                         # TODO(validate): M2M-CUT-IS-FAILURE a dial-back cut or reaped before stream.end fails the call
                         logger.warning(
                             "[VALIDATE M2M-CUT-IS-FAILURE] dial-back ended before stream.end (reaped=%s)",
@@ -607,7 +614,7 @@ class GrpcCommunication(CommunicationStrategy, GrpcClientWrapper, GrpcErrorHandl
                     if isinstance(kind, StreamErrorOutput) and kind.fatal:
                         error_observed = True
                         # Charged before the yield: a caller that stops at the error never resumes this generator.
-                        breaker.record_failure()
+                        breaker.record_failure(epoch)
                         # TODO(validate): M2M-FATAL-CHARGED-FIRST a caller stopping at a fatal error still charges
                         logger.info("[VALIDATE M2M-FATAL-CHARGED-FIRST] fatal stream.error charged", extra=log_extra)
                     if callback:
@@ -617,7 +624,15 @@ class GrpcCommunication(CommunicationStrategy, GrpcClientWrapper, GrpcErrorHandl
                         break
 
                 if not error_observed:
-                    breaker.record_success()
+                    if breaker.epoch != epoch:
+                        # TODO(validate): M2M-BREAKER-EPOCH an outcome from before a breaker state change is ignored
+                        logger.info(
+                            "[VALIDATE M2M-BREAKER-EPOCH] success of epoch %d not counted, breaker at epoch %d",
+                            epoch,
+                            breaker.epoch,
+                            extra=log_extra,
+                        )
+                    breaker.record_success(epoch)
                 timer.mark("stream_end")
                 last_mark = "stream_end"
 
@@ -662,7 +677,7 @@ class GrpcCommunication(CommunicationStrategy, GrpcClientWrapper, GrpcErrorHandl
                             ),
                             timeout=m2m_settings.call_cancel_signal_timeout_s,
                         )
-                    except (asyncio.TimeoutError, grpc.aio.AioRpcError, Exception) as exc:
+                    except (TimeoutError, grpc.aio.AioRpcError, Exception) as exc:
                         sig_failure = type(exc).__name__
                     sig_ms = (time.perf_counter_ns() - sig_t0) / 1e6
                     if not sig_failure:
@@ -698,7 +713,7 @@ class GrpcCommunication(CommunicationStrategy, GrpcClientWrapper, GrpcErrorHandl
         finally:
             if probe:
                 # A probe that ended without an outcome (cancelled, failed before the target) frees the slot.
-                breaker.release_probe()
+                breaker.release_probe(epoch)
             if registered:
                 m2m.unregister(task_id)
             if slot_acquired:

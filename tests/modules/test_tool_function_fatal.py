@@ -154,6 +154,7 @@ class TestToolCall:
             communication=peer,  # type: ignore[arg-type]
             cost=None,  # type: ignore[arg-type]
             filesystem=None,  # type: ignore[arg-type]
+            graph=None,  # type: ignore[arg-type]
             identity=None,  # type: ignore[arg-type]
             registry=None,  # type: ignore[arg-type]
             secret=None,  # type: ignore[arg-type]

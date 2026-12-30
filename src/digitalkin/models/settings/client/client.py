@@ -18,9 +18,9 @@ class ClientSettings(BaseSettings):
         grpc (GrpcClientSettings): Settings for the gRPC channel options.
         retry (GrpcClientRetrySettings): Channel-level gRPC retry policy.
         circuit_breaker (CircuitBreakerSettings): Per-service circuit-breaker thresholds.
-        max_retries (NonNegativeInt): Retry attempts for a failed unary query.
-        backoff_base_ms (NonNegativeFloat): Base backoff in milliseconds for query retries.
-        timeout (NonNegativeFloat): Default per-query deadline in seconds.
+        max_retries (NonNegativeInt): Retry attempts for a failed unary query, or a stream before its first frame.
+        backoff_base_ms (NonNegativeFloat): Base backoff in milliseconds for query retries, doubled per retry.
+        timeout (NonNegativeFloat): Default deadline in seconds of each call attempt; a retry gets a fresh one.
         upload_timeout (PositiveFloat): Deadline in seconds of one UploadFiles call, which is never resent.
         cost_flush_timeout (NonNegativeFloat): Seconds a run's stop() and close() spend resending parked costs.
 
@@ -36,11 +36,15 @@ class ClientSettings(BaseSettings):
 
     circuit_breaker: CircuitBreakerSettings = Field(default_factory=CircuitBreakerSettings)
 
-    max_retries: NonNegativeInt = Field(default=2, description="Retry attempts for a failed unary query.")
-    backoff_base_ms: NonNegativeFloat = Field(
-        default=50.0, description="Base backoff in milliseconds for query retries."
+    max_retries: NonNegativeInt = Field(
+        default=2, description="Retry attempts for a failed unary query, or a stream before its first frame."
     )
-    timeout: NonNegativeFloat = Field(default=30.0, description="Default per-query deadline in seconds.")
+    backoff_base_ms: NonNegativeFloat = Field(
+        default=50.0, description="Base backoff in milliseconds for query retries, doubled per retry."
+    )
+    timeout: NonNegativeFloat = Field(
+        default=30.0, description="Default deadline in seconds of each call attempt; a retry gets a fresh one."
+    )
     upload_timeout: PositiveFloat = Field(
         default=300.0, description="Deadline in seconds of one UploadFiles call (up to 100 files), never resent."
     )

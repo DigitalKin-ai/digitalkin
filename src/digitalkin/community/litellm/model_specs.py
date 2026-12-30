@@ -1,7 +1,7 @@
 """Model specifications parsed from the LiteLLM proxy catalogue."""
 
 from decimal import Decimal
-from enum import Enum
+from enum import Enum, StrEnum
 from typing import ClassVar, Literal
 
 from pydantic import BaseModel, Field, computed_field, field_serializer
@@ -9,7 +9,7 @@ from pydantic import BaseModel, Field, computed_field, field_serializer
 from digitalkin.logger import logger
 
 
-class Provider(str, Enum):
+class Provider(StrEnum):
     """Model providers."""
 
     OPENAI = "OpenAI"

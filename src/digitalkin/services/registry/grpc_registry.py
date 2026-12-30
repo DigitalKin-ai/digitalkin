@@ -76,11 +76,11 @@ class GrpcRegistry(RegistryStrategy, GrpcClientWrapper, GrpcErrorHandlerMixin):
         """Release this instance's pooled gRPC channel ref."""
         await self.close_channel()
 
-    async def wait_for_ready(self, timeout: float = 1.0) -> bool:
+    async def wait_for_ready(self, deadline: float = 1.0) -> bool:
         """Probe the registry via the standard gRPC Health Check service.
 
         Args:
-            timeout: Max seconds for the round-trip.
+            deadline: gRPC deadline of the health check, in seconds (sent to the server).
 
         Returns:
             True if the server responded SERVING, False otherwise.
@@ -89,9 +89,9 @@ class GrpcRegistry(RegistryStrategy, GrpcClientWrapper, GrpcErrorHandlerMixin):
             return False
         health_stub = health_pb2_grpc.HealthStub(self._channel)
         try:
-            response = await health_stub.Check(  # type: ignore[attr-defined]  # grpc_health generated stub lacks typed Check
+            response = await health_stub.Check(
                 health_pb2.HealthCheckRequest(service=""),
-                timeout=timeout,
+                timeout=deadline,
             )
         except grpc.aio.AioRpcError:
             return False
@@ -325,12 +325,16 @@ class GrpcRegistry(RegistryStrategy, GrpcClientWrapper, GrpcErrorHandlerMixin):
             descending: Sort direction.
 
         Returns:
-            List of matching modules as trimmed ModuleInfo (address/port are never
-            populated by search — resolve via discover_by_id when wiring communication).
+            List of matching PUBLIC modules (the registry lists no other) as trimmed ModuleInfo
+            (address/port are never populated by search — resolve via discover_by_id when wiring
+            communication).
 
         Raises:
+            KeyError: If ``module_type`` names no ``RegistryModuleType`` member.
+            ValueError: If ``module_type`` is UNSPECIFIED, refused before any call.
             PermissionDeniedError: If the caller is not permitted.
-            RegistryServiceError: If gRPC call fails.
+            RegistryServiceError: If gRPC call fails, or the registry refuses the page (limit outside 1-100,
+                negative offset); each attempt is bounded by ``DIGITALKIN_REGISTRY_SEARCH_TIMEOUT_S`` (10 s).
         """
         logger.debug("Searching modules: name=%s type=%s", name, module_type)
 
@@ -605,8 +609,8 @@ class GrpcRegistry(RegistryStrategy, GrpcClientWrapper, GrpcErrorHandlerMixin):
             setup_ids: Restrict to these setup ids.
             module_ids: Restrict to setups backed by these modules.
             module_types: Filter by backing module type (tool_module, archetype, service).
-            statuses: Filter by setup status. None = no filter; agent-facing callers
-                should pass READY/CONFIGURATION_SUCCEEDED for invocable setups.
+            statuses: Filter by setup status. None = every status but ARCHIVED, which the registry
+                leaves out; agent-facing callers should pass READY/CONFIGURATION_SUCCEEDED for invocable setups.
             visibilities: Filter by visibility.
             tags: Match setups carrying at least one of these tags (case-insensitive).
             sort_by: Sort key; UNSPECIFIED lets the registry choose.
@@ -618,8 +622,10 @@ class GrpcRegistry(RegistryStrategy, GrpcClientWrapper, GrpcErrorHandlerMixin):
             Matching setups as ``SetupSummary`` (no ``config`` field by construction).
 
         Raises:
+            ValueError: If a type, status or visibility filter holds UNSPECIFIED, refused before any call.
             PermissionDeniedError: If the caller is not permitted.
-            RegistryServiceError: If gRPC call fails.
+            RegistryServiceError: If gRPC call fails, or the registry refuses the page (limit outside 1-100,
+                negative offset); each attempt is bounded by ``DIGITALKIN_REGISTRY_SEARCH_TIMEOUT_S`` (10 s).
         """
         logger.debug("Searching setups: query=%s limit=%d offset=%d", query, limit, offset)
 

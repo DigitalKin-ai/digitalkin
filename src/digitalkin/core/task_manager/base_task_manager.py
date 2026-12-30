@@ -4,9 +4,7 @@ import asyncio
 import types
 from abc import ABC, abstractmethod
 from collections.abc import Coroutine
-from typing import Any
-
-from typing_extensions import Self
+from typing import Any, Self
 
 from digitalkin.core.task_manager.task_session import TaskSession
 from digitalkin.logger import logger
@@ -68,7 +66,7 @@ class BaseTaskManager(ABC):
         return {task_id for task_id, task in list(self.tasks.items()) if not task.done()}
 
     async def _cleanup_task(self, task_id: str, mission_id: str) -> None:
-        """Drain in-flight writes, pop the session, release slot. Idempotent.
+        """Pop the session, clean it up, release its slot. Idempotent.
 
         The body runs shielded: a cancel landing mid-cleanup waits for it to finish, then re-raises.
 
@@ -82,12 +80,6 @@ class BaseTaskManager(ABC):
         ids = {"mission_id": mission_id, "task_id": task_id}
 
         async def _body() -> None:
-            session = self.tasks_sessions.get(task_id)
-            if session is not None:
-                # Close stream under the write lock so pending writes see stream_closed.
-                async with session._write_lock:  # ruff: ignore[private-member-access]
-                    session.close_stream()
-
             session = self.tasks_sessions.pop(task_id, None)
             self.tasks.pop(task_id, None)
 
@@ -171,12 +163,13 @@ class BaseTaskManager(ABC):
         """Legacy path: single semaphore with timeout (DIGITALKIN_TASK_MANAGER_MAX_QUEUED_TASKS=0).
 
         Raises:
-            RuntimeError: If no slot becomes available within the timeout.
+            RuntimeError: If no slot becomes available within ``DIGITALKIN_TASK_MANAGER_TASK_WAIT_TIMEOUT``
+                (defaults to 30 s).
         """
         settings = get_task_manager_settings()
         try:
             await asyncio.wait_for(self._task_slot.acquire(), timeout=settings.task_wait_timeout)
-        except asyncio.TimeoutError:
+        except TimeoutError:
             coro.close()
             msg = (
                 f"Maximum concurrent tasks ({settings.max_concurrent_tasks}) reached, "
@@ -203,7 +196,8 @@ class BaseTaskManager(ABC):
         """Queue-based admission: enter system gate, then wait for execution slot.
 
         Raises:
-            RuntimeError: If the system is at full capacity.
+            RuntimeError: If the system gate stays full past ``DIGITALKIN_TASK_MANAGER_ADMISSION_TIMEOUT`` (defaults
+                to 5 s), or no slot frees within ``DIGITALKIN_TASK_MANAGER_QUEUE_SLOT_TIMEOUT`` (defaults to 600 s).
         """
         settings = get_task_manager_settings()
         max_conc = settings.max_concurrent_tasks
@@ -211,7 +205,7 @@ class BaseTaskManager(ABC):
 
         try:
             await asyncio.wait_for(self._system_gate.acquire(), timeout=settings.admission_timeout)
-        except asyncio.TimeoutError:
+        except TimeoutError:
             coro.close()
             msg = (
                 f"System at full capacity ({total_capacity} tasks admitted), "
@@ -229,7 +223,7 @@ class BaseTaskManager(ABC):
             )
         try:
             await asyncio.wait_for(self._task_slot.acquire(), timeout=settings.queue_slot_timeout)
-        except asyncio.TimeoutError:
+        except TimeoutError:
             self._system_gate.release()
             coro.close()
             msg = f"Queued task waited {settings.queue_slot_timeout}s for execution slot, giving up"
@@ -305,7 +299,7 @@ class BaseTaskManager(ABC):
 
         Raises:
             ValueError: If task_id duplicated
-            RuntimeError: If task overload
+            RuntimeError: If admission is refused (full capacity, slot wait timed out) or the manager was shut down.
         """
         ...
 
@@ -357,22 +351,23 @@ class BaseTaskManager(ABC):
         )
         return True
 
-    async def cancel_task(self, task_id: str, mission_id: str, timeout: float | None = None) -> bool:
+    async def cancel_task(self, task_id: str, mission_id: str, grace_period: float | None = None) -> bool:
         """Cancel a task with graceful shutdown and fallback.
 
-        The cancel signal is published first; a task still running after ``timeout`` is cancelled locally and
-        recorded as ``TIMEOUT`` unless a cause was already set, then waited for at most ``timeout`` again. A
+        The cancel signal is published first; a task still running after ``grace_period`` is cancelled locally and
+        recorded as ``TIMEOUT`` unless a cause was already set, then waited for at most ``grace_period`` again. A
         signal that cannot be published cancels the task locally at once. A task that swallows the cancel is
         abandoned: its session and slot stay, and its own end releases them.
 
         Args:
             task_id: The ID of the task to cancel
             mission_id: The ID of the mission
-            timeout: Optional timeout of each of the two waits, so the call lasts at most twice this
+            grace_period: Optional seconds of each of the two waits, so the call lasts at most twice this.
+                Defaults to ``default_timeout``.
 
         Returns:
             True once the task ended (or was unknown) and its session and slot were released; False when the
-            task still runs 2 x ``timeout`` after the request.
+            task still runs 2 x ``grace_period`` after the request.
         """
         ids = {"mission_id": mission_id, "task_id": task_id}
         task = self.tasks.get(task_id)
@@ -395,8 +390,8 @@ class BaseTaskManager(ABC):
             await self._cleanup_task(task_id, mission_id)
             return True
 
-        timeout = timeout or self.default_timeout
-        logger.info("Initiating task cancellation: '%s', timeout: %.1fs", task_id, timeout, extra=ids)
+        grace_period = grace_period or self.default_timeout
+        logger.info("Initiating task cancellation: '%s', grace_period: %.1fs", task_id, grace_period, extra=ids)
 
         try:
             await self.send_signal(task_id, mission_id, "cancel", {})
@@ -411,7 +406,7 @@ class BaseTaskManager(ABC):
             task.cancel()
 
         # asyncio.wait never cancels the task nor raises its CancelledError: a timeout is told apart from an end.
-        await asyncio.wait({task}, timeout=timeout)
+        await asyncio.wait({task}, timeout=grace_period)
         if task.done():
             logger.info("Task cancelled gracefully: '%s'", task_id, extra=ids)
         else:
@@ -422,13 +417,13 @@ class BaseTaskManager(ABC):
                 logger.info("[VALIDATE CANCEL-TIMEOUT-RECORDED] cancel timed out; recorded as timeout", extra=ids)
             logger.warning("Graceful cancellation timed out for task '%s', forcing cancellation", task_id, extra=ids)
             task.cancel()
-            await asyncio.wait({task}, timeout=timeout)
+            await asyncio.wait({task}, timeout=grace_period)
             if not task.done():
                 # TODO(validate): CANCEL-ABANDONED a task that swallows the forced cancel is left running, session kept
                 logger.error(
                     "[VALIDATE CANCEL-ABANDONED] task '%s' still runs %.1fs after the forced cancel; abandoned",
                     task_id,
-                    timeout,
+                    grace_period,
                     extra=ids,
                 )
                 return False
@@ -465,30 +460,33 @@ class BaseTaskManager(ABC):
         logger.info("Cleaning up session for task: '%s'", task_id, extra={"mission_id": mission_id, "task_id": task_id})
         return True
 
-    async def cancel_all_tasks(self, mission_id: str, timeout: float | None = None) -> dict[str, bool | BaseException]:
+    async def cancel_all_tasks(
+        self, mission_id: str, grace_period: float | None = None
+    ) -> dict[str, bool | BaseException]:
         """Cancel all running tasks.
 
         Args:
             mission_id: The ID of the mission
-            timeout: Optional timeout for cancellation
+            grace_period: Seconds each task gets to stop before it is force-cancelled
+                (``default_timeout`` when omitted).
 
         Returns:
             Dictionary mapping task_id to True (ended, session released) or False (abandoned, or the cancel raised)
         """
-        timeout = timeout or self.default_timeout
+        grace_period = grace_period or self.default_timeout
         task_ids = list(self.running_tasks)
 
         logger.info(
             "Cancelling all tasks in parallel: %d tasks",
             len(task_ids),
-            extra={"mission_id": mission_id, "task_count": len(task_ids), "timeout": timeout},
+            extra={"mission_id": mission_id, "task_count": len(task_ids), "grace_period": grace_period},
         )
 
         cancel_coros = [
             self.cancel_task(
                 task_id=task_id,
                 mission_id=mission_id,
-                timeout=timeout,
+                grace_period=grace_period,
             )
             for task_id in task_ids
         ]
@@ -513,17 +511,17 @@ class BaseTaskManager(ABC):
 
         return results
 
-    async def shutdown(self, mission_id: str, timeout: float = 30.0) -> None:
+    async def shutdown(self, mission_id: str, grace_period: float = 30.0) -> None:
         """Graceful shutdown of all tasks.
 
         Args:
             mission_id: The ID of the mission
-            timeout: Timeout for shutdown operations
+            grace_period: Seconds each task gets to stop before it is force-cancelled
         """
         logger.info(
-            "TaskManager shutdown initiated, timeout: %.1fs",
-            timeout,
-            extra={"mission_id": mission_id, "timeout": timeout, "active_tasks": len(self.running_tasks)},
+            "TaskManager shutdown initiated, grace_period: %.1fs",
+            grace_period,
+            extra={"mission_id": mission_id, "grace_period": grace_period, "active_tasks": len(self.running_tasks)},
         )
 
         self._shutdown_event.set()
@@ -541,7 +539,7 @@ class BaseTaskManager(ABC):
                     },
                 )
 
-        results = await self.cancel_all_tasks(mission_id, timeout)
+        results = await self.cancel_all_tasks(mission_id, grace_period)
 
         failed_tasks = [task_id for task_id, success in results.items() if not success]
         if failed_tasks:
@@ -572,12 +570,12 @@ class BaseTaskManager(ABC):
             cleanups = asyncio.gather(
                 *[self._cleanup_task(task_id, mission_id) for task_id in remaining_sessions], return_exceptions=True
             )
-            _, stuck = await asyncio.wait({cleanups}, timeout=timeout)
+            _, stuck = await asyncio.wait({cleanups}, timeout=grace_period)
             if stuck:
                 logger.error(
                     "Session cleanup of %s still running %.1fs after shutdown; left behind",
                     remaining_sessions,
-                    timeout,
+                    grace_period,
                     extra={"mission_id": mission_id},
                 )
 

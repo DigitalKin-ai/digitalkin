@@ -28,7 +28,7 @@ class ToolDefinition(BaseModel):
     """Complete definition of an LLM tool with resolved JSON Schema parameters.
 
     Attributes:
-        name: Tool name (from protocol const or trigger class name).
+        name: Tool name: the trigger's ``protocol`` const.
         description: Tool description (from trigger docstring).
         parameters_schema: JSON Schema object describing the tool's parameters.
         display_name: Human label of the function (trigger ``display_name``), if declared.
@@ -172,7 +172,7 @@ class ToolModuleInfo(ModuleInfo):
         """Extract tool definitions from a discriminated union input schema.
 
         SDK utility protocols (``healthcheck_*``, ``stream.*``) are skipped by protocol value, whatever their
-        ``$defs`` key.
+        ``$defs`` key. A definition whose ``protocol`` has no ``const`` (not a ``Literal``) is no tool.
 
         Args:
             schema: JSON schema with $defs containing protocol-based types.
@@ -301,7 +301,7 @@ class ToolCache(BaseModel):
         """Get a tool from either layer, preferring the mission-scoped one.
 
         Args:
-            setup_id: Field name to look up.
+            setup_id: Registry setup id to look up.
 
         Returns:
             ToolModuleInfo if found, None otherwise.
@@ -317,6 +317,6 @@ class ToolCache(BaseModel):
         """List all cached tool names across both layers.
 
         Returns:
-            List of setup field names in cache.
+            Setup ids cached in either layer.
         """
         return list(self.entries.keys())

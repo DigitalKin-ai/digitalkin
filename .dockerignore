@@ -50,8 +50,6 @@ LICENSE
 .pre-commit-config.yaml
 .bumpversion.toml
 .report.json
-examples
-!examples/bench_module
 scripts
 certs
 *.md

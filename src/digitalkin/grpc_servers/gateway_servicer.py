@@ -799,8 +799,7 @@ class GatewayServicer:
         """Drive ``_consume_from_redis`` under an idle deadline.
 
         The Redis reader only stops on an ``eos`` marker. A producer that dies
-        without writing one (module crash or cancellation — ``TaskExecutor``
-        closes only the in-memory stream, never the Redis stream) would
+        without writing one (process killed, or its EOS write lost) would
         otherwise make a consumer's ``Stream`` RPC hang forever. If no new
         entry arrives within ``read_idle_timeout_s``, emit ``stream.error`` +
         ``stream.end`` and return.
@@ -819,7 +818,7 @@ class GatewayServicer:
                 resp = await asyncio.wait_for(anext(reader), timeout=idle)
             except StopAsyncIteration:
                 return
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 yield self._sentinel(
                     0,
                     task_id,
@@ -1167,7 +1166,7 @@ class GatewayServicer:
                     except StopAsyncIteration:
                         delivered_eos = True
                         break
-                    except asyncio.TimeoutError:
+                    except TimeoutError:
                         logger.warning(
                             "Dial-back idle %.0fs exceeded — no module output, closing BiDi",
                             idle_timeout,
@@ -1316,7 +1315,7 @@ class GatewayServicer:
                     upstream = await read
                 except StopAsyncIteration:
                     break
-                except asyncio.TimeoutError:
+                except TimeoutError:
                     logger.info(
                         "Consumer didn't close response stream within %.1fs after stream.end — closing BiDi",
                         grace,

@@ -15,7 +15,6 @@ class ServerChannelSettings(BaseChannelSettings):
     Attributes:
         advertise_host (str | None): Public hostname/IP sent to registry for discovery. Falls back to host if not set.
         advertise_port (int | None): Public port sent to registry for discovery. Falls back to port if not set.
-        database_url (str | None): Database URL for registry data storage
 
     """
 
@@ -29,7 +28,7 @@ class ServerChannelSettings(BaseChannelSettings):
 
     host: str = Field(default="[::]", description="Host address the module server binds to")
 
-    port: NonNegativeInt = Field(default=50055, description="Port the module server listens on")
+    port: NonNegativeInt = Field(default=50055, description="Port the module server listens on (1-65535)")
 
     advertise_host: str | None = Field(
         default=None,
@@ -44,8 +43,6 @@ class ServerChannelSettings(BaseChannelSettings):
             "tunnel or a NAT in front of the module). Falls back to port if not set."
         ),
     )
-
-    database_url: str | None = Field(default=None, description="Database URL for registry data storage")
 
     @property
     def advertise_address(self) -> tuple[str, int]:

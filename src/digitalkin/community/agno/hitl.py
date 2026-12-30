@@ -2,7 +2,6 @@
 
 Pauses on external tool calls, persists the run via storage, and
 resumes via ``acontinue_run`` once the front replies.
-See ``docs/community/agno.md`` for the full flow.
 """
 
 from __future__ import annotations
@@ -354,7 +353,8 @@ class AgnoHitlRunner:
 
     MAX_AUTO_CONTINUES: ClassVar[int] = 100
     """In-process ``load_manager`` continues of one run: a long task loads many tools, a reload loop
-    never ends, and each continue also resets Agno's ``tool_call_limit``."""
+    never ends, and each continue also resets Agno's ``tool_call_limit``. Past it the run ends on
+    RUN_ERROR ``AUTO_CONTINUE_LIMIT``."""
 
     def __init__(
         self,
@@ -666,6 +666,14 @@ class AgnoHitlRunner:
         send: Callable[[BaseAgentRunEvent], Coroutine[Any, Any, None]],
     ) -> tuple[bool, PauseInfo | None]:
         """Try to resume a paused run from an AG-UI input.
+
+        Every pending tool call must be answered in one input: a partial set answers RUN_STARTED then
+        RUN_ERROR ``TOOL_RESULTS_PARTIAL`` and keeps the paused run. A new user message with no tool
+        result drops the paused run.
+
+        Args:
+            input_data: The AG-UI run input.
+            send: Digitalkin-event callback.
 
         Returns:
             ``(False, None)`` if no resume should happen, ``(True, None)``

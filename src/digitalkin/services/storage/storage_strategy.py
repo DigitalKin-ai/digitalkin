@@ -374,15 +374,14 @@ class StorageStrategy(BaseStrategy, ABC):
             record_id: The unique ID for the record (optional)
             data: The data to store
             data_type: The type of data being stored (default: OUTPUT)
-            context: "mission" (default) writes under the current mission context;
-                "setup" writes under the setup-version context.
+            context: ``Context.MISSIONS`` (default) or ``Context.SETUP`` (the setup-version scope).
             visibility: Read-access scope for the record (UNSPECIFIED = server default).
 
         Returns:
             The stored record.
 
         Raises:
-            ValueError: If the data type is invalid or if validation fails
+            ValueError: If the data type is invalid, validation fails, or the context is UNSPECIFIED or ORGANIZATIONS.
             StorageServiceError: If the payload is empty, the quota is full (gRPC ``RESOURCE_EXHAUSTED``)
                 or the call fails.
         """
@@ -411,11 +410,14 @@ class StorageStrategy(BaseStrategy, ABC):
         Args:
             collection: The unique name to retrieve data for
             record_id: The unique ID of the record
-            context: Which context to read from (default: "mission").
+            context: Which context to read from (default: ``Context.MISSIONS``).
             storage_id: Address a specific stored revision; empty lets the service pick.
 
         Returns:
             The matching record if it exists, otherwise None.
+
+        Raises:
+            ValueError: If the context is UNSPECIFIED or ORGANIZATIONS.
         """
         ctx = self._resolve_context(context)
         async with self._record_lock(ctx, collection, record_id):
@@ -435,13 +437,14 @@ class StorageStrategy(BaseStrategy, ABC):
             collection: The unique name for the record type
             record_id: The unique ID of the record
             data: The new data to store
-            context: Which context the record lives under (default: "mission").
+            context: Which context the record lives under (default: ``Context.MISSIONS``).
             visibility: New read-access scope; UNSPECIFIED leaves it unchanged.
 
         Returns:
-            StorageRecord: The modified record
+            StorageRecord: The modified record, or None when no record holds the key.
 
         Raises:
+            ValueError: If validation fails, or the context is UNSPECIFIED or ORGANIZATIONS.
             StorageServiceError: If the payload is empty or the call fails.
         """
         validated_data = self._validate_data(collection, data)
@@ -455,10 +458,13 @@ class StorageStrategy(BaseStrategy, ABC):
         Args:
             collection: The unique name for the record type
             record_id: The unique ID of the record
-            context: Which context the record lives under (default: "mission").
+            context: Which context the record lives under (default: ``Context.MISSIONS``).
 
         Returns:
             True if the deletion was successful, False otherwise
+
+        Raises:
+            ValueError: If the context is UNSPECIFIED or ORGANIZATIONS.
         """
         ctx = self._resolve_context(context)
         async with self._record_lock(ctx, collection, record_id):
@@ -555,10 +561,13 @@ class StorageStrategy(BaseStrategy, ABC):
 
         Args:
             collection: The unique name for the record type
-            context: Which context the records live under (default: "mission").
+            context: Which context the records live under (default: ``Context.MISSIONS``).
 
         Returns:
             True if the deletion was successful, False otherwise
+
+        Raises:
+            ValueError: If the context is UNSPECIFIED or ORGANIZATIONS.
         """
         ctx = self._resolve_context(context)
         result = await self._remove_collection(collection, ctx)
@@ -579,21 +588,22 @@ class StorageStrategy(BaseStrategy, ABC):
         """Insert or update a record atomically under the given scope.
 
         The update is tried first; when it finds no record, a new one is created.
-        The operation is protected by a per-record lock to prevent races.
+        A per-record lock of this strategy instance serialises the two steps; another instance
+        (another task) writing the same key is not held by it.
 
         Args:
             collection: The unique name for the record type
             record_id: The unique ID for the record
             data: The data to store
             data_type: The type of data being stored (default: OUTPUT)
-            context: Which context to upsert under (default: "mission").
+            context: Which context to upsert under (default: ``Context.MISSIONS``).
             visibility: Read-access scope for the record (UNSPECIFIED = server default).
 
         Returns:
             The created or updated storage record
 
         Raises:
-            ValueError: If the data type is invalid or if validation fails
+            ValueError: If the data type is invalid, validation fails, or the context is UNSPECIFIED or ORGANIZATIONS.
             StorageServiceError: If the payload is empty, or the write fails (on the service, the
                 create after a missed update counts against the quota).
         """

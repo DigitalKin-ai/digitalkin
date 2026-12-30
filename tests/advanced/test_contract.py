@@ -78,7 +78,10 @@ class Protocol:
             protovalidate.validate(message)
         except protovalidate.ValidationError as error:
             return [
-                (".".join(element.field_name for element in v.proto.field.elements), v.proto.rule_id)
+                (
+                    ".".join(element.field_name for element in (v.proto.field.elements if v.proto.field else ())),
+                    v.proto.rule_id,
+                )
                 for v in error.violations
             ]
         return []

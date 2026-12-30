@@ -101,10 +101,10 @@ class M2MCallRegistry:
         return breaker
 
     async def acquire_slot(self) -> None:
-        """Acquire one concurrency slot.
+        """Acquire one concurrency slot, of ``DIGITALKIN_M2M_CALL_MAX_CONCURRENT`` (defaults to 200).
 
         Raises:
-            M2MAtCapacityError: When the semaphore times out.
+            M2MAtCapacityError: When no slot frees within ``DIGITALKIN_M2M_CALL_ACQUIRE_TIMEOUT_S`` (defaults to 30 s).
         """
         m2m = get_gateway_settings().m2m
         try:
@@ -112,7 +112,7 @@ class M2MCallRegistry:
                 self._semaphore.acquire(),
                 timeout=m2m.call_acquire_timeout_s,
             )
-        except asyncio.TimeoutError as exc:
+        except TimeoutError as exc:
             msg = (
                 f"call slot not acquired within "
                 f"{m2m.call_acquire_timeout_s}s (max_concurrent="
@@ -171,17 +171,23 @@ class M2MCallRegistry:
                         tid,
                         entry.target_key,
                     )
-                self.breaker_for(entry.target_key).record_failure()
+                log_extra = {"task_id": tid, "setup_id": entry.setup_id, "mission_id": entry.mission_id}
+                breaker = self.breaker_for(entry.target_key)
+                if entry.breaker_epoch is not None and entry.breaker_epoch != breaker.epoch:
+                    # TODO(validate): M2M-BREAKER-EPOCH an outcome from before a breaker state change is ignored
+                    logger.info(
+                        "[VALIDATE M2M-BREAKER-EPOCH] reaped call of epoch %d not counted, breaker at epoch %d",
+                        entry.breaker_epoch,
+                        breaker.epoch,
+                        extra=log_extra,
+                    )
+                breaker.record_failure(entry.breaker_epoch)
                 logger.warning(
                     "[m2m-sweeper] reaped task_id=%s target=%s (no reader for %.1fs)",
                     tid,
                     entry.target_key,
                     m2m.call_ttl_s,
-                    extra={
-                        "task_id": tid,
-                        "setup_id": entry.setup_id,
-                        "mission_id": entry.mission_id,
-                    },
+                    extra=log_extra,
                 )
 
     async def handle_dial_back_receive(
@@ -305,6 +311,6 @@ class M2MCallRegistry:
             logger.info("[VALIDATE M2M-FULL-QUEUE-HELD] output_queue full, holding the output for %s", handle.task_id)
             try:
                 await asyncio.wait_for(handle.output_queue.put(item), timeout=get_gateway_settings().m2m.call_timeout_s)
-            except asyncio.TimeoutError:  # not the builtin before Python 3.11
+            except TimeoutError:  # not the builtin before Python 3.11
                 return False
         return True

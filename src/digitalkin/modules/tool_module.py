@@ -23,12 +23,14 @@ class ToolModule(
     ],
     ABC,
 ):
-    """ToolModule extends BaseModule to implement specific module types."""
+    """Module registered as ``TOOL_MODULE``; every tool trigger of its input format needs a ``display_name``."""
 
     registry_type: ClassVar[RegistryModuleType] = RegistryModuleType.TOOL_MODULE
 
     def __init_subclass__(cls, **kwargs: Any) -> None:
         """Require a ``display_name`` on every tool trigger of the subclass's own ``input_format``.
+
+        A tool trigger is one whose ``protocol`` is a ``Literal``, SDK utility protocols aside.
 
         Raises:
             TypeError: When a tool trigger declares no ``display_name``.

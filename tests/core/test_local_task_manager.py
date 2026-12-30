@@ -132,7 +132,6 @@ class TestRunPipeline:
         assert session.status == status
         assert session.cancellation_reason == reason
         assert not session.cancelled
-        assert session.stream_closed
         assert session.module is None
         assert session.created_at <= session.started_at <= session.completed_at
 
@@ -209,7 +208,7 @@ class TestCancelDuringFinalize:
     """A cancel that lands while a finished task is being cleaned up: the cleanup ends, the outcome stays."""
 
     async def test_a_completed_task_cancelled_mid_cleanup_stays_completed_and_is_finalized_once(
-        self, rig: Rig, caplog: pytest.LogCaptureFixture
+        self, rig: Rig, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         rig.settings(max_concurrent=1)
         manager = rig.manager(LocalTaskManager)
@@ -217,16 +216,24 @@ class TestCancelDuringFinalize:
         await manager.create_task("finishing", "missions:alpha", module, module.launch())
         session = manager.tasks_sessions["finishing"]
         task = manager.tasks["finishing"]
-        # A writer holds the session: the finalizer, run from the task's own ``finally``, parks on it.
-        await session._write_lock.acquire()
-        await rig.until(lambda: session.stream_closed)
+        # The finalizer, run from the task's own ``finally``, parks in the session cleanup, inside the shield.
+        entered, release = asyncio.Event(), asyncio.Event()
+        session_cleanup = session.cleanup
+
+        async def held() -> None:
+            entered.set()
+            await release.wait()
+            await session_cleanup()
+
+        monkeypatch.setattr(session, "cleanup", held)
+        await rig.until(entered.is_set)
         assert session.status == "completed"
 
         with caplog.at_level("WARNING", logger="digitalkin"):
             task.cancel()
             await asyncio.sleep(0.01)
             assert not task.done()
-            session._write_lock.release()
+            release.set()
             # The cleanup the cancel interrupted finishes first; the cancel is then raised (``_cleanup_task``).
             with pytest.raises(asyncio.CancelledError):
                 await task
@@ -319,7 +326,7 @@ class TestUnderLoad:
         modules = [await rig.spawn(manager, f"race-{number}", hold=True) for number in range(20)]
 
         results = await asyncio.gather(*[
-            manager.cancel_task(f"race-{number}", "missions:alpha", timeout=2.0) for number in range(0, 20, 2)
+            manager.cancel_task(f"race-{number}", "missions:alpha", grace_period=2.0) for number in range(0, 20, 2)
         ])
         for module in modules[1::2]:
             module.gate.set()

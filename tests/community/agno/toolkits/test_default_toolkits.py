@@ -20,6 +20,7 @@ from digitalkin.community.agno.safe_litellm import SafeLiteLLM
 from digitalkin.community.agno.toolkits import (
     ChatHistoryTools,
     DefaultToolkits,
+    GraphTools,
     KinsManager,
     LoadManager,
     ServicesManager,
@@ -145,6 +146,15 @@ class TestBuild:
             "plan": "pro",
             "mission_cost": 0.0,
         }
+
+    def test_the_graph_toolkit_is_opt_in_and_sits_before_the_loader(self) -> None:
+        context = Mission.context()
+
+        assert GraphTools not in [type(tool) for tool in DefaultToolkits.build(context, session_id="s1")]
+        tools = DefaultToolkits.build(context, session_id="s1", graph=True, graph_options={"describe_budget": 123})
+
+        assert [type(tool) for tool in tools] == [ChatHistoryTools, UserProfileTools, GraphTools, LoadManager]
+        assert tools[2]._reader.settings.budget == 123
 
 
 @pytest.mark.contract

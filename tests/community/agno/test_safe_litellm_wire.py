@@ -82,18 +82,20 @@ class _Proxy:
     def stream(
         *texts: str, response_id: str = "chatcmpl-1", model: str = "gpt-5", headers: dict[str, str] | None = None
     ) -> httpx.Response:
-        """Build an SSE answer, one chunk per text; ``model`` is what the proxy stamps on every chunk."""
+        """Build an SSE answer, one chunk per text then the ``finish_reason`` chunk litellm requires before ``[DONE]``.
+
+        ``model`` is what the proxy stamps on every chunk.
+        """
+        base = {"id": response_id, "object": "chat.completion.chunk", "created": 0, "model": model}
         frames = "".join(
-            "data: "
-            + json.dumps({
-                "id": response_id,
-                "object": "chat.completion.chunk",
-                "created": 0,
-                "model": model,
-                "choices": [{"index": 0, "delta": {"role": "assistant", "content": text}, "finish_reason": None}],
-            })
-            + "\n\n"
-            for text in texts
+            f"data: {json.dumps({**base, 'choices': [choice]})}\n\n"
+            for choice in [
+                *(
+                    {"index": 0, "delta": {"role": "assistant", "content": text}, "finish_reason": None}
+                    for text in texts
+                ),
+                {"index": 0, "delta": {}, "finish_reason": "stop"},
+            ]
         )
         return httpx.Response(
             200,

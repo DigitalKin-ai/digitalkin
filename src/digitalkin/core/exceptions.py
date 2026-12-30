@@ -3,10 +3,6 @@
 from digitalkin.exceptions import DigitalKinError
 
 
-class BulkheadFullError(DigitalKinError):
-    """Raised when a bulkhead semaphore cannot be acquired within timeout."""
-
-
 class RedisUnreachableError(DigitalKinError):
     """Raised at gateway boot when Redis ping fails.
 

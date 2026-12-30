@@ -1,14 +1,16 @@
 """Agno LiteLLM model carrying the request-shaping fixes neither agno nor the LiteLLM proxy applies.
 
 - Empty content: agno serializes a tool-call-only assistant message with ``content: ""``, which
-  litellm's Anthropic adapter unconditionally rewrites to a ``[System: Empty message content
+  litellm (before 1.111) rewrote to a ``[System: Empty message content
   sanitised ...]`` placeholder that leaks into the conversation. Empty content never reaches litellm.
 - Parameters: the Claude 5 family rejects ``temperature``; Claude Opus/Fable 5 thinking is requested
   summarized (else it streams empty); Anthropic ``cache_control`` breakpoints mark the last tool
   definition, the system prompt and the newest turn.
-- Bounds: a tool result is cut to ``max_tool_result_chars``, then litellm's ``trim_messages`` fits
-  the request to 95% of the model's input window. The trim runs before the cache breakpoints: on
-  cache-marked system blocks it fails and returns the request untrimmed.
+- Bounds: a tool result is cut to ``max_tool_result_chars``, then the oldest turns (a message and
+  the tool results after it) are dropped whole until the request fits 95% of the model's input
+  window, and the kept turns open with a user note. litellm's ``trim_messages`` is not used: it
+  cuts between a call and its results, and on a call without text it fails and sends the request
+  untrimmed.
 - History: with a ``compactor`` the replayed history is folded at its token threshold and a request
   rejected as too long is folded and resent once. A history window opening mid-exchange is prefixed
   with a note, giving Claude the user-first transcript it expects.
@@ -33,7 +35,7 @@ import re
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from http import HTTPStatus
-from typing import TYPE_CHECKING, Any, ClassVar, NoReturn, cast
+from typing import TYPE_CHECKING, Any, ClassVar, NoReturn
 from urllib.parse import urlsplit
 
 import litellm
@@ -43,7 +45,6 @@ from agno.models.litellm import LiteLLM
 from agno.models.message import Citations, Message, UrlCitation
 from agno.models.response import ModelResponse
 from litellm.exceptions import ContextWindowExceededError, MidStreamFallbackError
-from litellm.utils import trim_messages
 from openai import APIConnectionError, APIError, APIStatusError, APITimeoutError, BadRequestError
 from pydantic import BaseModel
 
@@ -174,7 +175,7 @@ class SafeLiteLLM(LiteLLM):
             cancel_event: Once set, the model refuses further requests.
             compactor: Folds the replayed history at its threshold. Head models only.
             prompt_caching: Place Anthropic cache breakpoints on a model that takes them. False for a
-                one-shot call, whose cache would be written and never read back.
+                one-shot call, whose cache would be written and never read back. Defaults to True.
 
         Returns:
             The configured model.
@@ -1108,8 +1109,8 @@ class SafeLiteLLM(LiteLLM):
             Formatted messages: history opened by a note when it starts mid-exchange (agno's media
             follow-up answers a tool call, it is not a user turn), image parts replaced by a note once
             ``drop_images`` (or, for URL images, ``drop_image_urls``) is set, no empty content, tool
-            results capped, the request trimmed to the input window, and cache breakpoints placed
-            when caching is enabled.
+            results capped, the request trimmed to the input window with no tool result left without
+            its call, and cache breakpoints placed when caching is enabled.
         """
         start = next((index for index, msg in enumerate(messages) if msg.from_history), None)
         if start is not None and (
@@ -1117,7 +1118,18 @@ class SafeLiteLLM(LiteLLM):
             or messages[start].content == "The tool call above generated the attached media."
         ):
             note = "[Earlier messages of this conversation were omitted; the history below starts mid-exchange.]"
-            messages = [*messages[:start], Message(role="user", content=note), *messages[start:]]
+            lead = start
+            while lead < len(messages) and messages[lead].role == "tool":
+                # TODO(validate): HISTORY-ORPHAN-RESULT a history opening on tool results is sent without them
+                logger.warning(
+                    "[VALIDATE HISTORY-ORPHAN-RESULT] History tool result dropped, its call is not in the request: "
+                    "tool_call_id=%s chars=%d (model=%s)",
+                    messages[lead].tool_call_id,
+                    len(str(messages[lead].content or "")),
+                    self.id,
+                )
+                lead += 1
+            messages = [*messages[:start], Message(role="user", content=note), *messages[lead:]]
         formatted = super()._format_messages(messages, compress_tool_results=compress_tool_results)
         sent = [part for msg in formatted for part in self._image_parts(msg) if not self._dropped(part)]
         self._request_image_parts.set((len(sent), sum(1 for part in sent if self._image_url(part) is not None)))
@@ -1166,28 +1178,76 @@ class SafeLiteLLM(LiteLLM):
 
         # Kept above the compaction threshold so it only catches what a fold could not. Without an
         # input budget it relies on litellm's window for the model id: a no-op for an unknown one.
-        # The window is read here: trim_messages' own lookup raises, and swallows it, on a map
-        # entry without `max_tokens`, which leaves the prompt untrimmed.
         spec = litellm.model_cost.get(self.id, {})
         budget = self.input_tokens or spec.get("max_input_tokens") or spec.get("max_tokens")
-        trimmed = cast(
-            "list[dict[str, Any]]",
-            trim_messages(bounded, self.id, max_tokens=int(budget * 0.95)) if budget else bounded,
+        if budget:
+            bounded = self._fit(bounded, int(budget * 0.95))
+        return self._mark_cache_breakpoints(bounded) if self.enable_prompt_caching else bounded
+
+    def _fit(self, messages: list[dict[str, Any]], budget: int) -> list[dict[str, Any]]:
+        """Drop the oldest turns until the request fits ``budget`` tokens.
+
+        A turn is a message and the tool results after it, with agno's media follow-up: a call leaves with
+        its results, which Gemini (400 "number of function response parts") and Claude require. The
+        leading system messages and the newest turn are always kept, and no message is shortened.
+
+        Args:
+            messages: The formatted request.
+            budget: The token budget.
+
+        Returns:
+            The request when it fits or holds one turn, else its newest turns opened by a user note.
+        """
+        head = next(
+            (index for index, message in enumerate(messages) if message.get("role") not in {"system", "developer"}),
+            len(messages),
         )
-        if len(trimmed) < len(bounded):
-            logger.warning(
-                "Context window trim applied: %d -> %d messages (model=%s)", len(bounded), len(trimmed), self.id
-            )
-            # litellm returns copies, so the dropped (or shortened) messages are found by value.
-            for message in bounded:
-                if message not in trimmed:
-                    logger.warning(
-                        "Message trimmed or shortened in the request (model=%s): %s %.100r",
-                        self.id,
-                        message.get("role"),
-                        message.get("content"),
-                    )
-        return self._mark_cache_breakpoints(trimmed) if self.enable_prompt_caching else trimmed
+        turns: list[list[dict[str, Any]]] = []
+        for message in messages[head:]:
+            if turns and (
+                message.get("role") == "tool" or (message.get("role") == "user" and turns[-1][-1].get("role") == "tool")
+            ):
+                turns[-1].append(message)
+            else:
+                turns.append([message])
+        # One count per turn: the sum runs a few tokens high, so what is kept fits.
+        sizes = [litellm.token_counter(model=self.id, messages=turn) for turn in turns]
+        total = litellm.token_counter(model=self.id, messages=messages[:head]) + sum(sizes) if head else sum(sizes)
+        if total <= budget:
+            return messages
+        note = {"role": "user", "content": "[Earlier messages were omitted to fit the context window.]"}
+        spare = litellm.token_counter(model=self.id, messages=[note])
+        cut = 0
+        while cut < len(turns) - 1 and total + (spare if cut and turns[cut][0].get("role") != "user" else 0) > budget:
+            total -= sizes[cut]
+            cut += 1
+        if not cut:
+            return messages
+        for turn in turns[:cut]:
+            for message in turn:
+                logger.warning(
+                    "Message dropped to fit the context window (model=%s): %s call_ids=%s chars=%d",
+                    self.id,
+                    message.get("role"),
+                    message.get("tool_call_id") or [call["id"] for call in message.get("tool_calls") or []],
+                    len(str(message.get("content") or "")),
+                )
+        kept = [message for turn in turns[cut:] for message in turn]
+        if kept[0].get("role") != "user":
+            kept.insert(0, note)
+            total += spare
+        # TODO(validate): TRIM-WHOLE-TURNS an over-window request drops whole turns: no tool result without its call
+        logger.warning(
+            "[VALIDATE TRIM-WHOLE-TURNS] Context window trim applied: %d -> %d messages, %d oldest turns dropped, "
+            "about %d of %d tokens (model=%s)",
+            len(messages),
+            head + len(kept),
+            cut,
+            total,
+            budget,
+            self.id,
+        )
+        return [*messages[:head], *kept]
 
     @staticmethod
     def _image_parts(msg: dict[str, Any]) -> list[dict[str, Any]]:

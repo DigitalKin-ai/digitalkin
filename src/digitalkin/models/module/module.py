@@ -29,12 +29,12 @@ class ModuleStatus(Enum):
     """Possible module's state."""
 
     CREATED = auto()  # Module created but not started
-    STARTING = auto()  # Module is starting
-    RUNNING = auto()  # Module do run
-    STOPPING = auto()  # Module is stopping
+    STARTING = auto()  # Never set by the SDK
+    RUNNING = auto()  # Set only during config setup
+    STOPPING = auto()  # Run finished or stop() under way
     STOPPED = auto()  # Module stop successfuly
     FAILED = auto()  # Module stopped due to internal error
-    CANCELLED = auto()  # Module stopped due to internal error
+    CANCELLED = auto()  # Run cancelled (signal, shutdown or timeout)
     NOT_FOUND = auto()
 
 

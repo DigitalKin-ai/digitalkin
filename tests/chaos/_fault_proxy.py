@@ -1,8 +1,7 @@
 """In-process TCP fault proxy in front of the real test Redis.
 
-Toxiproxy needs its own container; this gives the same faults (outage, connection reset,
-latency, black hole) from inside the test process, so the chaos suite runs wherever the
-integration suite runs. The SDK's ``RedisClient`` dials the proxy; an untouched admin client
+Faults (outage, connection reset, latency, black hole) are injected from inside the test
+process, so the chaos suite runs wherever the integration suite runs. The SDK's ``RedisClient`` dials the proxy; an untouched admin client
 dials Redis directly to observe.
 """
 

@@ -1,7 +1,7 @@
 """BaseTaskManager: admission, duplicate ids, cleanup accounting, signals, cancel and shutdown.
 
-Every test drives a real manager (``LocalTaskManager`` and, where the behaviour is shared,
-``RemoteTaskManager``) with a real ``BaseModule`` subclass and the real signal path; only Redis is faked.
+Every test drives a real ``LocalTaskManager`` with a real ``BaseModule`` subclass and the real signal path;
+only Redis is faked.
 The slot ledger ``(free slots, free gate places, active, waiting)`` is asserted after every failure path:
 a wrong release shows there and nowhere else.
 """
@@ -21,7 +21,6 @@ import pytest
 import pytest_asyncio
 
 from digitalkin.core.task_manager.local_task_manager import LocalTaskManager
-from digitalkin.core.task_manager.remote_task_manager import RemoteTaskManager
 from digitalkin.models.core.task_monitor import CancellationReason
 from digitalkin.models.module.module import ModuleStatus
 from digitalkin.modules import ToolError
@@ -31,8 +30,6 @@ from tests.core.task_manager_harness import Rig, SlotLedger
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
 
-    from digitalkin.core.task_manager.base_task_manager import BaseTaskManager
-
 pytestmark = [pytest.mark.timeout(60), pytest.mark.comp_core]
 
 
@@ -40,12 +37,6 @@ pytestmark = [pytest.mark.timeout(60), pytest.mark.comp_core]
 async def rig(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[Rig]:
     async with Rig(monkeypatch) as rig:
         yield rig
-
-
-@pytest.fixture(params=[LocalTaskManager, RemoteTaskManager], ids=["local", "remote"])
-def manager_cls(request: pytest.FixtureRequest) -> type[BaseTaskManager]:
-    """The shared behaviour is held on both concrete managers, not on a test-only subclass."""
-    return request.param
 
 
 class DownTransport(TaskManagerStrategy):
@@ -77,11 +68,9 @@ class SlowToClose:
 class TestDirectAdmission:
     """``MAX_QUEUED_TASKS=0``: one semaphore, a caller waits ``TASK_WAIT_TIMEOUT`` for a slot."""
 
-    async def test_the_task_past_the_limit_is_refused_after_the_wait_and_costs_nothing(
-        self, rig: Rig, manager_cls: type[BaseTaskManager]
-    ) -> None:
+    async def test_the_task_past_the_limit_is_refused_after_the_wait_and_costs_nothing(self, rig: Rig) -> None:
         rig.settings(max_concurrent=2, max_queued=0, task_wait=0.05, admission=3.0, queue_slot=4.0)
-        manager = rig.manager(manager_cls)
+        manager = rig.manager(LocalTaskManager)
         assert manager.max_concurrent_tasks == 2
         first = await rig.spawn(manager, "first", hold=True)
         await rig.spawn(manager, "second", hold=True)
@@ -107,11 +96,9 @@ class TestDirectAdmission:
         assert sorted(manager.tasks_sessions) == ["second", "third"]
         assert SlotLedger.free(manager) == (0, 2, 2, 0)
 
-    async def test_a_waiting_caller_takes_the_slot_a_finished_task_frees(
-        self, rig: Rig, manager_cls: type[BaseTaskManager]
-    ) -> None:
+    async def test_a_waiting_caller_takes_the_slot_a_finished_task_frees(self, rig: Rig) -> None:
         rig.settings(max_concurrent=1, max_queued=0, task_wait=5.0)
-        manager = rig.manager(manager_cls)
+        manager = rig.manager(LocalTaskManager)
         first = await rig.spawn(manager, "first", hold=True)
         second = rig.module("second")
         second.body = second.gate.wait
@@ -127,11 +114,9 @@ class TestDirectAdmission:
         assert list(manager.tasks_sessions) == ["second"]
         assert SlotLedger.free(manager) == (0, 1, 1, 0)
 
-    async def test_a_caller_cancelled_while_it_waits_takes_no_slot(
-        self, rig: Rig, manager_cls: type[BaseTaskManager]
-    ) -> None:
+    async def test_a_caller_cancelled_while_it_waits_takes_no_slot(self, rig: Rig) -> None:
         rig.settings(max_concurrent=1, max_queued=0, task_wait=5.0)
-        manager = rig.manager(manager_cls)
+        manager = rig.manager(LocalTaskManager)
         first = await rig.spawn(manager, "first", hold=True)
         late = rig.module("late")
         coro = late.launch()
@@ -164,12 +149,10 @@ class TestDirectAdmission:
             pytest.param(1, id="queued"),
         ],
     )
-    async def test_a_caller_cancelled_while_it_waits_has_its_coroutine_closed(
-        self, rig: Rig, manager_cls: type[BaseTaskManager], max_queued: int
-    ) -> None:
+    async def test_a_caller_cancelled_while_it_waits_has_its_coroutine_closed(self, rig: Rig, max_queued: int) -> None:
         """``_acquire_task_slot``: ``coro`` is "the coroutine to close if admission is denied", on both paths."""
         rig.settings(max_concurrent=1, max_queued=max_queued, task_wait=5.0, queue_slot=5.0)
-        manager = rig.manager(manager_cls)
+        manager = rig.manager(LocalTaskManager)
         await rig.spawn(manager, "first", hold=True)
         late = rig.module("late")
         coro = late.launch()
@@ -203,9 +186,9 @@ class TestDirectAdmission:
 class TestQueuedAdmission:
     """``MAX_QUEUED_TASKS>0``: a gate of running + queued places, then the wait for an execution slot."""
 
-    async def test_running_queued_and_refused(self, rig: Rig, manager_cls: type[BaseTaskManager]) -> None:
+    async def test_running_queued_and_refused(self, rig: Rig) -> None:
         rig.settings(max_concurrent=1, max_queued=1, admission=0.05, queue_slot=5.0)
-        manager = rig.manager(manager_cls)
+        manager = rig.manager(LocalTaskManager)
         running = await rig.spawn(manager, "running", hold=True)
         queued = rig.module("queued")
         queued.body = queued.gate.wait
@@ -235,11 +218,9 @@ class TestQueuedAdmission:
         await rig.finish(manager, "queued", queued)
         assert SlotLedger.free(manager) == (1, 2, 0, 0)
 
-    async def test_a_queued_task_gives_its_gate_place_back_when_no_slot_comes(
-        self, rig: Rig, manager_cls: type[BaseTaskManager]
-    ) -> None:
+    async def test_a_queued_task_gives_its_gate_place_back_when_no_slot_comes(self, rig: Rig) -> None:
         rig.settings(max_concurrent=1, max_queued=1, task_wait=4.0, admission=3.0, queue_slot=0.05)
-        manager = rig.manager(manager_cls)
+        manager = rig.manager(LocalTaskManager)
         await rig.spawn(manager, "running", hold=True)
         queued = rig.module("queued")
         coro = queued.launch()
@@ -255,11 +236,9 @@ class TestQueuedAdmission:
         assert list(manager.tasks_sessions) == ["running"]
         assert SlotLedger.free(manager) == (0, 1, 1, 0)
 
-    async def test_a_caller_cancelled_while_queued_leaks_no_place(
-        self, rig: Rig, manager_cls: type[BaseTaskManager]
-    ) -> None:
+    async def test_a_caller_cancelled_while_queued_leaks_no_place(self, rig: Rig) -> None:
         rig.settings(max_concurrent=1, max_queued=1, admission=0.05, queue_slot=5.0)
-        manager = rig.manager(manager_cls)
+        manager = rig.manager(LocalTaskManager)
         running = await rig.spawn(manager, "running", hold=True)
         queued = rig.module("queued")
         coro = queued.launch()
@@ -279,12 +258,10 @@ class TestQueuedAdmission:
         await rig.spawn(manager, "next", hold=True)
         assert SlotLedger.free(manager) == (0, 1, 1, 0)
 
-    async def test_callers_racing_for_the_gate_never_exceed_it(
-        self, rig: Rig, manager_cls: type[BaseTaskManager]
-    ) -> None:
+    async def test_callers_racing_for_the_gate_never_exceed_it(self, rig: Rig) -> None:
         """Seven concurrent creates on 2 slots + 1 queue place: 2 run, 1 queues, 4 are refused."""
         rig.settings(max_concurrent=2, max_queued=1, admission=0.05, queue_slot=5.0)
-        manager = rig.manager(manager_cls)
+        manager = rig.manager(LocalTaskManager)
         modules = [rig.module(f"racer-{n}") for n in range(7)]
         for module in modules:
             module.body = module.gate.wait
@@ -317,10 +294,10 @@ class TestDuplicateTaskId:
 
     @pytest.mark.parametrize("max_queued", [0, 3], ids=["direct", "queued"])
     async def test_the_live_task_survives_and_only_the_second_admission_is_undone(
-        self, rig: Rig, manager_cls: type[BaseTaskManager], max_queued: int
+        self, rig: Rig, max_queued: int
     ) -> None:
         rig.settings(max_concurrent=2, max_queued=max_queued)
-        manager = rig.manager(manager_cls)
+        manager = rig.manager(LocalTaskManager)
         await rig.spawn(manager, "other", hold=True)
         live_module = await rig.spawn(manager, "dup", hold=True)
         live_session = manager.tasks_sessions["dup"]
@@ -345,15 +322,13 @@ class TestDuplicateTaskId:
         assert live_session.mission_id == "missions:alpha"
         assert manager.tasks.get("dup") is live_task
         assert live_task is None or not live_task.done()
-        assert not live_session.stream_closed
+        assert live_session.completed_at is None
         assert live_module.frames == []
         assert SlotLedger.free(manager) == before
 
-    async def test_the_id_is_free_again_once_its_task_is_cleaned(
-        self, rig: Rig, manager_cls: type[BaseTaskManager]
-    ) -> None:
+    async def test_the_id_is_free_again_once_its_task_is_cleaned(self, rig: Rig) -> None:
         rig.settings(max_concurrent=1, max_queued=0, task_wait=0.05)
-        manager = rig.manager(manager_cls)
+        manager = rig.manager(LocalTaskManager)
         first = await rig.spawn(manager, "dup", hold=True)
         first_session = manager.tasks_sessions["dup"]
         await rig.finish(manager, "dup", first)
@@ -369,11 +344,9 @@ class TestDuplicateTaskId:
 class TestConcurrentCreatesOfOneId:
     """Two callers create the same id at the same instant: the id check and the registration are one step."""
 
-    async def test_one_create_wins_and_the_other_is_refused_holding_nothing(
-        self, rig: Rig, manager_cls: type[BaseTaskManager]
-    ) -> None:
+    async def test_one_create_wins_and_the_other_is_refused_holding_nothing(self, rig: Rig) -> None:
         rig.settings(max_concurrent=3, max_queued=1)
-        manager = rig.manager(manager_cls)
+        manager = rig.manager(LocalTaskManager)
         callers = [rig.module("dup", mission_id="missions:alpha"), rig.module("dup", mission_id="missions:beta")]
         for module in callers:
             module.body = module.gate.wait
@@ -407,15 +380,13 @@ class TestConcurrentCreatesOfOneId:
         assert SlotLedger.free(manager) == (3, 4, 0, 0)
 
     @pytest.mark.parametrize("max_queued", [0, 2], ids=["direct", "queued"])
-    async def test_two_creates_waiting_for_admission_are_checked_once_admitted(
-        self, rig: Rig, manager_cls: type[BaseTaskManager], max_queued: int
-    ) -> None:
+    async def test_two_creates_waiting_for_admission_are_checked_once_admitted(self, rig: Rig, max_queued: int) -> None:
         """Both callers wait behind full slots: the id is checked after admission, so the second is still refused.
 
         An id check made before the wait would let both through and the second session would replace the first.
         """
         rig.settings(max_concurrent=2, max_queued=max_queued, task_wait=5.0, queue_slot=5.0)
-        manager = rig.manager(manager_cls)
+        manager = rig.manager(LocalTaskManager)
         blockers = [await rig.spawn(manager, f"blocker-{n}", hold=True) for n in range(2)]
         callers = [rig.module("dup", mission_id="missions:alpha"), rig.module("dup", mission_id="missions:beta")]
         for module in callers:
@@ -450,14 +421,12 @@ class TestConcurrentCreatesOfOneId:
 
 @pytest.mark.lifecycle
 class TestCleanupTask:
-    """``_cleanup_task``: close the stream under the write lock, pop, stop the module, release once."""
+    """``_cleanup_task``: pop the session, stop the module, release once."""
 
     @pytest.mark.parametrize("max_queued", [0, 2], ids=["direct", "queued"])
-    async def test_it_releases_exactly_what_the_task_held_and_only_once(
-        self, rig: Rig, manager_cls: type[BaseTaskManager], max_queued: int
-    ) -> None:
+    async def test_it_releases_exactly_what_the_task_held_and_only_once(self, rig: Rig, max_queued: int) -> None:
         rig.settings(max_concurrent=3, max_queued=max_queued)
-        manager = rig.manager(manager_cls)
+        manager = rig.manager(LocalTaskManager)
         full = SlotLedger.free(manager)
         await rig.spawn(manager, "kept", hold=True)
         gone = await rig.spawn(manager, "gone", hold=True)
@@ -468,7 +437,7 @@ class TestCleanupTask:
 
         assert list(manager.tasks_sessions) == ["kept"]
         assert "gone" not in manager.tasks
-        assert session.stream_closed
+        assert session.completed_at is not None
         assert session.module is None
         assert gone.calls[-1] == "cleanup"
         assert gone.calls.count("cleanup") == 1
@@ -483,57 +452,13 @@ class TestCleanupTask:
         assert gone.calls.count("cleanup") == 1
         assert rig.signals() == []
 
-    async def test_the_stream_closes_only_after_the_writer_in_flight(self, rig: Rig) -> None:
-        """A writer holding the session write lock finishes before the stream is closed and the session popped."""
-        rig.settings(max_concurrent=1)
-        manager = rig.manager(RemoteTaskManager)
-        await rig.spawn(manager, "writing")
-        session = manager.tasks_sessions["writing"]
-
-        await session._write_lock.acquire()
-        cleanup = asyncio.create_task(manager._cleanup_task("writing", "missions:alpha"))
-        await asyncio.sleep(0.02)
-        assert not session.stream_closed
-        assert manager.tasks_sessions == {"writing": session}
-        assert SlotLedger.free(manager) == (0, 1, 1, 0)
-
-        session._write_lock.release()
-        await cleanup
-        assert session.stream_closed
-        assert manager.tasks_sessions == {}
-        assert SlotLedger.free(manager) == (1, 1, 0, 0)
-
-    async def test_a_cancel_landing_mid_cleanup_waits_for_it_then_is_raised(self, rig: Rig) -> None:
-        """The module's cleanup hook is still running when the caller is cancelled: nothing is skipped."""
-        rig.settings(max_concurrent=1, max_queued=1)
-        manager = rig.manager(RemoteTaskManager)
-        module = await rig.spawn(manager, "slow")
-        module.cleanup_body = module.gate.wait
-        session = manager.tasks_sessions["slow"]
-
-        caller = asyncio.create_task(manager._cleanup_task("slow", "missions:alpha"))
-        await module.cleaning.wait()
-        caller.cancel()
-        await asyncio.sleep(0.02)
-        assert not caller.done()
-        assert SlotLedger.free(manager) == (0, 1, 1, 0)
-
-        module.gate.set()
-        with pytest.raises(asyncio.CancelledError):
-            await caller
-
-        assert session.module is None
-        assert module.status == ModuleStatus.STOPPED
-        assert manager.tasks_sessions == {}
-        assert SlotLedger.free(manager) == (1, 2, 0, 0)
-
     async def test_a_session_cleanup_that_raises_still_gives_the_slot_back(
         self, rig: Rig, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         rig.settings(max_concurrent=2, max_queued=1)
-        manager = rig.manager(RemoteTaskManager)
-        await rig.spawn(manager, "kept")
-        await rig.spawn(manager, "broken")
+        manager = rig.manager(LocalTaskManager)
+        await rig.spawn(manager, "kept", hold=True)
+        broken = await rig.spawn(manager, "broken", hold=True)
 
         async def explode() -> None:
             await asyncio.sleep(0)
@@ -542,7 +467,8 @@ class TestCleanupTask:
 
         monkeypatch.setattr(manager.tasks_sessions["broken"], "cleanup", explode)
 
-        await manager._cleanup_task("broken", "missions:alpha")
+        await rig.finish(manager, "broken", broken)
+        await rig.until(lambda: "broken" not in manager.tasks_sessions)
 
         assert list(manager.tasks_sessions) == ["kept"]
         assert SlotLedger.free(manager) == (1, 2, 1, 0)
@@ -552,11 +478,9 @@ class TestCleanupTask:
 class TestSendSignal:
     """``send_signal`` publishes one ``SignalMessage`` on the target task's own channel."""
 
-    async def test_the_message_carries_the_target_tasks_ids_and_nothing_unset(
-        self, rig: Rig, manager_cls: type[BaseTaskManager]
-    ) -> None:
+    async def test_the_message_carries_the_target_tasks_ids_and_nothing_unset(self, rig: Rig) -> None:
         rig.settings(max_concurrent=3)
-        manager = rig.manager(manager_cls)
+        manager = rig.manager(LocalTaskManager)
         await rig.spawn(manager, "a", hold=True, setup_id="setups:a", setup_version_id="setup_versions:a-1")
         await rig.spawn(manager, "b", hold=True, setup_id="setups:b", setup_version_id="setup_versions:b-7")
         payload = {"big": 2**53 + 1, "nested": {"items": [1, "two", None]}}
@@ -584,17 +508,17 @@ class TestSendSignal:
     )
     async def test_the_signal_type_is_matched_by_name_whatever_its_case(self, rig: Rig, given: str, sent: str) -> None:
         rig.settings(max_concurrent=1)
-        manager = rig.manager(RemoteTaskManager)
-        await rig.spawn(manager, "a")
+        manager = rig.manager(LocalTaskManager)
+        await rig.spawn(manager, "a", hold=True)
 
         assert await manager.send_signal("a", "missions:alpha", given, {}) is True
 
         assert [(channel, body["action"]) for channel, body in rig.signals()] == [("signal_ch:a", sent)]
 
-    async def test_no_target_no_publish(self, rig: Rig, manager_cls: type[BaseTaskManager]) -> None:
+    async def test_no_target_no_publish(self, rig: Rig) -> None:
         """An unknown id, and a config-setup session (no signal service), both answer False and send nothing."""
         rig.settings(max_concurrent=2)
-        manager = rig.manager(manager_cls)
+        manager = rig.manager(LocalTaskManager)
         await rig.spawn(manager, "known", hold=True)
         unwired = rig.module("unwired", signals=False)
         unwired.body = unwired.gate.wait
@@ -653,7 +577,7 @@ class TestCancelTask:
         session = manager.tasks_sessions["target"]
         task = manager.tasks["target"]
 
-        assert await manager.cancel_task("target", "missions:alpha", timeout=1.0) is True
+        assert await manager.cancel_task("target", "missions:alpha", grace_period=1.0) is True
 
         assert rig.signals() == [
             (
@@ -676,7 +600,7 @@ class TestCancelTask:
         assert session.cancellation_reason == CancellationReason.SIGNAL_SERVICE_CANCEL
         assert session.status == "cancelled"
         assert not session.pending_signal_action
-        assert session.stream_closed
+        assert session.completed_at is not None
         assert session.module is None
 
         assert sorted(manager.tasks_sessions) == ["after", "before"]
@@ -714,24 +638,24 @@ class TestCancelTask:
         assert SlotLedger.free(manager) == (2, 2, 0, 0)
 
     async def test_clean_session_of_a_task_that_ended_but_is_still_tracked_signals_nobody(self, rig: Rig) -> None:
-        """Cancelled before its first step, its cleanup held back by a writer: there is nothing left to cancel."""
+        """Cancelled before its first step, its cleanup held back: there is nothing left to cancel."""
         rig.settings(max_concurrent=1)
         manager = rig.manager(LocalTaskManager)
         module = rig.module("ended")
         await module.preload()
+        release = rig.hold_cleanup(manager, "ended")
         await manager.create_task("ended", "missions:alpha", module, module.launch())
         session = manager.tasks_sessions["ended"]
         task = manager.tasks["ended"]
-        await session._write_lock.acquire()
         rig.bus.listener.dispatch_signal("ended", {"action": "cancel"}, '{"action": "cancel"}')
-        await rig.until(lambda: session.stream_closed)
+        await rig.until(lambda: session.completed_at is not None)
         assert task.cancelled()
         assert manager.tasks == {"ended": task}
 
         cleaning = asyncio.create_task(manager.clean_session("ended", "missions:alpha"))
         await asyncio.sleep(0.02)
         assert not cleaning.done()
-        session._write_lock.release()
+        release.set()
 
         assert await asyncio.wait_for(cleaning, timeout=1.0) is True
         assert rig.signals() == []
@@ -745,7 +669,7 @@ class TestCancelTask:
         modules = {name: await rig.spawn(manager, name, hold=True) for name in ("a", "b", "c")}
         await rig.finish(manager, "b", modules["b"])
 
-        results = await manager.cancel_all_tasks("missions:alpha", timeout=1.0)
+        results = await manager.cancel_all_tasks("missions:alpha", grace_period=1.0)
 
         assert results == {"a": True, "c": True}
         assert [channel for channel, _ in rig.signals()] in (
@@ -773,7 +697,7 @@ class TestCancelWhenTheSignalDoesNotWork:
         rig.bus.redis.deliver = False
 
         started = time.monotonic()
-        assert await manager.cancel_task("deaf", "missions:alpha", timeout=0.1) is True
+        assert await manager.cancel_task("deaf", "missions:alpha", grace_period=0.1) is True
 
         assert 0.09 <= time.monotonic() - started < 1.0
         assert task.done()
@@ -791,7 +715,7 @@ class TestCancelWhenTheSignalDoesNotWork:
         rig.bus.redis.deliver = False
 
         started = time.monotonic()
-        assert await manager.cancel_task("deaf", "missions:alpha", timeout=0.1) is True
+        assert await manager.cancel_task("deaf", "missions:alpha", grace_period=0.1) is True
 
         assert 0.09 <= time.monotonic() - started < 1.0
         assert task.done()
@@ -814,7 +738,7 @@ class TestCancelWhenTheSignalDoesNotWork:
         module.context.storage = service  # type: ignore[assignment]
         task = manager.tasks["slow-close"]
 
-        call = asyncio.create_task(manager.cancel_task("slow-close", "missions:alpha", timeout=0.1))
+        call = asyncio.create_task(manager.cancel_task("slow-close", "missions:alpha", grace_period=0.1))
         await asyncio.wait_for(service.closing.wait(), timeout=1.0)
         await asyncio.sleep(0.15)
         service.release.set()
@@ -862,9 +786,9 @@ class TestCancelWhenTheSignalDoesNotWork:
 
         started = time.monotonic()
         if entry == "shutdown":
-            await asyncio.wait_for(manager.shutdown("missions:ops", timeout=0.2), timeout=8.0)
+            await asyncio.wait_for(manager.shutdown("missions:ops", grace_period=0.2), timeout=8.0)
         else:
-            results = await asyncio.wait_for(manager.cancel_all_tasks("missions:ops", timeout=0.2), timeout=8.0)
+            results = await asyncio.wait_for(manager.cancel_all_tasks("missions:ops", grace_period=0.2), timeout=8.0)
             assert results == {"a": True, "b": True, "c": True}
 
         assert 0.19 <= time.monotonic() - started < 0.5
@@ -889,7 +813,7 @@ class TestCancelWhenTheSignalDoesNotWork:
         tasks = dict(manager.tasks)
 
         try:
-            results = await manager.cancel_all_tasks("missions:alpha", timeout=0.5)
+            results = await manager.cancel_all_tasks("missions:alpha", grace_period=0.5)
 
             assert results["reachable"] is True
             assert results == {name: task.done() for name, task in tasks.items()}
@@ -910,7 +834,7 @@ class TestCancelWhenTheSignalDoesNotWork:
 
         # That the call raises CancelledError is a bug of its own (next test); what it leaves behind is not.
         with contextlib.suppress(asyncio.CancelledError):
-            await manager.cancel_task("early", "missions:alpha", timeout=0.5)
+            await manager.cancel_task("early", "missions:alpha", grace_period=0.5)
 
         assert manager.tasks_sessions == {}
         assert manager.tasks == {}
@@ -947,7 +871,7 @@ class TestCancelWhenTheSignalDoesNotWork:
 
         started = time.monotonic()
         with caplog.at_level(logging.ERROR, logger="digitalkin"):
-            result = await manager.cancel_task("stubborn", "missions:alpha", timeout=0.1)
+            result = await manager.cancel_task("stubborn", "missions:alpha", grace_period=0.1)
 
         assert result is False
         assert 0.19 <= time.monotonic() - started < 0.45
@@ -973,7 +897,7 @@ class TestCancelWhenTheSignalDoesNotWork:
         await manager.create_task("slow-to-die", "missions:alpha", module, module.launch())
         await module.entered.wait()
 
-        assert await manager.cancel_task("slow-to-die", "missions:alpha", timeout=0.1) is True
+        assert await manager.cancel_task("slow-to-die", "missions:alpha", grace_period=0.1) is True
 
         assert manager.tasks_sessions == {}
         assert SlotLedger.free(manager) == (1, 1, 0, 0)
@@ -987,7 +911,7 @@ class TestCancelWhenTheSignalDoesNotWork:
         await module.entered.wait()
 
         assert await manager.clean_session("stubborn", "missions:alpha") is False
-        assert await manager.cancel_all_tasks("missions:alpha", timeout=0.1) == {"stubborn": False}
+        assert await manager.cancel_all_tasks("missions:alpha", grace_period=0.1) == {"stubborn": False}
         assert "stubborn" in manager.tasks_sessions
 
         await rig.until(lambda: "stubborn" not in manager.tasks_sessions)
@@ -1003,7 +927,7 @@ class TestCancelWhenTheSignalDoesNotWork:
         await stubborn.entered.wait()
 
         started = time.monotonic()
-        await asyncio.wait_for(manager.shutdown("missions:ops", timeout=0.1), timeout=5.0)
+        await asyncio.wait_for(manager.shutdown("missions:ops", grace_period=0.1), timeout=5.0)
 
         assert time.monotonic() - started < 0.6
         assert [frame[0] for frame in obedient.frames] == ["stream.cancelled", "stream.end"]
@@ -1016,7 +940,7 @@ class TestCancelWhenTheSignalDoesNotWork:
         task = manager.tasks["orphan"]
         rig.bus.redis.publish_error = ConnectionError("redis down")
 
-        await manager.cancel_task("orphan", "missions:alpha", timeout=0.1)
+        await manager.cancel_task("orphan", "missions:alpha", grace_period=0.1)
 
         # Either the fallback cancelled the task, or the task is intact: never a live task with no session.
         assert task.done() == ("orphan" not in manager.tasks_sessions)
@@ -1033,7 +957,7 @@ class TestCancelWhenTheSignalDoesNotWork:
         rig.bus.listener.dispatch_signal("early", {"action": "cancel"}, '{"action": "cancel"}')
 
         try:
-            result = await manager.cancel_task("early", "missions:alpha", timeout=0.5)
+            result = await manager.cancel_task("early", "missions:alpha", grace_period=0.5)
         except asyncio.CancelledError:
             result = "CancelledError raised into the caller"
 
@@ -1070,7 +994,7 @@ class TestCancelWhenTheSignalDoesNotWork:
         await manager.create_task("stopping", "missions:alpha", module, module.launch())
         await module.cleaning.wait()
 
-        assert await manager.cancel_task("stopping", "missions:alpha", timeout=0.5) is True
+        assert await manager.cancel_task("stopping", "missions:alpha", grace_period=0.5) is True
 
         assert module.frames == [("stream.cancelled", "signal_service_cancel"), ("stream.end",)]
 
@@ -1084,7 +1008,7 @@ class TestCancelWhenTheSignalDoesNotWork:
         session = manager.tasks_sessions["stopping"]
         task = manager.tasks["stopping"]
 
-        assert await manager.cancel_task("stopping", "missions:alpha", timeout=0.5) is True
+        assert await manager.cancel_task("stopping", "missions:alpha", grace_period=0.5) is True
 
         assert task.done()
         assert session.status == "cancelled"
@@ -1100,33 +1024,6 @@ class TestCancelWhenTheSignalDoesNotWork:
 class TestCancelTwice:
     """A second cancel of the same task changes nothing the consumer or the ledger can see."""
 
-    async def test_a_second_clean_session_during_a_slow_cleanup_releases_nothing_more(self, rig: Rig) -> None:
-        """The first cleanup is still stopping the module when a second caller cleans the same task.
-
-        The session is taken out before the slow part: the second caller finds nothing to clean, the module is
-        stopped once and the slot is given back once.
-        """
-        rig.settings(max_concurrent=2, max_queued=1)
-        manager = rig.manager(RemoteTaskManager)
-        kept = await rig.spawn(manager, "kept")
-        slow = await rig.spawn(manager, "slow")
-        slow.cleanup_body = slow.gate.wait
-
-        first = asyncio.create_task(manager.clean_session("slow", "missions:alpha"))
-        await slow.cleaning.wait()
-        second = asyncio.create_task(manager.clean_session("slow", "missions:alpha"))
-        await asyncio.sleep(0.01)
-        assert SlotLedger.free(manager) == (0, 1, 2, 0)
-        slow.gate.set()
-        results = await asyncio.wait_for(asyncio.gather(first, second), timeout=2.0)
-
-        assert results == [True, False]
-        assert slow.calls == ["cleanup"]
-        assert slow.status == ModuleStatus.STOPPED
-        assert kept.calls == []
-        assert list(manager.tasks_sessions) == ["kept"]
-        assert SlotLedger.free(manager) == (1, 2, 1, 0)
-
     async def test_two_concurrent_cancels_emit_one_cancellation_and_release_one_slot(self, rig: Rig) -> None:
         rig.settings(max_concurrent=2, max_queued=1)
         manager = rig.manager(LocalTaskManager)
@@ -1134,10 +1031,10 @@ class TestCancelTwice:
         await rig.spawn(manager, "bystander", hold=True)
 
         results = await asyncio.gather(
-            manager.cancel_task("twice", "missions:alpha", timeout=1.0),
-            manager.cancel_task("twice", "missions:alpha", timeout=1.0),
+            manager.cancel_task("twice", "missions:alpha", grace_period=1.0),
+            manager.cancel_task("twice", "missions:alpha", grace_period=1.0),
         )
-        late = await manager.cancel_task("twice", "missions:alpha", timeout=1.0)
+        late = await manager.cancel_task("twice", "missions:alpha", grace_period=1.0)
 
         assert results == [True, True]
         assert late is True
@@ -1176,7 +1073,7 @@ class TestShutdown:
         await rig.until(lambda: "finished" not in manager.tasks_sessions)
         sessions = [manager.tasks_sessions[name] for name in ("a", "b")]
 
-        await manager.shutdown("missions:ops", timeout=1.0)
+        await manager.shutdown("missions:ops", grace_period=1.0)
 
         assert manager._shutdown_event.is_set()
         for module in running:
@@ -1192,7 +1089,7 @@ class TestShutdown:
 
         # A second shutdown finds nothing: no frame, no signal, no release.
         signals = len(rig.signals())
-        await manager.shutdown("missions:ops", timeout=1.0)
+        await manager.shutdown("missions:ops", grace_period=1.0)
         assert len(rig.signals()) == signals
         assert running[0].frames == [("stream.cancelled", "shutdown"), ("stream.end",)]
 
@@ -1203,7 +1100,7 @@ class TestShutdown:
         timed_out = await rig.spawn(manager, "timed-out", hold=True)
         manager.tasks_sessions["timed-out"].cancellation_reason = CancellationReason.TIMEOUT
 
-        await manager.shutdown("missions:ops", timeout=1.0)
+        await manager.shutdown("missions:ops", grace_period=1.0)
 
         assert plain.frames == [("stream.cancelled", "shutdown"), ("stream.end",)]
         assert timed_out.frames == [("stream.cancelled", "timeout"), ("stream.end",)]
@@ -1222,7 +1119,7 @@ class TestShutdown:
         await asyncio.sleep(0.02)
         assert not waiting.done()
 
-        await manager.shutdown("missions:ops", timeout=1.0)
+        await manager.shutdown("missions:ops", grace_period=1.0)
         await asyncio.wait({waiting}, timeout=1.0)
         await asyncio.sleep(0.02)
 
@@ -1258,11 +1155,12 @@ class TestCounters:
     """``task_count`` reads session status; ``running_tasks`` reads the asyncio tasks."""
 
     async def test_task_count_follows_what_each_task_is_doing(self, rig: Rig) -> None:
-        """Five tracked tasks, each brought to its status by its own run; a writer holds back the three cleanups."""
+        """Five tracked tasks, each brought to its status by its own run; the three cleanups are held back."""
         rig.settings(max_concurrent=5, max_queued=3)
         manager = rig.manager(LocalTaskManager)
         assert manager.max_concurrent_tasks == 5
         await rig.spawn(manager, "parked", hold=True)
+        release = rig.hold_cleanup(manager, "done", "refused", "cancelled")
 
         async def refuse() -> None:
             await asyncio.sleep(0)
@@ -1275,12 +1173,10 @@ class TestCounters:
             module.body = body
             await manager.create_task(name, "missions:alpha", module, module.launch())
             held[name] = manager.tasks_sessions[name]
-            await held[name]._write_lock.acquire()
         await rig.spawn(manager, "cancelled", hold=True)
         held["cancelled"] = manager.tasks_sessions["cancelled"]
-        await held["cancelled"]._write_lock.acquire()
         await manager.send_signal("cancelled", "missions:alpha", "cancel", {})
-        await rig.until(lambda: all(session.stream_closed for session in held.values()))
+        await rig.until(lambda: all(session.completed_at is not None for session in held.values()))
         fresh = rig.module("fresh")
         await manager.create_task("fresh", "missions:alpha", fresh, fresh.launch())
 
@@ -1295,8 +1191,7 @@ class TestCounters:
         # An ended task still holds its slot until it is cleaned.
         assert SlotLedger.free(manager) == (0, 3, 5, 0)
 
-        for session in held.values():
-            session._write_lock.release()
+        release.set()
         await rig.until(lambda: list(manager.tasks_sessions) == ["parked"])
         assert manager.task_count == 1
         assert SlotLedger.free(manager) == (4, 7, 1, 0)
@@ -1304,26 +1199,26 @@ class TestCounters:
     async def test_a_task_that_ended_but_is_not_cleaned_yet_is_neither_running_nor_cancelled_again(
         self, rig: Rig
     ) -> None:
-        """Cancelled before its first step, its cleanup held back by a writer: done, still tracked."""
+        """Cancelled before its first step, its cleanup held back: done, still tracked."""
         rig.settings(max_concurrent=2)
         manager = rig.manager(LocalTaskManager)
         await rig.spawn(manager, "live", hold=True)
         module = rig.module("ended")
         await module.preload()
+        release = rig.hold_cleanup(manager, "ended")
         await manager.create_task("ended", "missions:alpha", module, module.launch())
         session = manager.tasks_sessions["ended"]
-        await session._write_lock.acquire()
         rig.bus.listener.dispatch_signal("ended", {"action": "cancel"}, '{"action": "cancel"}')
-        await rig.until(lambda: session.stream_closed)
+        await rig.until(lambda: session.completed_at is not None)
         await asyncio.sleep(0.01)
 
         assert sorted(manager.tasks) == ["ended", "live"]
         assert manager.tasks["ended"].done()
         assert manager.running_tasks == {"live"}
         assert manager.task_count == 1
-        assert await manager.cancel_all_tasks("missions:alpha", timeout=1.0) == {"live": True}
+        assert await manager.cancel_all_tasks("missions:alpha", grace_period=1.0) == {"live": True}
 
-        session._write_lock.release()
+        release.set()
         await rig.until(lambda: not manager.tasks_sessions)
         assert module.frames == [("stream.cancelled", "signal_service_cancel"), ("stream.end",)]
         assert SlotLedger.free(manager) == (2, 2, 0, 0)

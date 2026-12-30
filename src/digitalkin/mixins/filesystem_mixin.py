@@ -26,10 +26,10 @@ class FilesystemMixin:
             files: List of files to upload
 
         Returns:
-            Tuple of (all_files, succeeded_files, failed_files)
+            Tuple of (uploaded records, uploaded count, failed count)
 
         Raises:
-            FilesystemServiceError: If upload operation fails
+            FilesystemServiceError: If upload operation fails; a batch naming one file twice is refused whole
         """
         return await context.filesystem.upload_files(files)
 
@@ -44,7 +44,7 @@ class FilesystemMixin:
         *,
         sdk_created: bool = False,
     ) -> FileMetadata | None:
-        """Upload a single file, inferring its type from the MIME type when not given.
+        """Upload a single file, inferring its type from the MIME type when not given; a file of that name is replaced.
 
         Args:
             context: Module context containing the filesystem strategy
@@ -98,7 +98,8 @@ class FilesystemMixin:
             File object with metadata and optionally content
 
         Raises:
-            FilesystemServiceError: If file retrieval fails
+            FilesystemServiceError: If no file of that id lives in the context (a soft-deleted one included),
+                the context is refused or the call fails
         """
         return await context.filesystem.get_file(file_id, context=file_context, include_content=include_content)
 

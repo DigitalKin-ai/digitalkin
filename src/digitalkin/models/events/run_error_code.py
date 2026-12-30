@@ -1,9 +1,9 @@
 """Stable codes carried in ``RUN_ERROR.code`` and ``SUBAGENT_ERROR.code``."""
 
-from enum import Enum
+from enum import Enum, StrEnum
 
 
-class RunErrorCode(str, Enum):
+class RunErrorCode(StrEnum):
     """Why a run, or a delegated run, failed.
 
     Values are UPPER_SNAKE_CASE, at most 63 characters (AIP-193 ``reason``), and equal to their

@@ -1,6 +1,6 @@
 """This file define channelBase for grpc config."""
 
-from enum import Enum
+from enum import Enum, StrEnum
 from pathlib import Path
 from typing import Any
 
@@ -12,21 +12,21 @@ from digitalkin.grpc_servers.exceptions import ConfigurationError, SecurityError
 from digitalkin.logger import logger
 
 
-class ControlFlow(str, Enum):
+class ControlFlow(StrEnum):
     """Enum for server operation mode."""
 
     SYNC = "sync"
     ASYNC = "async"
 
 
-class SecurityMode(str, Enum):
+class SecurityMode(StrEnum):
     """Enum for server security mode."""
 
     SECURE = "secure"
     INSECURE = "insecure"
 
 
-class GrpcCompression(str, Enum):
+class GrpcCompression(StrEnum):
     """gRPC compression algorithm.
 
     Attributes:
@@ -106,12 +106,14 @@ class BaseChannelSettings(BaseSettings):
     )
 
     host: str = Field(default="[::]", description="Host address of the channel")
-    port: NonNegativeInt = Field(default=50055, description="Port of the channel")
+    port: NonNegativeInt = Field(default=50055, description="Port of the channel (1-65535)")
     communication_mode: ControlFlow = Field(
-        default=ControlFlow.ASYNC, description="Client/Server operation mode (sync/async)"
+        default=ControlFlow.ASYNC, description="Client/Server operation mode (sync/async); any value but sync is async"
     )
     credentials: Credentials | None = Field(default=None, description="Credentials for secure mode")
-    security: SecurityMode = Field(default=SecurityMode.INSECURE, description="Security mode (secure/insecure)")
+    security: SecurityMode = Field(
+        default=SecurityMode.INSECURE, description="Security mode (secure/insecure); any other value refuses to start"
+    )
     mtls: bool = Field(default=False, description="Enable mutual TLS")
 
     def __init__(self, **values: Any) -> None:

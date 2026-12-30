@@ -241,13 +241,14 @@ class GrpcFilesystem(FilesystemStrategy, GrpcClientWrapper, GrpcErrorHandlerMixi
         """Upload multiple files to the filesystem.
 
         Files the service rejects, and files whose metadata does not match the schema, are logged,
-        counted as failed and left out of the returned list. A single-file upload raises instead.
+        counted as failed and left out of the returned list. A single file with invalid metadata
+        raises instead.
         The files are sent 100 per call (the service's cap), each call once under
         ``CLIENT_UPLOAD_TIMEOUT``: the service cannot recognise a resent upload. A file without a
         type is sent as OTHER.
 
         Args:
-            files: List of tuples containing (content, name, file_type, content_type, metadata, replace_if_exists)
+            files: The files to upload.
 
         Returns:
             tuple[list[FilesystemRecord], int, int]: List of uploaded files, total uploaded count, total failed count
@@ -514,7 +515,8 @@ class GrpcFilesystem(FilesystemStrategy, GrpcClientWrapper, GrpcErrorHandlerMixi
             tuple[list[FilesystemRecord], int]: List of files and total count
 
         Raises:
-            FilesystemServiceError: If the call fails, or the filter context is refused.
+            FilesystemServiceError: If the call fails, the filter context is refused, or the filter
+                status names no file status.
         """
         self._check_context(filters.context, listing=True)
         async with self.handle_grpc_errors("ListFiles", FilesystemServiceError):
