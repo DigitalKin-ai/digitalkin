@@ -1,0 +1,3931 @@
+
+<!doctype html>
+<html lang="en" class="no-js">
+  <head>
+    
+      <meta charset="utf-8">
+      <meta name="viewport" content="width=device-width,initial-scale=1">
+      
+        <meta name="description" content="A modular framework for building AI agents with gRPC servers and flexible service strategies">
+      
+      
+      
+        <link rel="canonical" href="https://digitalkin.com/dev/knowledge_graph/">
+      
+      
+        <link rel="prev" href="../module_authoring/">
+      
+      
+        <link rel="next" href="../gateway_protocol/">
+      
+      
+        
+      
+      
+      <link rel="icon" href="../assets/logo.png">
+      <meta name="generator" content="mkdocs-ProperDocs 1.6.7, mkdocs-material-9.8.2">
+    
+    
+      
+        <title>Knowledge graph - DigitalKin</title>
+      
+    
+    
+      <link rel="stylesheet" href="../assets/stylesheets/main.57a0d79d.min.css">
+      
+        
+        <link rel="stylesheet" href="../assets/stylesheets/palette.fb2fffe2.min.css">
+      
+      
+
+
+    
+    
+      
+    
+    
+      
+        
+        
+        <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+        <link rel="stylesheet" href="https://fonts.googleapis.com/css?family=Roboto:300,300i,400,400i,700,700i%7CRoboto+Mono:400,400i,700,700i&display=fallback">
+        <style>:root{--md-text-font:"Roboto";--md-code-font:"Roboto Mono"}</style>
+      
+    
+    
+      <link rel="stylesheet" href="../assets/_markdown_exec_pyodide.css">
+    
+      <link rel="stylesheet" href="../assets/_mkdocstrings.css">
+    
+    <script>__md_scope=new URL("..",location),__md_hash=e=>[...e].reduce(((e,_)=>(e<<5)-e+_.charCodeAt(0)),0),__md_get=(e,_=localStorage,t=__md_scope)=>JSON.parse(_.getItem(t.pathname+"."+e)),__md_set=(e,_,t=localStorage,a=__md_scope)=>{try{t.setItem(a.pathname+"."+e,JSON.stringify(_))}catch(e){}}</script>
+    
+      
+
+    
+    
+  </head>
+  
+  
+    
+    
+      
+    
+    
+    
+    
+    <body dir="ltr" data-md-color-scheme="default" data-md-color-primary="indigo" data-md-color-accent="indigo">
+  
+    
+    <input class="md-toggle" data-md-toggle="drawer" type="checkbox" id="__drawer" autocomplete="off">
+    <input class="md-toggle" data-md-toggle="search" type="checkbox" id="__search" autocomplete="off">
+    <label class="md-overlay" for="__drawer"></label>
+    <div data-md-component="skip">
+      
+        
+        <a href="#knowledge-graph" class="md-skip">
+          Skip to content
+        </a>
+      
+    </div>
+    <div data-md-component="announce">
+      
+    </div>
+    
+      <div data-md-color-scheme="default" data-md-component="outdated" hidden>
+        
+      </div>
+    
+    
+      
+
+  
+
+<header class="md-header md-header--shadow md-header--lifted" data-md-component="header">
+  <nav class="md-header__inner md-grid" aria-label="Header">
+    <a href=".." title="DigitalKin" class="md-header__button md-logo" aria-label="DigitalKin" data-md-component="logo">
+      
+  <img src="../assets/logo.png" alt="logo">
+
+    </a>
+    <label class="md-header__button md-icon" for="__drawer">
+      
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M3 6h18v2H3zm0 5h18v2H3zm0 5h18v2H3z"/></svg>
+    </label>
+    <div class="md-header__title" data-md-component="header-title">
+      <div class="md-header__ellipsis">
+        <div class="md-header__topic">
+          <span class="md-ellipsis">
+            DigitalKin
+          </span>
+        </div>
+        <div class="md-header__topic" data-md-component="header-topic">
+          <span class="md-ellipsis">
+            
+              Knowledge graph
+            
+          </span>
+        </div>
+      </div>
+    </div>
+    
+      
+        <form class="md-header__option" data-md-component="palette">
+  
+    
+    
+    
+    <input class="md-option" data-md-color-media="(prefers-color-scheme)" data-md-color-scheme="default" data-md-color-primary="indigo" data-md-color-accent="indigo"  aria-label="Switch to light mode"  type="radio" name="__palette" id="__palette_0">
+    
+      <label class="md-header__button md-icon" title="Switch to light mode" for="__palette_1" hidden>
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="m14.3 16-.7-2h-3.2l-.7 2H7.8L11 7h2l3.2 9zM20 8.69V4h-4.69L12 .69 8.69 4H4v4.69L.69 12 4 15.31V20h4.69L12 23.31 15.31 20H20v-4.69L23.31 12zm-9.15 3.96h2.3L12 9z"/></svg>
+      </label>
+    
+  
+    
+    
+    
+    <input class="md-option" data-md-color-media="(prefers-color-scheme: light)" data-md-color-scheme="default" data-md-color-primary="teal" data-md-color-accent="purple"  aria-label="Switch to dark mode"  type="radio" name="__palette" id="__palette_1">
+    
+      <label class="md-header__button md-icon" title="Switch to dark mode" for="__palette_2" hidden>
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 7a5 5 0 0 1 5 5 5 5 0 0 1-5 5 5 5 0 0 1-5-5 5 5 0 0 1 5-5m0 2a3 3 0 0 0-3 3 3 3 0 0 0 3 3 3 3 0 0 0 3-3 3 3 0 0 0-3-3m0-7 2.39 3.42C13.65 5.15 12.84 5 12 5s-1.65.15-2.39.42zM3.34 7l4.16-.35A7.2 7.2 0 0 0 5.94 8.5c-.44.74-.69 1.5-.83 2.29zm.02 10 1.76-3.77a7.131 7.131 0 0 0 2.38 4.14zM20.65 7l-1.77 3.79a7.02 7.02 0 0 0-2.38-4.15zm-.01 10-4.14.36c.59-.51 1.12-1.14 1.54-1.86.42-.73.69-1.5.83-2.29zM12 22l-2.41-3.44c.74.27 1.55.44 2.41.44.82 0 1.63-.17 2.37-.44z"/></svg>
+      </label>
+    
+  
+    
+    
+    
+    <input class="md-option" data-md-color-media="(prefers-color-scheme: dark)" data-md-color-scheme="slate" data-md-color-primary="black" data-md-color-accent="lime"  aria-label="Switch to system preference"  type="radio" name="__palette" id="__palette_2">
+    
+      <label class="md-header__button md-icon" title="Switch to system preference" for="__palette_0" hidden>
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="m17.75 4.09-2.53 1.94.91 3.06-2.63-1.81-2.63 1.81.91-3.06-2.53-1.94L12.44 4l1.06-3 1.06 3zm3.5 6.91-1.64 1.25.59 1.98-1.7-1.17-1.7 1.17.59-1.98L15.75 11l2.06-.05L18.5 9l.69 1.95zm-2.28 4.95c.83-.08 1.72 1.1 1.19 1.85-.32.45-.66.87-1.08 1.27C15.17 23 8.84 23 4.94 19.07c-3.91-3.9-3.91-10.24 0-14.14.4-.4.82-.76 1.27-1.08.75-.53 1.93.36 1.85 1.19-.27 2.86.69 5.83 2.89 8.02a9.96 9.96 0 0 0 8.02 2.89m-1.64 2.02a12.08 12.08 0 0 1-7.8-3.47c-2.17-2.19-3.33-5-3.49-7.82-2.81 3.14-2.7 7.96.31 10.98 3.02 3.01 7.84 3.12 10.98.31"/></svg>
+      </label>
+    
+  
+</form>
+      
+    
+    
+      <script>var palette=__md_get("__palette");if(palette&&palette.color){if("(prefers-color-scheme)"===palette.color.media){var media=matchMedia("(prefers-color-scheme: light)"),input=document.querySelector(media.matches?"[data-md-color-media='(prefers-color-scheme: light)']":"[data-md-color-media='(prefers-color-scheme: dark)']");palette.color.media=input.getAttribute("data-md-color-media"),palette.color.scheme=input.getAttribute("data-md-color-scheme"),palette.color.primary=input.getAttribute("data-md-color-primary"),palette.color.accent=input.getAttribute("data-md-color-accent")}for(var[key,value]of Object.entries(palette.color))document.body.setAttribute("data-md-color-"+key,value)}</script>
+    
+    
+    
+      
+      
+        <label class="md-header__button md-icon" for="__search">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 3A6.5 6.5 0 0 1 16 9.5c0 1.61-.59 3.09-1.56 4.23l.27.27h.79l5 5-1.5 1.5-5-5v-.79l-.27-.27A6.52 6.52 0 0 1 9.5 16 6.5 6.5 0 0 1 3 9.5 6.5 6.5 0 0 1 9.5 3m0 2C7 5 5 7 5 9.5S7 14 9.5 14 14 12 14 9.5 12 5 9.5 5"/></svg>
+        </label>
+        <div class="md-search" data-md-component="search" role="dialog">
+  <label class="md-search__overlay" for="__search"></label>
+  <div class="md-search__inner" role="search">
+    <form class="md-search__form" name="search">
+      <input type="text" class="md-search__input" name="query" aria-label="Search" placeholder="Search" autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false" data-md-component="search-query" required>
+      <label class="md-search__icon md-icon" for="__search">
+        
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 3A6.5 6.5 0 0 1 16 9.5c0 1.61-.59 3.09-1.56 4.23l.27.27h.79l5 5-1.5 1.5-5-5v-.79l-.27-.27A6.52 6.52 0 0 1 9.5 16 6.5 6.5 0 0 1 3 9.5 6.5 6.5 0 0 1 9.5 3m0 2C7 5 5 7 5 9.5S7 14 9.5 14 14 12 14 9.5 12 5 9.5 5"/></svg>
+        
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M20 11v2H8l5.5 5.5-1.42 1.42L4.16 12l7.92-7.92L13.5 5.5 8 11z"/></svg>
+      </label>
+      <nav class="md-search__options" aria-label="Search">
+        
+        <button type="reset" class="md-search__icon md-icon" title="Clear" aria-label="Clear" tabindex="-1">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M19 6.41 17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg>
+        </button>
+      </nav>
+      
+        <div class="md-search__suggest" data-md-component="search-suggest"></div>
+      
+    </form>
+    <div class="md-search__output">
+      <div class="md-search__scrollwrap" tabindex="0" data-md-scrollfix>
+        <div class="md-search-result" data-md-component="search-result">
+          <div class="md-search-result__meta">
+            Initializing search
+          </div>
+          <ol class="md-search-result__list" role="presentation"></ol>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+      
+    
+    
+      <div class="md-header__source">
+        <a href="https://github.com/DigitalKin-ai/digitalkin" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M439.6 236.1 244 40.5c-5.4-5.5-12.8-8.5-20.4-8.5s-15 3-20.4 8.4L162.5 81l51.5 51.5c27.1-9.1 52.7 16.8 43.4 43.7l49.7 49.7c34.2-11.8 61.2 31 35.5 56.7-26.5 26.5-70.2-2.9-56-37.3L240.3 199v121.9c25.3 12.5 22.3 41.8 9.1 55-6.4 6.4-15.2 10.1-24.3 10.1s-17.8-3.6-24.3-10.1c-17.6-17.6-11.1-46.9 11.2-56v-123c-20.8-8.5-24.6-30.7-18.6-45L142.6 101 8.5 235.1C3 240.6 0 247.9 0 255.5s3 15 8.5 20.4l195.6 195.7c5.4 5.4 12.7 8.4 20.4 8.4s15-3 20.4-8.4l194.7-194.7c5.4-5.4 8.4-12.8 8.4-20.4s-3-15-8.4-20.4"/></svg>
+  </div>
+  <div class="md-source__repository">
+    DigitalKin-ai/digitalkin
+  </div>
+</a>
+      </div>
+    
+  </nav>
+  
+    
+      
+<nav class="md-tabs" aria-label="Tabs" data-md-component="tabs">
+  <div class="md-grid">
+    <ul class="md-tabs__list">
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href=".." class="md-tabs__link">
+        
+  
+  
+    
+  
+  Home
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../overview/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  Overview
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+    
+  
+  
+    
+    
+      <li class="md-tabs__item md-tabs__item--active">
+        <a href="../architecture/" class="md-tabs__link">
+          
+  
+  
+  Technical reference
+
+        </a>
+      </li>
+    
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../changelog/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  Changelog
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../api/api/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  API reference
+
+      </a>
+    </li>
+  
+
+      
+    </ul>
+  </div>
+</nav>
+    
+  
+</header>
+    
+    <div class="md-container" data-md-component="container">
+      
+      
+        
+      
+      <main class="md-main" data-md-component="main">
+        <div class="md-main__inner md-grid">
+          
+            
+              
+              <div class="md-sidebar md-sidebar--primary" data-md-component="sidebar" data-md-type="navigation" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+
+  
+
+
+<nav class="md-nav md-nav--primary md-nav--lifted" aria-label="Navigation" data-md-level="0">
+  <label class="md-nav__title" for="__drawer">
+    <a href=".." title="DigitalKin" class="md-nav__button md-logo" aria-label="DigitalKin" data-md-component="logo">
+      
+  <img src="../assets/logo.png" alt="logo">
+
+    </a>
+    DigitalKin
+  </label>
+  
+    <div class="md-nav__source">
+      <a href="https://github.com/DigitalKin-ai/digitalkin" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M439.6 236.1 244 40.5c-5.4-5.5-12.8-8.5-20.4-8.5s-15 3-20.4 8.4L162.5 81l51.5 51.5c27.1-9.1 52.7 16.8 43.4 43.7l49.7 49.7c34.2-11.8 61.2 31 35.5 56.7-26.5 26.5-70.2-2.9-56-37.3L240.3 199v121.9c25.3 12.5 22.3 41.8 9.1 55-6.4 6.4-15.2 10.1-24.3 10.1s-17.8-3.6-24.3-10.1c-17.6-17.6-11.1-46.9 11.2-56v-123c-20.8-8.5-24.6-30.7-18.6-45L142.6 101 8.5 235.1C3 240.6 0 247.9 0 255.5s3 15 8.5 20.4l195.6 195.7c5.4 5.4 12.7 8.4 20.4 8.4s15-3 20.4-8.4l194.7-194.7c5.4-5.4 8.4-12.8 8.4-20.4s-3-15-8.4-20.4"/></svg>
+  </div>
+  <div class="md-source__repository">
+    DigitalKin-ai/digitalkin
+  </div>
+</a>
+    </div>
+  
+  <ul class="md-nav__list" data-md-scrollfix>
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href=".." class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Home
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+      
+      
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_2" >
+        
+          
+          <div class="md-nav__link md-nav__container">
+            <a href="../overview/" class="md-nav__link ">
+              
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Overview
+  
+
+    
+  </span>
+  
+  
+
+            </a>
+            
+              
+              <label class="md-nav__link " for="__nav_2" id="__nav_2_label" tabindex="0">
+                <span class="md-nav__icon md-icon"></span>
+              </label>
+            
+          </div>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_2_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_2">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Overview
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../overview/knowledge_graph/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    The knowledge graph, simply
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../overview/choices/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Why it is built this way
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+    
+  
+  
+  
+    
+    
+    
+    
+      
+        
+        
+      
+      
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--active md-nav__item--section md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_3" checked>
+        
+          
+          <label class="md-nav__link" for="__nav_3" id="__nav_3_label" tabindex="">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Technical reference
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_3_label" aria-expanded="true">
+          <label class="md-nav__title" for="__nav_3">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Technical reference
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../architecture/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Architecture
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../module_authoring/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Writing modules
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+    
+  
+  
+  
+    <li class="md-nav__item md-nav__item--active">
+      
+      <input class="md-nav__toggle md-toggle" type="checkbox" id="__toc">
+      
+      
+        
+      
+      
+        <label class="md-nav__link md-nav__link--active" for="__toc">
+          
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Knowledge graph
+  
+
+    
+  </span>
+  
+  
+
+          <span class="md-nav__icon md-icon"></span>
+        </label>
+      
+      <a href="./" class="md-nav__link md-nav__link--active">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Knowledge graph
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+      
+        
+
+<nav class="md-nav md-nav--secondary" aria-label="Table of contents">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      Table of contents
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#addressing-a-graph" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Addressing a graph
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#terms-and-patches" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Terms and patches
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#writes" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Writes
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#queries" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Queries
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#bounded-reads" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Bounded reads
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#streams-close-themselves" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Streams close themselves
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#listings" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Listings
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#versions-acl-rules-registries" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Versions, ACL, rules, registries
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Versions, ACL, rules, registries">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#gates" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Gates
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#when-a-gate-runs" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        When a gate runs
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#errors" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Errors
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Errors">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#refusals" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Refusals
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#remote-transport" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Remote transport
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#limits" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Limits
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Limits">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#request-and-write-limits" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Request and write limits
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#query-limits" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Query limits
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#quotas-and-history" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Quotas and history
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#gate-registration-limits" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Gate registration limits
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#local-engine" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Local engine
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Local engine">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#admission" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Admission
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#agent-toolkit" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Agent toolkit
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#tests" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Tests
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#model-and-design" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Model and design
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Model and design">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#scopes-and-rights" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Scopes and rights
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#one-graph-per-scope-and-acl-reads-join-graphs" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        One graph per scope and ACL; reads join graphs
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#why-a-local-engine" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Why a local engine
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#parity-with-the-graph-service" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Parity with the graph service
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#rules-shacl-compiled-to-gates" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Rules: SHACL compiled to gates
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#cost-guard" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Cost guard
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#content-hashing" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Content hashing
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+      
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../gateway_protocol/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Gateway protocol
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../agui_events/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    AG-UI events
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../limits/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Limits and refusals
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../operations/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Deploy and tune
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../environment_variables/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Environment variables
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../testing/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Testing
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+      
+      
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_4" >
+        
+          
+          <div class="md-nav__link md-nav__container">
+            <a href="../changelog/" class="md-nav__link ">
+              
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Changelog
+  
+
+    
+  </span>
+  
+  
+
+            </a>
+            
+              
+              <label class="md-nav__link " for="__nav_4" id="__nav_4_label" tabindex="0">
+                <span class="md-nav__icon md-icon"></span>
+              </label>
+            
+          </div>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_4_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_4">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Changelog
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../changelog/1.1.0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    1.1.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../changelog/1.0.7/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    1.0.7
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../changelog/1.0.6/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    1.0.6
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../changelog/1.0.5/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    1.0.5
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../changelog/1.0.4/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    1.0.4
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../changelog/1.0.2/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    1.0.2
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../changelog/1.0.2.dev7/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    1.0.2.dev7
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../changelog/1.0.2.dev6/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    1.0.2.dev6
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../changelog/0.4.4/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    0.4.4
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../changelog/0.4.3/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    0.4.3
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../changelog/0.4.2/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    0.4.2
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../changelog/0.4.1/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    0.4.1
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../changelog/0.4.0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    0.4.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../changelog/0.3.5.dev0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    0.3.5.dev0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+      
+      
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_5" >
+        
+          
+          <div class="md-nav__link md-nav__container">
+            <a href="../api/api/" class="md-nav__link ">
+              
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    API reference
+  
+
+    
+  </span>
+  
+  
+
+            </a>
+            
+              
+              <label class="md-nav__link " for="__nav_5" id="__nav_5_label" tabindex="0">
+                <span class="md-nav__icon md-icon"></span>
+              </label>
+            
+          </div>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_5_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_5">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    API reference
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../api/dynamic_schema/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Dynamic schemas
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+  </ul>
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+            
+              
+              <div class="md-sidebar md-sidebar--secondary" data-md-component="sidebar" data-md-type="toc" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+<nav class="md-nav md-nav--secondary" aria-label="Table of contents">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      Table of contents
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#addressing-a-graph" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Addressing a graph
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#terms-and-patches" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Terms and patches
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#writes" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Writes
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#queries" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Queries
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#bounded-reads" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Bounded reads
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#streams-close-themselves" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Streams close themselves
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#listings" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Listings
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#versions-acl-rules-registries" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Versions, ACL, rules, registries
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Versions, ACL, rules, registries">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#gates" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Gates
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#when-a-gate-runs" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        When a gate runs
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#errors" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Errors
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Errors">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#refusals" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Refusals
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#remote-transport" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Remote transport
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#limits" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Limits
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Limits">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#request-and-write-limits" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Request and write limits
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#query-limits" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Query limits
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#quotas-and-history" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Quotas and history
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#gate-registration-limits" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Gate registration limits
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#local-engine" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Local engine
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Local engine">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#admission" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Admission
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#agent-toolkit" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Agent toolkit
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#tests" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Tests
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#model-and-design" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Model and design
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Model and design">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#scopes-and-rights" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Scopes and rights
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#one-graph-per-scope-and-acl-reads-join-graphs" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        One graph per scope and ACL; reads join graphs
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#why-a-local-engine" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Why a local engine
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#parity-with-the-graph-service" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Parity with the graph service
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#rules-shacl-compiled-to-gates" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Rules: SHACL compiled to gates
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#cost-guard" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Cost guard
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#content-hashing" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Content hashing
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+          
+          
+            <div class="md-content" data-md-component="content">
+              
+                
+
+
+
+  
+
+
+  <nav class="md-path" aria-label="Navigation" >
+    <ol class="md-path__list">
+      
+        
+  
+  
+    <li class="md-path__item">
+      <a href=".." class="md-path__link">
+        
+  <span class="md-ellipsis">
+    Home
+  </span>
+
+      </a>
+    </li>
+  
+
+      
+      
+        
+  
+  
+    
+    
+      <li class="md-path__item">
+        <a href="../architecture/" class="md-path__link">
+          
+  <span class="md-ellipsis">
+    Technical reference
+  </span>
+
+        </a>
+      </li>
+    
+  
+
+      
+    </ol>
+  </nav>
+
+              
+              <article class="md-content__inner md-typeset">
+                
+                  
+
+
+  
+    <a href="https://github.com/DigitalKin-ai/digitalkin/edit/main/docs/knowledge_graph.md" title="Edit this page" class="md-content__button md-icon" rel="edit">
+      
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M10 20H6V4h7v5h5v3.1l2-2V8l-6-6H6c-1.1 0-2 .9-2 2v16c0 1.1.9 2 2 2h4zm10.2-7c.1 0 .3.1.4.2l1.3 1.3c.2.2.2.6 0 .8l-1 1-2.1-2.1 1-1c.1-.1.2-.2.4-.2m0 3.9L14.1 23H12v-2.1l6.1-6.1z"/></svg>
+    </a>
+  
+  
+    
+      
+    
+    <a href="https://github.com/DigitalKin-ai/digitalkin/raw/main/docs/knowledge_graph.md" title="View source of this page" class="md-content__button md-icon">
+      
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M17 18c.56 0 1 .44 1 1s-.44 1-1 1-1-.44-1-1 .44-1 1-1m0-3c-2.73 0-5.06 1.66-6 4 .94 2.34 3.27 4 6 4s5.06-1.66 6-4c-.94-2.34-3.27-4-6-4m0 6.5a2.5 2.5 0 0 1-2.5-2.5 2.5 2.5 0 0 1 2.5-2.5 2.5 2.5 0 0 1 2.5 2.5 2.5 2.5 0 0 1-2.5 2.5M9.27 20H6V4h7v5h5v4.07c.7.08 1.36.25 2 .49V8l-6-6H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h4.5a8.2 8.2 0 0 1-1.23-2"/></svg>
+    </a>
+  
+
+
+<h1 id="knowledge-graph">Knowledge graph<a class="headerlink" href="#knowledge-graph" title="Permanent link">¤</a></h1>
+<p><code>context.graph</code> is a <code>KnowledgeGraph</code>: the typed client of the graph service (<code>agentic_mesh_protocol.graph.v1</code>, 26
+RPCs). It wraps the <code>graph</code> strategy of the module, <code>GrpcGraph</code> (remote) or <code>DefaultGraph</code> (local, pyoxigraph), chosen
+by the services configuration like every other service (see <a href="../module_authoring/">module_authoring.md</a>). No protobuf
+message appears in its signatures. The raw strategy is <code>context.graph.port</code>. <code>ModuleContext.cleanup()</code> closes that
+strategy unless it is listed in the context's <code>borrowed</code> names (source: <code>models/module/module_context.py</code> ·
+<code>ModuleContext.cleanup</code>).</p>
+<div class="language-python highlight"><pre><span></span><code><span class="kn">from</span><span class="w"> </span><span class="nn">digitalkin.services.graph.client</span><span class="w"> </span><span class="kn">import</span> <span class="n">IRI</span><span class="p">,</span> <span class="n">ImportMode</span><span class="p">,</span> <span class="n">KnowledgeGraph</span><span class="p">,</span> <span class="n">Literal</span><span class="p">,</span> <span class="n">Patch</span><span class="p">,</span> <span class="n">RdfFormat</span><span class="p">,</span> <span class="n">SchemaMode</span>
+
+<span class="n">kg</span> <span class="o">=</span> <span class="n">context</span><span class="o">.</span><span class="n">graph</span>                     <span class="c1"># a KnowledgeGraph</span>
+<span class="n">kg</span> <span class="o">=</span> <span class="n">KnowledgeGraph</span><span class="p">(</span><span class="n">strategy</span><span class="p">)</span>          <span class="c1"># the same, over any GraphStrategy (tests, scripts)</span>
+<span class="n">EX</span> <span class="o">=</span> <span class="s2">"http://example.org/"</span>
+</code></pre></div>
+<h2 id="addressing-a-graph">Addressing a graph<a class="headerlink" href="#addressing-a-graph" title="Permanent link">¤</a></h2>
+<p>A graph is named by a scope and an id. The service has three scopes and no mission scope.</p>
+<table>
+<thead>
+<tr>
+<th>Handle</th>
+<th>Scope</th>
+<th>Graph of</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>kg.personal("notes")</code></td>
+<td><code>Scope.USERS</code></td>
+<td>the calling user, in the calling organization</td>
+</tr>
+<tr>
+<td><code>kg.organization("playbook")</code></td>
+<td><code>Scope.ORGANIZATIONS</code></td>
+<td>the calling organization</td>
+</tr>
+<tr>
+<td><code>kg.setup("config")</code></td>
+<td><code>Scope.SETUP_VERSIONS</code></td>
+<td>the setup version the task runs; <code>setup_id=</code> for another setup (its current version), <code>version_id=</code> for one version (not both: <code>GraphInvalidRequestError</code>)</td>
+</tr>
+<tr>
+<td><code>kg.handle(ref)</code></td>
+<td>any</td>
+<td>a ready-made <code>GraphRef</code></td>
+</tr>
+</tbody>
+</table>
+<p>A handle holds no state: create it before the graph exists. Every operation on one graph hangs off it.</p>
+<p>Visibility is set at creation (source: <code>services/graph/embedded/writes.py</code> · <code>WriteMixin._new_record</code>;
+<code>services/graph/embedded/acl.py</code> · <code>AclMixin._visibility</code>):</p>
+<ul>
+<li>a personal graph is <code>PRIVATE</code> by default; <code>visibility=Visibility.INTERNAL</code> lets the organization read it (an
+  organization <code>VIEW</code> entry is added); <code>PUBLIC</code> is refused by the proto rules (<code>GraphInvalidRequestError</code>), at
+  creation as in <code>acl.set</code>;</li>
+<li><code>visibility=</code> on any other scope is refused (<code>GraphInvalidRequestError</code>);</li>
+<li>an organization graph is always <code>INTERNAL</code>;</li>
+<li>a setup graph follows its setup: <code>PUBLIC</code> when the setup is public, else <code>INTERNAL</code>; it takes no ACL entry.</li>
+</ul>
+<p><code>kg.personal(id)</code> always names the caller's own graph. Another user's <code>INTERNAL</code> personal graph is reached through the
+graph map: <code>kg.graphs(scopes=(Scope.USERS,))</code> lists it, and a <code>GraphSelection</code> of its <code>graph_uid</code> reads it. The rights
+each scope gives are in <a href="#scopes-and-rights">Scopes and rights</a>.</p>
+<h2 id="terms-and-patches">Terms and patches<a class="headerlink" href="#terms-and-patches" title="Permanent link">¤</a></h2>
+<p><code>IRI</code>, <code>BlankNode</code> and <code>Literal</code> are frozen values. A Python value becomes a typed literal: <code>int</code> is <code>xsd:integer</code>
+(64-bit signed), <code>float</code> <code>xsd:double</code>, <code>Decimal</code> <code>xsd:decimal</code>, <code>bool</code> <code>xsd:boolean</code>, <code>date</code> <code>xsd:date</code>, a
+timezone-aware <code>datetime</code> <code>xsd:dateTime</code>, and a <code>str</code> a plain string (<code>Literal("chat", lang="fr")</code> for a language tag,
+<code>Literal("1815", datatype=...)</code> for another datatype). A naive <code>datetime</code> is refused (<code>GraphInvalidRequestError</code>). A
+bare <code>str</code> is always a literal: wrap IRIs in <code>IRI(...)</code> (source: <code>services/graph/client/terms.py</code> · <code>Literal</code>).</p>
+<p><code>Patch</code> is an immutable builder; each method returns a new patch.</p>
+<div class="language-python highlight"><pre><span></span><code><span class="n">patch</span> <span class="o">=</span> <span class="p">(</span>
+    <span class="n">Patch</span><span class="p">()</span>
+    <span class="o">.</span><span class="n">add</span><span class="p">(</span><span class="n">IRI</span><span class="p">(</span><span class="n">EX</span> <span class="o">+</span> <span class="s2">"ada"</span><span class="p">),</span> <span class="n">IRI</span><span class="p">(</span><span class="n">EX</span> <span class="o">+</span> <span class="s2">"name"</span><span class="p">),</span> <span class="s2">"Ada"</span><span class="p">)</span>
+    <span class="o">.</span><span class="n">add</span><span class="p">(</span><span class="n">IRI</span><span class="p">(</span><span class="n">EX</span> <span class="o">+</span> <span class="s2">"ada"</span><span class="p">),</span> <span class="n">IRI</span><span class="p">(</span><span class="n">EX</span> <span class="o">+</span> <span class="s2">"born"</span><span class="p">),</span> <span class="mi">1815</span><span class="p">)</span>
+    <span class="o">.</span><span class="n">remove_matching</span><span class="p">(</span><span class="n">subject</span><span class="o">=</span><span class="n">IRI</span><span class="p">(</span><span class="n">EX</span> <span class="o">+</span> <span class="s2">"ada"</span><span class="p">),</span> <span class="n">predicate</span><span class="o">=</span><span class="n">IRI</span><span class="p">(</span><span class="n">EX</span> <span class="o">+</span> <span class="s2">"nickname"</span><span class="p">))</span>
+    <span class="o">.</span><span class="n">replace</span><span class="p">(</span><span class="n">IRI</span><span class="p">(</span><span class="n">EX</span> <span class="o">+</span> <span class="s2">"ada"</span><span class="p">),</span> <span class="n">IRI</span><span class="p">(</span><span class="n">EX</span> <span class="o">+</span> <span class="s2">"role"</span><span class="p">),</span> <span class="s2">"mathematician"</span><span class="p">)</span>
+<span class="p">)</span>
+<span class="n">result</span> <span class="o">=</span> <span class="k">await</span> <span class="n">notes</span><span class="o">.</span><span class="n">patch</span><span class="p">(</span><span class="n">patch</span><span class="p">,</span> <span class="n">create</span><span class="o">=</span><span class="n">SchemaMode</span><span class="o">.</span><span class="n">OPEN</span><span class="p">)</span>   <span class="c1"># creates the graph on first write</span>
+<span class="nb">print</span><span class="p">(</span><span class="n">result</span><span class="o">.</span><span class="n">version</span><span class="p">,</span> <span class="n">result</span><span class="o">.</span><span class="n">created</span><span class="p">,</span> <span class="n">result</span><span class="o">.</span><span class="n">triples_added</span><span class="p">)</span>
+</code></pre></div>
+<ul>
+<li><code>remove_matching</code> needs a <code>subject</code> or a <code>predicate</code> (to empty a graph, <code>load</code> with <code>ImportMode.REPLACE</code> or <code>drop</code>).</li>
+<li><code>replace(s, p, *values)</code> makes <code>values</code> the only values of <code>(s, p)</code>; no value clears the pair.</li>
+<li>Build large patches with <code>add_many(iterable)</code>: chaining <code>add</code> copies the operations each time.</li>
+<li><code>Patch.sparql("INSERT DATA {...}")</code> sends a SPARQL Update instead; it does not mix with typed operations. A <code>WHERE</code>
+  operation (<code>DELETE WHERE</code>, <code>DELETE / INSERT ... WHERE</code>) must come first in its update, else <code>QUERY_REJECTED</code> ("A
+  WHERE operation must come first in its update"): its <code>WHERE</code> reads the graph before the update, which would not show
+  what the earlier operations did.</li>
+<li>A blank node label names a fresh node scoped to that patch: a later patch cannot reach it by its label. To edit a
+  stored blank node, find it by its triples in a SPARQL update, or give the node an IRI.</li>
+</ul>
+<h2 id="writes">Writes<a class="headerlink" href="#writes" title="Permanent link">¤</a></h2>
+<p>Every write is atomic, gated and mints one version. <code>expected_version</code> is the compare-and-set token:</p>
+<table>
+<thead>
+<tr>
+<th><code>expected_version</code></th>
+<th>OPEN graph</th>
+<th>STRICT graph</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>None</code></td>
+<td>accepted</td>
+<td>accepted only by the write that creates the graph; afterwards <code>EXPECTED_VERSION_REQUIRED</code></td>
+</tr>
+<tr>
+<td><code>0</code></td>
+<td>the graph must be absent</td>
+<td>same</td>
+</tr>
+<tr>
+<td><code>n</code></td>
+<td><code>VERSION_CONFLICT</code> unless the head is <code>n</code></td>
+<td>same</td>
+</tr>
+</tbody>
+</table>
+<p><code>VersionConflictError</code> carries <code>expected_version</code> and <code>actual_version</code> (source: <code>services/graph/embedded/writes.py</code> ·
+<code>WriteMixin._cas</code>).</p>
+<div class="language-python highlight"><pre><span></span><code><span class="k">await</span> <span class="n">notes</span><span class="o">.</span><span class="n">patch</span><span class="p">(</span><span class="n">patch</span><span class="p">,</span> <span class="n">expected_version</span><span class="o">=</span><span class="n">result</span><span class="o">.</span><span class="n">version</span><span class="p">)</span>
+<span class="k">await</span> <span class="n">notes</span><span class="o">.</span><span class="n">patch</span><span class="p">(</span><span class="n">patch</span><span class="p">,</span> <span class="n">dry_run</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span>                       <span class="c1"># gates, CAS and quotas only, nothing written</span>
+<span class="n">check</span> <span class="o">=</span> <span class="k">await</span> <span class="n">notes</span><span class="o">.</span><span class="n">validate</span><span class="p">(</span><span class="n">patch</span><span class="p">)</span>                          <span class="c1"># verdict; a failing gate is check.ok == False</span>
+<span class="n">audit</span> <span class="o">=</span> <span class="k">await</span> <span class="n">notes</span><span class="o">.</span><span class="n">validate</span><span class="p">()</span>                               <span class="c1"># whole-graph audit</span>
+<span class="k">await</span> <span class="n">notes</span><span class="o">.</span><span class="n">load</span><span class="p">(</span><span class="n">turtle_bytes</span><span class="p">,</span> <span class="nb">format</span><span class="o">=</span><span class="n">RdfFormat</span><span class="o">.</span><span class="n">TURTLE</span><span class="p">,</span> <span class="n">mode</span><span class="o">=</span><span class="n">ImportMode</span><span class="o">.</span><span class="n">MERGE</span><span class="p">)</span>
+<span class="k">await</span> <span class="n">kg</span><span class="o">.</span><span class="n">batch</span><span class="p">(</span>                                              <span class="c1"># 2 to 16 distinct graphs, all or nothing</span>
+    <span class="n">notes</span><span class="o">.</span><span class="n">bind</span><span class="p">(</span><span class="n">patch_a</span><span class="p">,</span> <span class="n">expected_version</span><span class="o">=</span><span class="mi">3</span><span class="p">),</span> <span class="n">shared</span><span class="o">.</span><span class="n">bind</span><span class="p">(</span><span class="n">patch_b</span><span class="p">,</span> <span class="n">expected_version</span><span class="o">=</span><span class="mi">7</span><span class="p">)</span>
+<span class="p">)</span>
+</code></pre></div>
+<ul>
+<li><code>create=SchemaMode.STRICT</code> needs <code>ontology_sha256=</code> (a pinned ontology; else <code>GraphInvalidRequestError</code>);
+  <code>create()</code> makes an empty graph.</li>
+<li><code>load</code> takes bytes, an iterable of byte chunks (sync or async) or a <code>FileRef</code> to a Filesystem file. <code>REPLACE</code>
+  swaps the whole content and gates the whole new graph. It reads Turtle, N-Triples, N-Quads and TriG (the named
+  graphs of a quad document are read into the target graph); JSON-LD and RDF/XML are refused <code>RDF_PARSE</code>
+  "<code>&lt;FORMAT&gt;</code> is not read yet" (source: <code>services/graph/embedded/transfer.py</code> · <code>TransferMixin._import_triples</code>).</li>
+<li>A dry run (<code>patch</code>, <code>load</code>, <code>versions.restore</code>, <code>batch</code>) never raises <code>GATE_VIOLATION</code>: it returns the
+  <code>WriteResult</code> with its <code>gate_report</code>, <code>passed</code> false when a blocking gate failed. <code>rules.set(dry_run=True)</code> still
+  raises it, from the audit of the new rules (source: <code>services/graph/embedded/writes.py</code> · <code>WriteMixin._plan</code>).</li>
+<li>A batch writes existing graphs only; each item follows the <code>expected_version</code> rules above (at least 1 when given).
+  All items together hold at most 1000 operations. A refused item reads <code>Batch item &lt;n&gt;: &lt;message&gt;</code>.</li>
+<li><code>drop(expected_version=)</code> makes the graph unreachable now; the purge is asynchronous.</li>
+</ul>
+<p>Every write carries an idempotency key, a fresh UUIDv4 per call. To make a retry safe, pass your own
+<code>idempotency_key=</code> (16 to 128 characters): the same key with the same request returns the stored result with
+<code>idempotent_replay=True</code>; the same key with another request is <code>IDEMPOTENCY_KEY_REUSED</code>. <code>GrpcGraph</code> resends a retried
+call with the same key, so the server replays it instead of applying it twice (source:
+<code>services/graph/grpc_graph.py</code> · <code>GrpcGraph</code>).</p>
+<h2 id="queries">Queries<a class="headerlink" href="#queries" title="Permanent link">¤</a></h2>
+<div class="language-python highlight"><pre><span></span><code><span class="k">async</span> <span class="k">with</span> <span class="n">kg</span><span class="o">.</span><span class="n">query</span><span class="p">(</span>
+    <span class="s2">"SELECT ?s ?n WHERE { ?s &lt;http://example.org/name&gt; ?n } ORDER BY ?n"</span><span class="p">,</span>
+    <span class="n">over</span><span class="o">=</span><span class="p">[</span><span class="n">notes</span><span class="p">,</span> <span class="n">shared</span><span class="p">],</span>
+    <span class="n">bindings</span><span class="o">=</span><span class="p">{</span><span class="s2">"s"</span><span class="p">:</span> <span class="n">IRI</span><span class="p">(</span><span class="n">EX</span> <span class="o">+</span> <span class="s2">"ada"</span><span class="p">)},</span>         <span class="c1"># bound, never interpolated</span>
+    <span class="n">max_rows</span><span class="o">=</span><span class="mi">1000</span><span class="p">,</span>
+    <span class="n">timeout</span><span class="o">=</span><span class="mf">5.0</span><span class="p">,</span>
+<span class="p">)</span> <span class="k">as</span> <span class="n">rows</span><span class="p">:</span>
+    <span class="k">async</span> <span class="k">for</span> <span class="n">row</span> <span class="ow">in</span> <span class="n">rows</span><span class="p">:</span>                   <span class="c1"># dict[str, Term]; unbound variables are left out</span>
+        <span class="nb">print</span><span class="p">(</span><span class="n">row</span><span class="p">[</span><span class="s2">"n"</span><span class="p">]</span><span class="o">.</span><span class="n">value</span><span class="p">)</span>
+<span class="nb">print</span><span class="p">(</span><span class="n">rows</span><span class="o">.</span><span class="n">trailer</span><span class="o">.</span><span class="n">row_count</span><span class="p">,</span> <span class="n">rows</span><span class="o">.</span><span class="n">truncated</span><span class="p">)</span>
+
+<span class="n">found</span> <span class="o">=</span> <span class="k">await</span> <span class="n">kg</span><span class="o">.</span><span class="n">ask</span><span class="p">(</span><span class="s2">"ASK { ?s ?p ?o }"</span><span class="p">,</span> <span class="n">over</span><span class="o">=</span><span class="p">[</span><span class="n">notes</span><span class="p">])</span>
+<span class="n">turtle</span> <span class="o">=</span> <span class="k">await</span> <span class="n">kg</span><span class="o">.</span><span class="n">construct</span><span class="p">(</span><span class="s2">"CONSTRUCT { ?s ?p ?o } WHERE { ?s ?p ?o }"</span><span class="p">,</span> <span class="n">over</span><span class="o">=</span><span class="p">[</span><span class="n">notes</span><span class="p">])</span>   <span class="c1"># at most max_bytes</span>
+</code></pre></div>
+<p>The dataset:</p>
+<ul>
+<li><code>over</code> takes up to 16 handles; <code>notes.at(3)</code> reads version 3. Or a <code>GraphSelection(scopes=(Scope.USERS,),
+  prefix="proj-")</code> picked from the graph map at the heads (1 to 3 scopes, at most 100 <code>graph_uids</code>, at most 20
+  <code>responsible_user_ids</code>).</li>
+<li>The graphs of the dataset are both the default graph (their union) and named graphs: patterns that share a
+  variable join graphs, <code>GRAPH ?g</code> tells which graph a row comes from. <code>include_ontology=True</code> adds the pinned
+  ontology <code>urn:dk:onto:&lt;sha256&gt;</code> (source: <code>services/graph/embedded/query.py</code> · <code>QueryMixin._execute</code>).</li>
+<li><code>FROM</code>, <code>FROM NAMED</code>, <code>SERVICE</code>, <code>LOAD</code> and update verbs are refused (<code>QUERY_REJECTED</code>), and so is a query the cost
+  guard finds too costly (see <a href="#cost-guard">Cost guard</a>).</li>
+<li><code>kg:</code> (<code>kin://kg/</code>), <code>rdf:</code>, <code>rdfs:</code>, <code>owl:</code> and <code>xsd:</code> need no <code>PREFIX</code> in queries, gates and SPARQL updates; a
+  <code>PREFIX</code> the author declares overrides them; any other undeclared prefix is <code>UNKNOWN_PREFIX</code> (source:
+  <code>services/graph/embedded/rdf.py</code> · <code>EmbeddedSparql.PREDECLARED</code>).</li>
+</ul>
+<p>Bindings name a variable that a <code>WHERE</code> reads; the value is bound by a <code>VALUES</code> block, so it need not be projected. A
+binding to a blank node, to a variable the query does not name or that no <code>WHERE</code> reads is <code>QUERY_PARAMETER_INVALID</code>
+(source: <code>services/graph/embedded/query.py</code> · <code>QueryMixin._query_open</code>).</p>
+<p>Pages and caps:</p>
+<ul>
+<li><code>max_rows</code> is the total the client delivers across pages (<code>None</code>: until the result ends). Each request asks
+  <code>page_size</code> rows (server default 10 000, at most 100 000) and <code>max_bytes</code> bytes (server default 4 MiB, at most
+  64 MiB); above 100 000 rows, <code>max_rows</code> needs a <code>page_size</code>. <code>timeout</code> is the deadline of one request (server default
+  5 s, at most 30 s).</li>
+<li>A result cut by a cap continues on its own, page after page, when the query has an <code>ORDER BY</code>. Without <code>ORDER BY</code>
+  no continuation token is issued and <code>rows.truncated</code> is set.</li>
+<li><code>follow=False</code> reads one page and leaves the cursor in <code>rows.trailer.next_page_token</code>; pass it back as
+  <code>page_token=</code>. <code>kg.queries.run</code> takes the same two arguments.</li>
+<li><code>check_only=True</code> parses and checks the query without running it: the stream opens with its <code>header</code> (form,
+  variables) and delivers no row.</li>
+<li>Entering the <code>async with</code> sends the request and reads the header, so a refusal raises there.</li>
+</ul>
+<h2 id="bounded-reads">Bounded reads<a class="headerlink" href="#bounded-reads" title="Permanent link">¤</a></h2>
+<p>The client keeps what a query answers and nothing more.</p>
+<ul>
+<li>A row stream holds the page in flight (<code>page_size</code>, at most <code>max_rows</code> in all). With <code>DefaultGraph</code> the engine
+  builds every frame of a page before the first is read, so a page of the default 10 000 rows is in memory at once
+  (source: <code>services/graph/embedded/query.py</code> · <code>QueryMixin.query</code>).</li>
+<li>A CONSTRUCT or DESCRIBE document is the one result kept whole, and it is capped: <code>construct</code> takes <code>max_bytes</code>
+  (4 MiB by default), <code>query</code> and <code>queries.run</code> cap the document at their <code>max_bytes</code> (4 MiB when <code>None</code>). Over the cap the stream raises <code>QUERY_RESULT_TOO_LARGE</code> while it reads;
+  <code>construct</code> also raises it after the stream ends when the server truncated the result (source:
+  <code>services/graph/client/streams.py</code> · <code>QueryStream</code>; <code>services/graph/client/knowledge_graph.py</code> ·
+  <code>KnowledgeGraph.construct</code>).</li>
+<li>An export is read chunk by chunk (<code>async for</code>): write the chunks out or fold them. It writes N-Triples, N-Quads or
+  Turtle; another format is refused <code>QUERY_REJECTED</code> "<code>&lt;FORMAT&gt;</code> is not written yet" (source:
+  <code>services/graph/embedded/transfer.py</code> · <code>TransferMixin._export</code>). With <code>GrpcGraph</code> the server can
+  write a Filesystem file instead: <code>export(format=..., to_filesystem=True, file_name=...)</code>, <code>chunks.trailer.file_id</code>
+  names it. <code>DefaultGraph</code> has no Filesystem and raises <code>GraphUnsupportedError</code>.</li>
+<li>For a large document, <code>load</code> from an iterable of chunks or from a <code>FileRef</code> (remote only), not from bytes.</li>
+<li><code>ontologies.get(content=True)</code> returns a pinned ontology whole: an ontology is a schema, not data.</li>
+</ul>
+<h2 id="streams-close-themselves">Streams close themselves<a class="headerlink" href="#streams-close-themselves" title="Permanent link">¤</a></h2>
+<p><code>query</code>, <code>export</code> and <code>versions.diff</code> return async context managers. Leaving the block, a <code>break</code>, an exception or a
+cancellation closes the underlying call. A stream that ends without its trailer raises <code>GraphTransportError</code>
+(<code>INTERNAL</code>) instead of passing for a complete result.</p>
+<div class="language-python highlight"><pre><span></span><code><span class="k">async</span> <span class="k">with</span> <span class="n">notes</span><span class="o">.</span><span class="n">export</span><span class="p">(</span><span class="nb">format</span><span class="o">=</span><span class="n">RdfFormat</span><span class="o">.</span><span class="n">TURTLE</span><span class="p">)</span> <span class="k">as</span> <span class="n">chunks</span><span class="p">:</span>
+    <span class="k">async</span> <span class="k">for</span> <span class="n">data</span> <span class="ow">in</span> <span class="n">chunks</span><span class="p">:</span>               <span class="c1"># one chunk at a time</span>
+        <span class="n">sink</span><span class="o">.</span><span class="n">write</span><span class="p">(</span><span class="n">data</span><span class="p">)</span>
+<span class="nb">print</span><span class="p">(</span><span class="n">chunks</span><span class="o">.</span><span class="n">trailer</span><span class="o">.</span><span class="n">sha256</span><span class="p">)</span>
+
+<span class="k">async</span> <span class="k">with</span> <span class="n">notes</span><span class="o">.</span><span class="n">versions</span><span class="o">.</span><span class="n">diff</span><span class="p">(</span><span class="n">from_version</span><span class="o">=</span><span class="mi">2</span><span class="p">,</span> <span class="n">to_version</span><span class="o">=</span><span class="mi">5</span><span class="p">)</span> <span class="k">as</span> <span class="n">changes</span><span class="p">:</span>
+    <span class="k">async</span> <span class="k">for</span> <span class="n">change</span> <span class="ow">in</span> <span class="n">changes</span><span class="p">:</span>            <span class="c1"># Change(kind=ADDED|REMOVED, triple=Triple(...))</span>
+        <span class="o">...</span>
+</code></pre></div>
+<p><code>from_version</code> defaults to 0, the empty graph before creation.</p>
+<h2 id="listings">Listings<a class="headerlink" href="#listings" title="Permanent link">¤</a></h2>
+<p>Listings are async iterators that fetch pages as you consume them. They read offset by offset, not from a snapshot: a
+write between two pages can shift items (source: <code>services/graph/client/paging.py</code> · <code>Pager.iterate</code>).</p>
+<div class="language-python highlight"><pre><span></span><code><span class="k">async</span> <span class="k">for</span> <span class="n">info</span> <span class="ow">in</span> <span class="n">kg</span><span class="o">.</span><span class="n">graphs</span><span class="p">(</span><span class="n">prefix</span><span class="o">=</span><span class="s2">"proj-"</span><span class="p">,</span> <span class="n">stats</span><span class="o">=</span><span class="kc">True</span><span class="p">):</span>     <span class="c1"># the graph map, never triples</span>
+    <span class="nb">print</span><span class="p">(</span><span class="n">info</span><span class="o">.</span><span class="n">ref</span><span class="o">.</span><span class="n">graph_id</span><span class="p">,</span> <span class="n">info</span><span class="o">.</span><span class="n">version</span><span class="p">,</span> <span class="n">info</span><span class="o">.</span><span class="n">triple_count</span><span class="p">,</span> <span class="n">info</span><span class="o">.</span><span class="n">caller_actions</span><span class="p">)</span>
+<span class="k">async</span> <span class="k">for</span> <span class="n">version</span> <span class="ow">in</span> <span class="n">notes</span><span class="o">.</span><span class="n">versions</span><span class="o">.</span><span class="n">list</span><span class="p">():</span> <span class="o">...</span>
+<span class="k">async</span> <span class="k">for</span> <span class="n">event</span> <span class="ow">in</span> <span class="n">notes</span><span class="o">.</span><span class="n">acl</span><span class="o">.</span><span class="n">history</span><span class="p">():</span> <span class="o">...</span>
+<span class="k">async</span> <span class="k">for</span> <span class="n">gate</span> <span class="ow">in</span> <span class="n">kg</span><span class="o">.</span><span class="n">gates</span><span class="o">.</span><span class="n">list</span><span class="p">(</span><span class="n">gate_set_sha256</span><span class="o">=</span><span class="n">sha</span><span class="p">):</span> <span class="o">...</span>
+<span class="k">async</span> <span class="k">for</span> <span class="n">query</span> <span class="ow">in</span> <span class="n">kg</span><span class="o">.</span><span class="n">queries</span><span class="o">.</span><span class="n">list</span><span class="p">(</span><span class="n">query_set_sha256</span><span class="p">):</span> <span class="o">...</span>
+<span class="n">page</span> <span class="o">=</span> <span class="k">await</span> <span class="n">kg</span><span class="o">.</span><span class="n">graph_page</span><span class="p">(</span><span class="n">offset</span><span class="o">=</span><span class="mi">0</span><span class="p">,</span> <span class="n">limit</span><span class="o">=</span><span class="mi">50</span><span class="p">)</span>               <span class="c1"># one page and page.total</span>
+</code></pre></div>
+<table>
+<thead>
+<tr>
+<th>Listing</th>
+<th><code>page_size</code> default</th>
+<th>Maximum</th>
+<th>Source</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>kg.graphs()</code> / <code>kg.graph_page(limit=)</code></td>
+<td>50</td>
+<td>100; 50 with <code>stats=True</code></td>
+<td><code>services/graph/client/knowledge_graph.py</code> · <code>KnowledgeGraph.graphs</code></td>
+</tr>
+<tr>
+<td><code>versions.list()</code></td>
+<td>50</td>
+<td>100; lowered to 10 with <code>receipts=True</code></td>
+<td><code>services/graph/client/handle.py</code> · <code>Versions.list</code></td>
+</tr>
+<tr>
+<td><code>acl.history()</code></td>
+<td>50</td>
+<td>100</td>
+<td><code>services/graph/client/handle.py</code> · <code>Acl.history</code></td>
+</tr>
+<tr>
+<td><code>kg.gates.list()</code>, <code>kg.queries.list()</code></td>
+<td>50</td>
+<td>50</td>
+<td><code>services/graph/client/registries.py</code> · <code>Gates.list</code>, <code>NamedQueries.list</code></td>
+</tr>
+</tbody>
+</table>
+<p>A larger <code>page_size</code> is refused by the proto rules (<code>GraphInvalidRequestError</code>).</p>
+<h2 id="versions-acl-rules-registries">Versions, ACL, rules, registries<a class="headerlink" href="#versions-acl-rules-registries" title="Permanent link">¤</a></h2>
+<table>
+<thead>
+<tr>
+<th>Area</th>
+<th>Calls</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>notes.versions</code></td>
+<td><code>list</code>, <code>oldest_restorable</code>, <code>diff</code>, <code>restore</code>, <code>snapshot</code></td>
+</tr>
+<tr>
+<td><code>notes.acl</code></td>
+<td><code>get</code>, <code>set</code>, <code>set_responsible</code>, <code>history</code></td>
+</tr>
+<tr>
+<td><code>notes.rules</code></td>
+<td><code>set</code> (ontology, gate set), <code>clear_gate_set</code></td>
+</tr>
+<tr>
+<td><code>kg.ontologies</code></td>
+<td><code>pin</code>, <code>get</code></td>
+</tr>
+<tr>
+<td><code>kg.gates</code></td>
+<td><code>register</code>, <code>list</code></td>
+</tr>
+<tr>
+<td><code>kg.queries</code></td>
+<td><code>register</code>, <code>list</code>, <code>get</code>, <code>run</code></td>
+</tr>
+</tbody>
+</table>
+<div class="language-python highlight"><pre><span></span><code><span class="kn">from</span><span class="w"> </span><span class="nn">digitalkin.services.graph.client</span><span class="w"> </span><span class="kn">import</span> <span class="p">(</span>
+    <span class="n">GateDefinition</span><span class="p">,</span> <span class="n">GatePassRule</span><span class="p">,</span> <span class="n">NamedQuery</span><span class="p">,</span> <span class="n">QueryParameter</span><span class="p">,</span> <span class="n">QueryParameterKind</span><span class="p">,</span>
+<span class="p">)</span>
+
+<span class="n">gate</span> <span class="o">=</span> <span class="n">GateDefinition</span><span class="p">(</span>
+    <span class="n">gate_id</span><span class="o">=</span><span class="s2">"UNIQUE-EMAIL"</span><span class="p">,</span>
+    <span class="n">sparql</span><span class="o">=</span><span class="s2">"SELECT ?focus WHERE { GRAPH {{data}} { ?focus kg:email ?e . ?other kg:email ?e FILTER(?other != ?focus) } }"</span><span class="p">,</span>
+    <span class="n">pass_when</span><span class="o">=</span><span class="n">GatePassRule</span><span class="o">.</span><span class="n">EMPTY</span><span class="p">,</span>
+<span class="p">)</span>
+<span class="n">sha</span> <span class="o">=</span> <span class="p">(</span><span class="k">await</span> <span class="n">kg</span><span class="o">.</span><span class="n">gates</span><span class="o">.</span><span class="n">register</span><span class="p">([</span><span class="n">gate</span><span class="p">]))</span><span class="o">.</span><span class="n">gate_set_sha256</span>
+<span class="k">await</span> <span class="n">notes</span><span class="o">.</span><span class="n">rules</span><span class="o">.</span><span class="n">set</span><span class="p">(</span><span class="n">expected_version</span><span class="o">=</span><span class="mi">4</span><span class="p">,</span> <span class="n">gate_set_sha256</span><span class="o">=</span><span class="n">sha</span><span class="p">)</span>
+
+<span class="n">set_</span> <span class="o">=</span> <span class="k">await</span> <span class="n">kg</span><span class="o">.</span><span class="n">queries</span><span class="o">.</span><span class="n">register</span><span class="p">([</span>
+    <span class="n">NamedQuery</span><span class="p">(</span>
+        <span class="n">query_id</span><span class="o">=</span><span class="s2">"by_name"</span><span class="p">,</span>
+        <span class="n">sparql</span><span class="o">=</span><span class="s2">"SELECT ?s WHERE { ?s &lt;http://example.org/name&gt; ?n }"</span><span class="p">,</span>
+        <span class="n">parameters</span><span class="o">=</span><span class="p">(</span><span class="n">QueryParameter</span><span class="p">(</span><span class="n">name</span><span class="o">=</span><span class="s2">"n"</span><span class="p">,</span> <span class="n">kind</span><span class="o">=</span><span class="n">QueryParameterKind</span><span class="o">.</span><span class="n">PARAMETER_LITERAL</span><span class="p">),),</span>
+    <span class="p">)</span>
+<span class="p">])</span>
+<span class="k">async</span> <span class="k">with</span> <span class="n">kg</span><span class="o">.</span><span class="n">queries</span><span class="o">.</span><span class="n">run</span><span class="p">(</span><span class="n">set_</span><span class="o">.</span><span class="n">query_set_sha256</span><span class="p">,</span> <span class="s2">"by_name"</span><span class="p">,</span> <span class="n">over</span><span class="o">=</span><span class="p">[</span><span class="n">notes</span><span class="p">],</span> <span class="n">parameters</span><span class="o">=</span><span class="p">{</span><span class="s2">"n"</span><span class="p">:</span> <span class="s2">"Ada"</span><span class="p">})</span> <span class="k">as</span> <span class="n">rows</span><span class="p">:</span> <span class="o">...</span>
+</code></pre></div>
+<ul>
+<li><code>ontologies.pin</code> computes the canonical hash when <code>expected_sha256</code> is omitted, for Turtle and N-Triples only;
+  another format without <code>expected_sha256</code> raises <code>GraphInvalidRequestError</code>. A pinned ontology must declare at least
+  one class and one property (<code>ONTOLOGY_PROFILE_VIOLATION</code>); it is named <code>urn:dk:onto:&lt;sha256&gt;</code>.</li>
+<li>A named query declares each parameter: <code>PARAMETER_IRI</code>, <code>PARAMETER_LITERAL</code> (with <code>datatype</code>, default
+  <code>xsd:string</code>) or <code>PARAMETER_TERM</code>. An undeclared parameter, a missing <code>required</code> one or a value of the wrong kind is
+  <code>QUERY_PARAMETER_INVALID</code>. Without <code>timeout</code>, a named query runs on its <code>budget_ms</code>, else 5 s.</li>
+<li><code>acl.set</code> and <code>acl.set_responsible</code> read the current ACL version when <code>expected_acl_version</code> is not given; a
+  concurrent change can outrun that read.</li>
+<li><code>rules.set</code> audits the graph and mints a <code>RULES</code> version. The audit leaves out <code>NON-EMPTY</code>, so the rules of an empty
+  strict graph can change (source: <code>services/graph/embedded/writes.py</code> · <code>WriteMixin.set_graph_rules</code>).</li>
+</ul>
+<h3 id="gates">Gates<a class="headerlink" href="#gates" title="Permanent link">¤</a></h3>
+<p>A gate is a SPARQL <code>SELECT</code> or <code>ASK</code> plus a pass rule. <code>{{data}}</code> (or <code>{{base}}</code>) is the evaluated graph;
+<code>{{ontology}}</code> is <code>urn:dk:onto:&lt;sha256&gt;</code> on a STRICT graph and the data graph on an OPEN one. The gate dataset holds
+the data and the ontology, merged and as named graphs (source: <code>services/graph/embedded/gates.py</code> · <code>EmbeddedGates</code>).</p>
+<table>
+<thead>
+<tr>
+<th>Field</th>
+<th>Default</th>
+<th>Bounds</th>
+<th>Over the bound</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>pass_when</code> (<code>EMPTY</code>, <code>ASK_FALSE</code>, <code>ASK_TRUE</code>)</td>
+<td>none: required, and must fit the query form</td>
+<td></td>
+<td><code>GATE_DEFINITION_INVALID</code></td>
+</tr>
+<tr>
+<td><code>scope_class</code></td>
+<td><code>LOCAL</code> when the query uses <code>$focus</code>, else <code>GLOBAL</code></td>
+<td><code>LOCAL</code>, <code>PATH</code>, <code>GLOBAL</code></td>
+<td></td>
+</tr>
+<tr>
+<td><code>budget_ms</code></td>
+<td>LOCAL 250, PATH 1000, GLOBAL 10 000</td>
+<td>1 to 30 000; a larger value runs on its class default (in the audit, on GLOBAL's)</td>
+<td>over it at run time: <code>GATE_ERROR</code> verdict, fail closed</td>
+</tr>
+<tr>
+<td><code>max_rows</code> (offending rows reported)</td>
+<td>20</td>
+<td>1 to 50</td>
+<td><code>GraphInvalidRequestError</code> / <code>GATE_DEFINITION_INVALID</code></td>
+</tr>
+<tr>
+<td><code>severity</code></td>
+<td><code>BLOCKING</code> (refuses the write)</td>
+<td><code>BLOCKING</code>, <code>WARNING</code> (reported)</td>
+<td></td>
+</tr>
+<tr>
+<td><code>stages</code></td>
+<td>see <a href="#when-a-gate-runs">When a gate runs</a></td>
+<td>at most 4, unique</td>
+<td><code>GraphInvalidRequestError</code></td>
+</tr>
+</tbody>
+</table>
+<p>A LOCAL or PATH gate must use <code>$focus</code>, and a LOCAL <code>SELECT</code> must project <code>?focus</code>, else <code>GATE_DEFINITION_INVALID</code>
+(source: <code>services/graph/embedded/rdf.py</code> · <code>EmbeddedSparql</code>). A LOCAL gate runs once per node the write touches
+(both ends of every changed triple), <code>?focus</code> bound. Above <code>min(500, max(16, triples // 200))</code> touched nodes, <code>triples</code>
+counted before the write, it runs once over the whole graph, on the GLOBAL budget, rewritten as the service rewrites
+it: an <code>ASK</code> becomes <code>SELECT DISTINCT ?focus</code>, the outer <code>LIMIT</code> is dropped, and only what the touched nodes match
+counts (an <code>ASK_FALSE</code> gate fails on each touched node it matches, an <code>ASK_TRUE</code> gate on each it does not) (source:
+<code>services/graph/checks.py</code> · <code>GraphChecks.one_pass</code>; <code>services/graph/embedded/gates.py</code> ·
+<code>EmbeddedGates._query_once</code>). A gate one pass would change runs node by node instead, and fails closed past 500 nodes:
+an outer <code>OFFSET</code>, <code>$this</code> beside <code>$focus</code>, <code>$focus</code> in a sub-query that does not project it, or <code>$focus</code> bound by no
+triple pattern every solution crosses (named only in a <code>FILTER</code>, <code>BIND</code>, <code>OPTIONAL</code>, <code>UNION</code>, <code>MINUS</code> or <code>VALUES</code>)
+(source: <code>EmbeddedGates._query</code>). The audit (<code>validate()</code> with no patch, <code>rules.set</code>) runs every gate on the GLOBAL
+default budget, an explicit lower <code>budget_ms</code> kept, and unbound, except a LOCAL or PATH <code>ASK</code> gate: it is asked about
+every IRI subject of the graph, one by one, at most 10 000, past which it fails closed ("write the gate as a SELECT").
+<code>NOW()</code> in a gate is replaced by the report's <code>evaluated_at</code>, so a verdict replays identically.</p>
+<p>A <code>GATE_ERROR</code> verdict carries its cause in <code>hints</code>: <code>&lt;gate_id&gt;: &lt;cause&gt; (fail closed)</code>, <code>&lt;gate_id&gt;: over its
+budget of &lt;n&gt; ms (fail closed)</code>, or <code>Import the document with REPLACE, or in smaller MERGEs.</code> for a gate run once that
+ran over the GLOBAL budget.</p>
+<h3 id="when-a-gate-runs">When a gate runs<a class="headerlink" href="#when-a-gate-runs" title="Permanent link">¤</a></h3>
+<p>A gate runs at the stages it lists (<code>STAGE_SCHEMA</code>, <code>STAGE_EDIT</code>, <code>STAGE_IMPORT</code>, <code>STAGE_AUDIT</code>; <code>@stages</code> in a rule
+file). Without any, it runs at every stage, except a custom GLOBAL gate: without <code>$focus</code> it reads the whole graph, so
+it runs in the audit only (<code>validate()</code> with no patch, <code>rules.set</code>). Listing <code>STAGE_EDIT</code> makes a GLOBAL gate run on
+every write, on the GLOBAL budget. Built-in gates run on every write, and a call gate (<code>call_gates=</code>) on its call
+(source: <code>services/graph/embedded/gates.py</code> · <code>EmbeddedGates.runs_at</code>).</p>
+<p>An invariant over the whole graph that must refuse a write starts from <code>$focus</code>, the node the write touches, and
+reaches the rest of the graph through the indexes: its cost follows the write, not the graph, until the LOCAL batch
+threshold above.</p>
+<table>
+<thead>
+<tr>
+<th>Invariant</th>
+<th>Gate (<code>pass_when=EMPTY</code>)</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Unique value</td>
+<td><code>SELECT ?focus WHERE { GRAPH {{data}} { ?focus kg:email ?e . ?other kg:email ?e FILTER(?other != ?focus) } }</code></td>
+</tr>
+<tr>
+<td>One instance of a class</td>
+<td><code>SELECT ?focus WHERE { GRAPH {{data}} { ?focus a ?c . ?other a ?c FILTER(?c = kg:Root &amp;&amp; ?other != ?focus) } }</code></td>
+</tr>
+<tr>
+<td>At most N instances</td>
+<td><code>SELECT ?focus WHERE { GRAPH {{data}} { ?focus a kg:Seat } { SELECT (COUNT(?s) AS ?n) WHERE { GRAPH {{data}} { ?s a kg:Seat } } } FILTER(?n &gt; 10) }</code></td>
+</tr>
+</tbody>
+</table>
+<p>Two patterns that share no variable are a cartesian product, which the cost guard refuses: join them on a variable,
+as <code>?c</code> above. A whole-graph check that stops at its first match (at least one instance, like the built-in
+<code>NON-EMPTY</code>) lists <code>STAGE_EDIT</code>. Anything else stays in the audit: the write passes and the audit reports it.</p>
+<h2 id="errors">Errors<a class="headerlink" href="#errors" title="Permanent link">¤</a></h2>
+<p>Exceptions, not result types. Every graph exception derives from <code>KnowledgeGraphError</code>:</p>
+<ul>
+<li><code>GraphServiceError</code> and its subclasses: an in-band refusal (a <code>GraphError</code> with an OK gRPC status). It carries
+  <code>reason</code>, <code>message</code>, <code>hints</code>, <code>did_you_mean</code>, <code>gate_report</code>, <code>operation_problems</code>, <code>expected_version</code>,
+  <code>actual_version</code>, <code>batch_item_index</code>. A reason this SDK does not know (a newer server) raises the base class, named
+  by its number.</li>
+<li><code>GraphInvalidRequestError</code> (also a <code>ValueError</code>): a malformed request, refused by the client or by the proto rules
+  before it is sent or executed; the server's <code>INVALID_ARGUMENT</code>.</li>
+<li><code>GraphUnsupportedError</code> (also a <code>NotImplementedError</code>): a feature the strategy lacks; the server's <code>UNIMPLEMENTED</code>.</li>
+<li><code>GraphTransportError</code> (<code>code</code>, <code>reason</code>, <code>retryable</code>): the call did not complete.</li>
+</ul>
+<p>A stream error after the first frame sets <code>partial = True</code> on the exception. <code>GraphHandle.get</code> returns <code>None</code> for
+<code>GRAPH_NOT_FOUND</code> and raises for <code>GRAPH_PURGING</code>; a failing validation is a <code>ValidationResult</code> with <code>ok</code> false, not an
+exception. Source: <code>services/graph/errors.py</code>.</p>
+<h3 id="refusals">Refusals<a class="headerlink" href="#refusals" title="Permanent link">¤</a></h3>
+<p>Retryable means the same call may succeed unchanged (<code>GraphTransportError.retryable</code>). <code>GrpcGraph</code> never retries an
+in-band refusal and never counts it as a circuit-breaker failure; it has already retried an <code>UNAVAILABLE</code> call before
+raising it (see <a href="#remote-transport">Remote transport</a>).</p>
+<table>
+<thead>
+<tr>
+<th>Code</th>
+<th>Exception</th>
+<th>Retryable</th>
+<th>When</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>GRAPH_NOT_FOUND</code></td>
+<td><code>GraphNotFoundError</code></td>
+<td>no</td>
+<td>the graph is absent or the caller holds no action on it</td>
+</tr>
+<tr>
+<td><code>GRAPH_PURGING</code></td>
+<td><code>GraphNotFoundError</code></td>
+<td>no</td>
+<td>the graph was dropped, its purge is pending</td>
+</tr>
+<tr>
+<td><code>NAMED_QUERY_NOT_FOUND</code></td>
+<td><code>GraphNotFoundError</code></td>
+<td>no</td>
+<td>unknown query set or query id</td>
+</tr>
+<tr>
+<td><code>GRAPH_ALREADY_EXISTS</code></td>
+<td><code>GraphAlreadyExistsError</code></td>
+<td>no</td>
+<td>creating a taken (context, organization, graph id); the context is the user, the organization or the setup version</td>
+</tr>
+<tr>
+<td><code>VERSION_CONFLICT</code></td>
+<td><code>VersionConflictError</code></td>
+<td>no: retry with <code>actual_version</code></td>
+<td><code>expected_version</code> is not the head; a version the graph has not reached (<code>restore</code>, <code>diff</code>, <code>at</code>)</td>
+</tr>
+<tr>
+<td><code>EXPECTED_VERSION_REQUIRED</code></td>
+<td><code>VersionConflictError</code></td>
+<td>no: pass <code>expected_version</code></td>
+<td>a write to an existing STRICT graph without <code>expected_version</code></td>
+</tr>
+<tr>
+<td><code>IDEMPOTENCY_KEY_REUSED</code></td>
+<td><code>IdempotencyKeyReusedError</code></td>
+<td>no</td>
+<td>the same key with a different request</td>
+</tr>
+<tr>
+<td><code>GATE_VIOLATION</code></td>
+<td><code>GateViolationError</code></td>
+<td>no</td>
+<td>a blocking gate failed; <code>gate_report</code> holds the verdicts</td>
+</tr>
+<tr>
+<td><code>LITERAL_FORMAT</code></td>
+<td><code>GateViolationError</code></td>
+<td>no</td>
+<td>an ill-typed literal, an integer outside 64 bits signed or its XSD range, a decimal with more than 18 digits after the point or of 10^20 or more</td>
+</tr>
+<tr>
+<td><code>IRI_CONVENTION</code></td>
+<td><code>GateViolationError</code></td>
+<td>no</td>
+<td>an IRI or a datatype IRI that does not parse</td>
+</tr>
+<tr>
+<td><code>FUNCTIONAL_PROPERTY</code>, <code>SCHEMA_LOCKED</code></td>
+<td><code>GateViolationError</code></td>
+<td>no</td>
+<td>reserved: neither the graph service nor <code>DefaultGraph</code> sends them (a functional property breaks the built-in <code>FUNCTIONAL</code> gate: <code>GATE_VIOLATION</code>); the agno graph toolkit raises <code>SCHEMA_LOCKED</code> itself when its <code>schema</code> tool targets a STRICT graph</td>
+</tr>
+<tr>
+<td><code>GATE_DEFINITION_INVALID</code></td>
+<td><code>DefinitionInvalidError</code></td>
+<td>no</td>
+<td>a gate refused at registration or as a call gate (form, pass rule, <code>max_rows</code>, <code>$focus</code>, cost guard); an unregistered gate set bound to a graph</td>
+</tr>
+<tr>
+<td><code>ONTOLOGY_PROFILE_VIOLATION</code></td>
+<td><code>DefinitionInvalidError</code></td>
+<td>no</td>
+<td>a pinned ontology outside the strict profile (no class or no property)</td>
+</tr>
+<tr>
+<td><code>QUERY_FUNCTION_UNSUPPORTED</code></td>
+<td><code>DefinitionInvalidError</code></td>
+<td>no</td>
+<td>a function outside the function matrix, or one the engine does not know (<code>The function &lt;iri&gt; is not supported</code>)</td>
+</tr>
+<tr>
+<td><code>ONTOLOGY_NOT_PINNED</code></td>
+<td><code>OntologyError</code></td>
+<td>no</td>
+<td>an ontology hash not pinned in the organization</td>
+</tr>
+<tr>
+<td><code>ONTOLOGY_MISMATCH</code></td>
+<td><code>OntologyError</code></td>
+<td>no</td>
+<td><code>expected_sha256</code> differs from the hash of the content</td>
+</tr>
+<tr>
+<td><code>SCHEMA_MODE_MISMATCH</code></td>
+<td><code>OntologyError</code></td>
+<td>no</td>
+<td>an ontology bound to an OPEN graph, or a STRICT graph without one</td>
+</tr>
+<tr>
+<td><code>QUERY_REJECTED</code></td>
+<td><code>QueryRefusedError</code></td>
+<td>no</td>
+<td>a forbidden keyword, SPARQL nested more than 64 deep, the regex rules (see <a href="#cost-guard">Cost guard</a>), the cost guard (<code>STR</code> / <code>isIRI</code> / <code>isURI</code> / <code>isBLANK</code> nested more than 3 deep, rules (a) to (c)), a <code>WHERE</code> operation after another one in a SPARQL update, a page token forged or of another query</td>
+</tr>
+<tr>
+<td><code>QUERY_SYNTAX</code></td>
+<td><code>QueryRefusedError</code></td>
+<td>no</td>
+<td>the SPARQL text does not parse</td>
+</tr>
+<tr>
+<td><code>UNKNOWN_PREFIX</code></td>
+<td><code>QueryRefusedError</code></td>
+<td>no</td>
+<td>a prefix neither predeclared nor declared (no gate ran)</td>
+</tr>
+<tr>
+<td><code>QUERY_TIMEOUT</code></td>
+<td><code>QueryRefusedError</code></td>
+<td>no</td>
+<td>the deadline passed while running or while waiting for an engine slot</td>
+</tr>
+<tr>
+<td><code>QUERY_RESULT_TOO_LARGE</code></td>
+<td><code>QueryRefusedError</code></td>
+<td>no</td>
+<td>a CONSTRUCT or DESCRIBE document over the client cap; a solution larger than one 1 MiB page (<code>SPARQL_TSV</code> and <code>SPARQL_JSON</code> cut a row across chunks)</td>
+</tr>
+<tr>
+<td><code>QUERY_PARAMETER_INVALID</code></td>
+<td><code>QueryRefusedError</code></td>
+<td>no</td>
+<td>a bad binding or named-query parameter</td>
+</tr>
+<tr>
+<td><code>DATASET_TOO_LARGE</code></td>
+<td><code>DatasetTooLargeError</code></td>
+<td>no</td>
+<td>the dataset holds over 100 graphs or 10 M triples; narrow it with <code>graph_uids</code></td>
+</tr>
+<tr>
+<td><code>AT_VERSION_TOO_LARGE</code></td>
+<td><code>DatasetTooLargeError</code></td>
+<td>no</td>
+<td>a past version over 1 M triples or 128 Mi characters of N-Triples, or rebuilt in more than 10 s</td>
+</tr>
+<tr>
+<td><code>QUOTA_TRIPLES</code>, <code>QUOTA_GRAPHS</code></td>
+<td><code>QuotaExceededError</code></td>
+<td>no</td>
+<td>see <a href="#quotas-and-history">Quotas and history</a></td>
+</tr>
+<tr>
+<td><code>QUOTA_BYTES</code></td>
+<td><code>QuotaExceededError</code></td>
+<td>no</td>
+<td>sent by the graph service; an import over 256 MiB is <code>PATCH_TOO_LARGE</code></td>
+</tr>
+<tr>
+<td><code>PATCH_TOO_LARGE</code></td>
+<td><code>QuotaExceededError</code></td>
+<td>no</td>
+<td>more than 1000 operations; a delta over 50 000 triples or 64 MiB of N-Triples; a SPARQL update whose <code>WHERE</code> matches over 50 000 solutions or that builds over 50 000 triples on a side; a MERGE import over 500 000 triples; an import over 256 MiB, as sent or inflated; an ontology document over 200 000 triples</td>
+</tr>
+<tr>
+<td><code>REQUEST_TOO_LARGE</code></td>
+<td><code>QuotaExceededError</code></td>
+<td>no</td>
+<td>a request over <code>max_request_bytes</code>, refused before it is sent</td>
+</tr>
+<tr>
+<td><code>READ_ONLY_SCOPE</code></td>
+<td><code>GraphPermissionError</code></td>
+<td>no</td>
+<td>a write to another user's personal graph, or to a <code>READ_ONLY</code> graph</td>
+</tr>
+<tr>
+<td><code>ROLE_DENIED</code></td>
+<td><code>GraphPermissionError</code></td>
+<td>no</td>
+<td>an organization member edits an organization graph without an <code>EDIT</code> entry; also the toolkit's opt-in <code>RolePolicy</code></td>
+</tr>
+<tr>
+<td><code>NOT_RESPONSIBLE</code></td>
+<td><code>GraphPermissionError</code></td>
+<td>no</td>
+<td><code>SET_CURRENT_VERSION</code>, <code>ARCHIVE</code>, <code>GRANT</code> or <code>SET_RULES</code> on an organization graph by a member who is not its responsible user</td>
+</tr>
+<tr>
+<td><code>SETUP_VERSION_READ_ONLY</code></td>
+<td><code>GraphPermissionError</code></td>
+<td>no</td>
+<td>a setup graph written by someone other than the setup owner or an admin, or on a past version</td>
+</tr>
+<tr>
+<td><code>ACTION_DENIED</code></td>
+<td><code>GraphPermissionError</code></td>
+<td>no</td>
+<td>history of a setup graph shared with another organization (its current state only); <code>set_responsible</code> on a personal graph</td>
+</tr>
+<tr>
+<td><code>ACL_SUBJECT_REJECTED</code></td>
+<td><code>GraphPermissionError</code></td>
+<td>no</td>
+<td>an ACL entry the scope does not allow (an action beyond <code>VIEW</code> on a personal graph or beyond <code>VIEW</code>/<code>EDIT</code> elsewhere, a person on a personal graph, another organization, any entry on a <code>PRIVATE</code> or setup graph)</td>
+</tr>
+<tr>
+<td><code>RDF_PARSE</code>, <code>EMPTY_IMPORT</code></td>
+<td><code>RdfDocumentError</code></td>
+<td>no</td>
+<td>a document that does not parse or holds no triple</td>
+</tr>
+<tr>
+<td><code>BATCH_DUPLICATE_GRAPH</code></td>
+<td><code>BatchError</code></td>
+<td>no</td>
+<td>the same graph twice in a batch under two refs (the same ref twice: <code>GraphInvalidRequestError</code>)</td>
+</tr>
+<tr>
+<td><code>VERSION_NOT_RESTORABLE</code></td>
+<td><code>VersionNotRestorableError</code></td>
+<td>no</td>
+<td>the graph service cannot rebuild the version (no snapshot reaches it, or the shard keeps no snapshots); <code>DefaultGraph</code> keeps every version from 1 to the head (<code>versions_retained</code>, 1000, is a floor) and refuses only a negative version</td>
+</tr>
+<tr>
+<td>(proto rule)</td>
+<td><code>GraphInvalidRequestError</code></td>
+<td>no</td>
+<td>message <code>invalid &lt;Request&gt;: &lt;field&gt;: ...</code> (first 10 violations)</td>
+</tr>
+<tr>
+<td><code>UNIMPLEMENTED</code></td>
+<td><code>GraphUnsupportedError</code></td>
+<td>no</td>
+<td><code>DefaultGraph</code>: Filesystem sources and destinations, zstd</td>
+</tr>
+<tr>
+<td><code>UNAVAILABLE</code> <code>SHARD_UNAVAILABLE</code></td>
+<td><code>GraphTransportError</code></td>
+<td>yes</td>
+<td>the shard (or the local engine) has no free slot or queue place</td>
+</tr>
+<tr>
+<td><code>UNAVAILABLE</code> <code>GRAPH_SUSPECT</code></td>
+<td><code>GraphTransportError</code></td>
+<td>yes</td>
+<td>sent by the graph service</td>
+</tr>
+<tr>
+<td><code>UNAVAILABLE</code> <code>CIRCUIT_OPEN</code></td>
+<td><code>GraphTransportError</code></td>
+<td>yes</td>
+<td><code>GrpcGraph</code>'s circuit breaker is open</td>
+</tr>
+<tr>
+<td><code>UNAVAILABLE</code> (no reason)</td>
+<td><code>GraphTransportError</code></td>
+<td>yes</td>
+<td><code>DefaultGraph</code>: a query overlapped a write being staged, twice</td>
+</tr>
+<tr>
+<td><code>RESOURCE_EXHAUSTED</code>, <code>ABORTED</code></td>
+<td><code>GraphTransportError</code></td>
+<td>yes</td>
+<td>gRPC status</td>
+</tr>
+<tr>
+<td><code>INTERNAL</code></td>
+<td><code>GraphTransportError</code></td>
+<td>only a stream cut before its first frame</td>
+<td>a stream ended without its trailer, or a malformed answer</td>
+</tr>
+<tr>
+<td><code>PERMISSION_DENIED</code>, <code>DEADLINE_EXCEEDED</code>, other codes</td>
+<td><code>GraphTransportError</code></td>
+<td>no</td>
+<td>gRPC status</td>
+</tr>
+</tbody>
+</table>
+<p>Sources: <code>services/graph/errors.py</code> (reason to class), <code>services/graph/grpc_graph.py</code> · <code>GrpcGraph._transport_error</code>
+(gRPC status to class and <code>retryable</code>).</p>
+<h3 id="remote-transport">Remote transport<a class="headerlink" href="#remote-transport" title="Permanent link">¤</a></h3>
+<p><code>GrpcGraph</code> settings (source: <code>services/graph/grpc_graph.py</code> · <code>GrpcGraph</code>;
+<code>models/settings/client/client.py</code> · <code>ClientSettings</code>; env vars in
+<a href="../environment_variables/">environment_variables.md</a>):</p>
+<table>
+<thead>
+<tr>
+<th>Setting</th>
+<th>Default</th>
+<th>Configured by</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Deadline of a unary call, all attempts and backoff included</td>
+<td>30 s</td>
+<td><code>GrpcGraph(timeout=)</code>, else <code>CLIENT_TIMEOUT</code></td>
+</tr>
+<tr>
+<td>Deadline of a stream, import or export</td>
+<td>300 s</td>
+<td><code>GrpcGraph(stream_timeout=)</code></td>
+</tr>
+<tr>
+<td>Retries</td>
+<td>2, on <code>UNAVAILABLE</code> only, backoff 50 ms doubled per retry</td>
+<td><code>CLIENT_MAX_RETRIES</code>, <code>CLIENT_BACKOFF_BASE_MS</code></td>
+</tr>
+<tr>
+<td>Circuit breaker (per process, service <code>GraphService</code>)</td>
+<td>opens after 5 failures, half-open probe after 30 s</td>
+<td><code>CLIENT_CIRCUIT_BREAKER_FAIL_MAX</code>, <code>CLIENT_CIRCUIT_BREAKER_RESET_TIMEOUT</code></td>
+</tr>
+<tr>
+<td>Request size</td>
+<td>3.5 MiB, lower only</td>
+<td><code>GrpcGraph(max_request_bytes=)</code></td>
+</tr>
+</tbody>
+</table>
+<p><code>DEADLINE_EXCEEDED</code> is never retried. A stream is retried only before its first frame; an import is never replayed by
+the client. Only <code>UNAVAILABLE</code>, <code>UNKNOWN</code> and <code>INTERNAL</code> count as breaker failures; a retried call whose shared
+deadline runs out counts one failure, and so does a stream closed before its trailer.</p>
+<h2 id="limits">Limits<a class="headerlink" href="#limits" title="Permanent link">¤</a></h2>
+<p>Values of the local engine (<code>EmbeddedLimits</code>, mirrored by <code>tests/shared/limits.json</code>). The graph service sends the
+limits that apply to the caller: <code>(await handle.get(limits=True)).limits</code>. Source paths below are relative to
+<code>src/digitalkin/services/graph/</code> unless they name the proto.</p>
+<h3 id="request-and-write-limits">Request and write limits<a class="headerlink" href="#request-and-write-limits" title="Permanent link">¤</a></h3>
+<table>
+<thead>
+<tr>
+<th>Limit</th>
+<th>Value</th>
+<th>Over it</th>
+<th>Source</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Request size</td>
+<td>3 670 016 B (3.5 MiB); lower with <code>GrpcGraph(max_request_bytes=)</code> or <code>DefaultGraph(limits=graph_messages_pb2.GraphLimits(max_request_bytes=))</code> (the proto message, not the client model)</td>
+<td><code>REQUEST_TOO_LARGE</code>; out-of-range setting: <code>ValueError</code></td>
+<td><code>graph_strategy.py</code> · <code>GraphStrategy.max_request_bytes</code></td>
+</tr>
+<tr>
+<td>Operations per patch</td>
+<td>1000</td>
+<td><code>GraphInvalidRequestError</code> (proto), <code>PATCH_TOO_LARGE</code></td>
+<td><code>embedded/limits.py</code> · <code>EmbeddedLimits.max_operations_per_patch</code></td>
+</tr>
+<tr>
+<td>Delta of a patch or SPARQL update</td>
+<td>50 000 triples and 64 MiB of N-Triples text (a line and its newline per triple), after each operation; a pattern reads at most 50 000 stored triples, a patch 200 000 in all</td>
+<td><code>PATCH_TOO_LARGE</code></td>
+<td><code>EmbeddedLimits.max_delta_triples</code>, <code>max_delta_bytes</code>; <code>embedded/delta.py</code> · <code>DeltaBuilder</code></td>
+</tr>
+<tr>
+<td>SPARQL update</td>
+<td>its <code>WHERE</code> matches at most 50 000 solutions; each side builds at most 50 000 triples, every filled-in template triple counted, duplicates included, and its N-Triples text counted as it is built</td>
+<td><code>PATCH_TOO_LARGE</code></td>
+<td><code>embedded/writes.py</code> · <code>WriteMixin._update_step</code></td>
+</tr>
+<tr>
+<td>Ontology document</td>
+<td>200 000 statements</td>
+<td><code>PATCH_TOO_LARGE</code></td>
+<td><code>EmbeddedLimits.max_ontology_triples</code>; <code>embedded/bindings.py</code> · <code>BindingsMixin._pin_ontology</code></td>
+</tr>
+<tr>
+<td>Batch</td>
+<td>2 to 16 distinct graphs, 1000 operations in all, <code>expected_version</code> ≥ 1 when given</td>
+<td><code>GraphInvalidRequestError</code>; <code>BATCH_DUPLICATE_GRAPH</code>; <code>PATCH_TOO_LARGE</code></td>
+<td>proto <code>ApplyBatchRequest</code>; <code>embedded/writes.py</code> · <code>WriteMixin._batch_plan</code></td>
+</tr>
+<tr>
+<td>SPARQL update text</td>
+<td>262 144 characters</td>
+<td><code>GraphInvalidRequestError</code></td>
+<td>proto <code>PatchBody.sparql_update</code></td>
+</tr>
+<tr>
+<td>Idempotency key</td>
+<td>16 to 128 characters</td>
+<td><code>GraphInvalidRequestError</code></td>
+<td>proto <code>idempotency_key</code></td>
+</tr>
+<tr>
+<td>Literal</td>
+<td>65 536 characters (code points), language tag 35</td>
+<td><code>GraphInvalidRequestError</code> in a patch; <code>LITERAL_FORMAT</code> in import, update, pin</td>
+<td>proto <code>Literal</code>; <code>embedded/rdf.py</code></td>
+</tr>
+<tr>
+<td>Integer / decimal literal</td>
+<td>64-bit signed / 18 digits after the point, below 10^20</td>
+<td>client <code>GraphInvalidRequestError</code> (integer only); engine <code>LITERAL_FORMAT</code></td>
+<td><code>client/terms.py</code> · <code>WireInt.check</code>; <code>xsd.py</code></td>
+</tr>
+<tr>
+<td>IRI / blank node label</td>
+<td>4096 / 256 characters, not empty</td>
+<td><code>GraphInvalidRequestError</code></td>
+<td>proto <code>Term</code></td>
+</tr>
+<tr>
+<td><code>graph_id</code></td>
+<td>1 to 255 characters, no control character, no <code>/</code></td>
+<td><code>GraphInvalidRequestError</code></td>
+<td>proto <code>GraphRef.graph_id</code></td>
+</tr>
+<tr>
+<td>Version numbers</td>
+<td>0 to 2^53 − 1 (JS safe integers)</td>
+<td><code>GraphInvalidRequestError</code></td>
+<td><code>client/terms.py</code> · <code>WireInt.check</code>; <code>embedded/base.py</code> · <code>EmbeddedBase._check_versions</code></td>
+</tr>
+<tr>
+<td>ACL entries, <code>gate_ids</code> per call</td>
+<td>64 each</td>
+<td><code>GraphInvalidRequestError</code></td>
+<td>proto</td>
+</tr>
+<tr>
+<td>Snapshot label</td>
+<td>1 to 128 characters</td>
+<td><code>GraphInvalidRequestError</code></td>
+<td>proto <code>SnapshotRequest.label</code></td>
+</tr>
+</tbody>
+</table>
+<h3 id="query-limits">Query limits<a class="headerlink" href="#query-limits" title="Permanent link">¤</a></h3>
+<table>
+<thead>
+<tr>
+<th>Limit</th>
+<th>Default</th>
+<th>Maximum</th>
+<th>Over it</th>
+<th>Source</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>timeout</code> (one request)</td>
+<td>5 s</td>
+<td>30 s</td>
+<td><code>QUERY_TIMEOUT</code>; above 30 s <code>GraphInvalidRequestError</code></td>
+<td><code>embedded/query.py</code> · <code>QueryMixin._query_stream</code></td>
+</tr>
+<tr>
+<td>Named query timeout</td>
+<td>request, else <code>budget_ms</code>, else 5 s</td>
+<td>30 s</td>
+<td><code>QUERY_TIMEOUT</code></td>
+<td><code>EmbeddedLimits.named_query_budget_ms</code>; <code>embedded/query.py</code> · <code>QueryMixin._named</code></td>
+</tr>
+<tr>
+<td>Rows per request (<code>page_size</code>)</td>
+<td>10 000</td>
+<td>100 000</td>
+<td>truncated (<code>MAX_ROWS</code>); above: <code>GraphInvalidRequestError</code></td>
+<td><code>embedded/query.py</code> · <code>QueryMixin._row_frames</code></td>
+</tr>
+<tr>
+<td>Bytes per request (<code>max_bytes</code>)</td>
+<td>4 MiB</td>
+<td>64 MiB</td>
+<td>truncated (<code>MAX_BYTES</code>) before the first row that does not fit, the first one included: a solution counts its encoded <code>Solution</code> plus 4 bytes, a TSV or JSON document its UTF-8 text (head always sent), a CONSTRUCT or DESCRIBE its N-Triples lines; above: <code>GraphInvalidRequestError</code></td>
+<td><code>embedded/query.py</code> · <code>QueryMixin._collect_rows</code></td>
+</tr>
+<tr>
+<td>Solution page</td>
+<td>1000 rows and one 1 MiB frame (1 MiB less 1 KiB)</td>
+<td>a solution larger than a frame: <code>QUERY_RESULT_TOO_LARGE</code></td>
+<td></td>
+<td><code>EmbeddedLimits.page_rows</code>; <code>embedded/query.py</code> · <code>QueryMixin._solution_frames</code></td>
+</tr>
+<tr>
+<td>CONSTRUCT / DESCRIBE kept by the client</td>
+<td><code>query</code> and <code>queries.run</code>: <code>max_bytes</code> or 4 MiB; <code>construct</code>: 4 MiB</td>
+<td>64 MiB</td>
+<td><code>QUERY_RESULT_TOO_LARGE</code></td>
+<td><code>client/knowledge_graph.py</code>; <code>client/registries.py</code> · <code>NamedQueries.run</code></td>
+</tr>
+<tr>
+<td>Query text</td>
+<td></td>
+<td>16 384 characters</td>
+<td><code>GraphInvalidRequestError</code></td>
+<td>proto <code>QueryRequest.sparql</code></td>
+</tr>
+<tr>
+<td>Nesting of a query, gate or update</td>
+<td></td>
+<td><code>(</code>, <code>{</code>, <code>[</code> 64 deep (outside strings, IRIs, comments); <code>STR</code>, <code>isIRI</code>, <code>isURI</code>, <code>isBLANK</code> 3 deep</td>
+<td><code>QUERY_REJECTED</code>, before parsing for the first</td>
+<td><code>EmbeddedLimits.max_sparql_nesting</code>, <code>max_rewritten_nesting</code>; <code>embedded/rdf.py</code> · <code>EmbeddedSparql.nesting</code>; <code>checks.py</code> · <code>GraphChecks.cost_guard</code></td>
+</tr>
+<tr>
+<td><code>REGEX</code> / <code>REPLACE</code> pattern</td>
+<td></td>
+<td>a string literal of 256 UTF-16 code units, flags <code>i s m x q</code> (string literal), the structural rules of <a href="#cost-guard">Cost guard</a></td>
+<td><code>QUERY_REJECTED</code></td>
+<td><code>EmbeddedLimits.max_regex_chars</code>, <code>regex_flags</code>; <code>checks.py</code> · <code>GraphChecks</code></td>
+</tr>
+<tr>
+<td>Bindings / parameters</td>
+<td></td>
+<td>32, unique names</td>
+<td><code>GraphInvalidRequestError</code></td>
+<td>proto</td>
+</tr>
+<tr>
+<td><code>over</code> handles</td>
+<td></td>
+<td>16</td>
+<td><code>GraphInvalidRequestError</code></td>
+<td>proto <code>DatasetGraphs</code></td>
+</tr>
+<tr>
+<td><code>GraphSelection</code></td>
+<td></td>
+<td>3 scopes, 100 <code>graph_uids</code>, 20 <code>responsible_user_ids</code></td>
+<td><code>GraphInvalidRequestError</code></td>
+<td>proto <code>GraphFilter</code></td>
+</tr>
+<tr>
+<td>Dataset</td>
+<td></td>
+<td>100 graphs, 10 M triples (a past version counts the larger of itself and the head)</td>
+<td><code>DATASET_TOO_LARGE</code></td>
+<td><code>embedded/query.py</code> · <code>QueryMixin._check_dataset_caps</code></td>
+</tr>
+<tr>
+<td>Page token</td>
+<td>issued only when truncated and the query has <code>ORDER BY</code></td>
+<td>2048 characters</td>
+<td>forged or for another query: <code>QUERY_REJECTED</code></td>
+<td><code>embedded/query.py</code> · <code>QueryMixin._row_frames</code></td>
+</tr>
+</tbody>
+</table>
+<h3 id="quotas-and-history">Quotas and history<a class="headerlink" href="#quotas-and-history" title="Permanent link">¤</a></h3>
+<table>
+<thead>
+<tr>
+<th>Limit</th>
+<th>Value</th>
+<th>Over it</th>
+<th>Source</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Triples per graph</td>
+<td>10 000 000</td>
+<td><code>QUOTA_TRIPLES</code></td>
+<td><code>embedded/limits.py</code> · <code>EmbeddedLimits.max_triples_per_graph</code></td>
+</tr>
+<tr>
+<td>Triples per organization</td>
+<td>20 000 000</td>
+<td><code>QUOTA_TRIPLES</code></td>
+<td><code>EmbeddedLimits.max_triples_per_organization</code></td>
+</tr>
+<tr>
+<td>Graphs per scope (one context)</td>
+<td>100</td>
+<td><code>QUOTA_GRAPHS</code></td>
+<td><code>EmbeddedLimits.max_graphs_per_scope</code></td>
+</tr>
+<tr>
+<td>Import, as sent and inflated</td>
+<td>256 MiB</td>
+<td><code>PATCH_TOO_LARGE</code> (<code>An import holds at most 268435456 bytes</code>); a <code>declared_bytes</code> other than what arrives: <code>RDF_PARSE</code></td>
+<td><code>EmbeddedLimits.max_import_bytes</code>; <code>embedded/transfer.py</code></td>
+</tr>
+<tr>
+<td>MERGE import</td>
+<td>500 000 statements</td>
+<td><code>PATCH_TOO_LARGE</code>, hint: import with REPLACE</td>
+<td><code>EmbeddedLimits.max_import_merge_triples</code>; <code>embedded/transfer.py</code> · <code>TransferMixin._import_triples</code></td>
+</tr>
+<tr>
+<td>Upload chunk</td>
+<td>1 MiB</td>
+<td></td>
+<td><code>EmbeddedLimits.chunk_bytes</code>; <code>graph_strategy.py</code> · <code>GraphStrategy.split_chunks</code></td>
+</tr>
+<tr>
+<td>Versions</td>
+<td>every version from 1 to the head is kept; <code>versions_retained</code> (1000) is a floor, never a cap</td>
+<td>not reached: <code>VERSION_CONFLICT</code></td>
+<td><code>EmbeddedLimits.versions_retained</code>; <code>embedded/journal.py</code></td>
+</tr>
+<tr>
+<td>Past-version read</td>
+<td>1 000 000 triples (larger of the version and the head); 128 Mi characters of N-Triples for the past versions of one query; rebuild 10 s</td>
+<td><code>AT_VERSION_TOO_LARGE</code></td>
+<td><code>EmbeddedLimits.max_at_version_triples</code>, <code>max_at_version_chars</code>, <code>at_version_rebuild_ms</code>; <code>embedded/query.py</code> · <code>QueryMixin._past_store</code></td>
+</tr>
+</tbody>
+</table>
+<h3 id="gate-registration-limits">Gate registration limits<a class="headerlink" href="#gate-registration-limits" title="Permanent link">¤</a></h3>
+<table>
+<thead>
+<tr>
+<th>Limit</th>
+<th>Value</th>
+<th>Over it</th>
+<th>Source</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Gates per registration / call gates per call</td>
+<td>1 to 64 / 10</td>
+<td><code>GraphInvalidRequestError</code></td>
+<td>proto <code>RegisterGatesRequest</code>, <code>ApplyPatchRequest.call_gates</code></td>
+</tr>
+<tr>
+<td><code>gate_id</code></td>
+<td><code>^[A-Z0-9][A-Z0-9_-]*(:[A-Za-z0-9_.-]+)?$</code>, 128 characters</td>
+<td><code>GraphInvalidRequestError</code></td>
+<td>proto <code>GateDefinition.gate_id</code></td>
+</tr>
+<tr>
+<td><code>query_id</code></td>
+<td><code>^[A-Za-z][A-Za-z0-9_.-]*$</code></td>
+<td><code>GraphInvalidRequestError</code></td>
+<td>proto <code>NamedQuery.query_id</code></td>
+</tr>
+<tr>
+<td><code>graph_patterns</code></td>
+<td>16</td>
+<td><code>GraphInvalidRequestError</code></td>
+<td>proto <code>GateDefinition</code></td>
+</tr>
+<tr>
+<td>Measure at registration (opt-in, <code>EmbeddedGraphDb(measure_gates=True)</code>)</td>
+<td>each gate on a 50 000-node graph (99 915 triples), at the edit stage, against its budget capped at its class default</td>
+<td><code>GATE_DEFINITION_INVALID</code></td>
+<td><code>embedded/bench.py</code> · <code>GateBench.measure</code></td>
+</tr>
+</tbody>
+</table>
+<p>Gate budgets, <code>max_rows</code> and the LOCAL batch threshold are in <a href="#gates">Gates</a>.</p>
+<h2 id="local-engine">Local engine<a class="headerlink" href="#local-engine" title="Permanent link">¤</a></h2>
+<p><code>DefaultGraph</code> runs the whole contract in process on a pyoxigraph store. <code>ServicesConfig</code> in local mode builds one
+<code>EmbeddedGraphDb</code> and hands it to every <code>DefaultGraph</code> of that configuration, so the callers of one server or test share
+one database (source: <code>services/services_config.py</code> · <code>ServicesConfig.__init__</code>).</p>
+<div class="language-python highlight"><pre><span></span><code><span class="kn">from</span><span class="w"> </span><span class="nn">agentic_mesh_protocol.common.v1</span><span class="w"> </span><span class="kn">import</span> <span class="n">common_enums_pb2</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">digitalkin.services.graph</span><span class="w"> </span><span class="kn">import</span> <span class="n">DefaultGraph</span><span class="p">,</span> <span class="n">EmbeddedGraphDb</span>
+
+<span class="n">db</span> <span class="o">=</span> <span class="n">EmbeddedGraphDb</span><span class="p">()</span>
+<span class="n">alice</span> <span class="o">=</span> <span class="n">KnowledgeGraph</span><span class="p">(</span><span class="n">DefaultGraph</span><span class="p">(</span>
+    <span class="s2">"missions:m1"</span><span class="p">,</span> <span class="s2">"setups:s1"</span><span class="p">,</span> <span class="s2">"setup_versions:sv-0000000001"</span><span class="p">,</span>
+    <span class="n">user_id</span><span class="o">=</span><span class="s2">"users:alice"</span><span class="p">,</span> <span class="n">organization_id</span><span class="o">=</span><span class="s2">"organizations:acme-00000000"</span><span class="p">,</span>
+    <span class="n">org_role</span><span class="o">=</span><span class="n">common_enums_pb2</span><span class="o">.</span><span class="n">ORG_MEMBER</span><span class="p">,</span> <span class="n">db</span><span class="o">=</span><span class="n">db</span><span class="p">,</span>
+<span class="p">))</span>
+</code></pre></div>
+<p>Several <code>DefaultGraph</code> over one <code>db</code> with different identities simulate several users. <code>limits=</code> overrides
+<code>EmbeddedLimits</code> field by field (0 keeps the default).</p>
+<p>What it simulates: the per-action ACL, the graph map and <code>GraphSelection</code> caps, compare-and-set, idempotency (50 000
+keys, oldest evicted), <code>ApplyBatch</code>, the version journal, named queries, custom gates, the strict built-in gates
+compiled at <code>PinOntology</code>, the cost guard, query timeouts, and the limits above with the service's reasons, messages
+and hints, every version kept (source: <code>services/graph/embedded/strategy.py</code>).</p>
+<p>What it does not:</p>
+<ul>
+<li>SHACL shapes (compile them to gates, see <a href="#rules-shacl-compiled-to-gates">Rules</a>);</li>
+<li>billing, and the heavy-work slots of a shard (a retryable <code>SHARD_UNAVAILABLE</code>, not a refusal);</li>
+<li><code>SCHEMA_LOCKED</code> and <code>FUNCTIONAL_PROPERTY</code>, which the service does not send either;</li>
+<li>Filesystem sources and destinations (<code>FileRef</code>, <code>to_filesystem</code>, <code>file_id</code>) and zstd: <code>GraphUnsupportedError</code>;</li>
+<li>membership of a user in the organization (no directory).</li>
+</ul>
+<p>Where it decides differently from the service:</p>
+<ul>
+<li>the nodes a write touches are both ends of every changed triple, blank nodes included; the service takes the IRI
+  subjects (for a PATH gate, the subjects of the added triples), and a PATH gate runs here over the whole graph
+  (source: <code>services/graph/embedded/writes.py</code> · <code>WriteMixin._gate_report</code>);</li>
+<li><code>$this</code> is not a focus variable here: a LOCAL gate names <code>$focus</code> (the service binds either);</li>
+<li>node by node, a <code>$focus</code> named only in a <code>FILTER</code> or <code>MINUS</code> errors the gate (fail closed): pyoxigraph binds it by
+  substitution, which needs it in scope; the service writes the IRI into the text (source: <code>EmbeddedGates._query</code>);</li>
+<li>an <code>ASK</code> gate's verdict counts its failing nodes in <code>row_count</code> and carries no rows; the service adds an
+  <code>{ask, focus}</code> row per failing node;</li>
+<li>a regex the scan accepts is not compiled before it runs: the service also compiles it with JavaScript's <code>RegExp</code>
+  (flag <code>u</code>) and refuses what that engine rejects ("syntax error (<engine message>)"), a check bound to that engine and
+  its wording (source: <code>services/graph/checks.py</code> · <code>GraphChecks._regex_scan</code>);</li>
+<li>a template triple written twice in one template of a SPARQL update counts once, and the blank nodes a template
+  creates are labelled by pyoxigraph, so their bytes differ from the service's (source: <code>WriteMixin._update_step</code>);</li>
+<li>an empty ontology document is not refused <code>EMPTY_IMPORT</code>: it fails on its hash or its profile (source:
+  <code>services/graph/embedded/bindings.py</code> · <code>BindingsMixin._pin_ontology</code>);</li>
+<li>the <code>at_version</code> character cap counts each past graph once rebuilt, not along the rebuild (source:
+  <code>services/graph/embedded/query.py</code> · <code>QueryMixin._past_store</code>); <code>DiffVersions</code> has no character cap here;</li>
+<li>a query nested deeper than about 36 groups, up to the 64 the service accepts, is refused <code>QUERY_REJECTED</code> ("the cost
+  guard cannot analyze this query"): the guard's parser, rdflib, runs out of recursion. The strict xfail
+  <code>guard-nesting-64</code> records it;</li>
+<li>a free query over strict graphs is not checked against their ontologies: the service refuses <code>QUERY_REJECTED</code> a
+  predicate or class the ontologies do not declare, constants bound to a variable by <code>VALUES</code>, <code>BIND</code>, <code>=</code> or <code>IN</code>
+  included ("predicate <x> is not declared by the ontology"); here the query runs and matches nothing for it.</li>
+</ul>
+<p>Lengths the service counts in UTF-16 code units (a regex pattern, the N-Triples text of a delta or of a rebuilt
+version, a gate hint) are counted the same way here. The proto rules (literal, IRI, SPARQL text) count code points on
+both sides.</p>
+<p>Execution: every RPC validates a copy of its request, then runs in a worker thread under the db lock. A query takes the
+lock only to resolve its dataset, then evaluates on an engine thread without it, so a query past its deadline blocks
+no other call. Patches, updates, restores and imports compute deltas on the live store; only a past-version read
+rebuilds that version, in a store that lives as long as the query. <code>content_sha256</code> is computed lazily: on a write
+when the graph holds at most 1000 triples, and by <code>versions.list</code> or <code>snapshot</code> when it holds at most 250 000;
+above, it is left unset (source: <code>services/graph/embedded/journal.py</code> · <code>JournalMixin._stamp</code>).</p>
+<h3 id="admission">Admission<a class="headerlink" href="#admission" title="Permanent link">¤</a></h3>
+<table>
+<thead>
+<tr>
+<th>Setting</th>
+<th>Default</th>
+<th>Behaviour</th>
+<th>Source</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>EmbeddedGraphDb.engine_slots</code></td>
+<td>8</td>
+<td>queries running at once</td>
+<td><code>embedded/db.py</code> · <code>EmbeddedGraphDb</code></td>
+</tr>
+<tr>
+<td><code>engine_queue</code></td>
+<td>32</td>
+<td>queries waiting in arrival order; the next one: <code>GraphTransportError("UNAVAILABLE", reason="SHARD_UNAVAILABLE", retryable=True)</code></td>
+<td>same</td>
+</tr>
+<tr>
+<td><code>org_places</code></td>
+<td>3</td>
+<td>once every slot is taken, an organization already holding 3 places (running, queued or held) is refused <code>SHARD_UNAVAILABLE</code> at once; the others queue</td>
+<td>same</td>
+</tr>
+<tr>
+<td><code>overdue_hold_s</code></td>
+<td>300 s</td>
+<td>a query cut by its deadline keeps its slot until its thread returns or this elapses; then the slot counts as free while the thread may still run</td>
+<td>same</td>
+</tr>
+</tbody>
+</table>
+<p>A queued query whose own deadline passes gets <code>QUERY_TIMEOUT</code> ("waiting for an engine slot"). A query that overlaps a
+write being staged on its dataset runs once more, then raises a retryable <code>UNAVAILABLE</code>.</p>
+<h2 id="agent-toolkit">Agent toolkit<a class="headerlink" href="#agent-toolkit" title="Permanent link">¤</a></h2>
+<p><code>GraphTools</code> (<code>community/agno/toolkits/graph/</code>) gives an agent ten tools over <code>context.graph</code>: <code>describe</code>, <code>search</code>,
+<code>edit</code>, <code>validate</code>, <code>inspect</code>, <code>import_graph</code>, <code>export_graph</code>, <code>schema</code>, <code>define_rules</code>, <code>drop_graph</code>. It is opt-in:
+<code>DefaultToolkits.build(context, graph=True, graph_options={...})</code>. A refusal never raises: it returns an envelope whose
+<code>metadata.refusal</code> holds <code>family</code>, <code>reason</code>, <code>message</code>, <code>detail</code>, <code>hints</code>, <code>closest</code>, <code>gates</code>, <code>problems</code>, <code>versions</code>
+and <code>patch</code> (the proposed fix). Its <code>mission</code> scope is the personal graph; <code>per_mission_graphs=True</code> prefixes the graph
+id with a short stable mission key. <code>role_policy=RolePolicy(...)</code> can only narrow what the service allows
+(<code>ROLE_DENIED</code>).</p>
+<p><code>drop_graph(graph_id, expected_version, scope="user")</code> calls <code>GraphHandle.drop</code> (<code>DropGraph</code>): the graph is
+unreachable at once, the purge is asynchronous, and the answer is <code>{graph, scope, dropped_version, purge_pending}</code>
+(<code>scope</code> is the scope really addressed). <code>expected_version</code> is required: nothing is dropped when the head moved
+(<code>VERSION_CONFLICT</code>). It needs <code>ARCHIVE</code>: on an organization graph, its responsible user or <code>ORG_ADMIN</code>, else
+<code>NOT_RESPONSIBLE</code>. The handle gives the call one idempotency key and a transport retry resends the same request, so a
+drop whose answer is lost is replayed, not applied twice. <code>RolePolicy</code> has no per-action right: a drop needs <code>write</code>.
+Refusals of a drop add a hint for <code>GRAPH_NOT_FOUND</code>, <code>GRAPH_PURGING</code> (already dropped), <code>VERSION_CONFLICT</code>,
+<code>NOT_RESPONSIBLE</code> and <code>ROLE_DENIED</code> (source: <code>community/agno/toolkits/graph/writing.py</code> · <code>Writer.drop</code>;
+<code>community/agno/toolkits/graph/refusal.py</code> · <code>Hints.drop</code>; <code>community/agno/toolkits/graph/roles.py</code> ·
+<code>RolePolicy.WRITES</code>).</p>
+<p><code>edit</code>, <code>validate</code> and <code>schema</code> check every operation before sending anything. A refusal names the first refused
+operation; <code>problems</code> lists each one with <code>operation</code> (its index in the patch; none for <code>schema</code>), <code>field</code> (the input
+path, e.g. <code>add_triples[2].object</code>), <code>predicate</code>, <code>value</code> (cut at 500 characters) and its reason, while the message
+stays static. <code>validate</code> then sends nothing: the gates of the other operations would judge another change. <code>schema</code>
+follows <code>iri_policy</code> like <code>edit</code> (source: <code>community/agno/toolkits/graph/text.py</code> · <code>Problems</code>;
+<code>community/agno/toolkits/graph/writing.py</code> · <code>Writer.operations</code>; <code>community/agno/toolkits/graph/schema.py</code> ·
+<code>SchemaWriter.operations</code>).</p>
+<p>A dry run (<code>import_graph(dry_run=True)</code>, <code>validate</code> of a graph not created yet) answers <code>passes</code>; when a blocking gate
+fails, <code>passes</code> is false and <code>findings</code> holds <code>gates</code>, <code>problems</code> and <code>patch</code> as <code>validate</code> gives them (source:
+<code>community/agno/toolkits/graph/writing.py</code> · <code>Writer.written</code>, <code>Writer.validate_new</code>).</p>
+<p><code>inspect</code> locates each term in subject and object position; in predicate position it probes, on a strict graph, only
+the properties the ontology declares and the <code>rdf</code>, <code>rdfs</code>, <code>owl</code> and <code>xsd</code> terms, because the service refuses a whole
+query that binds a class or an instance to a predicate variable (source: <code>community/agno/toolkits/graph/inspection.py</code>
+· <code>Inspector.uses</code>).</p>
+<p><code>import_graph</code> reads <code>turtle</code>, <code>ntriples</code>, <code>nquads</code> and <code>trig</code>, what the service reads. A bare transport <code>NOT_FOUND</code>,
+which the Filesystem relay answers for an unknown <code>file_id</code>, is family <code>not_found</code>, reason <code>NOT_FOUND</code>; the summary of
+<code>export_graph</code> names the exported version (source: <code>community/agno/toolkits/graph/transfer.py</code> · <code>Transfer</code>;
+<code>community/agno/toolkits/graph/refusal.py</code> · <code>Refusal.failure</code>).</p>
+<table>
+<thead>
+<tr>
+<th>Limit</th>
+<th>Default</th>
+<th>Option</th>
+<th>Source</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>describe</code> answer</td>
+<td>2000 tokens (characters / 4), cut parts named in <code>truncated</code>; <code>budget_tokens</code> at least 1, else <code>OUT_OF_RANGE</code></td>
+<td><code>describe_budget=</code>, <code>budget_tokens=</code></td>
+<td><code>community/agno/toolkits/graph/kit.py</code> · <code>GraphTools</code>; <code>reading.py</code> · <code>Reader.describe</code></td>
+</tr>
+<tr>
+<td>Rendered view</td>
+<td>8000 characters</td>
+<td><code>view_chars=</code></td>
+<td>same</td>
+</tr>
+<tr>
+<td><code>search</code> page</td>
+<td><code>limit</code> (100), at most 1000 rows; up to 100 <code>graph_ids</code></td>
+<td><code>max_search_rows=</code></td>
+<td><code>kit.py</code> · <code>GraphTools.search</code>; <code>reading.py</code> · <code>Reader.page_rows</code></td>
+</tr>
+<tr>
+<td>Query answer kept</td>
+<td>4 MiB</td>
+<td><code>max_result_bytes=</code></td>
+<td><code>kit.py</code> · <code>GraphTools</code></td>
+</tr>
+<tr>
+<td>Inline import / inline export read</td>
+<td>262 144 B; above, use <code>file_id</code> / <code>destination="file"</code></td>
+<td><code>inline_import_bytes=</code></td>
+<td><code>kit.py</code>; <code>transfer.py</code></td>
+</tr>
+<tr>
+<td>Inline export</td>
+<td>200 triples; <code>max_triples</code> at least 1, else <code>OUT_OF_RANGE</code></td>
+<td><code>max_triples=</code></td>
+<td><code>kit.py</code> · <code>GraphTools.export_graph</code>; <code>transfer.py</code> · <code>Transfer.dump</code></td>
+</tr>
+<tr>
+<td>Literal shown</td>
+<td>500 characters, then <code>…(+n)</code></td>
+<td></td>
+<td><code>text.py</code></td>
+</tr>
+<tr>
+<td>Incoming references read on a removal</td>
+<td>900</td>
+<td></td>
+<td><code>writing.py</code> · <code>Writer.INCOMING</code></td>
+</tr>
+<tr>
+<td>Schema read of an open graph</td>
+<td>5000 rows</td>
+<td></td>
+<td><code>catalog.py</code></td>
+</tr>
+<tr>
+<td><code>schema_mode="strict"</code></td>
+<td>needs <code>ontology_sha256</code></td>
+<td></td>
+<td><code>kit.py</code> (<code>ValueError</code>)</td>
+</tr>
+</tbody>
+</table>
+<h2 id="tests">Tests<a class="headerlink" href="#tests" title="Permanent link">¤</a></h2>
+<p><code>KnowledgeGraph(DefaultGraph(...))</code> runs the whole client in process. The client tests run on <code>DefaultGraph</code> and on
+<code>GrpcGraph</code> against an in-process <code>GraphServicer</code> wrapping the same engine (source:
+<code>tests/services/graph/client/conftest.py</code> · <code>kind</code>). What the parity tests prove is in
+<a href="#parity-with-the-graph-service">Parity with the graph service</a>. The graph tests need no Redis:</p>
+<div class="language-bash highlight"><pre><span></span><code>uv<span class="w"> </span>run<span class="w"> </span>pytest<span class="w"> </span>tests/services/graph<span class="w"> </span>-q<span class="w">                  </span><span class="c1"># client, local engine, rules, contract</span>
+uv<span class="w"> </span>run<span class="w"> </span>pytest<span class="w"> </span>tests/services/graph<span class="w"> </span>-m<span class="w"> </span><span class="s2">"not grpc"</span><span class="w"> </span>-q<span class="w">    </span><span class="c1"># local engine only (no GrpcGraph leg)</span>
+uv<span class="w"> </span>run<span class="w"> </span>pytest<span class="w"> </span>-m<span class="w"> </span>service_knowledge_graph<span class="w"> </span>-q<span class="w">            </span><span class="c1"># every graph test, the toolkit included (benchmarks skip)</span>
+</code></pre></div>
+<p>Backends, the live shard (<code>DK_GRAPH_LIVE_TARGET</code>), the shared corpus and the benchmarks are in
+<a href="../testing/#knowledge-graph-tests">Knowledge-graph tests</a>.</p>
+<h2 id="model-and-design">Model and design<a class="headerlink" href="#model-and-design" title="Permanent link">¤</a></h2>
+<h3 id="scopes-and-rights">Scopes and rights<a class="headerlink" href="#scopes-and-rights" title="Permanent link">¤</a></h3>
+<p><code>Scope</code> has three members, the proto's: <code>SETUP_VERSIONS</code>, <code>USERS</code>, <code>ORGANIZATIONS</code>. There is no mission scope. A
+personal graph is keyed by (user, organization), an organization graph by organization, a setup graph by setup
+version (source: <code>services/graph/client/enums.py</code> · <code>Scope</code>; <code>services/graph/embedded/acl.py</code> · <code>AclMixin._target</code>).</p>
+<p>Rights are per action (<code>VIEW</code>, <code>VIEW_CURRENT</code>, <code>EDIT</code>, <code>SET_CURRENT_VERSION</code>, <code>ARCHIVE</code>, <code>GRANT</code>, <code>SET_RULES</code>); no
+action implies another, except <code>VIEW</code> covers <code>VIEW_CURRENT</code> (the head only). <code>GraphInfo.caller_actions</code> lists what the
+caller holds. The matrix is the graph service's (DEV-1000), decided locally by <code>AclMixin._actions</code> and its refusals by
+<code>AclMixin._require</code>:</p>
+<table>
+<thead>
+<tr>
+<th>Scope</th>
+<th>All actions</th>
+<th>Reads</th>
+<th>An ACL entry can grant</th>
+<th>Refused</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Personal</td>
+<td>its user (the responsible), in the same organization</td>
+<td>organization members, when the graph is <code>INTERNAL</code> and an <code>org</code> or <code>role</code> entry names them</td>
+<td><code>VIEW</code>, to the organization or a role</td>
+<td>a write by a reader: <code>READ_ONLY_SCOPE</code>; <code>set_responsible</code>: <code>ACTION_DENIED</code></td>
+</tr>
+<tr>
+<td>Organization</td>
+<td>its responsible user, <code>ORG_ADMIN</code></td>
+<td>every member</td>
+<td><code>VIEW</code> or <code>EDIT</code>, to a role or a person</td>
+<td>a member's <code>EDIT</code> without an entry: <code>ROLE_DENIED</code>; <code>SET_CURRENT_VERSION</code>, <code>ARCHIVE</code>, <code>GRANT</code>, <code>SET_RULES</code> by a member: <code>NOT_RESPONSIBLE</code></td>
+</tr>
+<tr>
+<td>Setup</td>
+<td>the setup owner and <code>ORG_ADMIN</code>, on the current version</td>
+<td>other members of the setup's organization; another organization <code>VIEW_CURRENT</code> only, when the setup is public or shared with it</td>
+<td>nothing (no entries)</td>
+<td>a write by others or on a past version: <code>SETUP_VERSION_READ_ONLY</code>; history by another organization: <code>ACTION_DENIED</code></td>
+</tr>
+</tbody>
+</table>
+<p>A past setup version keeps its reads only. A <code>READ_ONLY</code> graph refuses every action but reads (<code>READ_ONLY_SCOPE</code>). An
+unreadable graph is <code>GRAPH_NOT_FOUND</code>, never a permission error. The creator of a graph is its responsible user;
+for a setup graph it is the setup owner (source: <code>services/graph/embedded/writes.py</code> · <code>WriteMixin._new_record</code>).</p>
+<h3 id="one-graph-per-scope-and-acl-reads-join-graphs">One graph per scope and ACL; reads join graphs<a class="headerlink" href="#one-graph-per-scope-and-acl-reads-join-graphs" title="Permanent link">¤</a></h3>
+<p>A graph has one scope, one ACL and one version line. A write addresses one graph (<code>patch</code>, <code>load</code>, <code>restore</code>,
+<code>rules.set</code>), or 2 to 16 distinct graphs of one organization all or nothing (<code>batch</code>). Data that needs different
+readers or writers goes to different graphs; associations across them are made at read time. A query reads a dataset
+of graphs from any scopes the caller can read: up to 16 handles (each at the head or a past version) or a
+<code>GraphSelection</code> resolved at the heads, capped at 100 graphs and 10 M triples. The dataset graphs are both the union
+default graph and named graphs (source: <code>services/graph/embedded/query.py</code> · <code>QueryMixin._execute</code>,
+<code>QueryMixin._check_dataset_caps</code>). The toolkit's <code>search</code> does the same with <code>&lt;scope&gt;:&lt;graph_id&gt;</code> names, for
+example a mission graph joined with a reference graph of the setup.</p>
+<p>The code gives no reason for this model; it states the model only.</p>
+<h3 id="why-a-local-engine">Why a local engine<a class="headerlink" href="#why-a-local-engine" title="Permanent link">¤</a></h3>
+<p><code>DefaultGraph</code> is the same contract in process, for modules and tests that run without the graph service; it is the
+<code>local</code> strategy of <code>ServicesConfig</code> like <code>DefaultStorage</code> or <code>DefaultCost</code>. The alternative, a remote-only client,
+would leave local modules and the SDK's own tests without a graph. The cost is a second engine that must decide as the
+service does, hence the parity mechanisms below. Choices inside it, with the reasons the code gives:</p>
+<ul>
+<li>One database per services configuration, not per process: it replaced a process-wide singleton "so a server or a
+  test builds its own" (source: <code>services/services_config.py</code> · <code>ServicesConfig.__init__</code>).</li>
+<li>Queries evaluate outside the db lock, so a query past its deadline blocks no other call; admission mirrors one shard
+  of the service (source: <code>services/graph/embedded/strategy.py</code>; <code>services/graph/embedded/db.py</code> · <code>EmbeddedGraphDb</code>).</li>
+<li>No second copy of a graph: writes compute deltas on the live store (same source).</li>
+<li><code>content_sha256</code> is lazy: "a write does not pay for it above a few triples, a caller that asks (<code>ListVersions</code>,
+  <code>Snapshot</code>) does" (source: <code>services/graph/embedded/journal.py</code> · <code>JournalMixin._stamp</code>).</li>
+<li>Gate measurement at registration is off by default: "building that graph is slow" (source:
+  <code>services/graph/embedded/db.py</code> · <code>EmbeddedGraphDb.measure_gates</code>).</li>
+</ul>
+<h3 id="parity-with-the-graph-service">Parity with the graph service<a class="headerlink" href="#parity-with-the-graph-service" title="Permanent link">¤</a></h3>
+<p>The graph service is written in TypeScript and lives in another repository. What keeps <code>DefaultGraph</code> equal to it:</p>
+<table>
+<thead>
+<tr>
+<th>Mechanism</th>
+<th>What it covers</th>
+<th>Backed by</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>tests/shared/limits.json</code></td>
+<td>every <code>EmbeddedLimits</code> number</td>
+<td><code>tests/services/graph/test_embedded_limits.py</code> fails when <code>EmbeddedLimits</code> differs from the file</td>
+</tr>
+<tr>
+<td>Shared corpus <code>tests/shared/*.jsonl</code></td>
+<td><code>queries</code> (107, among them 48 guard cases), <code>verdicts</code> (31), <code>literals</code> (80), <code>hashes</code> (39), <code>acl</code> (1095), <code>digests</code> (15)</td>
+<td>replayed on <code>DefaultGraph</code> by <code>tests/services/graph/test_shared_corpus.py</code> and <code>test_digests.py</code>; on every backend by <code>tests/services/graph/contract/test_corpus.py</code> (all but <code>digests</code>); one known local gap, a strict xfail: <code>guard-nesting-64</code> (see <a href="#local-engine">Local engine</a>)</td>
+</tr>
+<tr>
+<td>Generated cases</td>
+<td><code>generated_verdicts.jsonl</code> (96), <code>generated_hashes.jsonl</code> (6), from the built-in schema</td>
+<td><code>tests/services/graph/testing/test_shared_generated.py</code></td>
+</tr>
+<tr>
+<td>Contract tests <code>tests/services/graph/contract/</code></td>
+<td>each RPC and refusal on <code>default</code>, <code>grpc</code> and, when named, <code>live</code></td>
+<td>the <code>grpc</code> backend wraps the same engine: it proves the gRPC path adds and loses nothing, not equality with the service</td>
+</tr>
+<tr>
+<td>Live shard</td>
+<td>the contract tests, the corpus, the generated cases and <code>test_kg_scenarios.py</code> against a real shard</td>
+<td>only with <code>DK_GRAPH_LIVE_TARGET=host:port</code>; not collected without it, as in CI</td>
+</tr>
+</tbody>
+</table>
+<p>Known departures of the live shard are strict xfails with a <code>BUG(back)</code> reason, four today: a bound GLOBAL gate listing
+<code>STAGE_EDIT</code> is ignored on writes; a bound GLOBAL gate listing no stage runs on every write; registered set ids are
+not <code>dk.gate-set.v2</code> / <code>dk.query-set.v2</code> yet; a LOCAL gate that does not project <code>?focus</code> is accepted (sources:
+<code>tests/services/graph/contract/test_gate_verdicts.py</code>, <code>test_set_ids.py</code>, <code>test_focus_projection.py</code>).</p>
+<p>Asserted only in comments or in the corpus README, not checked in this repository:</p>
+<ul>
+<li>"decides like the graph service" or "same refusal as the service" for a behaviour no corpus case or contract test
+  covers (<code>services/graph/embedded/strategy.py</code>, <code>services/graph/checks.py</code>, <code>services/graph/embedded/bindings.py</code>);</li>
+<li>equality with the service's own constants: the service does not replay <code>tests/shared</code> yet and checks nothing against
+  <code>limits.json</code>; it holds hand-made copies of two digest vectors and some <code>rdfc10-xsd</code> values
+  (<a href="https://linear.app/digitalkin/issue/DEV-988">DEV-988</a>);</li>
+<li>that the cost guard is a port of the service's <code>checkQuerySafety</code> (<code>services/graph/checks.py</code> · <code>GraphChecks</code>): the
+  parity is the 48 guard cases, not the code;</li>
+<li>that the strict built-ins have the service's ids, rows and hints (<code>services/graph/embedded/strategy.py</code>): checked
+  only when <code>tests/services/graph/test_kg_scenarios.py</code> runs against a live shard.</li>
+</ul>
+<h3 id="rules-shacl-compiled-to-gates">Rules: SHACL compiled to gates<a class="headerlink" href="#rules-shacl-compiled-to-gates" title="Permanent link">¤</a></h3>
+<p><code>DefaultGraph</code> does not evaluate SHACL shapes (source: <code>services/graph/embedded/strategy.py</code>). The SDK compiles them on
+the client: <code>RuleCompiler.compile</code> (<code>services/graph/rules/compiler.py</code>) turns a strict OWL ontology, SHACL Core and
+SHACL-SPARQL into SPARQL gates with stable ids, a LOCAL / PATH / GLOBAL class, a severity and a budget each (at most
+the class default, as the service caps it), plus the
+strict built-ins (closed vocabulary, domain, range, cardinality, functional, acyclic on any property typed with a
+class named <code>AcyclicProperty</code> unless <code>acyclic_marker</code> says otherwise) and the <code>rdfs:subClassOf*</code> closure. Every gate passes the
+function matrix (<code>QUERY_FUNCTION_UNSUPPORTED</code> otherwise); a SHACL component the compiler does not support is refused
+(<code>DefinitionInvalidError</code>) or listed in <code>CompiledRules.skipped</code>. <code>DefaultGraph</code> compiles the strict built-ins of an
+ontology when it is pinned (source: <code>services/graph/embedded/bindings.py</code>). Rule folders (<code>RuleFolder</code>, <code>RulePinner</code>)
+keep gates, queries, views and test suites as <code>.sparql</code> and <code>.jsonl</code> files; a failing suite blocks the pinning. The
+compiled gates are <code>graph_messages_pb2.GateDefinition</code> messages, registered through the strategy (<code>kg.port</code>).</p>
+<p>The alternative, an engine that evaluates shapes at write time, is what <code>DefaultGraph</code> lists as not enforced; the code
+gives no reason for the choice. What the compiled form gives, by construction: every rule is a gate with a class, a
+budget and a pass rule, run at the stages of <a href="#when-a-gate-runs">When a gate runs</a>, and the generated corpus replays
+each compiled gate (<code>tests/shared/generated_verdicts.jsonl</code>).</p>
+<p>The stage rule: a gate without stages runs at every stage, except a custom GLOBAL gate, which runs in the audit only
+because "an unfocused gate reads the whole graph" (source: <code>services/graph/embedded/gates.py</code> ·
+<code>EmbeddedGates.runs_at</code>). The live shard runs such a gate on every write: a strict xfail in <code>tests/services/graph/contract/test_gate_verdicts.py</code> records the departure and the
+audit-only decision (2026-12-11).</p>
+<h3 id="cost-guard">Cost guard<a class="headerlink" href="#cost-guard" title="Permanent link">¤</a></h3>
+<p><code>GraphChecks.cost_guard</code> (<code>services/graph/checks.py</code>) refuses, wherever the service applies it: <code>QUERY_REJECTED</code> for a
+query, a named query or the <code>WHERE</code> of a SPARQL update, <code>GATE_DEFINITION_INVALID</code> for a gate at registration or a
+call gate. It refuses:</p>
+<ul>
+<li>(a) a cartesian product: the patterns, <code>OPTIONAL</code>, <code>UNION</code>, <code>GRAPH ?g</code> and sub-queries of a block must share
+  variables, and a nested block (<code>OPTIONAL</code>, <code>UNION</code> branch, <code>MINUS</code>, <code>EXISTS</code>) must share one with its surroundings;
+  <code>VALUES</code>, <code>BIND</code>, <code>FILTER</code>, <code>MINUS</code> and blank nodes join nothing;</li>
+<li>(b) more than 3 patterns on three distinct variables (<code>?s ?p ?o</code>; a <code>*</code> / <code>+</code> closure between two variables counts
+  as one);</li>
+<li>(c) a closure over a negated property set.</li>
+</ul>
+<p>Before these, as the service orders them, the regex rules on every <code>REGEX</code> / <code>REPLACE</code>: its pattern and flags are
+string literals; the pattern holds at most 256 UTF-16 code units; the flags are among <code>i s m x q</code>; unless <code>q</code> makes it
+plain text, the pattern has no lookaround, no backreference, no nested quantifier (<code>(a+)+</code>), no repeated group of
+overlapping alternatives (<code>(a|ab)*</code>) and no unbalanced parenthesis. Then <code>STR</code>, <code>isIRI</code>, <code>isURI</code> and <code>isBLANK</code> nested
+more than 3 deep. A query lists every problem in <code>hints</code>; a gate or an update <code>WHERE</code> is refused with the first, no
+hints (source: <code>services/graph/checks.py</code> · <code>GraphChecks</code>). Ahead of parsing, <code>EmbeddedSparql.nesting</code> refuses a query, gate or update whose <code>(</code>,
+<code>{</code> and <code>[</code> nest more than 64 deep. A query the guard cannot analyze is refused, not run. <code>GraphChecks</code> holds the checks that need no server state as pure
+methods; <code>GrpcGraph</code> does not call them: the service decides.</p>
+<h3 id="content-hashing">Content hashing<a class="headerlink" href="#content-hashing" title="Permanent link">¤</a></h3>
+<p><code>GraphCanonicalizer</code> (<code>services/graph/canonical.py</code>) computes <code>rdfc10-xsd</code>: literals in canonical XSD form, RDFC-1.0
+blank-node labels, each quad written as an N-Quads line escaped as rdf-canonize 5.0.0 does, lines sorted by code point
+(UTF-8 byte order, not JavaScript's UTF-16 sort), sha256 of the result. The reason given: "two graphs that hold the
+same information hash the same, whatever the blank node labels, the order of the triples or the way their numbers are
+written", and the algorithm is the contract the service replays. It names a pinned ontology (<code>urn:dk:onto:&lt;sha256&gt;</code>)
+and gives <code>VersionInfo.content_sha256</code>. Test vectors: <code>tests/shared/hashes.jsonl</code>, <code>generated_hashes.jsonl</code>. Registered
+gate and query sets are identified by <code>dk.gate-set.v2</code> / <code>dk.query-set.v2</code> digests (<code>services/graph/digests.py</code>,
+vectors in <code>tests/shared/digests.jsonl</code>).</p>
+
+
+
+
+
+
+
+
+
+
+
+
+                
+              </article>
+            </div>
+          
+          
+<script>var target=document.getElementById(location.hash.slice(1));target&&target.name&&(target.checked=target.name.startsWith("__tabbed_"))</script>
+        </div>
+        
+          <button type="button" class="md-top md-icon" data-md-component="top" hidden>
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M13 20h-2V8l-5.5 5.5-1.42-1.42L12 4.16l7.92 7.92-1.42 1.42L13 8z"/></svg>
+  Back to top
+</button>
+        
+      </main>
+      
+        <footer class="md-footer">
+  
+    
+      
+      <nav class="md-footer__inner md-grid" aria-label="Footer" >
+        
+          
+          <a href="../module_authoring/" class="md-footer__link md-footer__link--prev" aria-label="Previous: Writing modules">
+            <div class="md-footer__button md-icon">
+              
+              <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M20 11v2H8l5.5 5.5-1.42 1.42L4.16 12l7.92-7.92L13.5 5.5 8 11z"/></svg>
+            </div>
+            <div class="md-footer__title">
+              <span class="md-footer__direction">
+                Previous
+              </span>
+              <div class="md-ellipsis">
+                Writing modules
+              </div>
+            </div>
+          </a>
+        
+        
+          
+          <a href="../gateway_protocol/" class="md-footer__link md-footer__link--next" aria-label="Next: Gateway protocol">
+            <div class="md-footer__title">
+              <span class="md-footer__direction">
+                Next
+              </span>
+              <div class="md-ellipsis">
+                Gateway protocol
+              </div>
+            </div>
+            <div class="md-footer__button md-icon">
+              
+              <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M4 11v2h12l-5.5 5.5 1.42 1.42L19.84 12l-7.92-7.92L10.5 5.5 16 11z"/></svg>
+            </div>
+          </a>
+        
+      </nav>
+    
+  
+  <div class="md-footer-meta md-typeset">
+    <div class="md-footer-meta__inner md-grid">
+      <div class="md-copyright">
+  
+    <div class="md-copyright__highlight">
+      Copyright &copy; 2025 Digitalkin
+    </div>
+  
+  
+    Made with
+    <a href="https://squidfunk.github.io/mkdocs-material/" target="_blank" rel="noopener">
+      Material for MkDocs
+    </a>
+  
+</div>
+      
+        
+<div class="md-social">
+  
+    
+    
+    
+    
+      
+      
+    
+    <a href="https://github.com/digitalkin-ai" target="_blank" rel="noopener" title="github.com" class="md-social__link">
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M173.9 397.4c0 2-2.3 3.6-5.2 3.6-3.3.3-5.6-1.3-5.6-3.6 0-2 2.3-3.6 5.2-3.6 3-.3 5.6 1.3 5.6 3.6m-31.1-4.5c-.7 2 1.3 4.3 4.3 4.9 2.6 1 5.6 0 6.2-2s-1.3-4.3-4.3-5.2c-2.6-.7-5.5.3-6.2 2.3m44.2-1.7c-2.9.7-4.9 2.6-4.6 4.9.3 2 2.9 3.3 5.9 2.6 2.9-.7 4.9-2.6 4.6-4.6-.3-1.9-3-3.2-5.9-2.9M252.8 8C114.1 8 8 113.3 8 252c0 110.9 69.8 205.8 169.5 239.2 12.8 2.3 17.3-5.6 17.3-12.1 0-6.2-.3-40.4-.3-61.4 0 0-70 15-84.7-29.8 0 0-11.4-29.1-27.8-36.6 0 0-22.9-15.7 1.6-15.4 0 0 24.9 2 38.6 25.8 21.9 38.6 58.6 27.5 72.9 20.9 2.3-16 8.8-27.1 16-33.7-55.9-6.2-112.3-14.3-112.3-110.5 0-27.5 7.6-41.3 23.6-58.9-2.6-6.5-11.1-33.3 2.6-67.9 20.9-6.5 69 27 69 27 20-5.6 41.5-8.5 62.8-8.5s42.8 2.9 62.8 8.5c0 0 48.1-33.6 69-27 13.7 34.7 5.2 61.4 2.6 67.9 16 17.7 25.8 31.5 25.8 58.9 0 96.5-58.9 104.2-114.8 110.5 9.2 7.9 17 22.9 17 46.4 0 33.7-.3 75.4-.3 83.6 0 6.5 4.6 14.4 17.3 12.1C436.2 457.8 504 362.9 504 252 504 113.3 391.5 8 252.8 8M105.2 352.9c-1.3 1-1 3.3.7 5.2 1.6 1.6 3.9 2.3 5.2 1 1.3-1 1-3.3-.7-5.2-1.6-1.6-3.9-2.3-5.2-1m-10.8-8.1c-.7 1.3.3 2.9 2.3 3.9 1.6 1 3.6.7 4.3-.7.7-1.3-.3-2.9-2.3-3.9-2-.6-3.6-.3-4.3.7m32.4 35.6c-1.6 1.3-1 4.3 1.3 6.2 2.3 2.3 5.2 2.6 6.5 1 1.3-1.3.7-4.3-1.3-6.2-2.2-2.3-5.2-2.6-6.5-1m-11.4-14.7c-1.6 1-1.6 3.6 0 5.9s4.3 3.3 5.6 2.3c1.6-1.3 1.6-3.9 0-6.2-1.4-2.3-4-3.3-5.6-2"/></svg>
+    </a>
+  
+    
+    
+    
+    
+      
+      
+    
+    <a href="https://pypi.org/project/digitalkin/" target="_blank" rel="noopener" title="pypi.org" class="md-social__link">
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M439.8 200.5c-7.7-30.9-22.3-54.2-53.4-54.2h-40.1v47.4c0 36.8-31.2 67.8-66.8 67.8H172.7c-29.2 0-53.4 25-53.4 54.3v101.8c0 29 25.2 46 53.4 54.3 33.8 9.9 66.3 11.7 106.8 0 26.9-7.8 53.4-23.5 53.4-54.3v-40.7H226.2v-13.6h160.2c31.1 0 42.6-21.7 53.4-54.2 11.2-33.5 10.7-65.7 0-108.6M286.2 444.7a20.4 20.4 0 1 1 0-40.7 20.4 20.4 0 1 1 0 40.7M167.8 248.1h106.8c29.7 0 53.4-24.5 53.4-54.3V91.9c0-29-24.4-50.7-53.4-55.6-35.8-5.9-74.7-5.6-106.8.1-45.2 8-53.4 24.7-53.4 55.6v40.7h106.9v13.6h-147c-31.1 0-58.3 18.7-66.8 54.2-9.8 40.7-10.2 66.1 0 108.6 7.6 31.6 25.7 54.2 56.8 54.2H101v-48.8c0-35.3 30.5-66.4 66.8-66.4m-6.6-183.4a20.4 20.4 0 1 1 0 40.8 20.4 20.4 0 1 1 0-40.8"/></svg>
+    </a>
+  
+</div>
+      
+    </div>
+  </div>
+</footer>
+      
+    </div>
+    <div class="md-dialog" data-md-component="dialog">
+      <div class="md-dialog__inner md-typeset"></div>
+    </div>
+    
+    
+    
+      
+      
+      <script id="__config" type="application/json">{"annotate": null, "base": "..", "features": ["announce.dismiss", "content.action.edit", "content.action.view", "content.code.annotate", "content.code.copy", "content.tooltips", "navigation.footer", "navigation.instant.preview", "navigation.path", "navigation.sections", "navigation.tabs", "navigation.tabs.sticky", "navigation.top", "search.highlight", "search.suggest", "toc.follow"], "search": "../assets/javascripts/workers/search.a7633da7.min.js", "tags": null, "translations": {"clipboard.copied": "Copied to clipboard", "clipboard.copy": "Copy to clipboard", "search.result.more.one": "1 more on this page", "search.result.more.other": "# more on this page", "search.result.none": "No matching documents", "search.result.one": "1 matching document", "search.result.other": "# matching documents", "search.result.placeholder": "Type to start searching", "search.result.term.missing": "Missing", "select.version": "Select version"}, "version": {"default": "stable", "provider": "mike"}}</script>
+    
+    
+      <script src="../assets/javascripts/bundle.a5f9d56c.min.js"></script>
+      
+        <script src="../assets/_markdown_exec_pyodide.js"></script>
+      
+    
+  </body>
+</html>

@@ -2,11 +2,18 @@
 
 > A modular framework for building AI agents with gRPC servers and flexible service strategies
 
-## Guides
+## Overview
 
 - [Home](https://digitalkin.com/dev/index.md)
+- [Overview](https://digitalkin.com/dev/overview/index.md)
+- [The knowledge graph, simply](https://digitalkin.com/dev/overview/knowledge_graph/index.md)
+- [Why it is built this way](https://digitalkin.com/dev/overview/choices/index.md)
+
+## Guides
+
 - [Architecture](https://digitalkin.com/dev/architecture/index.md)
 - [Writing modules](https://digitalkin.com/dev/module_authoring/index.md)
+- [Knowledge graph](https://digitalkin.com/dev/knowledge_graph/index.md)
 - [Deploy and tune](https://digitalkin.com/dev/operations/index.md)
 - [Testing](https://digitalkin.com/dev/testing/index.md)
 
@@ -14,9 +21,11 @@
 
 - [Gateway protocol](https://digitalkin.com/dev/gateway_protocol/index.md)
 - [AG-UI events](https://digitalkin.com/dev/agui_events/index.md)
+- [Limits and refusals](https://digitalkin.com/dev/limits/index.md)
 - [Environment variables](https://digitalkin.com/dev/environment_variables/index.md)
 
 ## API
 
 - [API reference](https://digitalkin.com/dev/api/api/index.md)
+- [Dynamic schemas](https://digitalkin.com/dev/api/dynamic_schema/index.md)
 

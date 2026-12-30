@@ -13,7 +13,7 @@
         <link rel="canonical" href="https://digitalkin.com/dev/architecture/">
       
       
-        <link rel="prev" href="..">
+        <link rel="prev" href="../overview/choices/">
       
       
         <link rel="next" href="../module_authoring/">
@@ -23,7 +23,7 @@
       
       
       <link rel="icon" href="../assets/logo.png">
-      <meta name="generator" content="mkdocs-ProperDocs 1.6.7, mkdocs-material-9.8.0">
+      <meta name="generator" content="mkdocs-ProperDocs 1.6.7, mkdocs-material-9.8.2">
     
     
       
@@ -255,36 +255,15 @@
   
   
   
-    
-  
-  
-    <li class="md-tabs__item md-tabs__item--active">
-      <a href="./" class="md-tabs__link">
-        
-  
-  
-    
-  
-  Architecture
-
-      </a>
-    </li>
-  
-
-      
-        
-  
-  
-  
   
     <li class="md-tabs__item">
-      <a href="../module_authoring/" class="md-tabs__link">
+      <a href="../overview/" class="md-tabs__link">
         
   
   
     
   
-  Writing modules
+  Overview
 
       </a>
     </li>
@@ -295,58 +274,21 @@
   
   
   
+    
+  
   
     
     
-      <li class="md-tabs__item">
-        <a href="../gateway_protocol/" class="md-tabs__link">
+      <li class="md-tabs__item md-tabs__item--active">
+        <a href="./" class="md-tabs__link">
           
   
   
-  Contracts
+  Technical reference
 
         </a>
       </li>
     
-  
-
-      
-        
-  
-  
-  
-  
-    
-    
-      <li class="md-tabs__item">
-        <a href="../operations/" class="md-tabs__link">
-          
-  
-  
-  Operations
-
-        </a>
-      </li>
-    
-  
-
-      
-        
-  
-  
-  
-  
-    <li class="md-tabs__item">
-      <a href="../testing/" class="md-tabs__link">
-        
-  
-  
-    
-  
-  Testing
-
-      </a>
-    </li>
   
 
       
@@ -469,6 +411,185 @@
       
   
   
+  
+  
+    
+    
+    
+    
+      
+      
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_2" >
+        
+          
+          <div class="md-nav__link md-nav__container">
+            <a href="../overview/" class="md-nav__link ">
+              
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Overview
+  
+
+    
+  </span>
+  
+  
+
+            </a>
+            
+              
+              <label class="md-nav__link " for="__nav_2" id="__nav_2_label" tabindex="0">
+                <span class="md-nav__icon md-icon"></span>
+              </label>
+            
+          </div>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_2_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_2">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Overview
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../overview/knowledge_graph/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    The knowledge graph, simply
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../overview/choices/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Why it is built this way
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+    
+  
+  
+  
+    
+    
+    
+    
+      
+        
+        
+      
+      
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--active md-nav__item--section md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_3" checked>
+        
+          
+          <label class="md-nav__link" for="__nav_3" id="__nav_3_label" tabindex="">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Technical reference
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_3_label" aria-expanded="true">
+          <label class="md-nav__title" for="__nav_3">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Technical reference
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
     
   
   
@@ -532,10 +653,10 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
-  <a href="#1-scope" class="md-nav__link">
+  <a href="#1-scope-and-dependencies" class="md-nav__link">
     <span class="md-ellipsis">
       
-        1. Scope
+        1. Scope and dependencies
       
     </span>
   </a>
@@ -551,13 +672,434 @@
     </span>
   </a>
   
+    <nav class="md-nav" aria-label="2. Topology">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#package-map-srcdigitalkin" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Package map (src/digitalkin/)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#where-the-graph-sits" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Where the graph sits
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
 </li>
       
         <li class="md-nav__item">
-  <a href="#3-package-map-srcdigitalkin" class="md-nav__link">
+  <a href="#3-flows" class="md-nav__link">
     <span class="md-ellipsis">
       
-        3. Package map (src/digitalkin/)
+        3. Flows
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="3. Flows">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#31-run-flow" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        3.1 Run flow
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#32-cancel-flow" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        3.2 Cancel flow
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#33-module-to-module-flow" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        3.3 Module-to-module flow
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#34-invalidation-flow" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        3.4 Invalidation flow
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#4-lifecycle-capacity-and-shutdown" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        4. Lifecycle, capacity and shutdown
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="4. Lifecycle, capacity and shutdown">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#41-module-lifecycle" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        4.1 Module lifecycle
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#42-statuses" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        4.2 Statuses
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#43-task-slots-and-the-admission-queue" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        4.3 Task slots and the admission queue
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#44-shutdown-order" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        4.4 Shutdown order
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#5-redis" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        5. Redis
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="5. Redis">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#51-keys" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        5.1 Keys
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#52-two-clients-per-process" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        5.2 Two clients per process
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#6-resilience" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        6. Resilience
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="6. Resilience">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#61-outbound-grpc-calls" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        6.1 Outbound gRPC calls
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#62-circuit-breakers" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        6.2 Circuit breakers
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#63-server-and-channel-options" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        6.3 Server and channel options
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#64-failure-paths" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        6.4 Failure paths
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#7-technical-choices-and-alternatives" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        7. Technical choices and alternatives
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="7. Technical choices and alternatives">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#71-redis-streams-as-the-only-transport" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        7.1 Redis Streams as the only transport
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#72-surrealdb-removed" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        7.2 SurrealDB removed
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#73-grpc-and-protobuf" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        7.3 gRPC and Protobuf
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#74-gateway-embedded-in-the-module-process" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        7.4 Gateway embedded in the module process
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#75-dial-back-as-the-only-start-path" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        7.5 Dial-back as the only start path
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#76-redis-mandatory-no-in-memory-fallback" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        7.6 Redis mandatory, no in-memory fallback
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#77-in-band-stream-sentinels-instead-of-grpc-status" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        7.7 In-band stream.* sentinels instead of gRPC status
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#78-split-redis-pools" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        7.8 Split Redis pools
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#79-one-psubscribe-per-process" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        7.9 One PSUBSCRIBE per process
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#710-idempotency-claim" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        7.10 Idempotency claim
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#711-cancel-tombstone" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        7.11 Cancel tombstone
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#712-one-direct-xadd-per-output" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        7.12 One direct XADD per output
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#713-local-graph-engine" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        7.13 Local graph engine
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#714-comparison" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        7.14 Comparison
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#8-measurements" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        8. Measurements
       
     </span>
   </a>
@@ -565,87 +1107,10 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#4-run-flow" class="md-nav__link">
+  <a href="#9-known-limits-and-trust-model" class="md-nav__link">
     <span class="md-ellipsis">
       
-        4. Run flow
-      
-    </span>
-  </a>
-  
-</li>
-      
-        <li class="md-nav__item">
-  <a href="#5-cancel-and-signals" class="md-nav__link">
-    <span class="md-ellipsis">
-      
-        5. Cancel and signals
-      
-    </span>
-  </a>
-  
-</li>
-      
-        <li class="md-nav__item">
-  <a href="#6-module-lifecycle" class="md-nav__link">
-    <span class="md-ellipsis">
-      
-        6. Module lifecycle
-      
-    </span>
-  </a>
-  
-</li>
-      
-        <li class="md-nav__item">
-  <a href="#7-concurrency-and-admission-per-process" class="md-nav__link">
-    <span class="md-ellipsis">
-      
-        7. Concurrency and admission (per process)
-      
-    </span>
-  </a>
-  
-</li>
-      
-        <li class="md-nav__item">
-  <a href="#8-module-to-module-calls" class="md-nav__link">
-    <span class="md-ellipsis">
-      
-        8. Module-to-module calls
-      
-    </span>
-  </a>
-  
-</li>
-      
-        <li class="md-nav__item">
-  <a href="#9-redis-keys" class="md-nav__link">
-    <span class="md-ellipsis">
-      
-        9. Redis keys
-      
-    </span>
-  </a>
-  
-</li>
-      
-        <li class="md-nav__item">
-  <a href="#10-resilience" class="md-nav__link">
-    <span class="md-ellipsis">
-      
-        10. Resilience
-      
-    </span>
-  </a>
-  
-</li>
-      
-        <li class="md-nav__item">
-  <a href="#11-design-trade-offs" class="md-nav__link">
-    <span class="md-ellipsis">
-      
-        11. Design trade-offs
+        9. Known limits and trust model
       
     </span>
   </a>
@@ -659,9 +1124,10 @@
     </li>
   
 
-    
-      
-      
+              
+            
+              
+                
   
   
   
@@ -686,38 +1152,23 @@
     </li>
   
 
-    
-      
-      
-  
-  
-  
-  
-    
-    
-    
-    
-      
-      
-        
-      
-    
-    
-    <li class="md-nav__item md-nav__item--nested">
-      
-        
-        
-        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_4" >
-        
-          
-          <label class="md-nav__link" for="__nav_4" id="__nav_4_label" tabindex="0">
+              
             
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../knowledge_graph/" class="md-nav__link">
+        
   
   
   <span class="md-ellipsis">
     
   
-    Contracts
+    Knowledge graph
   
 
     
@@ -725,19 +1176,11 @@
   
   
 
-            <span class="md-nav__icon md-icon"></span>
-          </label>
-        
-        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_4_label" aria-expanded="false">
-          <label class="md-nav__title" for="__nav_4">
-            <span class="md-nav__icon md-icon"></span>
-            
-  
-    Contracts
+      </a>
+    </li>
   
 
-          </label>
-          <ul class="md-nav__list" data-md-scrollfix>
+              
             
               
                 
@@ -795,44 +1238,21 @@
 
               
             
-          </ul>
-        </nav>
-      
-    </li>
-  
-
-    
-      
-      
+              
+                
   
   
   
   
-    
-    
-    
-    
-      
-      
+    <li class="md-nav__item">
+      <a href="../limits/" class="md-nav__link">
         
-      
-    
-    
-    <li class="md-nav__item md-nav__item--nested">
-      
-        
-        
-        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_5" >
-        
-          
-          <label class="md-nav__link" for="__nav_5" id="__nav_5_label" tabindex="0">
-            
   
   
   <span class="md-ellipsis">
     
   
-    Operations
+    Limits and refusals
   
 
     
@@ -840,19 +1260,11 @@
   
   
 
-            <span class="md-nav__icon md-icon"></span>
-          </label>
-        
-        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_5_label" aria-expanded="false">
-          <label class="md-nav__title" for="__nav_5">
-            <span class="md-nav__icon md-icon"></span>
-            
-  
-    Operations
+      </a>
+    </li>
   
 
-          </label>
-          <ul class="md-nav__list" data-md-scrollfix>
+              
             
               
                 
@@ -910,15 +1322,8 @@
 
               
             
-          </ul>
-        </nav>
-      
-    </li>
-  
-
-    
-      
-      
+              
+                
   
   
   
@@ -943,6 +1348,14 @@
     </li>
   
 
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
     
       
       
@@ -964,7 +1377,7 @@
       
         
         
-        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_7" >
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_4" >
         
           
           <div class="md-nav__link md-nav__container">
@@ -986,14 +1399,14 @@
             </a>
             
               
-              <label class="md-nav__link " for="__nav_7" id="__nav_7_label" tabindex="0">
+              <label class="md-nav__link " for="__nav_4" id="__nav_4_label" tabindex="0">
                 <span class="md-nav__icon md-icon"></span>
               </label>
             
           </div>
         
-        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_7_label" aria-expanded="false">
-          <label class="md-nav__title" for="__nav_7">
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_4_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_4">
             <span class="md-nav__icon md-icon"></span>
             
   
@@ -1002,6 +1415,34 @@
 
           </label>
           <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../changelog/1.1.0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    1.1.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
             
               
                 
@@ -1380,9 +1821,26 @@
   
   
   
-    <li class="md-nav__item">
-      <a href="../api/api/" class="md-nav__link">
+    
+    
+    
+    
+      
+      
         
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_5" >
+        
+          
+          <div class="md-nav__link md-nav__container">
+            <a href="../api/api/" class="md-nav__link ">
+              
   
   
   <span class="md-ellipsis">
@@ -1396,7 +1854,57 @@
   
   
 
+            </a>
+            
+              
+              <label class="md-nav__link " for="__nav_5" id="__nav_5_label" tabindex="0">
+                <span class="md-nav__icon md-icon"></span>
+              </label>
+            
+          </div>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_5_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_5">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    API reference
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../api/dynamic_schema/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Dynamic schemas
+  
+
+    
+  </span>
+  
+  
+
       </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
     </li>
   
 
@@ -1428,10 +1936,10 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
-  <a href="#1-scope" class="md-nav__link">
+  <a href="#1-scope-and-dependencies" class="md-nav__link">
     <span class="md-ellipsis">
       
-        1. Scope
+        1. Scope and dependencies
       
     </span>
   </a>
@@ -1447,13 +1955,434 @@
     </span>
   </a>
   
+    <nav class="md-nav" aria-label="2. Topology">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#package-map-srcdigitalkin" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Package map (src/digitalkin/)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#where-the-graph-sits" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Where the graph sits
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
 </li>
       
         <li class="md-nav__item">
-  <a href="#3-package-map-srcdigitalkin" class="md-nav__link">
+  <a href="#3-flows" class="md-nav__link">
     <span class="md-ellipsis">
       
-        3. Package map (src/digitalkin/)
+        3. Flows
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="3. Flows">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#31-run-flow" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        3.1 Run flow
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#32-cancel-flow" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        3.2 Cancel flow
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#33-module-to-module-flow" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        3.3 Module-to-module flow
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#34-invalidation-flow" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        3.4 Invalidation flow
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#4-lifecycle-capacity-and-shutdown" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        4. Lifecycle, capacity and shutdown
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="4. Lifecycle, capacity and shutdown">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#41-module-lifecycle" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        4.1 Module lifecycle
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#42-statuses" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        4.2 Statuses
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#43-task-slots-and-the-admission-queue" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        4.3 Task slots and the admission queue
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#44-shutdown-order" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        4.4 Shutdown order
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#5-redis" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        5. Redis
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="5. Redis">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#51-keys" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        5.1 Keys
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#52-two-clients-per-process" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        5.2 Two clients per process
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#6-resilience" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        6. Resilience
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="6. Resilience">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#61-outbound-grpc-calls" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        6.1 Outbound gRPC calls
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#62-circuit-breakers" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        6.2 Circuit breakers
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#63-server-and-channel-options" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        6.3 Server and channel options
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#64-failure-paths" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        6.4 Failure paths
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#7-technical-choices-and-alternatives" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        7. Technical choices and alternatives
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="7. Technical choices and alternatives">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#71-redis-streams-as-the-only-transport" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        7.1 Redis Streams as the only transport
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#72-surrealdb-removed" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        7.2 SurrealDB removed
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#73-grpc-and-protobuf" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        7.3 gRPC and Protobuf
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#74-gateway-embedded-in-the-module-process" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        7.4 Gateway embedded in the module process
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#75-dial-back-as-the-only-start-path" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        7.5 Dial-back as the only start path
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#76-redis-mandatory-no-in-memory-fallback" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        7.6 Redis mandatory, no in-memory fallback
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#77-in-band-stream-sentinels-instead-of-grpc-status" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        7.7 In-band stream.* sentinels instead of gRPC status
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#78-split-redis-pools" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        7.8 Split Redis pools
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#79-one-psubscribe-per-process" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        7.9 One PSUBSCRIBE per process
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#710-idempotency-claim" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        7.10 Idempotency claim
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#711-cancel-tombstone" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        7.11 Cancel tombstone
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#712-one-direct-xadd-per-output" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        7.12 One direct XADD per output
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#713-local-graph-engine" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        7.13 Local graph engine
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#714-comparison" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        7.14 Comparison
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#8-measurements" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        8. Measurements
       
     </span>
   </a>
@@ -1461,87 +2390,10 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#4-run-flow" class="md-nav__link">
+  <a href="#9-known-limits-and-trust-model" class="md-nav__link">
     <span class="md-ellipsis">
       
-        4. Run flow
-      
-    </span>
-  </a>
-  
-</li>
-      
-        <li class="md-nav__item">
-  <a href="#5-cancel-and-signals" class="md-nav__link">
-    <span class="md-ellipsis">
-      
-        5. Cancel and signals
-      
-    </span>
-  </a>
-  
-</li>
-      
-        <li class="md-nav__item">
-  <a href="#6-module-lifecycle" class="md-nav__link">
-    <span class="md-ellipsis">
-      
-        6. Module lifecycle
-      
-    </span>
-  </a>
-  
-</li>
-      
-        <li class="md-nav__item">
-  <a href="#7-concurrency-and-admission-per-process" class="md-nav__link">
-    <span class="md-ellipsis">
-      
-        7. Concurrency and admission (per process)
-      
-    </span>
-  </a>
-  
-</li>
-      
-        <li class="md-nav__item">
-  <a href="#8-module-to-module-calls" class="md-nav__link">
-    <span class="md-ellipsis">
-      
-        8. Module-to-module calls
-      
-    </span>
-  </a>
-  
-</li>
-      
-        <li class="md-nav__item">
-  <a href="#9-redis-keys" class="md-nav__link">
-    <span class="md-ellipsis">
-      
-        9. Redis keys
-      
-    </span>
-  </a>
-  
-</li>
-      
-        <li class="md-nav__item">
-  <a href="#10-resilience" class="md-nav__link">
-    <span class="md-ellipsis">
-      
-        10. Resilience
-      
-    </span>
-  </a>
-  
-</li>
-      
-        <li class="md-nav__item">
-  <a href="#11-design-trade-offs" class="md-nav__link">
-    <span class="md-ellipsis">
-      
-        11. Design trade-offs
+        9. Known limits and trust model
       
     </span>
   </a>
@@ -1565,6 +2417,46 @@
 
   
 
+
+  <nav class="md-path" aria-label="Navigation" >
+    <ol class="md-path__list">
+      
+        
+  
+  
+    <li class="md-path__item">
+      <a href=".." class="md-path__link">
+        
+  <span class="md-ellipsis">
+    Home
+  </span>
+
+      </a>
+    </li>
+  
+
+      
+      
+        
+  
+  
+    
+    
+      <li class="md-path__item">
+        <a href="./" class="md-path__link">
+          
+  <span class="md-ellipsis">
+    Technical reference
+  </span>
+
+        </a>
+      </li>
+    
+  
+
+      
+    </ol>
+  </nav>
 
               
               <article class="md-content__inner md-typeset">
@@ -1590,68 +2482,135 @@
 
 
 <h1 id="architecture">Architecture<a class="headerlink" href="#architecture" title="Permanent link">¤</a></h1>
-<p>How a DigitalKin module process is built, how one task runs through it, and where state lives.
-Wire-level details (messages, sentinels, error codes) are in <a href="../gateway_protocol/">Gateway protocol</a>.
-Tuning is in <a href="../operations/">Operations</a>; every variable name is in <a href="../environment_variables/">Environment variables</a>.</p>
-<h2 id="1-scope">1. Scope<a class="headerlink" href="#1-scope" title="Permanent link">¤</a></h2>
-<p>The SDK is a Python library for building <strong>modules</strong>. Each module runs as one gRPC server process.
-That process embeds its own gateway, so there is no standalone gateway process. Redis is required.</p>
+<p>How a DigitalKin module process is built, how one task runs through it, where state lives, and why it is built
+this way. Messages, sentinels and error codes are in <a href="../gateway_protocol/">Gateway protocol</a>. Every limit, default and
+refusal is in <a href="../limits/">Limits</a>; variable names are in <a href="../environment_variables/">Environment variables</a>; tuning
+and deployment are in <a href="../operations/">Operations</a>. A plain-language version of the choices is in
+<a href="../overview/choices/">Why it is built this way</a>.</p>
+<p>Paths are relative to <code>src/digitalkin/</code> unless they start with <code>tests/</code> or are a root file.</p>
+<h2 id="1-scope-and-dependencies">1. Scope and dependencies<a class="headerlink" href="#1-scope-and-dependencies" title="Permanent link">¤</a></h2>
+<p>The SDK is a Python library for building <strong>modules</strong>. Each module runs as one gRPC server process. That process
+embeds its own gateway: there is no standalone gateway process. Redis is required.</p>
 <table>
 <thead>
 <tr>
-<th>External dependency</th>
+<th>Dependency</th>
 <th>Role</th>
 <th>SDK side</th>
+<th>Source</th>
 </tr>
 </thead>
 <tbody>
 <tr>
-<td>Backend "services provider"</td>
-<td>Storage, Cost, Filesystem, Setup + SetupVersion, UserProfile (incl. <code>CheckResourceAccess</code>, <code>GetSetupSecret</code>), <code>GatewayService.AssociateTask</code></td>
-<td>gRPC client only (<code>services/</code>)</td>
+<td>Backend services provider</td>
+<td><code>StorageService</code>, <code>CostService</code>, <code>FilesystemService</code>, <code>SetupService</code>, <code>UserProfileService</code> (also <code>CheckResourceAccess</code> and <code>GetSetupSecret</code>), <code>GraphService</code> (knowledge graph), <code>GatewayService.AssociateTask</code> (mints module-to-module child tasks)</td>
+<td>gRPC clients only: the <code>Grpc*</code> strategies in <code>services/</code>. All dial one backend, <code>CLIENT_CHANNEL_HOST</code> / <code>CLIENT_CHANNEL_PORT</code>, unless a module passes its own <code>client_config</code></td>
+<td><code>services/services_config.py</code> · <code>ServicesConfig.init_strategy</code>; <code>utils/env_manager.py</code> · <code>EnvManager.client_config</code></td>
 </tr>
 <tr>
 <td>Registry service</td>
 <td>Module catalogue and search</td>
-<td>Client only: <code>RegisterModule</code> at start; <code>deregister()</code> at stop only logs, entries expire by heartbeat</td>
+<td><code>RegisterModule</code> once at start, after a 1 s health check, on the same client config. A failed check or registration raises <code>RuntimeError</code> and the server does not start. <code>deregister()</code> at stop only logs. The SDK sends no <code>Heartbeat</code> (<code>GrpcRegistry.heartbeat</code> has no caller): expiry of an entry is the registry's own policy</td>
+<td><code>grpc_servers/module_server.py</code> · <code>ModuleServer._init_and_register</code>; <code>services/registry/grpc_registry.py</code> · <code>GrpcRegistry.deregister</code></td>
 </tr>
 <tr>
-<td>Consumer / BFF</td>
-<td>Starts tasks, hosts its own <code>GatewayService.Stream</code> endpoint</td>
-<td>Passes it in <code>x-client-address</code>; the module dials back</td>
+<td>Consumer (BFF)</td>
+<td>Starts tasks; hosts its own <code>GatewayService.Stream</code> endpoint</td>
+<td>Passes that endpoint in <code>x-client-address</code>; the module dials back to it</td>
+<td><code>grpc_servers/gateway_servicer.py</code> · <code>GatewayServicer.StartStream</code></td>
 </tr>
 <tr>
 <td>Redis</td>
-<td>Output streams, idempotency, cancel tombstones, signal pub/sub</td>
-<td><code>core/task_manager/redis/</code></td>
+<td>Output streams, idempotency claims, cancel tombstones, signal pub/sub, cost outbox</td>
+<td><code>core/task_manager/redis/</code> (keys in §5)</td>
+<td><code>core/task_manager/redis/redis_client.py</code> · <code>RedisClient</code></td>
 </tr>
 <tr>
-<td><code>agentic-mesh-protocol</code> package</td>
-<td>Proto stubs</td>
-<td>Imported as <code>agentic_mesh_protocol.&lt;svc&gt;.v1</code></td>
+<td><code>agentic-mesh-protocol</code></td>
+<td>Proto stubs and <code>buf.validate</code> rules</td>
+<td>Imported as <code>agentic_mesh_protocol.&lt;service&gt;.v1</code></td>
+<td><code>pyproject.toml</code></td>
 </tr>
 </tbody>
 </table>
+<p>In local mode (<code>SERVICE_MODE=local</code>) the <code>Default*</code> strategies replace the backend: no service is dialed, and the
+graph runs on the in-process engine (§2). Remote mode builds the server's client config from the environment; local
+mode builds none. The registry is contacted only when the server has one, and the dial-back needs one too, so a local
+server runs tasks only when it is given a <code>client_config</code> (source: <code>grpc_servers/module_server.py</code> ·
+<code>ModuleServer.__init__</code>, <code>ModuleServer.start_async</code>; <code>grpc_servers/gateway_servicer.py</code> ·
+<code>GatewayServicer._run_dial_attempt</code>).</p>
+<p>The local strategies are deprecated: <code>DefaultStorage</code>, <code>DefaultCost</code>, <code>DefaultFilesystem</code>, <code>DefaultRegistry</code>,
+<code>DefaultCommunication</code>, <code>DefaultUserProfile</code>, <code>DefaultSecret</code> and <code>DefaultSetup</code> raise a <code>DeprecationWarning</code> (PEP 702)
+when built or subclassed, and are no longer kept equal to the services. Use the <code>Grpc*</code> strategy or
+<code>SERVICE_MODE=remote</code>, the <code>ModuleSettings</code> default, which builds none of them. Two local classes stay supported:
+<code>DefaultGraph</code>, the local graph engine kept aligned on the graph service, and <code>DefaultIdentity</code>, used in both modes
+(there is no remote identity strategy). <code>ServicesConfig()</code> built without a mode still defaults to local (source:
+<code>services/services_config.py</code> · <code>ServicesConfig</code>; <code>models/settings/module.py</code> · <code>ModuleSettings.services_mode</code>).</p>
 <h2 id="2-topology">2. Topology<a class="headerlink" href="#2-topology" title="Permanent link">¤</a></h2>
 <pre class="mermaid"><code>flowchart LR
-    C["Consumer / BFF&lt;br/&gt;(hosts GatewayService.Stream)"]
+    C["Consumer / BFF&lt;br/&gt;hosts GatewayService.Stream"]
     subgraph P["Module process (one port)"]
         MS["ModuleService&lt;br/&gt;ConfigSetupModule, Get*"]
-        GW["GatewayService&lt;br/&gt;StartStream · Stream · SendSignal&lt;br/&gt;(AssociateTask → UNIMPLEMENTED)"]
-        HR["health + reflection"]
+        GW["GatewayService&lt;br/&gt;StartStream · Stream · SendSignal"]
         RUN["ModuleRunner → SingleJobManager → module"]
+        SV["services/ strategies&lt;br/&gt;Grpc* (remote) or Default* (local)"]
+        KG["DefaultGraph + EmbeddedGraphDb&lt;br/&gt;(local mode)"]
     end
     R[("Redis")]
-    B["Backend services provider"]
+    B["Backend services provider&lt;br/&gt;Storage · Cost · Filesystem · Setup · UserProfile&lt;br/&gt;GraphService · AssociateTask"]
     REG["Registry"]
-    C -- "StartStream / SendSignal / Stream (replay)" --&gt; GW
-    GW -- "dial-back Stream (x-client-address)" --&gt; C
+    C -- "StartStream · SendSignal · Stream (replay)" --&gt; GW
+    GW -- "dial-back Stream to x-client-address" --&gt; C
     GW --&gt; RUN
     GW &lt;--&gt; R
     RUN &lt;--&gt; R
-    RUN -- gRPC --&gt; B
-    P -- "RegisterModule" --&gt; REG</code></pre>
-<h2 id="3-package-map-srcdigitalkin">3. Package map (<code>src/digitalkin/</code>)<a class="headerlink" href="#3-package-map-srcdigitalkin" title="Permanent link">¤</a></h2>
+    RUN --&gt; SV
+    SV -- "gRPC (CLIENT_CHANNEL_*)" --&gt; B
+    SV -.-&gt; KG
+    P -- "RegisterModule (once, at start)" --&gt; REG</code></pre>
+<table>
+<thead>
+<tr>
+<th>Served on the module port</th>
+<th>Implemented by</th>
+<th>Notes</th>
+<th>Source</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>ModuleService</code>: <code>ConfigSetupModule</code>, <code>GetModuleInput</code>, <code>GetModuleSelectInput</code>, <code>GetModuleOutput</code>, <code>GetModuleSetup</code>, <code>GetModuleSecret</code>, <code>GetConfigSetupModule</code>, <code>GetModuleCost</code></td>
+<td><code>ModuleServicer</code></td>
+<td><code>StartModule</code>, <code>StopModule</code> and <code>GetModuleUserInfo</code> are in the proto, not implemented: gRPC answers <code>UNIMPLEMENTED</code></td>
+<td><code>grpc_servers/module_servicer.py</code> · <code>ModuleServicer</code></td>
+</tr>
+<tr>
+<td><code>GatewayService</code>: <code>StartStream</code>, <code>Stream</code>, <code>SendSignal</code></td>
+<td><code>GatewayServicer</code></td>
+<td><code>AssociateTask</code> answers <code>UNIMPLEMENTED</code>: the backend serves it</td>
+<td><code>grpc_servers/gateway_servicer.py</code> · <code>GatewayServicer.AssociateTask</code></td>
+</tr>
+<tr>
+<td><code>grpc.health.v1</code>, reflection</td>
+<td><code>BaseServer</code></td>
+<td>Health turns <code>NOT_SERVING</code> first at shutdown</td>
+<td><code>grpc_servers/_base_server.py</code> · <code>BaseServer</code></td>
+</tr>
+<tr>
+<td>Request ids</td>
+<td><code>RequestIdServerInterceptor</code></td>
+<td>Async server only; binds <code>x-task-id</code>, <code>x-setup-id</code>, <code>x-mission-id</code> from metadata for logs, outbound calls and the <code>SendSignal</code> checks</td>
+<td><code>grpc_servers/interceptors/request_ids.py</code> · <code>RequestIdServerInterceptor</code></td>
+</tr>
+<tr>
+<td><code>buf.validate</code> on unary requests</td>
+<td><code>ValidationServerInterceptor</code></td>
+<td>Async server only; malformed requests abort <code>INVALID_ARGUMENT</code>; streaming RPCs pass through</td>
+<td><code>grpc_servers/interceptors/validation.py</code> · <code>ValidationServerInterceptor</code></td>
+</tr>
+</tbody>
+</table>
+<h3 id="package-map-srcdigitalkin">Package map (<code>src/digitalkin/</code>)<a class="headerlink" href="#package-map-srcdigitalkin" title="Permanent link">¤</a></h3>
 <table>
 <thead>
 <tr>
@@ -1666,7 +2625,7 @@ That process embeds its own gateway, so there is no standalone gateway process. 
 </tr>
 <tr>
 <td><code>models/</code></td>
-<td>Pydantic models: <code>DataModel</code>, <code>SetupModel</code>, <code>ModuleContext</code>, <code>ModuleStatus</code>, settings (<code>models/settings/</code>), <code>StreamErrorCode</code></td>
+<td>Pydantic models: <code>DataModel</code>, <code>SetupModel</code>, <code>ModuleContext</code>, <code>ModuleStatus</code>, <code>StreamErrorCode</code>, settings (<code>models/settings/</code>)</td>
 </tr>
 <tr>
 <td><code>mixins/</code></td>
@@ -1674,107 +2633,342 @@ That process embeds its own gateway, so there is no standalone gateway process. 
 </tr>
 <tr>
 <td><code>services/</code></td>
-<td>Strategy per service (local <code>Default*</code> vs <code>Grpc*</code>), <code>ServicesConfig</code>, <code>GrpcCommunication</code> (module-to-module)</td>
+<td>One strategy per service (local <code>Default*</code>, deprecated except <code>DefaultGraph</code> and <code>DefaultIdentity</code>; remote <code>Grpc*</code>), <code>ServicesConfig</code>, <code>GrpcCommunication</code> (module-to-module)</td>
+</tr>
+<tr>
+<td><code>services/graph/</code></td>
+<td>Knowledge graph: <code>GraphStrategy</code>; <code>GrpcGraph</code> (remote); <code>DefaultGraph</code> over <code>EmbeddedGraphDb</code>, a pyoxigraph engine (<code>embedded/</code>); the typed client <code>KnowledgeGraph</code> behind <code>context.graph</code> (<code>client/</code>); the SHACL-to-gate compiler (<code>rules/</code>)</td>
 </tr>
 <tr>
 <td><code>core/job_manager/</code></td>
-<td><code>SingleJobManager</code>: preloads and runs module instances in-process, tracks config-setup sessions</td>
+<td><code>SingleJobManager</code>: preloads and runs module instances in-process, tracks config-setup sessions apart from task slots</td>
 </tr>
 <tr>
 <td><code>core/task_manager/</code></td>
-<td><code>BaseTaskManager</code> (slots + queue), <code>LocalTaskManager</code>, <code>TaskExecutor</code>, <code>TaskSession</code>, <code>ModuleRunner</code></td>
+<td><code>BaseTaskManager</code> (slots and admission queue), <code>LocalTaskManager</code>, <code>TaskExecutor</code>, <code>TaskSession</code>, <code>ModuleRunner</code></td>
 </tr>
 <tr>
 <td><code>core/task_manager/redis/</code></td>
-<td><code>RedisClient</code> (split pools), <code>ProtoStreamReader</code>, <code>RedisIdempotency</code>, <code>SharedRedisListener</code></td>
+<td><code>RedisClient</code> (split pools), <code>ProtoStreamReader</code>, <code>RedisIdempotency</code>, <code>SharedRedisListener</code>, <code>RedisOutbox</code></td>
 </tr>
 <tr>
 <td><code>core/resilience/</code>, <code>core/profiling/</code></td>
-<td><code>Bulkhead</code>, <code>log_unhandled</code>; <code>StepTimer</code>, <code>TaskProfiler</code></td>
+<td><code>log_unhandled</code>; <code>StepTimer</code>, <code>TaskProfiler</code></td>
 </tr>
 <tr>
 <td><code>grpc_servers/</code></td>
 <td><code>ModuleServer</code>, <code>ModuleServicer</code>, <code>GatewayServicer</code>, <code>StreamRegistry</code>, <code>M2MCallRegistry</code></td>
 </tr>
 <tr>
-<td><code>grpc_servers/interceptors/</code>, <code>utils/</code></td>
-<td>Request-ID, permission and validation interceptors; <code>GrpcClientWrapper.exec_grpc_query</code>, <code>CircuitBreaker</code>, validators</td>
+<td><code>grpc_servers/interceptors/</code>, <code>grpc_servers/utils/</code></td>
+<td>Server request-ID and validation interceptors; client request-ID and permission interceptors; <code>GrpcClientWrapper.exec_grpc_query</code>, <code>CircuitBreaker</code>, validators</td>
 </tr>
 <tr>
 <td><code>community/agno/</code></td>
 <td>Agno adapter: <code>AgnoStreamAdapter</code>, HITL runner, <code>ModuleToolkit</code>, AG-UI tools</td>
 </tr>
 <tr>
+<td><code>community/agno/toolkits/graph/</code></td>
+<td><code>GraphTools</code>, the agent toolkit over <code>context.graph</code>: ten protocols (describe, search, edit, validate, inspect, import, export, schema, rules, drop)</td>
+</tr>
+<tr>
 <td><code>utils/</code></td>
-<td>Schema helpers, env manager/template, package discovery, proto utils</td>
+<td>Schema helpers, env manager, package discovery, proto utils</td>
 </tr>
 </tbody>
 </table>
-<h2 id="4-run-flow">4. Run flow<a class="headerlink" href="#4-run-flow" title="Permanent link">¤</a></h2>
+<h3 id="where-the-graph-sits">Where the graph sits<a class="headerlink" href="#where-the-graph-sits" title="Permanent link">¤</a></h3>
+<p><code>context.graph</code> is a <code>KnowledgeGraph</code> wrapping the <code>graph</code> strategy that <code>ServicesConfig</code> picks for the mode. Remote:
+<code>GrpcGraph</code> calls <code>GraphService</code> on the same backend as the other services. Local: <code>DefaultGraph</code>, an in-process
+stand-in for that service, on one <code>EmbeddedGraphDb</code> per <code>ServicesConfig</code>. Every local RPC runs in a worker thread
+under the database lock, so the event loop never blocks. Queries run on engine threads: 8 run and 32 wait; once all
+are taken, an organization already holding 3 places is refused at once, and any query past the queue is refused
+<code>UNAVAILABLE</code> (<code>SHARD_UNAVAILABLE</code>, retryable) (source: <code>services/graph/embedded/strategy.py</code> · <code>DefaultGraph</code>; <code>services/graph/embedded/db.py</code> · <code>EmbeddedGraphDb</code>).
+Scopes, rights and graph limits are in <a href="../knowledge_graph/">Knowledge graph</a>.</p>
+<h2 id="3-flows">3. Flows<a class="headerlink" href="#3-flows" title="Permanent link">¤</a></h2>
+<h3 id="31-run-flow">3.1 Run flow<a class="headerlink" href="#31-run-flow" title="Permanent link">¤</a></h3>
 <pre class="mermaid"><code>sequenceDiagram
     participant C as Consumer
     participant G as GatewayServicer
     participant R as Redis
     participant MR as ModuleRunner
-    participant JM as SingleJobManager / TaskManager
+    participant JM as SingleJobManager / LocalTaskManager
     participant M as Module
     C-&gt;&gt;G: StartStream{task_id, setup_id, mission_id} + x-client-address
     G-&gt;&gt;G: validate ids + address, local dedup
     G-&gt;&gt;R: EVAL claim idem:{id}
     G-&gt;&gt;G: StreamRegistry.register (cap)
-    G-&gt;&gt;R: pipeline DEL stream · XADD stream.start seq 0 · EXPIRE · GET cancel:{id}
-    G--&gt;&gt;C: accepted
+    G-&gt;&gt;R: pipeline DEL · XADD stream.start (seq 0) · EXPIRE · GET cancel:{id}
+    G--&gt;&gt;C: accepted=true
     G-&gt;&gt;C: dial-back Stream: stream.init
-    C--&gt;&gt;G: first reply = query (module input)
+    C--&gt;&gt;G: first reply = query
     G-&gt;&gt;MR: run(query)
     MR-&gt;&gt;MR: resolve setup · setup model · tool cache · input model
     MR-&gt;&gt;R: EXISTS cancel:{id}
     MR-&gt;&gt;JM: preload_instance (ModuleFactory + prepare)
     MR-&gt;&gt;R: EXISTS cancel:{id}
-    MR-&gt;&gt;JM: run_instance → create_task
+    MR-&gt;&gt;JM: run_instance → create_task (slot, may queue)
     JM-&gt;&gt;M: TaskExecutor: module.start() as one asyncio task
+    MR-&gt;&gt;R: EXISTS cancel:{id}
     M-&gt;&gt;MR: callbacks.send_message → _on_output
-    MR-&gt;&gt;R: XADD task:{id}:stream (+ EXPIRE stream, idem)
+    MR-&gt;&gt;R: XADD task:{id}:stream + EXPIRE stream, idem
     G-&gt;&gt;R: XREAD (ProtoStreamReader)
     G-&gt;&gt;C: StreamRequest frames … stream.end</code></pre>
 <ol>
-<li><strong>Admission</strong> (<code>gateway_servicer.py:169</code>). Invalid ids, or a missing or invalid <code>x-client-address</code> → <code>accepted=false</code>: the dial-back is the only way to start a task. A task already in the local registry is refused. The idem claim must return <code>CLAIMED</code>; <code>RECLAIMED</code>/<code>TAKEN</code> are refused.</li>
-<li><strong>Capacity.</strong> <code>StreamRegistry.register</code> rejects above <code>DIGITALKIN_GATEWAY_MAX_STREAMS</code> (20000) and releases the claim.</li>
-<li><strong>Seed.</strong> One pipeline drops any stale stream, writes <code>stream.start</code> (seq 0), arms the initial TTL and reads a pre-start tombstone. A tombstone from another mission is deleted (compare-and-delete). A <code>StartStream</code> cut before the dial-back is scheduled (the caller cancels, an unexpected error) releases its claim and its session.</li>
-<li><strong>Dial-back.</strong> <code>_dial_consumer</code> opens the consumer's <code>Stream</code> and sends <code>stream.init</code>. The query arrives as the consumer's <strong>first reply</strong> on that bidi, not in <code>StartStream</code>. No reply within <code>DIGITALKIN_GATEWAY_DIAL_BACK_HANDSHAKE_TIMEOUT_S</code> (30 s), or a <code>stream.*</code> sentinel as the first reply → <code>DIAL_BACK_NO_QUERY</code> and the claim is released.</li>
-<li><strong>Setup</strong> (<code>module_runner.py:56</code>). <code>ModuleServicer.resolve_setup</code> calls <code>CheckResourceAccess</code>, then the setup cache (TTL, in-flight coalescing), then <code>SetupStrategy.get_setup</code>. Then <code>create_setup_model</code>, the per-setup tool cache, <code>create_input_model</code>. All steps are sequential.</li>
-<li><strong>Instance.</strong> <code>SingleJobManager.preload_instance</code> builds the module with <code>ModuleFactory</code> and runs <code>prepare()</code>. <code>run_instance</code> calls <code>LocalTaskManager.create_task</code>, which acquires a slot and hands <code>module.start()</code> to <code>TaskExecutor</code> as one asyncio task.</li>
-<li><strong>Heartbeat.</strong> <code>ModuleRunner</code> writes a liveness frame after <code>DIGITALKIN_MODULE_HEARTBEAT_INTERVAL_S</code> (30 s) of silence: an AG-UI state delta, else <code>stream.heartbeat</code>.</li>
-<li><strong>Output</strong> (<code>_on_output</code>). Every <code>send_message</code> is one pipeline: <code>XADD {pb, seq}</code> (approximate <code>MAXLEN</code>), plus <code>EXPIRE</code> on stream and idem. <code>stream.end</code> becomes a single <code>{eos: true}</code> entry and shortens both TTLs. A write Redis refuses (<code>ResponseError</code>) gives its seq back; a write whose reply was lost (timeout, reset) keeps it, since the entry may have landed.</li>
-<li><strong>Relay.</strong> The gateway reads with <code>ProtoStreamReader</code> (XREAD, 50 entries, 50 ms block) and forwards frames on the dial-back. It always ends with <code>stream.end</code>. The reader keeps its position in memory only: it writes nothing to Redis.</li>
-<li><strong>Reconnect.</strong> If the bidi dies before <code>stream.end</code>, the gateway re-dials the same address with <code>stream.resume</code>. The consumer answers with its cursor in <code>seq</code>. A resume left unanswered for the handshake timeout is a cut and is re-dialed, so a backend whose init failed answers its cursor on the next connection; only after <code>DIGITALKIN_GATEWAY_DIAL_BACK_SILENT_RESUME_REDIALS</code> (1) silent re-dials does the next silent resume deliver the stream from its start (a backend that stored nothing). Retries use jittered backoff (3–5 s) within a 300 s window per outage (<code>DIGITALKIN_GATEWAY_DIAL_BACK_RECONNECT_*</code>): a consumer that answers a re-dial re-arms it. The module is never re-run. <code>FAILED_PRECONDITION</code>, <code>NOT_FOUND</code> and <code>INVALID_ARGUMENT</code> from the consumer are never re-dialed. When the dial-back gives up before <code>stream.end</code> (window elapsed, stream gone or unreadable, a refused resume, a terminal status), the task is cancelled locally with reason <code>grpc_service_error</code>: its stream gets <code>stream.cancelled</code> + <code>stream.end</code>. A task read through <code>Stream</code> at that moment runs on for that reader. An idle dial-back, fresh or resumed, ends in-band (<code>stream.error</code> <code>DIAL_BACK_IDLE_TIMEOUT</code> + <code>stream.end</code>) and cancels the silent module.</li>
-<li><strong>Late client.</strong> A consumer may open the gateway's <code>Stream</code> to replay or attach from <code>from_seq</code>; if the session is gone but the Redis stream exists, it is replayed. This never starts a task: the first frame's <code>data</code> is dropped.</li>
-<li><strong>No multi-turn input.</strong> Follow-up upstream frames are logged and dropped.</li>
+<li><strong>Admission</strong> (<code>GatewayServicer.StartStream</code>). On the async server, <code>buf.validate</code> runs first: a <code>task_id</code> outside
+   <code>[a-zA-Z0-9_:.-]{1,256}</code>, a <code>setup_id</code> without the <code>setups:</code> prefix or a <code>mission_id</code> without <code>missions:</code> aborts
+   with <code>INVALID_ARGUMENT</code>. Then ids failing <code>GatewayValidator</code>, or a missing or invalid <code>x-client-address</code> (host 1-253
+   characters, port 1-65535, no wildcard), give <code>accepted=false</code>: the dial-back is the only way to start a task. A
+   task already in the local registry is refused. The <code>idem:{id}</code> claim must return <code>CLAIMED</code>; <code>RECLAIMED</code>, <code>TAKEN</code>
+   or a Redis error give <code>accepted=false</code>.</li>
+<li><strong>Capacity.</strong> <code>StreamRegistry.register</code> refuses past <code>DIGITALKIN_GATEWAY_MAX_STREAMS</code> (20000) and the claim is
+   released. Nothing is evicted.</li>
+<li><strong>Seed.</strong> One pipeline drops any stale stream, writes <code>stream.start</code> (seq 0), arms the 600 s TTL and reads a
+   pre-start tombstone. A tombstone from another mission is deleted (compare-and-delete). A seed failure, or a
+   <code>StartStream</code> cut before the dial-back is scheduled, releases the claim and the session.</li>
+<li><strong>Dial-back</strong> (<code>GatewayServicer._dial_consumer</code>). The gateway opens the consumer's <code>Stream</code> and sends
+   <code>stream.init</code>. The query arrives as the consumer's <strong>first reply</strong> on that bidi, never in <code>StartStream</code>. No reply
+   within <code>DIGITALKIN_GATEWAY_DIAL_BACK_HANDSHAKE_TIMEOUT_S</code> (30 s), or a <code>stream.*</code> sentinel as first reply, gives
+   <code>DIAL_BACK_NO_QUERY</code> and releases the claim. The dial-back channel reuses the process's client config (security,
+   credentials, options); a server built without one fails the dial with <code>DIAL_BACK_INTERNAL</code>.</li>
+<li><strong>Setup</strong> (<code>ModuleServicer.resolve_setup</code>). <code>CheckResourceAccess</code>, then the setup cache (100 entries, 600 s TTL,
+   concurrent misses coalesced), then <code>SetupStrategy.get_setup</code>. Then the setup model, the per-setup tool cache and
+   the input model, in sequence.</li>
+<li><strong>Instance.</strong> <code>ModuleRunner.run</code> checks <code>cancel:{id}</code>, calls <code>SingleJobManager.preload_instance</code> (<code>ModuleFactory</code> +
+   <code>prepare()</code>), checks the tombstone again, then <code>run_instance</code>. <code>LocalTaskManager.create_task</code> takes a slot (§4.3)
+   and hands <code>module.start()</code> to <code>TaskExecutor</code> as one asyncio task. A third tombstone check follows.</li>
+<li><strong>Heartbeat.</strong> From the start of <code>ModuleRunner.run</code>, before setup resolution, the runner writes a liveness frame
+   after <code>DIGITALKIN_MODULE_HEARTBEAT_INTERVAL_S</code> (30 s) of silence: <code>stream.heartbeat</code> while there is no module or
+   no open AG-UI run, an AG-UI state delta on <code>/run/heartbeatAt</code> once one is open. Setup, preload and the slot wait
+   beat too. The beat stops at <code>stream.end</code>, before a runner <code>stream.error</code>, on every early exit, and with the task
+   once the task exists.</li>
+<li><strong>Output</strong> (<code>_on_output</code>). Writes are serialized per task, so entries land in seq order. Each output is one
+   pipeline: <code>XADD {pb, seq}</code> with <code>MAXLEN ~1000</code>, <code>EXPIRE</code> stream (600 s), <code>EXPIRE</code> idem (3600 s). <code>stream.end</code>
+   becomes a separate <code>XADD {eos: true}</code> with no <code>MAXLEN</code>, then two <code>EXPIRE</code> to 360 s. A write Redis refuses
+   (<code>ResponseError</code>) gives its seq back; a write whose reply was lost keeps it, since the entry may have landed. An
+   output after <code>stream.end</code> is dropped and logged.</li>
+<li><strong>Relay.</strong> The gateway reads with <code>ProtoStreamReader</code> (<code>XREAD</code>, 50 entries, 50 ms block, on the blocking pool).
+   Entries are raw bytes parsed with <code>ParseFromString</code>; a corrupt entry is dropped and logged by id and size; a seq
+   jump is logged as a gap. The read position lives in memory only. Every relay ends with <code>stream.end</code>.</li>
+<li><strong>Reconnect.</strong> If the bidi dies before <code>stream.end</code>, the gateway re-dials the same address with <code>stream.resume</code>;
+    the consumer answers its cursor in <code>seq</code>. A resume unanswered for the handshake timeout is a cut and is
+    re-dialed; after <code>DIGITALKIN_GATEWAY_DIAL_BACK_SILENT_RESUME_REDIALS</code> (1) silent re-dials, the next silent resume
+    delivers the stream from its start. Re-dials wait a uniform 3-5 s within a 300 s window per outage; a consumer
+    that answers re-arms the window. The module is never re-run. <code>FAILED_PRECONDITION</code>, <code>NOT_FOUND</code> and
+    <code>INVALID_ARGUMENT</code> from the consumer are never re-dialed. A dial-back that gives up before <code>stream.end</code> cancels
+    the task with reason <code>grpc_service_error</code> (<code>stream.cancelled</code> + <code>stream.end</code>); a runner that has not reached
+    <code>create_task</code> ends with <code>stream.error</code> <code>MODULE_RUNTIME_ERROR</code> instead. A task read through <code>Stream</code> at that moment
+    runs on for that reader. An idle dial-back (300 s without output) ends with <code>DIAL_BACK_IDLE_TIMEOUT</code> +
+    <code>stream.end</code> and cancels the module.</li>
+<li><strong>Late client.</strong> A consumer may open the gateway's <code>Stream</code> with <code>from_seq</code> to replay or attach. When the session
+    is gone but the Redis stream exists, it is replayed. <code>Stream</code> never starts a task: the first frame's <code>data</code> is
+    dropped. A <code>from_seq</code> past the stream's last seq gives <code>INVALID_ARGUMENT</code> ("seq out of range").</li>
+<li><strong>No multi-turn input.</strong> Follow-up frames from the consumer are logged and dropped.</li>
 </ol>
-<p>Only <code>ConfigSetupModule</code> uses the in-memory session queue. Task output always goes through Redis.</p>
-<h2 id="5-cancel-and-signals">5. Cancel and signals<a class="headerlink" href="#5-cancel-and-signals" title="Permanent link">¤</a></h2>
+<p>Task output always goes through Redis: <code>preload_instance</code> takes the output callback as a required argument. The
+in-memory session queue serves <code>ConfigSetupModule</code> only (source: <code>core/job_manager/single_job_manager.py</code> ·
+<code>SingleJobManager.preload_instance</code>, <code>SingleJobManager.create_config_setup_instance_job</code>).</p>
+<h3 id="32-cancel-flow">3.2 Cancel flow<a class="headerlink" href="#32-cancel-flow" title="Permanent link">¤</a></h3>
 <pre class="mermaid"><code>sequenceDiagram
-    participant C as Client
-    participant G as SendSignal
+    participant C as Caller
+    participant G as GatewayServicer.SendSignal
     participant R as Redis
     participant L as SharedRedisListener
     participant E as TaskExecutor / TaskSession
     participant M as Module
     C-&gt;&gt;G: SendSignal(cancel{task_id}) + x-mission-id
-    G-&gt;&gt;R: EVAL: owner check on idem:{id}, SET cancel:{id} EX 600, PUBLISH signal_ch:{id}
-    G--&gt;&gt;C: success (false if foreign mission, unknown task, or Redis error)
+    G-&gt;&gt;R: EVAL: owner check on idem:{id} · SET cancel:{id} EX 600 · PUBLISH signal_ch:{id}
+    G--&gt;&gt;C: success (false: foreign mission, unknown task, Redis error)
     R--&gt;&gt;L: PSUBSCRIBE signal_ch:* (one per process)
-    L-&gt;&gt;E: dispatch_signal → task.cancel() (repeats suppressed)
-    E-&gt;&gt;E: except CancelledError → _handle_cancel
-    E-&gt;&gt;M: module.stop(reason) → stream.cancelled + stream.end</code></pre>
+    L-&gt;&gt;E: dispatch_signal → task.cancel() (first cancel only)
+    E-&gt;&gt;M: CancelledError → status CANCELLED → stop()
+    M-&gt;&gt;R: stream.cancelled + stream.end</code></pre>
 <ul>
-<li><strong>Ownership.</strong> The Lua script (<code>gateway_servicer.py:503</code>) refuses a cancel when <code>idem:{id}</code> belongs to another mission. Nothing is written then. A cancel without <code>x-mission-id</code> passes unchecked and is logged.</li>
-<li><strong>Unknown task.</strong> Without an idem key the tombstone is still written and <code>success=false</code> is returned. A later <code>StartStream</code> from the same mission honours it.</li>
-<li><strong>Race with startup.</strong> <code>ModuleRunner</code> checks <code>cancel:{id}</code> before preload, after preload, and after <code>run_instance</code>. A hit emits <code>stream.cancelled</code> + <code>stream.end</code>, stops the preloaded instance, or cancels the new task.</li>
-<li><strong>Stop</strong> is a hard cancel; only the recorded <code>CancellationReason</code> differs.</li>
-<li><strong>Invalidate.</strong> <code>SendSignal(invalidate{scope})</code> runs the local cache handler for <code>ALL</code>, <code>CHANNELS</code>, <code>MODELS</code>, <code>SETUP</code>, <code>TOOLS</code> or <code>SHARED</code>. <code>SETUP</code>/<code>TOOLS</code> target the caller's <code>x-setup-id</code>. It then publishes on <code>signal_ch:_global_</code> with an <code>origin</code>; each process skips its own origin.</li>
+<li><strong>One Lua script</strong> (<code>GatewayServicer.SendSignal</code>). It reads <code>idem:{id}</code>. When the task is claimed by another mission
+  than the caller's <code>x-mission-id</code>, it returns at once and writes nothing (<code>success=false</code>). Otherwise it sets
+  <code>cancel:{id}</code> to the caller's mission with <code>EX 600</code> and publishes <code>{action: "cancel", task_id, published_at_ns}</code>. A
+  caller without <code>x-mission-id</code> passes unchecked; the gateway logs it.</li>
+<li><strong>Unknown task.</strong> Without an idem key the tombstone is still written and <code>success=false</code> is returned. A later
+  <code>StartStream</code> for that id honours it, unless the tombstone names another mission (§3.1 step 3).</li>
+<li><strong>Race with startup.</strong> <code>ModuleRunner</code> checks <code>cancel:{id}</code> before preload, after preload and after <code>run_instance</code>. A
+  hit writes <code>stream.cancelled</code> + <code>stream.end</code>, stops the preloaded instance, or cancels the new task.</li>
+<li><strong>Dispatch.</strong> One <code>PSUBSCRIBE signal_ch:*</code> per process (<code>SharedRedisListener</code>, ref-counted, released by
+  <code>SingleJobManager.stop()</code>). Its process id is a UUID, since <code>getpid()</code> is 1 in Docker. An identical consecutive
+  payload for a task is dropped, and only the first cancel of a task lands (<code>pending_signal_action</code>). The loop
+  re-subscribes after an error with a backoff of 0.1 s doubling to 10 s. Cancel latency is logged at DEBUG as
+  <code>[perf] signal_dispatch: e2e_ms=</code> (source: <code>core/task_manager/redis/redis_signal.py</code> · <code>SharedRedisListener</code>).</li>
+<li><strong>Ending.</strong> The <code>CancelledError</code> reaches <code>BaseModule._run_lifecycle</code> (status <code>CANCELLED</code>); <code>start()</code>'s <code>finally</code>
+  calls <code>stop()</code>, which writes <code>stream.cancelled</code> + <code>stream.end</code>. The later <code>TaskSession.cleanup()</code> → <code>stop()</code> is a
+  no-op.</li>
+<li><strong>Stop.</strong> <code>SendSignalRequest</code> is a oneof of <code>cancel</code> and <code>invalidate</code>: there is no stop signal. A <code>stop</code> action
+  published on <code>signal_ch:{id}</code> by another process is handled as a cancel; only the recorded reason differs.</li>
 </ul>
-<h2 id="6-module-lifecycle">6. Module lifecycle<a class="headerlink" href="#6-module-lifecycle" title="Permanent link">¤</a></h2>
+<h3 id="33-module-to-module-flow">3.3 Module-to-module flow<a class="headerlink" href="#33-module-to-module-flow" title="Permanent link">¤</a></h3>
+<p><code>GrpcCommunication.call_module</code> (source: <code>services/communication/grpc_communication.py</code> · <code>GrpcCommunication.call_module</code>):</p>
+<ol>
+<li>Per-target circuit breaker (§6.2): open, or half-open with its probe in flight, fails fast with
+   <code>M2MTargetUnavailable</code>.</li>
+<li>A concurrency slot from <code>M2MCallRegistry</code> (200 calls; wait up to 30 s, then <code>M2MAtCapacityError</code>).</li>
+<li>Backend <code>AssociateTask(parent_task_id)</code> mints the child <code>task_id</code> (5 s per attempt). One <code>x-idempotency-key</code> rides
+   every attempt, so a retried mint names the same sub-task. A call outside a running task is refused before it; a
+   mint no answer confirmed fails the call with <code>TransientServerError</code> before <code>StartStream</code>.</li>
+<li>The call is registered in <code>M2MCallRegistry</code> with its query and an output queue (1024 items).</li>
+<li><code>StartStream</code> on the target, advertising this process's own gateway in <code>x-client-address</code>.</li>
+<li>The target dials back into this process's <code>Stream</code> with <code>stream.init</code>. The gateway sees a known outbound <code>task_id</code>
+   and hands the bidi to <code>M2MCallRegistry.handle_dial_back_receive</code>, which sends the query first, then queues outputs
+   until <code>stream.end</code> or a fatal <code>stream.error</code>.</li>
+<li>A dial-back cut before either keeps the call for <code>DIGITALKIN_M2M_CALL_RESUME_GRACE_S</code> (10 s, twice the target's
+   5 s re-dial backoff cap). The target's re-dial opens with <code>stream.resume</code>; the registry answers with the last <code>seq</code>
+   received. Without a re-dial the call fails with <code>RuntimeError</code>.</li>
+<li>Each output must arrive within <code>DIGITALKIN_M2M_CALL_TIMEOUT_S</code> (120 s, else <code>M2MCallTimeout</code>). A call nobody reads
+   for <code>DIGITALKIN_M2M_CALL_TTL_S</code> (300 s, a lease renewed by every read, heartbeats included) is reaped by a sweeper
+   every 30 s. A cancelled caller, a cut nobody resumed, a silent call and a reaped call send a best-effort
+   <code>SendSignal(cancel)</code> (2 s) to the target.</li>
+</ol>
+<h3 id="34-invalidation-flow">3.4 Invalidation flow<a class="headerlink" href="#34-invalidation-flow" title="Permanent link">¤</a></h3>
+<pre class="mermaid"><code>sequenceDiagram
+    participant C as Caller
+    participant G as GatewayServicer (process A)
+    participant H as Cache handler
+    participant R as Redis
+    participant L as SharedRedisListener (every process)
+    C-&gt;&gt;G: SendSignal(invalidate{scope}) + x-setup-id
+    G-&gt;&gt;H: _handle_cache_invalidation(scope, setup_id)
+    G-&gt;&gt;R: PUBLISH signal_ch:_global_ {action, setup_id, origin}
+    G--&gt;&gt;C: success=true
+    R--&gt;&gt;L: pmessage (process A skips its own origin)
+    L-&gt;&gt;H: same handler in each other process</code></pre>
+<p><code>SendSignal(invalidate)</code> runs the local handler, then publishes on <code>signal_ch:_global_</code> tagged with this process's id.
+Every other process runs the same handler; the sender skips its own message. A failed publish leaves the
+invalidation local and still answers <code>success=true</code> (source: <code>grpc_servers/module_server.py</code> ·
+<code>ModuleServer._handle_cache_invalidation</code>).</p>
+<table>
+<thead>
+<tr>
+<th>Scope</th>
+<th>Effect in each process</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>CHANNELS</code></td>
+<td>Closes every cached outbound channel: in-flight backend calls and dial-back streams on them are cut (a cut dial-back is re-dialed, §3.1 step 10). Clears stubs and client circuit breakers</td>
+</tr>
+<tr>
+<td><code>MODELS</code></td>
+<td>Clears the <code>SetupModel</code> clean-model cache</td>
+</tr>
+<tr>
+<td><code>SETUP</code></td>
+<td>Drops the setup cache entry and in-flight resolution of <code>x-setup-id</code>; without it, skipped with a warning</td>
+</tr>
+<tr>
+<td><code>TOOLS</code></td>
+<td>Drops the tool cache entry of <code>x-setup-id</code>; without it, skipped with a warning</td>
+</tr>
+<tr>
+<td><code>SHARED</code></td>
+<td><code>clear_shared()</code>: new instances get an empty <code>context.shared</code>; running tasks keep the old dict</td>
+</tr>
+<tr>
+<td><code>ALL</code></td>
+<td>The whole setup and tool caches, then <code>SHARED</code>, <code>MODELS</code> and <code>CHANNELS</code></td>
+</tr>
+</tbody>
+</table>
+<h2 id="4-lifecycle-capacity-and-shutdown">4. Lifecycle, capacity and shutdown<a class="headerlink" href="#4-lifecycle-capacity-and-shutdown" title="Permanent link">¤</a></h2>
+<h3 id="41-module-lifecycle">4.1 Module lifecycle<a class="headerlink" href="#41-module-lifecycle" title="Permanent link">¤</a></h3>
+<table>
+<thead>
+<tr>
+<th>Step</th>
+<th>What happens</th>
+<th>Source</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>prepare(setup, callback)</code></td>
+<td>Idempotent. Sets <code>callbacks.send_message</code>; archetypes only: builds the tool cache and <code>rehydrate_loaded_tools()</code>; then <code>initialize()</code>, then <code>init_handlers()</code></td>
+<td><code>modules/_base_module.py</code> · <code>BaseModule.prepare</code></td>
+</tr>
+<tr>
+<td><code>start(input, setup, callback)</code></td>
+<td><code>prepare()</code>, then <code>run()</code> dispatching on <code>input.root.protocol</code> to a <code>TriggerHandler</code>; <code>stop()</code> in <code>finally</code></td>
+<td><code>modules/_base_module.py</code> · <code>BaseModule.start</code></td>
+</tr>
+<tr>
+<td><code>stop(cancel_reason)</code></td>
+<td>Idempotent. <code>cleanup()</code>, flush of file history and parked costs, then <code>stream.cancelled</code> when cancelled, and <code>stream.end</code>. No <code>stream.end</code> when <code>send_message</code> was never set (config setup)</td>
+<td><code>modules/_base_module.py</code> · <code>BaseModule.stop</code></td>
+</tr>
+</tbody>
+</table>
+<p><code>TaskSession.cleanup()</code> calls <code>module.stop()</code> before <code>context.cleanup()</code>; a second <code>stop()</code> is a no-op.</p>
+<h3 id="42-statuses">4.2 Statuses<a class="headerlink" href="#42-statuses" title="Permanent link">¤</a></h3>
+<p><code>ModuleStatus</code>: <code>CREATED</code>, <code>STARTING</code>, <code>RUNNING</code>, <code>STOPPING</code>, <code>STOPPED</code>, <code>FAILED</code>, <code>CANCELLED</code>, <code>NOT_FOUND</code>. On the
+run path: a run that ends goes <code>CREATED → STOPPING → STOPPED</code>; a cancel sets <code>CANCELLED</code>, which <code>stop()</code> moves to
+<code>STOPPING</code>, then <code>STOPPED</code>; a failure sets <code>FAILED</code>, which <code>stop()</code> keeps. <code>STARTING</code> is never set. <code>RUNNING</code> is set
+only by <code>start_config_setup</code> (source: <code>modules/_base_module.py</code> · <code>BaseModule._run_lifecycle</code>, <code>BaseModule.stop</code>).
+Task status lives in <code>TaskSession</code>: <code>pending → running → completed | cancelled | failed</code>.</p>
+<h3 id="43-task-slots-and-the-admission-queue">4.3 Task slots and the admission queue<a class="headerlink" href="#43-task-slots-and-the-admission-queue" title="Permanent link">¤</a></h3>
+<table>
+<thead>
+<tr>
+<th>Limit (per process)</th>
+<th>Default</th>
+<th>At the limit</th>
+<th>Source</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Task slots</td>
+<td>500 (<code>DIGITALKIN_TASK_MANAGER_MAX_CONCURRENT_TASKS</code>)</td>
+<td>The task waits for a slot (queue mode)</td>
+<td><code>core/task_manager/base_task_manager.py</code> · <code>BaseTaskManager.__init__</code></td>
+</tr>
+<tr>
+<td>Admission gate</td>
+<td>slots + 5000 (<code>..._MAX_QUEUED_TASKS</code>)</td>
+<td>Waits 5 s (<code>..._ADMISSION_TIMEOUT</code>), then <code>RuntimeError</code> "System at full capacity"</td>
+<td><code>core/task_manager/base_task_manager.py</code> · <code>BaseTaskManager._acquire_with_queue</code></td>
+</tr>
+<tr>
+<td>Queue wait</td>
+<td>600 s (<code>..._QUEUE_SLOT_TIMEOUT</code>)</td>
+<td><code>RuntimeError</code> "Queued task waited … for execution slot, giving up"</td>
+<td><code>core/task_manager/base_task_manager.py</code> · <code>BaseTaskManager._acquire_with_queue</code></td>
+</tr>
+<tr>
+<td>Legacy mode (<code>MAX_QUEUED_TASKS=0</code>)</td>
+<td>one wait of 30 s (<code>..._TASK_WAIT_TIMEOUT</code>)</td>
+<td><code>RuntimeError</code> "Maximum concurrent tasks … reached"</td>
+<td><code>core/task_manager/base_task_manager.py</code> · <code>BaseTaskManager._acquire_direct</code></td>
+</tr>
+<tr>
+<td>After shutdown</td>
+<td>—</td>
+<td><code>RuntimeError</code> "Task manager is shut down"</td>
+<td><code>core/task_manager/base_task_manager.py</code> · <code>BaseTaskManager._acquire_task_slot</code></td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li>Admission runs in <code>create_task</code>, after <code>StartStream</code> returned, the dial-back got the query and the module was
+  preloaded. A queued task holds its preloaded module, its <code>ModuleRunner</code> coroutine and its outbound dial-back bidi. It
+  holds no inbound RPC, so <code>SERVER_MAX_CONCURRENT_RPCS</code> does not bound the queue.</li>
+<li>A refusal or a queue timeout surfaces as <code>stream.error</code> <code>MODULE_RUNTIME_ERROR</code> + <code>stream.end</code>, and the preloaded
+  instance is stopped (source: <code>core/task_manager/module_runner.py</code> · <code>ModuleRunner.run</code>).</li>
+<li>Waiters get slots in FIFO order. Completion releases the slot and the gate in the shielded <code>_cleanup_task</code>.</li>
+<li>Sizing rule: <code>QUEUE_SLOT_TIMEOUT</code> must cover (queue depth / slots) × task duration, or deep queues time out. A
+  queued dial-back task beats while it waits (§3.1 step 7), so the 300 s dial-back idle timeout does not end it.</li>
+<li>Fewer than 20 % free slots logs a warning. Config-setup sessions (<code>ConfigSetupModule</code>) take no slot; a config setup that does not answer within
+  <code>DIGITALKIN_JOB_MANAGER_CONFIG_SETUP_TIMEOUT</code> (30 s) returns <code>DEADLINE_EXCEEDED</code> (source:
+  <code>core/job_manager/single_job_manager.py</code> · <code>SingleJobManager</code>).</li>
+</ul>
+<h3 id="44-shutdown-order">4.4 Shutdown order<a class="headerlink" href="#44-shutdown-order" title="Permanent link">¤</a></h3>
+<p><code>ModuleServer.stop_async(grace)</code> (source: <code>grpc_servers/module_server.py</code> · <code>ModuleServer.stop_async</code>):</p>
 <table>
 <thead>
 <tr>
@@ -1784,251 +2978,726 @@ That process embeds its own gateway, so there is no standalone gateway process. 
 </thead>
 <tbody>
 <tr>
-<td><code>prepare(setup, callback)</code></td>
-<td>Idempotent. Sets <code>callbacks.send_message</code> → builds the tool cache (archetypes only) → <code>rehydrate_loaded_tools()</code> → <code>initialize()</code> → <code>init_handlers()</code></td>
+<td>1. Health</td>
+<td><code>NOT_SERVING</code></td>
 </tr>
 <tr>
-<td><code>start(input, setup, callback)</code></td>
-<td><code>prepare()</code>, then <code>run()</code> dispatching on <code>input.root.protocol</code> to a <code>TriggerHandler</code>; <code>stop()</code> in <code>finally</code></td>
+<td>2. Registry</td>
+<td><code>deregister()</code>: logs only; the entry stays until the registry expires it</td>
 </tr>
 <tr>
-<td><code>stop(cancel_reason)</code></td>
-<td>Idempotent. <code>cleanup()</code>, then <code>stream.cancelled</code> (if cancelled) and always <code>stream.end</code></td>
+<td>3. Server stop</td>
+<td>No new RPC. <code>grace</code> defaults to <code>None</code>: in-flight inbound RPCs (a late-client <code>Stream</code>, a <code>ConfigSetupModule</code>) are aborted at once; a number gives them that many seconds</td>
+</tr>
+<tr>
+<td>4. <code>job_manager.stop()</code></td>
+<td>Stops the cost-outbox recovery; marks every task <code>shutdown</code>; for all tasks in parallel, publishes a cancel, waits up to 10 s, force-cancels, waits up to 10 s more; a task still running is abandoned and logged. New admissions are refused. Then releases the shared Redis listener</td>
+</tr>
+<tr>
+<td>5. Gateway stop</td>
+<td>Cancels the M2M sweeper and open resume windows; <code>StreamRegistry</code> cancels the dial-back tasks and tears down remaining sessions</td>
+</tr>
+<tr>
+<td>6. <code>module_servicer.shutdown()</code></td>
+<td>Closes the <code>GrpcSetup</code> and <code>GrpcUserProfile</code> channels, the servicer's <code>RedisClient</code> and the registry cache channel; clears the setup, tool and model caches</td>
+</tr>
+<tr>
+<td>7. Gateway Redis</td>
+<td>Closes the gateway's <code>RedisClient</code></td>
+</tr>
+<tr>
+<td>8. Shared state</td>
+<td><code>clear_shared()</code></td>
+</tr>
+<tr>
+<td>9. Registry client</td>
+<td>Closed</td>
+</tr>
+<tr>
+<td>10. Channels</td>
+<td><code>close_all_cached_channels()</code>: every outbound channel closed, circuit breakers cleared</td>
 </tr>
 </tbody>
 </table>
-<p><code>TaskSession.cleanup()</code> calls <code>module.stop()</code> before <code>context.cleanup()</code>; a second <code>stop()</code> is a no-op.</p>
-<p><code>ModuleStatus</code> values: <code>CREATED, STARTING, RUNNING, STOPPING, STOPPED, FAILED, CANCELLED, NOT_FOUND</code>.
-On the run path the module goes <code>CREATED → STOPPING → STOPPED</code>, or ends in <code>CANCELLED</code>/<code>FAILED</code>.
-<code>STARTING</code> is never assigned. <code>RUNNING</code> is only set by <code>start_config_setup</code>. Task-level status lives in <code>TaskSession</code> (<code>pending → running → completed | cancelled | failed</code>).</p>
-<h2 id="7-concurrency-and-admission-per-process">7. Concurrency and admission (per process)<a class="headerlink" href="#7-concurrency-and-admission-per-process" title="Permanent link">¤</a></h2>
-<table>
-<thead>
-<tr>
-<th>Limit</th>
-<th>Default</th>
-<th>Behaviour</th>
-</tr>
-</thead>
-<tbody>
-<tr>
-<td>gRPC max concurrent RPCs</td>
-<td><code>cpu_count × 200</code></td>
-<td>Server-level gate (<code>SERVER_MAX_CONCURRENT_RPCS</code>)</td>
-</tr>
-<tr>
-<td>Gateway sessions</td>
-<td>20000</td>
-<td><code>StreamRegistry</code> refuses <code>StartStream</code> at the cap</td>
-</tr>
-<tr>
-<td>Task slots</td>
-<td><code>max_concurrent_tasks</code> 500</td>
-<td><code>asyncio.Semaphore</code>; tasks run when they hold one</td>
-</tr>
-<tr>
-<td>Admission gate</td>
-<td>slots + <code>max_queued_tasks</code> 5000</td>
-<td>Wait <code>admission_timeout</code> 5 s, then reject</td>
-</tr>
-<tr>
-<td>Queue wait</td>
-<td><code>queue_slot_timeout</code> 600 s</td>
-<td>Admitted task waits this long for a slot</td>
-</tr>
-<tr>
-<td>Legacy mode</td>
-<td><code>max_queued_tasks=0</code></td>
-<td>Single slot wait of <code>task_wait_timeout</code> 30 s</td>
-</tr>
-<tr>
-<td>Signal listener</td>
-<td>10000 tasks</td>
-<td><code>DIGITALKIN_SIGNAL_MAX_TASKS</code></td>
-</tr>
-<tr>
-<td>M2M outbound calls</td>
-<td>200</td>
-<td><code>DIGITALKIN_M2M_CALL_MAX_CONCURRENT</code></td>
-</tr>
-</tbody>
-</table>
-<p>Task-manager variables use the <code>DIGITALKIN_TASK_MANAGER_</code> prefix (<code>models/settings/task_manager.py</code>).</p>
-<p><strong>Redis split pools.</strong> <code>RedisClient</code> opens two pools on the same URL (<code>DIGITALKIN_REDIS_POOL_SIZE</code> 2000, split 50/50 unless <code>POOL_SIZE_DEFAULT</code>/<code>POOL_SIZE_BLOCKING</code> are set).
-A blocking <code>XREAD</code> holds its connection for the block time. On a shared pool, readers would starve <code>XADD</code>, <code>PUBLISH</code> and pipelines.
-The blocking pool retries reads (3, idempotent); the write pool never retries, so an <code>XADD</code> is never duplicated.
-Both pools use raw bytes, a 15 s connection health check, and are pinged at gateway start; the gateway refuses to start if Redis is unreachable.</p>
-<h2 id="8-module-to-module-calls">8. Module-to-module calls<a class="headerlink" href="#8-module-to-module-calls" title="Permanent link">¤</a></h2>
-<p><code>GrpcCommunication.call_module</code> (<code>services/communication/grpc_communication.py:337</code>):</p>
-<ol>
-<li>Per-target circuit breaker (<code>DIGITALKIN_M2M_CALL_BREAKER_*</code>): open → fail fast.</li>
-<li>Concurrency slot from <code>M2MCallRegistry</code> (wait <code>CALL_ACQUIRE_TIMEOUT_S</code>, 30 s).</li>
-<li>Backend <code>AssociateTask(parent_task_id)</code> mints the child <code>task_id</code>. One <code>x-idempotency-key</code> per call rides every
-   attempt, so a retried mint names the same sub-task. A call outside a running task is refused before it; a mint no
-   answer confirmed fails the call with <code>TransientServerError</code> before <code>StartStream</code>.</li>
-<li>The call is registered in <code>M2MCallRegistry</code> with the query and an output queue.</li>
-<li><code>StartStream</code> on the target, advertising this process's own gateway in <code>x-client-address</code>.</li>
-<li>The target dials back into this process's <code>Stream</code> with <code>stream.init</code>. The gateway sees a known outbound <code>task_id</code> and hands the bidi to <code>M2MCallRegistry.handle_dial_back_receive</code>. It sends the cached query first, then queues outputs until <code>stream.end</code> or a fatal <code>stream.error</code>.</li>
-<li>A dial-back cut before either keeps the call for <code>CALL_RESUME_GRACE_S</code> (10 s, twice the target's 5 s re-dial backoff cap). The target's re-dial opens with <code>stream.resume</code>; the registry answers with the last <code>seq</code> received and queues the rest. A later end of the replaced leg is ignored. Without a re-dial the call fails with <code>RuntimeError</code>.</li>
-<li>Each output must arrive within <code>CALL_TIMEOUT_S</code> (120 s). A cancelled caller, a cut nobody resumed, a call silent past <code>CALL_TIMEOUT_S</code> and a call with no reader for <code>CALL_TTL_S</code> (a lease renewed by every output the caller reads, heartbeats included) send a best-effort <code>SendSignal(cancel)</code> to the target, so its task does not run on orphaned.</li>
-</ol>
-<h2 id="9-redis-keys">9. Redis keys<a class="headerlink" href="#9-redis-keys" title="Permanent link">¤</a></h2>
+<p>The SDK installs no <code>SIGTERM</code> handler and no caller in <code>src/</code> passes a <code>grace</code>: the host process decides both.</p>
+<h2 id="5-redis">5. Redis<a class="headerlink" href="#5-redis" title="Permanent link">¤</a></h2>
+<h3 id="51-keys">5.1 Keys<a class="headerlink" href="#51-keys" title="Permanent link">¤</a></h3>
 <table>
 <thead>
 <tr>
 <th>Key</th>
-<th>Type</th>
+<th>Type and value</th>
 <th>Written by</th>
-<th>TTL (default)</th>
-<th>Purpose</th>
+<th>TTL</th>
+<th>Notes</th>
+<th>Source</th>
 </tr>
 </thead>
 <tbody>
 <tr>
 <td><code>task:{id}:stream</code></td>
-<td>Stream: <code>{pb, seq}</code> entries, final <code>{eos: true}</code></td>
-<td><code>StartStream</code> (seed), <code>ModuleRunner._on_output</code>, <code>_emit_fatal_to_redis</code> (<code>stream.error</code> at the next seq + EOS, one script)</td>
-<td>600 s sliding, re-armed per output; 360 s after EOS</td>
-<td>Task output; <code>MAXLEN ~1000</code> (approximate)</td>
+<td>Stream of <code>{pb, seq}</code> entries, last entry <code>{eos: true}</code></td>
+<td><code>StartStream</code> seed (<code>stream.start</code>, seq 0); <code>ModuleRunner._on_output</code> (one entry per output); <code>_emit_fatal_to_redis</code> (<code>stream.error</code> at the next seq + EOS, one script)</td>
+<td>600 s from the seed, re-armed by every output; 360 s after EOS</td>
+<td><code>MAXLEN ~1000</code> (approximate) on per-output <code>XADD</code> only; the seed, EOS and fatal writes trim nothing, and the seed entry is trimmed with the head like any other</td>
+<td><code>grpc_servers/gateway_servicer.py</code> · <code>GatewayServicer.StartStream</code>; <code>core/task_manager/module_runner.py</code> · <code>ModuleRunner.run</code></td>
 </tr>
 <tr>
 <td><code>idem:{id}</code></td>
 <td>String <code>{process_id}\|{mission_id}</code></td>
-<td><code>RedisIdempotency.claim</code> (Lua)</td>
-<td>3600 s, re-armed per output; 360 s after EOS</td>
-<td>At-most-once start; cancel ownership</td>
+<td><code>RedisIdempotency.claim</code> (Lua: set only when absent)</td>
+<td>3600 s, re-armed by every output; 360 s after EOS or a fatal error</td>
+<td>Deleted when the registry is full, the seed fails, <code>StartStream</code> is cut, or the dial fails before the runner starts</td>
+<td><code>core/task_manager/redis/redis_idempotency.py</code> · <code>RedisIdempotency.claim</code></td>
 </tr>
 <tr>
 <td><code>cancel:{id}</code></td>
-<td>String (caller mission id)</td>
+<td>String: caller mission (empty without <code>x-mission-id</code>)</td>
 <td><code>SendSignal</code> (Lua)</td>
-<td><code>EX 600</code></td>
-<td>Tombstone for cancels before/around registration</td>
+<td>600 s (<code>DIGITALKIN_GATEWAY_STREAM_REDIS_STREAM_INITIAL_TTL</code>)</td>
+<td><code>StartStream</code> deletes a tombstone of another mission</td>
+<td><code>grpc_servers/gateway_servicer.py</code> · <code>GatewayServicer.SendSignal</code></td>
 </tr>
 <tr>
 <td><code>signal_ch:{id}</code></td>
-<td>Pub/sub channel</td>
-<td><code>SendSignal</code></td>
+<td>Pub/sub, JSON with <code>action: "cancel"</code> and <code>task_id</code> (<code>SendSignal</code> adds <code>published_at_ns</code>)</td>
+<td><code>SendSignal</code>; <code>RedisTaskManager.send_signal</code> (task-manager cancels, shutdown)</td>
 <td>—</td>
-<td>Cancel delivery</td>
+<td>Received by every process (<code>PSUBSCRIBE signal_ch:*</code>)</td>
+<td><code>services/task_manager/redis_task_manager.py</code> · <code>RedisTaskManager.send_signal</code></td>
 </tr>
 <tr>
 <td><code>signal_ch:_global_</code></td>
-<td>Pub/sub channel</td>
+<td>Pub/sub, JSON <code>{action: "invalidate_&lt;scope&gt;", setup_id, published_at_ns, origin}</code></td>
 <td><code>SendSignal(invalidate)</code></td>
 <td>—</td>
-<td>Cache-invalidation fan-out</td>
+<td>The sender skips its own <code>origin</code></td>
+<td><code>grpc_servers/gateway_servicer.py</code> · <code>GatewayServicer.SendSignal</code></td>
 </tr>
 <tr>
 <td><code>outbox:cost</code></td>
-<td>Hash: idempotency key → parked cost (request, first-send task ids, config)</td>
-<td><code>GrpcCost</code> on an unconfirmed <code>CreateCost</code> (<code>RedisOutbox.keep</code>)</td>
+<td>Hash: idempotency key → unconfirmed cost</td>
+<td><code>RedisOutbox.keep</code> (from <code>GrpcCost</code>)</td>
 <td>604800 s from the last write</td>
-<td>Unconfirmed costs; resent by the next <code>SingleJobManager.start()</code>, billed only while their task is still live</td>
+<td>Resent by the next <code>SingleJobManager.start()</code>; see <a href="../operations/">Operations</a></td>
+<td><code>core/task_manager/redis/redis_outbox.py</code> · <code>RedisOutbox.keep</code></td>
 </tr>
 <tr>
 <td><code>outbox:dead:cost</code></td>
-<td>Hash: idempotency key → entry, refusal, time</td>
+<td>Hash: idempotency key → <code>{entry, reason, at}</code></td>
 <td><code>RedisOutbox.bury</code></td>
 <td>604800 s from the last write</td>
-<td>Costs refused for good; billing reconciliation</td>
+<td>Costs refused for good, for billing reconciliation</td>
+<td><code>core/task_manager/redis/redis_outbox.py</code> · <code>RedisOutbox.bury</code></td>
 </tr>
 </tbody>
 </table>
-<p>TTLs come from <code>DIGITALKIN_GATEWAY_STREAM_REDIS_STREAM_INITIAL_TTL</code>, <code>_REDIS_STREAM_TTL</code>, <code>_REDIS_STREAM_MAXLEN</code>, <code>DIGITALKIN_REDIS_IDEM_TTL</code> and <code>DIGITALKIN_REDIS_OUTBOX_TTL</code>; see <a href="../operations/#durable-outbox">Durable outbox</a>.
-The idem key is released when a dial fails before the runner starts, or when the registry is full, so the task can be retried.</p>
-<h2 id="10-resilience">10. Resilience<a class="headerlink" href="#10-resilience" title="Permanent link">¤</a></h2>
+<p>TTL variables: <code>DIGITALKIN_GATEWAY_STREAM_REDIS_STREAM_INITIAL_TTL</code> (600), <code>DIGITALKIN_GATEWAY_STREAM_REDIS_STREAM_TTL</code>
+(360), <code>DIGITALKIN_GATEWAY_STREAM_REDIS_STREAM_MAXLEN</code> (1000), <code>DIGITALKIN_REDIS_IDEM_TTL</code> (3600),
+<code>DIGITALKIN_REDIS_OUTBOX_TTL</code> (604800).</p>
+<h3 id="52-two-clients-per-process">5.2 Two clients per process<a class="headerlink" href="#52-two-clients-per-process" title="Permanent link">¤</a></h3>
 <table>
 <thead>
 <tr>
-<th>Mechanism</th>
-<th>Where</th>
-<th>Defaults / variables</th>
+<th>Client</th>
+<th>Created in</th>
+<th>Used by</th>
+<th>Source</th>
 </tr>
 </thead>
 <tbody>
 <tr>
-<td>App-level retry</td>
-<td><code>GrpcClientWrapper.exec_grpc_query</code></td>
-<td>Retries <code>UNAVAILABLE</code>, <code>INTERNAL</code>, <code>DEADLINE_EXCEEDED</code>; <code>CLIENT_MAX_RETRIES</code> 2, <code>CLIENT_BACKOFF_BASE_MS</code> 50 (doubling), <code>CLIENT_TIMEOUT</code> 30 s</td>
+<td>Gateway client</td>
+<td><code>ModuleServer._register_gateway_servicer</code></td>
+<td><code>GatewayServicer</code> (claim, seed, cancel and invalidation scripts, <code>XREAD</code> relay) and <code>ModuleRunner</code> (output pipelines, tombstone checks)</td>
+<td><code>grpc_servers/module_server.py</code> · <code>ModuleServer._register_gateway_servicer</code></td>
 </tr>
 <tr>
-<td>Channel retry (gRPC core)</td>
-<td>Channel service config</td>
-<td><strong>Off</strong>: <code>CLIENT_GRPC_OPTIONS_ENABLE_RETRIES=false</code>; <code>CLIENT_GRPC_RETRY_*</code> apply only when enabled</td>
-</tr>
-<tr>
-<td>Idempotent writes</td>
-<td>every unary call; <code>CreateCost</code>, <code>AssociateTask</code> check the answer</td>
-<td>One <code>x-idempotency-key</code> per call on every attempt; <code>TransientServerError</code> when no answer confirmed a call; an unconfirmed cost is parked and resent under its key and task ids, before <code>stream.end</code> and at <code>close()</code> (see <code>operations.md</code>)</td>
-</tr>
-<tr>
-<td>Circuit breaker</td>
-<td>Per service, inside <code>exec_grpc_query</code></td>
-<td><code>CLIENT_CIRCUIT_BREAKER_FAIL_MAX</code> 5, <code>CLIENT_CIRCUIT_BREAKER_RESET_TIMEOUT</code> 30 s; <code>UNKNOWN</code> also counts as a failure, <code>RESOURCE_EXHAUSTED</code> is an answer (storage quota)</td>
-</tr>
-<tr>
-<td>M2M breaker</td>
-<td>Per target <code>host:port</code></td>
-<td><code>DIGITALKIN_M2M_CALL_BREAKER_FAIL_MAX</code> 5, <code>_RESET_TIMEOUT_S</code> 30 s</td>
-</tr>
-<tr>
-<td>Bulkhead</td>
-<td><code>core/resilience/bulkhead.py</code></td>
-<td><code>DIGITALKIN_BULKHEAD_DEFAULT_MAX</code> 50, <code>DIGITALKIN_BULKHEAD_TIMEOUT</code> 2 s, <code>DIGITALKIN_BULKHEAD_&lt;SERVICE&gt;_MAX</code>; no call path acquires it today</td>
-</tr>
-<tr>
-<td>In-band errors</td>
-<td>Gateway <code>Stream</code></td>
-<td>Never aborts; a fatal error is <code>stream.error{code, fatal: true}</code> + <code>stream.end</code></td>
-</tr>
-<tr>
-<td>Idle guards</td>
-<td>Gateway reader / dial-back</td>
-<td><code>STREAM_IDLE_TIMEOUT</code> after <code>read_idle_timeout_s</code> 300 s; dial-back idle 300 s, lifetime 3600 s</td>
+<td>Servicer client</td>
+<td><code>ModuleServicer.__init__</code></td>
+<td><code>SingleJobManager</code>: <code>RedisTaskManager</code> and its <code>SharedRedisListener</code> (<code>PSUBSCRIBE</code>, <code>PUBLISH</code>), <code>RedisOutbox</code></td>
+<td><code>grpc_servers/module_servicer.py</code> · <code>ModuleServicer.__init__</code></td>
 </tr>
 </tbody>
 </table>
-<p><code>StreamErrorCode</code> (<code>models/grpc_servers/stream_error_codes.py</code>): <code>DIAL_BACK_UNREACHABLE</code>, <code>DIAL_BACK_RPC_ERROR</code>, <code>DIAL_BACK_INTERNAL</code>, <code>DIAL_BACK_NO_QUERY</code>, <code>DIAL_BACK_IDLE_TIMEOUT</code>, <code>STREAM_IDLE_TIMEOUT</code>, <code>REDIS_UNAVAILABLE</code>, <code>MODULE_RUNTIME_ERROR</code>, <code>INPUT_VALIDATION_ERROR</code>, <code>SETUP_VALIDATION_ERROR</code>, <code>SETUP_ACCESS_DENIED</code>, <code>INVALID_ARGUMENT</code>, <code>NOT_FOUND</code> (also a setup the setup service does not know), <code>SETUP_ACCESS_CHECK_FAILED</code> (the user-profile service failed the setup access check). <code>BACKPRESSURE_TIMEOUT</code> is never a <code>stream.error</code>: it names the retryable <code>ToolError</code> <code>SingleJobManager.add_to_queue</code> raises when its in-memory queue stays full past <code>DIGITALKIN_JOB_MANAGER_BACKPRESSURE_TIMEOUT</code> under the <code>block</code> strategy (a <code>preload_instance</code> without a callback only; the dial-back path writes to Redis and config setup puts on its queue directly).</p>
-<p><strong>Shutdown order</strong> (<code>ModuleServer.stop_async</code>): health <code>NOT_SERVING</code> → deregister → server stop within <code>grace</code> → <code>job_manager.stop()</code> (cancels tasks) → gateway stop → Redis client close → registry close → channels close.</p>
-<h2 id="11-design-trade-offs">11. Design trade-offs<a class="headerlink" href="#11-design-trade-offs" title="Permanent link">¤</a></h2>
+<p>Each <code>RedisClient</code> opens two pools on the same URL, each half of <code>DIGITALKIN_REDIS_POOL_SIZE</code> (2000) unless
+<code>DIGITALKIN_REDIS_POOL_SIZE_DEFAULT</code> / <code>_POOL_SIZE_BLOCKING</code> are set. A process can therefore hold up to
+2 × <code>POOL_SIZE</code> connections. Past a pool's size, redis-py raises <code>ConnectionError</code> "Too many connections".</p>
+<table>
+<thead>
+<tr>
+<th>Pool</th>
+<th>Commands</th>
+<th>Retries</th>
+<th>Source</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Default</td>
+<td><code>XADD</code>, pipelines, <code>EVAL</code>, <code>PUBLISH</code>, <code>EXISTS</code>, pub/sub</td>
+<td>None: a retried <code>XADD</code> would duplicate a frame</td>
+<td><code>core/task_manager/redis/redis_client.py</code> · <code>RedisClient.__init__</code></td>
+</tr>
+<tr>
+<td>Blocking</td>
+<td><code>XREAD</code></td>
+<td>3 (<code>DIGITALKIN_REDIS_BLOCKING_READ_RETRIES</code>), exponential 0.01-0.5 s, on connection and timeout errors</td>
+<td><code>core/task_manager/redis/redis_client.py</code> · <code>RedisClient.__init__</code></td>
+</tr>
+</tbody>
+</table>
+<p>Both pools return raw bytes, use a 15 s socket timeout and a 15 s connection health check. At gateway start both
+pools of the gateway client are pinged (5 s); a failure raises <code>RedisUnreachableError</code> and the server does not start
+(source: <code>grpc_servers/gateway_servicer.py</code> · <code>GatewayServicer.start</code>).</p>
+<h2 id="6-resilience">6. Resilience<a class="headerlink" href="#6-resilience" title="Permanent link">¤</a></h2>
+<h3 id="61-outbound-grpc-calls">6.1 Outbound gRPC calls<a class="headerlink" href="#61-outbound-grpc-calls" title="Permanent link">¤</a></h3>
+<table>
+<thead>
+<tr>
+<th>Layer</th>
+<th>Behaviour</th>
+<th>Source</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Channel retry (gRPC core)</td>
+<td><strong>Off.</strong> On only with <code>CLIENT_GRPC_OPTIONS_ENABLE_RETRIES=true</code>: 5 attempts, 0.1-10 s, ×2 (<code>CLIENT_GRPC_RETRY_*</code>)</td>
+<td><code>models/settings/client/grpc.py</code> · <code>GrpcClientSettings</code></td>
+</tr>
+<tr>
+<td><code>exec_grpc_query</code> (unary)</td>
+<td>2 retries (<code>CLIENT_MAX_RETRIES</code>), 50 ms then 100 ms (<code>CLIENT_BACKOFF_BASE_MS</code>), on <code>UNAVAILABLE</code>, <code>INTERNAL</code>, <code>DEADLINE_EXCEEDED</code>. <code>CLIENT_TIMEOUT</code> (30 s) applies per attempt, so a call can last 3 × 30 s + 0.15 s. One <code>x-idempotency-key</code> per call rides every attempt</td>
+<td><code>grpc_servers/utils/grpc_client_wrapper.py</code> · <code>GrpcClientWrapper.exec_grpc_query</code></td>
+</tr>
+<tr>
+<td>Final errors</td>
+<td>Retryable codes after the last attempt: <code>TransientServerError</code>; <code>PERMISSION_DENIED</code>: <code>PermissionDeniedError</code>; any other status: <code>ServerError</code></td>
+<td><code>grpc_servers/utils/grpc_client_wrapper.py</code> · <code>GrpcClientWrapper.exec_grpc_query</code></td>
+</tr>
+<tr>
+<td>Streams</td>
+<td>Retried only before the first frame; a client stream never; an upload (300 s, <code>CLIENT_UPLOAD_TIMEOUT</code>) is never resent</td>
+<td><code>grpc_servers/utils/grpc_client_wrapper.py</code> · <code>GrpcClientWrapper.exec_grpc_stream</code></td>
+</tr>
+<tr>
+<td><code>GrpcGraph</code></td>
+<td>Retries <code>UNAVAILABLE</code> only; <code>CLIENT_TIMEOUT</code> is one budget for the whole call, retries included; streams 300 s</td>
+<td><code>services/graph/grpc_graph.py</code> · <code>GrpcGraph</code></td>
+</tr>
+<tr>
+<td>Schema reads of another module</td>
+<td><code>get_module_schemas</code>, <code>get_module_config_schema</code>: sent once, no breaker</td>
+<td><code>services/communication/grpc_communication.py</code> · <code>GrpcCommunication.get_module_schemas</code></td>
+</tr>
+</tbody>
+</table>
+<h3 id="62-circuit-breakers">6.2 Circuit breakers<a class="headerlink" href="#62-circuit-breakers" title="Permanent link">¤</a></h3>
+<p><strong>Client breaker</strong>, one per <code>service_name</code> (so <code>GrpcSecret</code> and <code>GrpcUserProfile</code> share <code>UserProfileService</code>). It
+opens after 5 consecutive failures (<code>CLIENT_CIRCUIT_BREAKER_FAIL_MAX</code>) and lets one probe through after 30 s
+(<code>CLIENT_CIRCUIT_BREAKER_RESET_TIMEOUT</code>). Failures are <code>UNAVAILABLE</code>, <code>INTERNAL</code>, <code>DEADLINE_EXCEEDED</code> and <code>UNKNOWN</code>
+(<code>GrpcGraph</code>: <code>UNAVAILABLE</code>, <code>UNKNOWN</code>, <code>INTERNAL</code>). Any other status, <code>RESOURCE_EXHAUSTED</code> (a storage quota) and
+<code>PERMISSION_DENIED</code> included, counts as an answer. It counts one outcome per call, not per attempt. An open circuit
+raises <code>TransientServerError</code> without a call. It also guards <code>exec_grpc_stream</code> and <code>exec_grpc_client_stream</code>
+(source: <code>grpc_servers/utils/circuit_breaker.py</code> · <code>CircuitBreaker</code>).</p>
+<p><strong>Epoch rule.</strong> Every state change bumps the breaker's epoch. A call reads the epoch when it is admitted and records
+its outcome with it. An outcome of an older epoch is ignored: a reply landing after the circuit opened does not close
+it; only the half-open probe does. An outcome recorded without an epoch always counts.</p>
+<p><strong>M2M breaker</strong>, one per target <code>host:port</code> (<code>DIGITALKIN_M2M_CALL_BREAKER_FAIL_MAX</code> 5,
+<code>DIGITALKIN_M2M_CALL_BREAKER_RESET_TIMEOUT_S</code> 30 s), kept for the 256 most recent targets (source: <code>grpc_servers/m2m_call_registry.py</code> ·
+<code>M2MCallRegistry.breaker_for</code>). It follows the epoch rule: <code>GrpcCommunication.call_module</code> reads the epoch when the
+call is admitted and tags every outcome with it, and the sweeper charges a reaped call with the epoch stored on its
+registry entry. A late success no longer closes an open circuit, and a stale reap no longer extends the open window
+(source: <code>services/communication/grpc_communication.py</code> · <code>GrpcCommunication.call_module</code>;
+<code>grpc_servers/m2m_call_registry.py</code> · <code>M2MCallRegistry._sweep_loop</code>; <code>models/grpc_servers/m2m.py</code> ·
+<code>_M2MCallEntry.breaker_epoch</code>).</p>
+<h3 id="63-server-and-channel-options">6.3 Server and channel options<a class="headerlink" href="#63-server-and-channel-options" title="Permanent link">¤</a></h3>
+<table>
+<thead>
+<tr>
+<th>Option</th>
+<th>Server (<code>SERVER_GRPC_OPTIONS_*</code>)</th>
+<th>Client (<code>CLIENT_GRPC_OPTIONS_*</code>)</th>
+<th>gRPC key</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Keepalive time</td>
+<td>120000 ms</td>
+<td>15000 ms</td>
+<td><code>grpc.keepalive_time_ms</code></td>
+</tr>
+<tr>
+<td>Keepalive timeout</td>
+<td>20000 ms</td>
+<td>5000 ms</td>
+<td><code>grpc.keepalive_timeout_ms</code></td>
+</tr>
+<tr>
+<td>Minimum ping interval</td>
+<td>10000 ms</td>
+<td>10000 ms</td>
+<td>server <code>grpc.http2.min_ping_interval_without_data_ms</code>; client <code>grpc.http2.min_time_between_pings_ms</code></td>
+</tr>
+<tr>
+<td>Pings without calls</td>
+<td>permitted</td>
+<td>permitted</td>
+<td><code>grpc.keepalive_permit_without_calls</code></td>
+</tr>
+<tr>
+<td>Pings without data</td>
+<td>0 (unlimited)</td>
+<td>—</td>
+<td><code>grpc.http2.max_pings_without_data</code></td>
+</tr>
+<tr>
+<td>Message size, send and receive</td>
+<td>100 MiB</td>
+<td>100 MiB</td>
+<td><code>grpc.max_send_message_length</code>, <code>grpc.max_receive_message_length</code></td>
+</tr>
+<tr>
+<td>DNS re-resolution</td>
+<td>—</td>
+<td>500 ms</td>
+<td><code>grpc.dns_min_time_between_resolutions_ms</code></td>
+</tr>
+<tr>
+<td>Reconnect backoff</td>
+<td>—</td>
+<td>1000 ms initial, 500 ms min, 10000 ms max</td>
+<td><code>grpc.initial_reconnect_backoff_ms</code>, <code>grpc.min_reconnect_backoff_ms</code>, <code>grpc.max_reconnect_backoff_ms</code></td>
+</tr>
+</tbody>
+</table>
+<p>Server-wide: at most <code>cpu_count × 200</code> concurrent RPCs (<code>SERVER_MAX_CONCURRENT_RPCS</code>, then <code>RESOURCE_EXHAUSTED</code>);
+requests over 96 KiB (<code>SERVER_GRPC_VALIDATION_OFFLOAD_BYTES</code>) are validated in a worker thread (source:
+<code>models/settings/server/server.py</code> · <code>ServerSettings</code>; <code>models/settings/server/grpc.py</code> · <code>GrpcServerSettings</code>).</p>
+<h3 id="64-failure-paths">6.4 Failure paths<a class="headerlink" href="#64-failure-paths" title="Permanent link">¤</a></h3>
+<p>The gateway <code>Stream</code> never aborts: a fatal error is <code>stream.error</code> (fatal) + <code>stream.end</code>. Only the unary
+<code>StartStream</code> and <code>SendSignal</code> can be aborted, with <code>INVALID_ARGUMENT</code>, by the validation interceptor (and
+<code>AssociateTask</code>, always <code>UNIMPLEMENTED</code>). Codes are
+listed in <a href="../gateway_protocol/">Gateway protocol</a>.</p>
+<table>
+<thead>
+<tr>
+<th>Failure</th>
+<th>What the stream gets</th>
+<th>Claim</th>
+<th>Source</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Dial-back fails before the runner starts (unreachable, no query, sentinel reply)</td>
+<td><code>stream.error</code> <code>DIAL_BACK_*</code> + EOS</td>
+<td>Released: the task id can be retried</td>
+<td><code>grpc_servers/gateway_servicer.py</code> · <code>GatewayServicer._dial_consumer</code></td>
+</tr>
+<tr>
+<td>Setup unknown or denied, setup or input invalid, admission refused, module runner error</td>
+<td><code>stream.error</code> + EOS; a preloaded instance is stopped</td>
+<td>Kept, 360 s</td>
+<td><code>core/task_manager/module_runner.py</code> · <code>ModuleRunner.run</code></td>
+</tr>
+<tr>
+<td>Runner cancelled before <code>create_task</code></td>
+<td><code>stream.error</code> <code>MODULE_RUNTIME_ERROR</code> + EOS; the cancel is re-raised</td>
+<td>Kept, 360 s</td>
+<td><code>core/task_manager/module_runner.py</code> · <code>ModuleRunner.run</code></td>
+</tr>
+<tr>
+<td>Module raises</td>
+<td><code>ModuleCodeModel</code> <code>MODULE_FAILED</code> (AG-UI modules also <code>RUN_ERROR</code>), then <code>stream.end</code> from <code>stop()</code></td>
+<td>Kept, 360 s</td>
+<td><code>modules/_base_module.py</code> · <code>BaseModule._run_lifecycle</code></td>
+</tr>
+<tr>
+<td>Producer dies without EOS</td>
+<td>Reader: <code>STREAM_IDLE_TIMEOUT</code> after 300 s; dial-back: <code>DIAL_BACK_IDLE_TIMEOUT</code> after 300 s</td>
+<td>Expires 3600 s after the last output (<code>DIGITALKIN_REDIS_IDEM_TTL</code>), or 360 s after the dial-back idle error</td>
+<td><code>grpc_servers/gateway_servicer.py</code> · <code>GatewayServicer._consume_guarded</code>, <code>GatewayServicer._run_dial_attempt</code></td>
+</tr>
+<tr>
+<td>Redis error</td>
+<td>Reader and dial-back: <code>REDIS_UNAVAILABLE</code> sent straight to the consumer; runner: written to the stream when Redis takes the write</td>
+<td>—</td>
+<td><code>grpc_servers/gateway_servicer.py</code> · <code>GatewayServicer._consume_guarded</code>; <code>core/task_manager/module_runner.py</code> · <code>ModuleRunner.run</code></td>
+</tr>
+<tr>
+<td>Cancel during task cleanup</td>
+<td>Cleanup is shielded: it finishes, then the cancel is re-raised</td>
+<td>—</td>
+<td><code>core/task_manager/base_task_manager.py</code> · <code>BaseTaskManager._cleanup_task</code></td>
+</tr>
+</tbody>
+</table>
+<p>Idle guards: reader <code>DIGITALKIN_GATEWAY_STREAM_READ_IDLE_TIMEOUT_S</code> (300 s), dial-back
+<code>DIGITALKIN_GATEWAY_DIAL_BACK_IDLE_TIMEOUT_S</code> (300 s), dial-back RPC lifetime
+<code>DIGITALKIN_GATEWAY_DIAL_BACK_MAX_LIFETIME_S</code> (3600 s, then a re-dial).</p>
+<h2 id="7-technical-choices-and-alternatives">7. Technical choices and alternatives<a class="headerlink" href="#7-technical-choices-and-alternatives" title="Permanent link">¤</a></h2>
+<p>Each choice lists what was chosen, the alternatives considered, why, what it costs, and where the code shows it.
+The alternatives and the history of each choice are the project's account: they are not in the current code, and this
+repository holds no record of them.</p>
+<h3 id="71-redis-streams-as-the-only-transport">7.1 Redis Streams as the only transport<a class="headerlink" href="#71-redis-streams-as-the-only-transport" title="Permanent link">¤</a></h3>
+<ul>
+<li><strong>Chosen.</strong> Every task output is an entry of <code>task:{id}:stream</code>; the gateway reads it back with <code>XREAD</code>. Redis is
+  the only infrastructure dependency.</li>
+<li><strong>Alternatives.</strong> Taskiq workers over RabbitMQ (<code>aio-pika</code>, <code>rstream</code>); gRPC straight from the module to the
+  consumer, with no log in between.</li>
+<li><strong>Why.</strong> One system instead of two (Taskiq + RabbitMQ + SurrealDB). Output is durable, numbered by <code>seq</code>,
+  replayable, and survives a consumer cut.</li>
+<li><strong>Cost.</strong> One Redis round trip per output plus the read; retention bounded by <code>MAXLEN</code> and TTL; Redis on the path
+  of every task.</li>
+<li><strong>Evidence.</strong> <code>pyproject.toml</code> lists <code>redis[hiredis]</code> and no Taskiq or RabbitMQ client;
+  <code>core/task_manager/module_runner.py</code> · <code>ModuleRunner.run</code>; <code>core/task_manager/redis/proto_streams.py</code> ·
+  <code>ProtoStreamReader</code>.</li>
+</ul>
+<h3 id="72-surrealdb-removed">7.2 SurrealDB removed<a class="headerlink" href="#72-surrealdb-removed" title="Permanent link">¤</a></h3>
+<ul>
+<li><strong>Chosen.</strong> No database in the SDK. Task state lives in process memory (<code>TaskSession</code>, <code>StreamSession</code>); what must
+  outlive the process is in Redis: the stream, the claim, the tombstone, the cost outbox.</li>
+<li><strong>Alternative.</strong> SurrealDB for distributed task state.</li>
+<li><strong>Why.</strong> It was part of the second moving system; durability moved to the stream.</li>
+<li><strong>Cost.</strong> No queryable task history in the SDK. A run stays on the process that accepted it: another replica can
+  replay its stream, not take the run over.</li>
+<li><strong>Evidence.</strong> No SurrealDB dependency in <code>pyproject.toml</code>; <code>docker-compose.yml</code> runs no database: only <code>tests-redis</code>
+  and the <code>tests</code> runner; <code>grpc_servers/stream_session.py</code> · <code>StreamSession</code> holds only the task id, its readers and a
+  stop event.</li>
+</ul>
+<h3 id="73-grpc-and-protobuf">7.3 gRPC and Protobuf<a class="headerlink" href="#73-grpc-and-protobuf" title="Permanent link">¤</a></h3>
+<ul>
+<li><strong>Chosen.</strong> gRPC (<code>grpc.aio</code>) for every call between processes; messages and <code>buf.validate</code> rules from
+  <code>agentic-mesh-protocol</code>.</li>
+<li><strong>Alternatives.</strong> None recorded.</li>
+<li><strong>Why.</strong> A typed contract shared across languages, streaming RPCs, compact binary encoding.</li>
+<li><strong>Cost.</strong> A consumer must host a gRPC server for the dial-back; the contract lives in a separate package; request
+  rules are enforced only on the async server.</li>
+<li><strong>Evidence.</strong> <code>pyproject.toml</code> (<code>agentic-mesh-protocol</code>, <code>grpcio-*</code>, <code>protovalidate</code>);
+  <code>grpc_servers/interceptors/validation.py</code> · <code>ValidationServerInterceptor</code>.</li>
+</ul>
+<h3 id="74-gateway-embedded-in-the-module-process">7.4 Gateway embedded in the module process<a class="headerlink" href="#74-gateway-embedded-in-the-module-process" title="Permanent link">¤</a></h3>
+<ul>
+<li><strong>Chosen.</strong> <code>ModuleServer</code> registers <code>GatewayServicer</code> next to <code>ModuleServicer</code> on one port; the gateway hands the
+  query to <code>ModuleRunner</code> in-process.</li>
+<li><strong>Alternatives.</strong> A standalone gateway process calling the module's <code>StartModule</code> over a gRPC loopback (deleted); a
+  standalone gateway behind a load balancer (never built).</li>
+<li><strong>Why.</strong> One port; no loopback hop and no second RPC surface; module-to-module dial-backs land on the caller's own
+  gateway.</li>
+<li><strong>Cost.</strong> Gateway and module share one event loop and one process's limits.</li>
+<li><strong>Evidence.</strong> <code>grpc_servers/module_server.py</code> · <code>ModuleServer._register_gateway_servicer</code>, which also hands the
+  gateway's <code>M2MCallRegistry</code> to <code>GrpcCommunication.set_m2m_call_registry</code>.</li>
+</ul>
+<h3 id="75-dial-back-as-the-only-start-path">7.5 Dial-back as the only start path<a class="headerlink" href="#75-dial-back-as-the-only-start-path" title="Permanent link">¤</a></h3>
+<ul>
+<li><strong>Chosen.</strong> <code>StartStream</code> is unary and returns once the task is seeded. The module dials the consumer's
+  <code>GatewayService.Stream</code> at <code>x-client-address</code> and receives the query as the first reply.</li>
+<li><strong>Alternatives.</strong> A server-streaming response on the start RPC (<code>StartModule</code>); a split <code>ProduceStream</code> /
+  <code>ConsumeStream</code> pair; dial-back as an opt-in "push mode".</li>
+<li><strong>Why.</strong> The same three RPCs with the direction inverted, no extra proto. The module can re-dial and resume from
+  the consumer's cursor. Module-to-module calls reuse the path.</li>
+<li><strong>Cost.</strong> The consumer must host a gRPC server the module can reach; a missing or invalid address refuses the
+  task; a server without a client config cannot dial back.</li>
+<li><strong>Evidence.</strong> <code>grpc_servers/gateway_servicer.py</code> · <code>GatewayServicer.StartStream</code>, <code>GatewayServicer._dial_consumer</code>.</li>
+</ul>
+<h3 id="76-redis-mandatory-no-in-memory-fallback">7.6 Redis mandatory, no in-memory fallback<a class="headerlink" href="#76-redis-mandatory-no-in-memory-fallback" title="Permanent link">¤</a></h3>
+<ul>
+<li><strong>Chosen.</strong> An empty <code>DIGITALKIN_REDIS_URL</code> raises <code>RuntimeError</code> when the server is built; a failed PING at
+  gateway start raises <code>RedisUnreachableError</code>.</li>
+<li><strong>Alternative.</strong> Fall back to an in-memory queue when Redis is absent or down.</li>
+<li><strong>Why.</strong> One code path, embedded or deployed.</li>
+<li><strong>Cost.</strong> A Redis outage stops starts (<code>accepted=false</code>) and output (<code>REDIS_UNAVAILABLE</code>); Redis must be run highly
+  available.</li>
+<li><strong>Evidence.</strong> <code>grpc_servers/module_server.py</code> · <code>ModuleServer._register_gateway_servicer</code>;
+  <code>grpc_servers/module_servicer.py</code> · <code>ModuleServicer.__init__</code>; <code>grpc_servers/gateway_servicer.py</code> ·
+  <code>GatewayServicer.start</code>.</li>
+</ul>
+<h3 id="77-in-band-stream-sentinels-instead-of-grpc-status">7.7 In-band <code>stream.*</code> sentinels instead of gRPC status<a class="headerlink" href="#77-in-band-stream-sentinels-instead-of-grpc-status" title="Permanent link">¤</a></h3>
+<ul>
+<li><strong>Chosen.</strong> Lifecycle and errors travel as data in the stream: seven <code>stream.*</code> protocols. <code>Stream</code> never aborts.</li>
+<li><strong>Alternatives.</strong> gRPC status codes and proto enums; envelope messages (<code>GatewayResponse</code>, <code>StreamStatus</code>,
+  <code>ServerHeartbeat</code>, <code>Checkpoint</code>).</li>
+<li><strong>Why.</strong> One observation surface across languages. Errors are stored in Redis and replayed with the output.</li>
+<li><strong>Cost.</strong> Consumers must read the <code>protocol</code> field of every frame; a gRPC error on the bidi itself still means a
+  cut.</li>
+<li><strong>Evidence.</strong> <code>grpc_servers/gateway_servicer.py</code> · <code>GatewayServicer.Stream</code>, <code>GatewayServicer._emit_fatal_to_redis</code>;
+  <code>models/module/utility.py</code> · <code>UtilityProtocol</code>.</li>
+</ul>
+<h3 id="78-split-redis-pools">7.8 Split Redis pools<a class="headerlink" href="#78-split-redis-pools" title="Permanent link">¤</a></h3>
+<ul>
+<li><strong>Chosen.</strong> Each <code>RedisClient</code> has a default pool (writes, no retry) and a blocking pool (<code>XREAD</code>, 3 retries).</li>
+<li><strong>Alternative.</strong> One shared pool.</li>
+<li><strong>Why.</strong> A blocking <code>XREAD</code> holds its connection for up to the block time; on a shared pool, readers starve <code>XADD</code>
+  and <code>PUBLISH</code>. Only the read is idempotent, so only it retries.</li>
+<li><strong>Cost.</strong> Each kind of command gets half the pool; each active reader holds a blocking-pool connection.</li>
+<li><strong>Evidence.</strong> <code>core/task_manager/redis/redis_client.py</code> · <code>RedisClient.__init__</code>; <code>models/settings/redis.py</code> ·
+  <code>RedisPoolSettings</code>; <code>tests/core/redis/test_redis_client_commands.py</code>.</li>
+</ul>
+<h3 id="79-one-psubscribe-per-process">7.9 One <code>PSUBSCRIBE</code> per process<a class="headerlink" href="#79-one-psubscribe-per-process" title="Permanent link">¤</a></h3>
+<ul>
+<li><strong>Chosen.</strong> <code>SharedRedisListener</code> holds one <code>PSUBSCRIBE signal_ch:*</code> and calls <code>task.cancel()</code> directly.</li>
+<li><strong>Alternatives.</strong> One subscription per task; a polled per-task queue fed by batched sends (50 items or 100 ms) with
+  priority eviction.</li>
+<li><strong>Why.</strong> No per-task subscription, queue or poller: a cancel is one dispatch.</li>
+<li><strong>Cost.</strong> Every process receives every task's signals and filters them locally. Past <code>DIGITALKIN_SIGNAL_MAX_TASKS</code>
+  (10000) a task runs without cancel delivery (warning only).</li>
+<li><strong>Evidence.</strong> <code>core/task_manager/redis/redis_signal.py</code> · <code>SharedRedisListener</code>;
+  <code>tests/integration/redis/test_signal_pubsub_real.py</code>.</li>
+</ul>
+<h3 id="710-idempotency-claim">7.10 Idempotency claim<a class="headerlink" href="#710-idempotency-claim" title="Permanent link">¤</a></h3>
+<ul>
+<li><strong>Chosen.</strong> <code>StartStream</code> claims <code>idem:{id}</code> = <code>{process_id}|{mission_id}</code> in one Lua script; only <code>CLAIMED</code>
+  proceeds.</li>
+<li><strong>Alternatives.</strong> Local dedup only. The claim was removed once, then restored.</li>
+<li><strong>Why.</strong> A retried or duplicated <code>StartStream</code>, after the session was torn down or on another replica, must not
+  re-run the module. The value also ties a cancel to the owning mission.</li>
+<li><strong>Cost.</strong> One script per start. A task id that reached the runner cannot start again until its claim expires (360 s
+  after EOS): a retry uses a new task id, or replays with <code>Stream</code>.</li>
+<li><strong>Evidence.</strong> <code>core/task_manager/redis/redis_idempotency.py</code> · <code>RedisIdempotency.claim</code>;
+  <code>tests/core/redis/test_redis_idempotency.py</code>.</li>
+</ul>
+<h3 id="711-cancel-tombstone">7.11 Cancel tombstone<a class="headerlink" href="#711-cancel-tombstone" title="Permanent link">¤</a></h3>
+<ul>
+<li><strong>Chosen.</strong> <code>SendSignal(cancel)</code> writes <code>cancel:{id}</code> in the same script as the <code>PUBLISH</code>; <code>ModuleRunner</code> checks it
+  three times around registration.</li>
+<li><strong>Alternatives.</strong> Pub/sub only; a <code>signal:{id}</code> hash.</li>
+<li><strong>Why.</strong> A cancel can arrive before the task exists, or while it starts; pub/sub alone loses it.</li>
+<li><strong>Cost.</strong> Three <code>EXISTS</code> per start; a tombstone outlives its cancel by up to 600 s.</li>
+<li><strong>Evidence.</strong> <code>grpc_servers/gateway_servicer.py</code> · <code>GatewayServicer.SendSignal</code>; <code>core/task_manager/module_runner.py</code>
+  · <code>ModuleRunner.run</code>; <code>tests/core/test_module_runner_cancel_tombstone.py</code>, <code>tests/integration/redis/test_ttl_real.py</code>.</li>
+</ul>
+<h3 id="712-one-direct-xadd-per-output">7.12 One direct <code>XADD</code> per output<a class="headerlink" href="#712-one-direct-xadd-per-output" title="Permanent link">¤</a></h3>
+<ul>
+<li><strong>Chosen.</strong> Each output is one pipeline (<code>XADD</code> + two <code>EXPIRE</code>), written at once and serialized per task.</li>
+<li><strong>Alternatives.</strong> An adaptive batch writer (<code>ProtoStreamWriter</code>); <code>RedisStreamBatchWriter</code> (20 items or 50 ms).</li>
+<li><strong>Why.</strong> No buffer to lose on a crash; the batch writer's flush timer raised P50 latency (no measurement kept).</li>
+<li><strong>Cost.</strong> One Redis round trip per output.</li>
+<li><strong>Evidence.</strong> <code>core/task_manager/module_runner.py</code> · <code>ModuleRunner.run</code> (<code>_on_output</code>).</li>
+</ul>
+<h3 id="713-local-graph-engine">7.13 Local graph engine<a class="headerlink" href="#713-local-graph-engine" title="Permanent link">¤</a></h3>
+<ul>
+<li><strong>Chosen.</strong> In local mode, <code>DefaultGraph</code> runs the graph in-process on pyoxigraph and decides like the graph
+  service: rights, versions and compare-and-set, journal, gates, quotas, refusals. <code>GrpcGraph</code> and <code>DefaultGraph</code>
+  share <code>GraphStrategy</code>, and modules see both through <code>KnowledgeGraph</code>.</li>
+<li><strong>Alternatives.</strong> Require the remote graph service in development and tests; a stub without the service's rules.</li>
+<li><strong>Why.</strong> A module and its tests run without a backend and get the same refusals the service sends.</li>
+<li><strong>Cost.</strong> A second implementation to keep in step. Parity is proven only where a shared corpus case or a contract
+  test exists. Not enforced locally: SHACL shapes, billing, the heavy-work slots of a shard, Filesystem sources and
+  destinations, zstd, organization membership. <code>SCHEMA_LOCKED</code> and <code>FUNCTIONAL_PROPERTY</code> are reserved: neither side
+  sends them. The other known departures are listed in <a href="../knowledge_graph/#local-engine">Knowledge graph: Local engine</a>.</li>
+<li><strong>Evidence.</strong> <code>services/graph/embedded/strategy.py</code> · <code>DefaultGraph</code>; <code>services/services_config.py</code> ·
+  <code>ServicesConfig</code> (one <code>EmbeddedGraphDb</code> per config); <code>tests/services/graph/test_shared_corpus.py</code>,
+  <code>tests/services/graph/test_embedded_limits.py</code>, <code>tests/services/graph/contract/conftest.py</code> (each case on the local
+  and gRPC strategies, and on a live service when <code>DK_GRAPH_LIVE_TARGET</code> is set).</li>
+</ul>
+<h3 id="714-comparison">7.14 Comparison<a class="headerlink" href="#714-comparison" title="Permanent link">¤</a></h3>
 <table>
 <thead>
 <tr>
 <th>Choice</th>
+<th>Chosen</th>
+<th>Alternative</th>
+<th>Deciding factor</th>
 <th>Cost</th>
-<th>Benefit</th>
 </tr>
 </thead>
 <tbody>
 <tr>
-<td>Every output goes through Redis</td>
-<td>One pipelined round trip per output (<code>XADD</code> + 2 <code>EXPIRE</code>)</td>
-<td>Replay, resume after consumer loss, no output lost on disconnect</td>
+<td>Transport</td>
+<td>Redis Streams</td>
+<td>Taskiq + RabbitMQ</td>
+<td>One system; replay by <code>seq</code></td>
+<td>One round trip per output</td>
 </tr>
 <tr>
-<td>Gateway reads with blocking <code>XREAD</code></td>
-<td>Up to one 50 ms block per poll; one extra hop</td>
-<td>Producer and consumer fully decoupled</td>
+<td>Task state</td>
+<td>Process memory + Redis keys</td>
+<td>SurrealDB</td>
+<td>Durability moved to the stream</td>
+<td>No run takeover, no task history</td>
 </tr>
 <tr>
-<td>Split Redis pools</td>
-<td>Twice the connections</td>
+<td>RPC</td>
+<td>gRPC + Protobuf</td>
+<td>—</td>
+<td>Typed, streaming contract</td>
+<td>Consumer hosts a gRPC server</td>
+</tr>
+<tr>
+<td>Gateway</td>
+<td>Embedded in the module</td>
+<td>Standalone gateway + loopback</td>
+<td>No hop, one port</td>
+<td>Shared event loop</td>
+</tr>
+<tr>
+<td>Start path</td>
+<td>Dial-back</td>
+<td>Server-streaming response</td>
+<td>Re-dial and resume; M2M reuse</td>
+<td>Consumer must be reachable</td>
+</tr>
+<tr>
+<td>Redis</td>
+<td>Mandatory</td>
+<td>In-memory fallback</td>
+<td>One code path</td>
+<td>Outage stops tasks</td>
+</tr>
+<tr>
+<td>Lifecycle and errors</td>
+<td>In-band <code>stream.*</code></td>
+<td>gRPC status</td>
+<td>Stored and replayed with output</td>
+<td>Consumers parse <code>protocol</code></td>
+</tr>
+<tr>
+<td>Redis pools</td>
+<td>Default + blocking</td>
+<td>One pool</td>
 <td>Readers never starve writers</td>
+<td>Half the pool per kind</td>
 </tr>
 <tr>
-<td>Redis is mandatory</td>
-<td>Redis outage stops the gateway (no in-memory fallback)</td>
-<td>One code path, embedded or deployed</td>
+<td>Signals</td>
+<td>One <code>PSUBSCRIBE</code> per process</td>
+<td>Per-task subscribe, polled queue</td>
+<td>One dispatch per cancel</td>
+<td>Every process sees every signal</td>
 </tr>
 <tr>
-<td>Dial-back instead of a response stream</td>
-<td>Consumer must host <code>GatewayService.Stream</code></td>
-<td>Module can re-dial and resume; same path serves M2M</td>
+<td>At-most-once start</td>
+<td><code>idem:{id}</code> claim</td>
+<td>Local dedup only</td>
+<td>Holds across replicas and teardown</td>
+<td>Same id blocked until expiry</td>
+</tr>
+<tr>
+<td>Early cancel</td>
+<td><code>cancel:{id}</code> tombstone</td>
+<td>Pub/sub only</td>
+<td>Cancel before the task exists</td>
+<td>Three <code>EXISTS</code> per start</td>
+</tr>
+<tr>
+<td>Output write</td>
+<td>Direct <code>XADD</code> per output</td>
+<td>Batch writer</td>
+<td>Nothing buffered to lose</td>
+<td>Round trip per output</td>
+</tr>
+<tr>
+<td>Local graph</td>
+<td>Embedded engine</td>
+<td>Remote service only</td>
+<td>Tests without a backend</td>
+<td>Parity to maintain</td>
 </tr>
 </tbody>
 </table>
-<p>Reference run (2026-06-18, 50 workers × 1200 s against a hosted gateway, dial-back over ngrok): transport first byte p50/p95/p99 = 86/145/294 ms over 2,734 calls with 0 failures. Full-call latency (p50 21.5 s) was dominated by the LLM.</p>
+<h2 id="8-measurements">8. Measurements<a class="headerlink" href="#8-measurements" title="Permanent link">¤</a></h2>
+<table>
+<thead>
+<tr>
+<th>Measurement</th>
+<th>Value</th>
+<th>Conditions</th>
+<th>Date</th>
+<th>Reproducible</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Cloud load test, 50 workers</td>
+<td>Transport first byte p50 / p95 / p99: 86 / 146 / 294 ms (max 696 ms). Second message: 181 / 274 / 843 ms. First model text: 13.8 / 21.0 / 25.4 s. Full call: 21.5 / 30.2 / 34.7 s. 2,734 calls, 0 failed, 2.28 calls/s, 27 messages per call</td>
+<td>50 workers × 1200 s; harness on a laptop calling a module hosted on Railway, dial-back to the harness over ngrok, insecure channel, 180 s call timeout; agentic module (one tool call per call at p50)</td>
+<td>2026-06-18</td>
+<td>One-off. Harness in the separate <code>cloud-load-tests</code> repository, run file <code>runs/2026-06-18T09-48-00Z__w50__d1200s.txt</code>; not in this repo</td>
+</tr>
+<tr>
+<td>Cloud load test, 500 workers</td>
+<td>47,649 calls: 180 ok, 47,469 failed. 46,656 failed at once on the harness's own per-target M2M breaker (<code>M2MTargetUnavailable</code>), 813 timed out (<code>M2MCallTimeout</code>)</td>
+<td>Same harness and target, 500 workers × 120 s</td>
+<td>2026-06-18</td>
+<td>One-off, run file <code>runs/2026-06-18T10-20-22Z__w500__d120s.txt</code> in <code>cloud-load-tests</code>, not in this repo. What started the failures is not characterised</td>
+</tr>
+<tr>
+<td><code>bench_module</code> sweep</td>
+<td>p50 14.8 ms at concurrency 1; about 67 requests/s from concurrency 5 on; 0 errors in 50,003 requests up to concurrency 1000, where p50 reaches 9.2 s</td>
+<td>Echo module (template-tool), module and Redis containers on the host network, module limited to 1 vCPU / 1 GB, local services, <code>STREAM_READ_BLOCK_MS=100</code>, 3 × 30 s per level</td>
+<td>2026-04-21</td>
+<td>One-off: the bench module was removed in 1.1.0. Its server (<code>server.py</code>, <code>docker-compose.yml</code>) and results stay in commit <code>267671aa</code>, under <code>examples/bench_module/</code> (report: <code>results/host_network/sweep_report_wave.md</code>). The sweep client the compose file names (<code>scripts/bench_sweep.py</code>) is not in that commit. Measured on the code of that date; the block default is 50 ms today</td>
+</tr>
+<tr>
+<td>Other <code>bench_module</code> sweeps</td>
+<td><code>results/sweep</code>: p50 5.4 ms at concurrency 1, about 258 requests/s from concurrency 5 on; <code>results/prod_twin</code>: p50 418.7 ms at concurrency 1, 2.4 requests/s</td>
+<td>Conditions only partly recorded</td>
+<td>2026-04-16, 2026-04-21</td>
+<td>One-off, results in commit <code>267671aa</code> under <code>examples/bench_module/</code>. They disagree with each other; quote none without its conditions</td>
+</tr>
+</tbody>
+</table>
+<p>What they show: in the 50-worker run the platform's share of a call is the first byte (86 ms p50) against 13.8 s
+before the model's first text: the model dominates. Behaviour at high concurrency on the hosted setup is not
+characterised. No cancel latency was measured; production logs it at DEBUG as <code>[perf] signal_dispatch: e2e_ms=</code>.
+Figures reported for earlier designs (the v0.3.x loopback, the batch writer) measured code that no longer exists and
+are not carried over.</p>
+<h2 id="9-known-limits-and-trust-model">9. Known limits and trust model<a class="headerlink" href="#9-known-limits-and-trust-model" title="Permanent link">¤</a></h2>
+<table>
+<thead>
+<tr>
+<th>Fact</th>
+<th>Deployment requirement</th>
+<th>Source</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>The gateway authenticates no caller. The server's interceptors bind request ids and check <code>buf.validate</code> rules; the permission interceptor is client-side. <code>ModuleServer</code> accepts extra server interceptors, and the SDK ships none that authenticates</td>
+<td>Expose the module port only on a private network, reachable from the backend and the consumer</td>
+<td><code>grpc_servers/_base_server.py</code> · <code>BaseServer</code>; <code>grpc_servers/interceptors/permission.py</code> · <code>PermissionClientInterceptor</code></td>
+</tr>
+<tr>
+<td><code>Stream</code> replays, or attaches to, any task whose id the caller knows: there is no owner check</td>
+<td>Use unguessable task ids and treat them as read access to the task's output</td>
+<td><code>grpc_servers/gateway_servicer.py</code> · <code>GatewayServicer.Stream</code></td>
+</tr>
+<tr>
+<td><code>SendSignal(invalidate)</code> is unauthenticated and fans out to every process; <code>CHANNELS</code> and <code>ALL</code> cut the in-flight outbound calls of every process</td>
+<td>Same private network; only the backend sends invalidations</td>
+<td><code>grpc_servers/gateway_servicer.py</code> · <code>GatewayServicer.SendSignal</code></td>
+</tr>
+<tr>
+<td>A cancel checks the mission only when <code>x-mission-id</code> is present. Without it, any task can be cancelled, and a tombstone for a future id binds its start for 600 s</td>
+<td>Callers always send <code>x-mission-id</code></td>
+<td><code>grpc_servers/gateway_servicer.py</code> · <code>GatewayServicer.SendSignal</code>, <code>GatewayServicer.StartStream</code></td>
+</tr>
+<tr>
+<td><code>MAXLEN ~1000</code> trims the head of a long stream, <code>stream.start</code> included. A reader behind the trim and a replay from seq 0 see a seq jump; the gateway logs it as a gap only when the jump follows an entry it already read, so a replay of a trimmed head is not logged; nothing else marks the loss</td>
+<td>Consumers persist what they read; raise <code>DIGITALKIN_GATEWAY_STREAM_REDIS_STREAM_MAXLEN</code> for tasks with more outputs</td>
+<td><code>core/task_manager/module_runner.py</code> · <code>ModuleRunner.run</code>; <code>core/task_manager/redis/proto_streams.py</code> · <code>ProtoStreamReader.read_structs</code></td>
+</tr>
+<tr>
+<td>A run stays on the process that accepted it: if that process dies, the task is not resumed; another replica can only replay what reached Redis</td>
+<td>Retry with a new task id</td>
+<td><code>grpc_servers/stream_session.py</code> · <code>StreamSession</code></td>
+</tr>
+<tr>
+<td>Redis is a single point of failure for every task</td>
+<td>Run Redis highly available</td>
+<td><code>grpc_servers/gateway_servicer.py</code> · <code>GatewayServicer.start</code></td>
+</tr>
+<tr>
+<td><code>stop_async(grace=None)</code> aborts in-flight RPCs at once, and the SDK installs no <code>SIGTERM</code> handler</td>
+<td>The host handles <code>SIGTERM</code> and passes a <code>grace</code></td>
+<td><code>grpc_servers/module_server.py</code> · <code>ModuleServer.stop_async</code></td>
+</tr>
+</tbody>
+</table>
+<p>Every limit, default and refusal of the components above, with sources, is in <a href="../limits/">Limits</a>.</p>
 
 
 
@@ -2064,7 +3733,7 @@ The idem key is released when a dial fails before the runner starts, or when the
       <nav class="md-footer__inner md-grid" aria-label="Footer" >
         
           
-          <a href=".." class="md-footer__link md-footer__link--prev" aria-label="Previous: Home">
+          <a href="../overview/choices/" class="md-footer__link md-footer__link--prev" aria-label="Previous: Why it is built this way">
             <div class="md-footer__button md-icon">
               
               <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M20 11v2H8l5.5 5.5-1.42 1.42L4.16 12l7.92-7.92L13.5 5.5 8 11z"/></svg>
@@ -2074,7 +3743,7 @@ The idem key is released when a dial fails before the runner starts, or when the
                 Previous
               </span>
               <div class="md-ellipsis">
-                Home
+                Why it is built this way
               </div>
             </div>
           </a>
@@ -2158,7 +3827,7 @@ The idem key is released when a dial fails before the runner starts, or when the
       <script id="__config" type="application/json">{"annotate": null, "base": "..", "features": ["announce.dismiss", "content.action.edit", "content.action.view", "content.code.annotate", "content.code.copy", "content.tooltips", "navigation.footer", "navigation.instant.preview", "navigation.path", "navigation.sections", "navigation.tabs", "navigation.tabs.sticky", "navigation.top", "search.highlight", "search.suggest", "toc.follow"], "search": "../assets/javascripts/workers/search.a7633da7.min.js", "tags": null, "translations": {"clipboard.copied": "Copied to clipboard", "clipboard.copy": "Copy to clipboard", "search.result.more.one": "1 more on this page", "search.result.more.other": "# more on this page", "search.result.none": "No matching documents", "search.result.one": "1 matching document", "search.result.other": "# matching documents", "search.result.placeholder": "Type to start searching", "search.result.term.missing": "Missing", "select.version": "Select version"}, "version": {"default": "stable", "provider": "mike"}}</script>
     
     
-      <script src="../assets/javascripts/bundle.c21346df.min.js"></script>
+      <script src="../assets/javascripts/bundle.a5f9d56c.min.js"></script>
       
         <script src="../assets/_markdown_exec_pyodide.js"></script>
       
