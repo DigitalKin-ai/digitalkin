@@ -24,6 +24,7 @@ from digitalkin.services.filesystem.filesystem_strategy import FilesystemStrateg
 from digitalkin.services.graph.client.knowledge_graph import KnowledgeGraph
 from digitalkin.services.graph.graph_strategy import GraphStrategy
 from digitalkin.services.identity.identity_strategy import IdentityStrategy
+from digitalkin.services.knowledge.knowledge_strategy import KnowledgeStrategy
 from digitalkin.services.registry.exceptions import RegistryModuleNotFoundError
 from digitalkin.services.registry.registry_strategy import RegistryStrategy
 from digitalkin.services.secret.secret_strategy import SecretStrategy
@@ -109,6 +110,7 @@ class ModuleContext:
     filesystem: FilesystemStrategy
     graph: KnowledgeGraph
     identity: IdentityStrategy
+    knowledge: KnowledgeStrategy
     registry: RegistryStrategy
     secret: SecretStrategy
     setup: SetupStrategy | None
@@ -133,6 +135,7 @@ class ModuleContext:
         filesystem: FilesystemStrategy,
         graph: GraphStrategy,
         identity: IdentityStrategy,
+        knowledge: KnowledgeStrategy,
         registry: RegistryStrategy,
         secret: SecretStrategy,
         storage: StorageStrategy,
@@ -157,6 +160,7 @@ class ModuleContext:
             graph: GraphStrategy, wrapped as ``self.graph``, a ``KnowledgeGraph`` (the strategy stays at
                 ``self.graph.port``).
             identity: IdentityStrategy.
+            knowledge: KnowledgeStrategy.
             registry: RegistryStrategy.
             secret: SecretStrategy.
             storage: StorageStrategy.
@@ -180,6 +184,9 @@ class ModuleContext:
         logger.info("[VALIDATE GRAPH-CONTEXT-TYPED] context.graph wraps %s in a KnowledgeGraph", type(graph).__name__)
         self.graph = KnowledgeGraph(graph)
         self.identity = identity
+        self.knowledge = knowledge
+        # Read with the tool ids by rehydrate_loaded_tools; None: not read, or changed since.
+        self._loaded_connection_ids: list[str] | None = None
         self.registry = registry
         self.secret = secret
         self.setup = setup
@@ -469,6 +476,37 @@ class ModuleContext:
         """
         return await LoadedToolStore(self.storage).save(setup_id)
 
+    async def persist_loaded_connection(self, connection_id: str) -> bool:
+        """Record a loaded connection so its tools come back at this mission's next turns.
+
+        Args:
+            connection_id: The loaded connection.
+
+        Returns:
+            ``True`` if persisted; ``False`` without the ``loaded_tools`` collection, the load then lasting the turn.
+        """
+        self._loaded_connection_ids = None
+        return await LoadedToolStore(self.storage).save_connection(connection_id)
+
+    async def loaded_connection_ids(self) -> list[str]:
+        """The connections loaded so far in this mission, as :meth:`rehydrate_loaded_tools` read them this turn.
+
+        Returns:
+            Their ids, empty without the ``loaded_tools`` collection.
+        """
+        if self._loaded_connection_ids is None:
+            self._loaded_connection_ids = await LoadedToolStore(self.storage).list_connection_ids()
+        return self._loaded_connection_ids
+
+    async def forget_loaded_connection(self, connection_id: str) -> None:
+        """Stop restoring a connection at this mission's next turns.
+
+        Args:
+            connection_id: The unloaded connection.
+        """
+        self._loaded_connection_ids = None
+        await LoadedToolStore(self.storage).forget(connection_id)
+
     async def rehydrate_loaded_tools(self) -> int:
         """Re-resolve this mission's previously-loaded tools into the ``dynamic`` layer.
 
@@ -482,7 +520,8 @@ class ModuleContext:
             The number of tools restored into the dynamic layer.
         """
         store = LoadedToolStore(self.storage)
-        setup_ids = [sid for sid in await store.list_setup_ids() if sid not in self.tool_cache.dynamic]
+        stored_ids, self._loaded_connection_ids = await store.list_ids()
+        setup_ids = [sid for sid in stored_ids if sid not in self.tool_cache.dynamic]
         if not setup_ids:
             return 0
 
@@ -614,6 +653,7 @@ class ModuleContext:
             ("cost", self.cost),
             ("storage", self.storage),
             ("registry", self.registry),
+            ("knowledge", self.knowledge),
             ("filesystem", self.filesystem),
             ("graph", self.graph.port),
             ("user_profile", self.user_profile),

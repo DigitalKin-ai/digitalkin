@@ -4,8 +4,8 @@
   litellm (before 1.111) rewrote to a ``[System: Empty message content
   sanitised ...]`` placeholder that leaks into the conversation. Empty content never reaches litellm.
 - Parameters: the Claude 5 family rejects ``temperature``; Claude Opus/Fable 5 thinking is requested
-  summarized (else it streams empty); Anthropic ``cache_control`` breakpoints mark the last tool
-  definition, the system prompt and the newest turn.
+  summarized (else it streams empty); ``cache_control`` breakpoints mark the last tool definition,
+  the system prompt and the newest turn (Claude; Gemini 3 keeps the first two).
 - Bounds: a tool result is cut to ``max_tool_result_chars``, then the oldest turns (a message and
   the tool results after it) are dropped whole until the request fits 95% of the model's input
   window, and the kept turns open with a user note. litellm's ``trim_messages`` is not used: it
@@ -104,7 +104,7 @@ class SafeLiteLLM(LiteLLM):
 
     Attributes:
         send_temperature: Send ``temperature``; False for models that reject it.
-        enable_prompt_caching: Place Anthropic ``cache_control`` breakpoints.
+        enable_prompt_caching: Place ``cache_control`` breakpoints.
         cancel_event: Once set, no further request starts.
         max_tool_result_chars: Cap on one tool result (~37k tokens: a long page fits, six parallel
             results still leave most of a 1M window).
@@ -174,7 +174,7 @@ class SafeLiteLLM(LiteLLM):
                 the mission's cost service.
             cancel_event: Once set, the model refuses further requests.
             compactor: Folds the replayed history at its threshold. Head models only.
-            prompt_caching: Place Anthropic cache breakpoints on a model that takes them. False for a
+            prompt_caching: Place cache breakpoints on a model that takes them. False for a
                 one-shot call, whose cache would be written and never read back. Defaults to True.
 
         Returns:
@@ -194,7 +194,10 @@ class SafeLiteLLM(LiteLLM):
         if summarized_thinking:
             request_params["thinking"] = {"type": "adaptive", "display": "summarized"}
         send_temperature = cls.supports_temperature(model_spec.name) and not summarized_thinking
-        enable_prompt_caching = prompt_caching and cls.uses_anthropic_cache(model_spec.name)
+        enable_prompt_caching = prompt_caching and cls.uses_cache_markers(model_spec.name)
+        if enable_prompt_caching and model_spec.name.startswith("gemini-"):
+            # TODO(validate): GEMINI-CACHE-MARKERS a Gemini 3 run reads its system prompt and tools from the cache
+            logger.info("[VALIDATE GEMINI-CACHE-MARKERS] model=%s: cache breakpoints sent", model_spec.name)
         logger.info(
             "model=%s send_temperature=%s enable_prompt_caching=%s summarized_thinking=%s",
             model_spec.name,
@@ -240,16 +243,19 @@ class SafeLiteLLM(LiteLLM):
         return re.match(r"^claude-(opus|sonnet|haiku)-5(?![0-9])", model_id) is None
 
     @staticmethod
-    def uses_anthropic_cache(model_id: str) -> bool:
-        """Report whether a model group honours Anthropic ``cache_control`` markers.
+    def uses_cache_markers(model_id: str) -> bool:
+        """Report whether a model group honours ``cache_control`` markers.
+
+        Claude reads every marker. For Gemini 3, LiteLLM turns the leading marked block (system prompt and tools) into
+        a Vertex ``cachedContent`` and ignores the newest message's marker. Gemini 4 refuses explicit caching (400).
 
         Args:
             model_id: LiteLLM model group name.
 
         Returns:
-            True for Claude models on any route.
+            True for Claude and Gemini 3 groups.
         """
-        return model_id.startswith("claude-")
+        return model_id.startswith(("claude-", "gemini-3"))
 
     @staticmethod
     def wants_summarized_thinking(model_id: str) -> bool:
@@ -1043,11 +1049,121 @@ class SafeLiteLLM(LiteLLM):
                     "[VALIDATE TOOL-SCHEMA-ONEOF-ALLOF] Tool %s: oneOf beside an anyOf sent in allOf: %r", tool, value
                 )
                 out.setdefault("allOf", []).append({"anyOf": SafeLiteLLM._portable_schema(value, tool)})
-            elif key == "allOf" and isinstance(value, list):
-                out.setdefault("allOf", []).extend(SafeLiteLLM._portable_schema(value, tool))
+            elif key == "allOf":
+                # A third-party schema may hold one member without its list: the oneOf above needs the list.
+                members = value if isinstance(value, list) else [value]
+                out.setdefault("allOf", []).extend(SafeLiteLLM._portable_schema(members, tool))
             else:
                 out["anyOf" if key == "oneOf" else key] = SafeLiteLLM._portable_schema(value, tool)
         return out
+
+    @staticmethod
+    def _gemini_schema(node: Any, tool: str | None) -> Any:  # ruff: ignore[complex-structure, too-many-branches]
+        """Rewrite a portable subschema so that Gemini receives the fields it describes.
+
+        LiteLLM sends Gemini no nested ``allOf``, and only the ``anyOf`` of a node that has one: the ``properties``
+        or ``type`` beside it are lost. The members of an ``allOf`` are merged into their node, whose own keys win.
+        An ``anyOf`` beside ``properties``, or beside a ``type`` when no branch has ``properties``, is dropped:
+        Gemini ignores such a union. A ``required`` name with no property is dropped too, Gemini refuses it (400).
+
+        Args:
+            node: Schema node returned by ``_portable_schema``.
+            tool: Tool name, for the log of dropped keys.
+
+        Returns:
+            The rewritten copy.
+        """
+        if isinstance(node, list):
+            return [SafeLiteLLM._gemini_schema(item, tool) for item in node]
+        if not isinstance(node, dict):
+            return node
+        # TODO(validate): TOOL-SCHEMA-GEMINI a Gemini kin fills the fields of a tool with a nested union or allOf
+        dropped: list[str] = []
+        merged = {key: value for key, value in node.items() if key != "allOf"}
+        members = list(node.get("allOf", ()))
+        for member in members:
+            if not isinstance(member, dict):
+                continue
+            for key, value in member.items():
+                kept = merged.get(key)
+                if key == "allOf":
+                    members.extend(value)
+                elif key == "properties" and isinstance(value, dict) and isinstance(kept, dict):
+                    merged[key] = {**value, **kept}
+                elif key == "required" and isinstance(value, list) and isinstance(kept, list):
+                    merged[key] = [*kept, *(name for name in value if name not in kept)]
+                elif key not in merged:
+                    merged[key] = value
+                elif kept != value:
+                    dropped.append(f"allOf {key}")
+        properties = merged.get("properties")
+        if members and properties and "$ref" in merged:
+            # LiteLLM replaces a node by the target of its $ref: the merged properties would be lost.
+            del merged["$ref"]
+            dropped.append("allOf $ref")
+        union = merged.get("anyOf")
+        if "anyOf" in merged and (
+            not isinstance(union, list)
+            or properties
+            or ("type" in merged and not any(isinstance(branch, dict) and branch.get("properties") for branch in union))
+        ):
+            del merged["anyOf"]
+            dropped.append("anyOf")
+        required = merged.get("required")
+        if "required" in merged and not isinstance(required, list):
+            del merged["required"]
+            dropped.append("required")
+        elif isinstance(required, list) and "$ref" not in merged:
+            names = properties if isinstance(properties, dict) else {}
+            known = [name for name in required if isinstance(name, str) and name in names]
+            if len(known) < len(required):
+                dropped.append(f"required {[name for name in required if name not in known]}")
+                merged["required"] = known
+            if not known:
+                del merged["required"]
+        if dropped:
+            logger.debug("[VALIDATE TOOL-SCHEMA-GEMINI] Tool %s: dropped %s", tool, dropped)
+        return {
+            key: {name: SafeLiteLLM._gemini_schema(sub, tool) for name, sub in value.items()}
+            if key in {"properties", "patternProperties", "$defs", "definitions"} and isinstance(value, dict)
+            else value
+            if key in {"default", "const", "enum", "examples", "required"}
+            else SafeLiteLLM._gemini_schema(value, tool)
+            for key, value in merged.items()
+        }
+
+    @staticmethod
+    def _gemini_parameters(schema: dict[str, Any], tool: str | None) -> dict[str, Any]:
+        """Rewrite a tool's whole parameters for Gemini, which refuses (400) a union at their root.
+
+        A root union of complete objects becomes one object: the properties of every branch, and as required the
+        names every branch requires. A property the branches define differently accepts each definition.
+
+        Args:
+            schema: Parameters returned by ``_portable_schema``.
+            tool: Tool name, for the log of dropped keys.
+
+        Returns:
+            The parameters, as an object without a union at its root.
+        """
+        root = SafeLiteLLM._gemini_schema(schema, tool)
+        branches = [branch for branch in root.pop("anyOf", ()) if isinstance(branch, dict)]
+        root["type"] = "object"
+        if not branches:
+            return root
+        variants: dict[str, list[Any]] = {}
+        for branch in branches:
+            properties = branch.get("properties")
+            for name, value in properties.items() if isinstance(properties, dict) else ():
+                known = variants.setdefault(name, [])
+                if value not in known:
+                    known.append(value)
+        root["properties"] = {
+            name: known[0] if len(known) == 1 else {"anyOf": known} for name, known in variants.items()
+        }
+        root["required"] = [name for name in variants if all(name in branch.get("required", ()) for branch in branches)]
+        logger.debug("[VALIDATE TOOL-SCHEMA-GEMINI] Tool %s: %d root branches merged", tool, len(branches))
+        return root
 
     def get_request_params(
         self,
@@ -1076,6 +1192,8 @@ class SafeLiteLLM(LiteLLM):
                 for key, value in function.items():
                     if key == "parameters":
                         kept[key] = self._portable_schema(value, function.get("name"))
+                        if self.id.startswith("gemini-") and isinstance(kept[key], dict):
+                            kept[key] = self._gemini_parameters(kept[key], function.get("name"))
                     elif key in {"name", "description", "strict"}:
                         kept[key] = value
                     else:

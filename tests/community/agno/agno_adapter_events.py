@@ -501,6 +501,7 @@ class Wire:
             filesystem=Mock(),
             graph=Mock(),
             identity=Mock(),
+            knowledge=Mock(),
             registry=Mock(),
             secret=Mock(),
             storage=self.storage,

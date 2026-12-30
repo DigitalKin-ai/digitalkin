@@ -156,6 +156,7 @@ class TestToolCall:
             filesystem=None,  # type: ignore[arg-type]
             graph=None,  # type: ignore[arg-type]
             identity=None,  # type: ignore[arg-type]
+            knowledge=None,  # type: ignore[arg-type]
             registry=None,  # type: ignore[arg-type]
             secret=None,  # type: ignore[arg-type]
             storage=None,  # type: ignore[arg-type]
