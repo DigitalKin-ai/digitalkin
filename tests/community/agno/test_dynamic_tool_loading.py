@@ -12,6 +12,7 @@ from typing import Any, ClassVar
 from unittest.mock import AsyncMock
 
 import pytest
+from ag_ui.core.types import Tool as AgUiTool
 
 pytest.importorskip("agno", reason="optional agno dependency not installed")
 
@@ -27,10 +28,13 @@ from agno.tools.function import Function
 
 from digitalkin.community.agno import agno_adapter
 from digitalkin.community.agno.agui_tools import AguiTools
-from digitalkin.community.agno.hitl import AgnoHitlRunner
+from digitalkin.community.agno.hitl import AgnoHitlRunner, HitlEvents
 from digitalkin.community.agno.models import PauseInfo
 from digitalkin.community.agno.toolkits import DkToolkit, LoadManager
+from digitalkin.mixins.agui_mixin import AgUiMixin
 from digitalkin.models.events import AgentRunEvent, RunErrorCode, ToolCallStartedEvent
+from tests.community.agno.agno_adapter_events import Wire
+from tests.community.agno.test_agui_stream_invariants import StreamValidator
 from tests.community.agno.toolkits.toolkit_world import LoadRig
 
 pytestmark = [pytest.mark.comp_community]
@@ -108,13 +112,14 @@ class ScriptedModel(Model):
     resolves or comes back as "the requested tool does not exist".
     """
 
-    def __init__(self, script: list[dict[str, Any]], seen: list[list[str]], **kwargs: Any) -> None:
+    def __init__(self, script: list[Any], seen: list[list[str]], *, call_prefix: str = "tc", **kwargs: Any) -> None:
         """Record the call script and the list each model call appends its tool names to."""
         kwargs.setdefault("id", "scripted")
         super().__init__(**kwargs)
         self._script = script
         self._seen = seen
         self._turn = 0
+        self._call_prefix = call_prefix
 
     def invoke(self, *args: Any, **kwargs: Any) -> Any:
         """Unused: only the async streaming path is exercised."""
@@ -154,13 +159,15 @@ class ScriptedModel(Model):
         step, turn = response["step"], response["turn"]
         if step is None:
             return ModelResponse(content="done")
+        calls = step if isinstance(step, list) else [step]
         return ModelResponse(
             tool_calls=[
                 {
-                    "id": f"tc{turn}",
+                    "id": f"{self._call_prefix}{turn}" + (f"_{index}" if index else ""),
                     "type": "function",
-                    "function": {"name": step["name"], "arguments": json.dumps(step["args"])},
+                    "function": {"name": call["name"], "arguments": json.dumps(call["args"])},
                 }
+                for index, call in enumerate(calls)
             ]
         )
 
@@ -184,7 +191,7 @@ class Turn:
         {"name": "document_search__search_documents", "args": {"query": "invoices", "limit": 2}},
     ]
 
-    def __init__(self, rig: LoadRig, script: list[dict[str, Any]], *, team: bool) -> None:
+    def __init__(self, rig: LoadRig, script: list[Any], *, team: bool, member: Agent | None = None) -> None:
         """Build the host around the rig's loader, on a tools factory as a module does."""
         self.rig = rig
         self.seen: list[list[str]] = []
@@ -196,7 +203,7 @@ class Turn:
             Team(
                 name="team",
                 model=model,
-                members=[Agent(name="member", model=ScriptedModel(script=[], seen=[]), telemetry=False)],
+                members=[member or Agent(name="member", model=ScriptedModel(script=[], seen=[]), telemetry=False)],
                 tools=self.factory,
                 cache_callables=False,
                 telemetry=False,
@@ -210,7 +217,7 @@ class Turn:
     async def _send(self, event: Any) -> None:
         self.sent.append(event)
 
-    async def drive(self) -> PauseInfo | None:
+    async def drive(self, agui_tools: list[AgUiTool] | None = None) -> PauseInfo | None:
         """Run the host through the runner's drive loop.
 
         Returns:
@@ -218,12 +225,16 @@ class Turn:
         """
         return await self.runner._drive(
             stream=self.host.arun(
-                "go", stream=True, stream_events=True, yield_run_output=True, dependencies={"agui_tools": []}
+                "go",
+                stream=True,
+                stream_events=True,
+                yield_run_output=True,
+                dependencies={"agui_tools": agui_tools or []},
             ),
             send=self._send,
             thread_id="t1",
             run_output_cls=TeamRunOutput if isinstance(self.host, Team) else RunOutput,
-            agui_tools=[],
+            agui_tools=agui_tools or [],
         )
 
 
@@ -334,6 +345,14 @@ class _SilentAdapter:
 
     def resume(self) -> None:
         """Nothing to resume."""
+
+    def settle_loads(self, _run_output: Any) -> list[Any]:
+        """Hold no load call.
+
+        Returns:
+            No event.
+        """
+        return []
 
 
 class _RunOutputStub:
@@ -577,3 +596,98 @@ class TestToolLabels:
             )._toolkit_map()
             == {}
         )
+
+
+class _Host(AgUiMixin):
+    """Concrete mixin host."""
+
+
+@pytest.mark.regression
+class TestLoadCallGetsItsResult:
+    """DEV-1194: a load resolved in-process reaches the client as one ``TOOL_CALL_RESULT`` on its call."""
+
+    @staticmethod
+    async def client_events(turn: Turn, pause_ids: list[str] | None = None) -> list[dict[str, Any]]:
+        """What the front receives: the turn's events through the AG-UI mixin.
+
+        Returns:
+            The AG-UI events, checked against the 1.0 stream rules.
+        """
+        host, wire = _Host(), Wire()
+        for event in turn.sent:
+            await host.send_message(wire.context, event)
+        if pause_ids is not None:
+            await HitlEvents.emit_awaiting_tool_result(
+                wire.context, thread_id="t1", run_id="r1", pending_tool_call_ids=pause_ids
+            )
+        assert StreamValidator.violations(wire.events) == []
+        return wire.events
+
+    @staticmethod
+    def results(events: list[dict[str, Any]], name: str) -> list[dict[str, Any]]:
+        """The result envelopes sent for the calls of the function ``name``.
+
+        Returns:
+            One parsed content per ``TOOL_CALL_RESULT``.
+        """
+        calls = {e["toolCallId"] for e in events if e["type"] == "TOOL_CALL_START" and e["toolCallName"] == name}
+        return [
+            json.loads(e["content"]) for e in events if e["type"] == "TOOL_CALL_RESULT" and e["toolCallId"] in calls
+        ]
+
+    @pytest.mark.parametrize("team", [False, True], ids=["agent", "team"])
+    async def test_a_successful_load_sends_one_result(self, team: bool) -> None:
+        turn = Turn(await LoadRig().populate(), Turn.DISCOVER_LOAD_USE, team=team)
+
+        await turn.drive()
+
+        results = self.results(await self.client_events(turn), "load_manager")
+        assert [result["output"]["status"] for result in results] == ["loaded"]
+
+    async def test_a_refused_load_sends_its_reason(self) -> None:
+        script = [{"name": "load_manager", "args": {"action": {"action": "tool", "setup_id": "setups:notes"}}}]
+        turn = Turn(await LoadRig().populate(), script, team=False)
+
+        await turn.drive()
+
+        results = self.results(await self.client_events(turn), "load_manager")
+        assert len(results) == 1
+        assert results[0]["metadata"]["success"] is False
+        assert results[0]["error"]
+
+    async def test_a_members_load_sends_one_result_on_its_delegation(self) -> None:
+        head, member_rig = await LoadRig().populate(), await LoadRig().populate()
+        member = Agent(
+            name="member",
+            id="member-1",
+            model=ScriptedModel(
+                script=[{"name": "load_manager", "args": LOAD_RAG}], seen=[], call_prefix="member"
+            ),
+            tools=[member_rig.loader],
+            telemetry=False,
+        )
+        member_rig.loader.bind_to(member)
+        script = [{"name": "delegate_task_to_member", "args": {"member_id": "member-1", "task": "load rag"}}]
+        turn = Turn(head, script, team=True, member=member)
+
+        await turn.drive()
+
+        events = await self.client_events(turn)
+        assert [type(tool).__name__ for tool in member.tools or []] == ["LoadManager", "ModuleToolkit"]
+        results = self.results(events, "load_manager")
+        assert [result["output"]["status"] for result in results] == ["loaded"]
+        owner = {e["type"]: e.get("subagentRunId") for e in events if e.get("toolCallId") == "member0"}
+        assert owner["TOOL_CALL_RESULT"] == owner["TOOL_CALL_START"] is not None
+
+    async def test_a_frontend_tool_paused_beside_a_load_gets_no_result(self) -> None:
+        script = [[{"name": "load_manager", "args": LOAD_RAG}, {"name": "show_chart", "args": {}}]]
+        turn = Turn(await LoadRig().populate(), script, team=False)
+        turn.store.save.return_value = PauseInfo(thread_id="t1", run_id="r1", pending_tool_call_ids=["tc0_1"])
+        chart = AgUiTool(name="show_chart", description="Draw a chart.", parameters={"type": "object"})
+
+        assert await turn.drive([chart]) is not None
+
+        events = await self.client_events(turn, pause_ids=["tc0_1"])
+        assert len(self.results(events, "load_manager")) == 1
+        assert self.results(events, "show_chart") == []
+        assert [e["toolCallId"] for e in events if e["type"] == "TOOL_CALL_END"].count("tc0_1") == 1

@@ -1,0 +1,59 @@
+# Modifier un kin : le message suivant suit la nouvelle configuration, sans attendre la fin du cache.
+#
+# SDK : ModuleServicer garde la configuration 600 s ; ConfigSetupModule la retire (`_setup_cache.pop`). Si ce retrait
+#       manquait, l'utilisateur parlerait jusqu'à dix minutes à l'ancienne version, sans message d'erreur.
+# Back : PATCH /v1/kins/:id/setup {setup}, puis ConfigSetupModule. Même chose pour un outil : setup/live-edit-tool.
+id: setup.live-edit
+title: La configuration modifiée d'un kin s'applique dès le message suivant
+tags: [setup, kin, db]
+requires:
+  identities: [member]
+  modules: ['repo:archetype-ada', 'repo:tool-rag-methods']
+setup:
+  - { use: kin, save: { kin: $.kin_id } }
+cases:
+  - name: consigne ajoutée au kin → suivie au message suivant de la même conversation
+    steps:
+      - kind: kin_chat
+        name: premier message (la configuration entre en cache)
+        as: member
+        kin: '{{ saved.kin }}'
+        message: Réponds en une phrase, sans outil, à « bonjour ».
+        save: { mission: '$.mission_id' }
+        expect:
+          - status: terminé
+      - kind: db
+        name: configuration avec une règle de plus
+        vars: { kin: '{{ saved.kin }}', rule: 'Terminer chaque réponse par le mot MARQUE{{ run.tag }}' }
+        query: |
+          RETURN type::record($kin).current_setup_version_id.content.patch([
+            { op: 'add', path: '/agent_setup/instructions/non_negotiable_rules/rules/-', value: $rule }]);
+        save: { content: '$[0]' }
+        expect:
+          - { path: '$[0].agent_setup.model_name', type: string }
+      - kind: http
+        as: member
+        method: PATCH
+        path: '/v1/kins/{{ saved.kin | urlencode }}/setup'
+        json: { setup: '{{ saved.content }}' }
+        expect:
+          - status: 200
+      - kind: wait
+        every_s: 3
+        timeout_s: 180
+        until:
+          kind: http
+          as: member
+          method: GET
+          path: '/v1/kins/{{ saved.kin | urlencode }}'
+          expect:
+            - status: 200
+            - { path: '$.data.setup.status', equals: READY }
+      - kind: kin_chat
+        as: member
+        kin: '{{ saved.kin }}'
+        mission: '{{ saved.mission }}'
+        message: Réponds en une phrase, sans outil, à « bonsoir ».
+        expect:
+          - status: terminé
+          - { path: '$.text', contains: 'MARQUE{{ run.tag }}' }

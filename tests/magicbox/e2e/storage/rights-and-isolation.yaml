@@ -1,0 +1,69 @@
+# Stockage d'un module : droits par collection, enregistrements propres à la conversation, vraie suppression.
+#
+# SDK : GrpcStorage (contexte = mission de la tâche), ToolError d'un module rendue au modèle comme résultat.
+# Caché par les doubles de pytest : le contexte réel écrit par le back et la lecture depuis une autre mission.
+id: storage.rights-and-isolation
+title: Collections interdites, isolation entre conversations, suppression
+tags: [storage, access, kin, db]
+requires:
+  identities: [member]
+  modules: ['repo:archetype-ada', 'repo:tool-rag-methods', 'repo:tool-storage']
+setup:
+  - { use: kin_storage, save: { kin: $.kin_id, tool: $.tool } }
+cases:
+  - name: '{{ item.fonction }} hors des droits du setup → refusé, collection {{ item.collection }} vide'
+    each:
+      - { fonction: write_json, collection: interdite, reste: ', "content": {"n": 1}', refus: Write access denied }
+      - { fonction: read_json, collection: interdite, reste: '', refus: Read access denied }
+      - { fonction: write_json, collection: tool_output, reste: ', "content": {"n": 1}', refus: Write access denied }
+    steps:
+      - use: call_tool
+        with:
+          kin: '{{ saved.kin }}'
+          tool: '{{ saved.tool }}__{{ item.fonction }}'
+          args: '{"collection": "{{ item.collection }}", "record_id": "x"{{ item.reste }}}'
+          says: "{{ item.refus }} for collection '{{ item.collection }}'"
+        save: { mission_no: $.mission_id }
+      - kind: db
+        vars: { mission: '{{ saved.mission_no }}', collection: '{{ item.collection }}' }
+        query: SELECT id FROM storage WHERE context = type::record($mission) AND collection = $collection;
+        expect:
+          - rows: 0
+
+  - name: un enregistrement ne se lit que dans sa conversation
+    steps:
+      - use: call_tool
+        with:
+          kin: '{{ saved.kin }}'
+          tool: '{{ saved.tool }}__write_json'
+          args: '{"collection": "e2e", "record_id": "prive", "content": {"code": "{{ run.tag }}"}}'
+          says: 'Record written: e2e/prive'
+        save: { mission: $.mission_id }
+      - use: call_tool
+        with:
+          kin: '{{ saved.kin }}'
+          tool: '{{ saved.tool }}__read_json'
+          args: '{"collection": "e2e", "record_id": "prive"}'
+          says: 'Record not found: e2e/prive'
+
+  - name: suppression → la ligne disparaît, une seconde suppression le dit
+    steps:
+      - use: call_tool
+        with:
+          kin: '{{ saved.kin }}'
+          mission: '{{ saved.mission }}'
+          tool: '{{ saved.tool }}__delete_json'
+          args: '{"collection": "e2e", "record_id": "prive"}'
+          says: 'Record deleted: e2e/prive'
+      - kind: db
+        vars: { mission: '{{ saved.mission }}' }
+        query: SELECT id FROM storage WHERE context = type::record($mission) AND collection = 'e2e';
+        expect:
+          - rows: 0
+      - use: call_tool
+        with:
+          kin: '{{ saved.kin }}'
+          mission: '{{ saved.mission }}'
+          tool: '{{ saved.tool }}__delete_json'
+          args: '{"collection": "e2e", "record_id": "prive"}'
+          says: 'Record not found: e2e/prive'

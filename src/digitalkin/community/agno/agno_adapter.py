@@ -136,6 +136,9 @@ class AgnoStreamAdapter:
         # Delegations closed on a member's pause, kept off the wire until their members are done.
         # Each one's tool result gets its members' answers in place of their markers as they come.
         self._held_delegations: list[ToolCallCompletedEvent] = []
+        # load_manager calls paused on, id -> closing event: the runner usually resolves them itself,
+        # and the close must then carry the result. A frontend tool's close never waits.
+        self._held_loads: dict[str, ToolCallCompletedEvent] = {}
         # Reasoning each run's last reasoning_step carried: agno sends the reasoning so far, not a delta.
         self._reasoning_steps: dict[str, str] = {}
 
@@ -515,6 +518,7 @@ class AgnoStreamAdapter:
         events.extend(self._close_all_content(timestamp))
         events.extend(self._close_all_reasoning(timestamp))
         events.extend(self._close_tool_calls(timestamp, None))
+        events.extend(self._release_held_loads())
         events.extend(self._release_held_delegations(timestamp))
         events.extend(self._close_subagents(timestamp))
 
@@ -692,6 +696,7 @@ class AgnoStreamAdapter:
             self._subagents.clear()
             self._open_tool_calls.clear()
         self._held_delegations.clear()
+        self._held_loads.clear()
         events.append(
             RunErrorEvent(
                 event=AgentRunEvent.RUN_ERROR,
@@ -1014,7 +1019,7 @@ class AgnoStreamAdapter:
             if not tool_exec.external_execution_required or tool_exec.result is not None:
                 continue
             tool_call_id = tool_exec.tool_call_id
-            if not tool_call_id or tool_call_id in seen_ids:
+            if not tool_call_id or tool_call_id in seen_ids or tool_call_id in self._held_loads:
                 continue
             seen_ids.add(tool_call_id)
             tool_info = self._tool_info(tool_exec, tool_exec.tool_args, None)
@@ -1022,41 +1027,44 @@ class AgnoStreamAdapter:
             opened = self._open_tool_calls.pop(tool_call_id, None)
             if opened is not None:
                 # Agno already streamed its start: close that call, never open the id twice.
+                completed = ToolCallCompletedEvent(
+                    event=AgentRunEvent.TOOL_CALL_COMPLETED,
+                    tool=opened[2],
+                    content=None,
+                    subagent_run_id=self._subagent_of(opened[0]),
+                    timestamp=timestamp,
+                    metadata=opened[1],
+                )
+            else:
+                logger.debug(
+                    "Synthesizing tool-call events for external_execution tool %s (id=%s)",
+                    tool_info.tool_name,
+                    tool_call_id,
+                )
+                subagent_run_id = self._subagent_of(self._run_key)
                 events.append(
-                    ToolCallCompletedEvent(
-                        event=AgentRunEvent.TOOL_CALL_COMPLETED,
-                        tool=opened[2],
-                        content=None,
-                        subagent_run_id=self._subagent_of(opened[0]),
+                    ToolCallStartedEvent(
+                        event=AgentRunEvent.TOOL_CALL_STARTED,
+                        model=self._models.get(self._run_key),
+                        tool=tool_info,
+                        subagent_run_id=subagent_run_id,
                         timestamp=timestamp,
-                        metadata=opened[1],
+                        metadata=None,
                     )
                 )
-                continue
-            logger.debug(
-                "Synthesizing tool-call events for external_execution tool %s (id=%s)",
-                tool_info.tool_name,
-                tool_call_id,
-            )
-            subagent_run_id = self._subagent_of(self._run_key)
-            events.extend((
-                ToolCallStartedEvent(
-                    event=AgentRunEvent.TOOL_CALL_STARTED,
-                    model=self._models.get(self._run_key),
-                    tool=tool_info,
-                    subagent_run_id=subagent_run_id,
-                    timestamp=timestamp,
-                    metadata=None,
-                ),
-                ToolCallCompletedEvent(
+                completed = ToolCallCompletedEvent(
                     event=AgentRunEvent.TOOL_CALL_COMPLETED,
                     tool=tool_info,
                     content=None,
                     subagent_run_id=subagent_run_id,
                     timestamp=timestamp,
                     metadata=None,
-                ),
-            ))
+                )
+            # LoadManager's one function.
+            if tool_exec.tool_name == "load_manager":
+                self._held_loads[tool_call_id] = completed
+            else:
+                events.append(completed)
         # Any other call still open cannot complete across the pause.
         events.extend(self._close_tool_calls(timestamp, run_key))
         return events
@@ -1120,6 +1128,7 @@ class AgnoStreamAdapter:
         events: list[BaseAgentRunEvent] = self._close_all_content(None)
         events.extend(self._close_all_reasoning(None))
         events.extend(self._close_tool_calls(None, None))
+        events.extend(self._release_held_loads())
         if self._is_paused:
             # The pause goes out to the client: the marker is true, nothing replaces it.
             events.extend(self._held_delegations)
@@ -1133,6 +1142,37 @@ class AgnoStreamAdapter:
                 [(run, name) for run, (name, _) in self._subagents.items()],
             )
         events.extend(self._close_subagents(None, outcome="suspended" if self._is_paused else None))
+        return events
+
+    def settle_loads(self, run_output: Any) -> list[BaseAgentRunEvent]:
+        """Close the load calls the runner has resolved, each with its result.
+
+        Args:
+            run_output: The paused Agno run, results written on its tools and member requirements.
+
+        Returns:
+            One ToolCallCompletedEvent per resolved load call.
+        """
+        events: list[BaseAgentRunEvent] = []
+        for tool in (
+            *(run_output.tools or []),
+            *(requirement.tool_execution for requirement in run_output.requirements or []),
+        ):
+            if tool is None or tool.result is None:
+                continue
+            held = self._held_loads.pop(tool.tool_call_id, None)
+            if held is not None and held.tool is not None:
+                events.append(held.model_copy(update={"tool": held.tool.model_copy(update={"result": tool.result})}))
+        return events
+
+    def _release_held_loads(self) -> list[BaseAgentRunEvent]:
+        """Close the load calls nothing resolved: the pause goes out with them.
+
+        Returns:
+            Their ToolCallCompletedEvents, without a result.
+        """
+        events: list[BaseAgentRunEvent] = list(self._held_loads.values())
+        self._held_loads.clear()
         return events
 
     def _release_held_delegations(self, timestamp: Any) -> list[BaseAgentRunEvent]:

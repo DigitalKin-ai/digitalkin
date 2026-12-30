@@ -1,0 +1,89 @@
+# Fichier écrit par un outil : l'utilisateur le voit, S3 le contient, l'outil le relit, puis il disparaît partout.
+#
+# SDK : GrpcFilesystem (upload, lecture, suppression), contexte = la mission. pytest double le service : ni S3, ni la
+#       ligne `files`, ni l'encodage réel ne sont exercés.
+id: files.rag-file
+title: Un fichier écrit par un outil vit dans la base, dans S3 et dans l'api
+tags: [files, s3, m2m, kin, db]
+requires:
+  identities: [member]
+  modules: ['repo:archetype-ada', 'repo:tool-rag-methods']
+vars:
+  path: 'fs_storage/e2e-{{ run.tag }}/note.txt'
+setup:
+  - { use: kin, save: { kin: $.kin_id, rag: $.rag_id } }
+  - kind: db
+    name: préfixe des fonctions du RAG
+    vars: { tool: '{{ saved.rag }}' }
+    query: RETURN string::replace(string::lowercase(type::record($tool).name), '-', '_');
+    save: { tool: '$[0]' }
+    expect:
+      - rows: 1
+cases:
+  - name: fs_write → ligne files de la mission, objet S3 au même contenu que l'api
+    steps:
+      - use: call_tool
+        with:
+          kin: '{{ saved.kin }}'
+          tool: '{{ saved.tool }}__fs_write'
+          args: '{"prefix": "e2e-{{ run.tag }}", "name": "note.txt", "content": "Bonjour {{ run.tag }} éàü €"}'
+          says: 'File written: e2e-{{ run.tag }}/note.txt'
+        save: { mission: $.mission_id }
+      - kind: db
+        vars: { mission: '{{ saved.mission }}', path: '{{ vars.path }}', owner: '{{ id.member.user_id }}' }
+        query: |
+          SELECT <string> id AS id, storage_uri, status, content_type, owner_id = type::record($owner) AS mine
+            FROM files WHERE context = type::record($mission) AND name = $path;
+        save: { file: '$[0].id', uri: '$[0].storage_uri' }
+        expect:
+          - rows: 1
+          - { path: '$[0].mine', equals: true }
+          - { path: '$[0].content_type', contains: text/plain }
+      - kind: files
+        as: member
+        file_ids: ['{{ saved.file }}']
+        content: sha256
+        save: { sha256: '$.files[0].sha256' }
+        expect:
+          - { path: '$.files', length: 1 }
+      - kind: s3
+        action: get
+        uri: '{{ saved.uri }}'
+        content: text
+        expect:
+          - { path: '$.exists', equals: true }
+          - { path: '$.text', equals: 'Bonjour {{ run.tag }} éàü €' }
+          - { path: '$.sha256', equals: '{{ saved.sha256 }}' }
+
+  - name: fs_read dans la conversation → contenu relu ; ailleurs → rien
+    steps:
+      - use: call_tool
+        with:
+          kin: '{{ saved.kin }}'
+          mission: '{{ saved.mission }}'
+          tool: '{{ saved.tool }}__fs_read'
+          args: '{"prefix": "e2e-{{ run.tag }}", "name": "note.txt"}'
+          says: 'Bonjour {{ run.tag }}'
+      - use: call_tool
+        with:
+          kin: '{{ saved.kin }}'
+          tool: '{{ saved.tool }}__fs_list'
+          args: '{"prefix": "e2e-{{ run.tag }}"}'
+          says: "No files found in 'e2e-{{ run.tag }}'"
+
+  - name: fs_delete → plus de fichier servi par le contexte de la mission
+    steps:
+      - use: call_tool
+        with:
+          kin: '{{ saved.kin }}'
+          mission: '{{ saved.mission }}'
+          tool: '{{ saved.tool }}__fs_delete'
+          args: '{"prefix": "e2e-{{ run.tag }}", "names": ["note.txt"]}'
+          says: Deleted 1 file(s)
+      - use: call_tool
+        with:
+          kin: '{{ saved.kin }}'
+          mission: '{{ saved.mission }}'
+          tool: '{{ saved.tool }}__fs_list'
+          args: '{"prefix": "e2e-{{ run.tag }}"}'
+          says: "No files found in 'e2e-{{ run.tag }}'"

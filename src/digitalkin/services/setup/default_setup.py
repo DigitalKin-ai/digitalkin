@@ -19,6 +19,7 @@ from digitalkin.services.setup.setup_strategy import (
     SetupStrategy,
     SetupVersionData,
     SetupVersionPage,
+    SetupWrite,
 )
 from digitalkin.utils.json_structure import JsonStructure
 from digitalkin.utils.proto_utils import ProtoUtils
@@ -38,6 +39,7 @@ class DefaultSetup(SetupStrategy):
     label of at most 128, an object content a protobuf Struct can carry, a page offset of 0 or
     more), is built whole before it changes anything, and stores its content as the Struct carries
     it. Every answer is a copy: changing it, or the dict a write was given, leaves the store as is.
+    It holds no draft: a draft write is refused.
     """
 
     setups: dict[str, SetupData]
@@ -351,6 +353,28 @@ class DefaultSetup(SetupStrategy):
             setup.current_setup_version = version
         return setup.model_copy(deep=True)
 
+    async def write_revision(self, setup_dict: dict[str, Any]) -> SetupWrite:
+        """Write a published version of a setup, as ``update_setup`` does, without answering its content.
+
+        Args:
+            setup_dict: The ``update_setup`` payload. 'draft' and 'setup_version_id' are refused: only the
+                setup service holds drafts.
+
+        Returns:
+            Where the write landed. Never the content.
+
+        Raises:
+            SetupServiceError: setup_id does not exist, or the write targets a draft.
+        """
+        if setup_dict.get("draft") or setup_dict.get("setup_version_id"):
+            # TODO(validate): SETUP-LOCAL-NO-DRAFT a draft write on the local store is refused, nothing stored
+            logger.info("[VALIDATE SETUP-LOCAL-NO-DRAFT] draft write refused on setup %s", setup_dict.get("setup_id"))
+            msg = "DefaultSetup holds no draft; drafts need the setup service (GrpcSetup)"
+            raise SetupServiceError(msg)
+        setup = await self.update_setup(setup_dict)
+        version = self.versions[setup.id][-1]
+        return SetupWrite(setup_id=setup.id, setup_version_id=version.id, version=version.version, draft=False)
+
     async def delete_setup(self, setup_dict: dict[str, Any]) -> bool:
         """Archive a setup, as the backend's soft delete does.
 
@@ -490,26 +514,18 @@ class DefaultSetup(SetupStrategy):
         return edited.model_copy(deep=True)
 
     async def delete_setup_version(self, setup_dict: dict[str, Any]) -> bool:
-        """Delete a setup version by its unique identifier.
+        """Refuse to delete a setup version: the backend deletes drafts only, and this store holds none.
 
         Args:
             setup_dict: Dictionary with the 'setup_version_id'.
 
-        Returns:
-            bool: True once deleted, False when the version does not exist or is the one its
-                setup currently serves (activate another version first).
+        Raises:
+            SetupNotFoundError: The version does not exist.
+            SetupServiceError: The version is published.
         """
-        setup_version_id = setup_dict.get("setup_version_id", "")
-        try:
-            setup, version = self._find_version_or_raise(setup_version_id)
-        except SetupServiceError:
-            logger.debug("DELETE setup_version_id = %s: DOESN'T EXIST", setup_version_id)
-            return False
-        if version.id == setup.current_setup_version.id:
-            logger.warning("Setup version '%s' is current on setup '%s'; deletion refused", version.id, setup.id)
-            return False
-        self.versions[setup.id].remove(version)
-        return True
+        _, version = self._find_version_or_raise(setup_dict.get("setup_version_id", ""))
+        msg = f"setup version '{version.id}' is published; deletion refused"
+        raise SetupServiceError(msg)
 
     async def list_setup_versions(self, setup_dict: dict[str, Any]) -> SetupVersionPage:
         """List a setup's versions, most recent first.

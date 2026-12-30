@@ -36,7 +36,7 @@ from digitalkin.services.registry import DefaultRegistry
 from digitalkin.services.registry.exceptions import RegistryModuleNotFoundError, RegistryServiceError
 from digitalkin.services.setup.default_setup import DefaultSetup
 from digitalkin.services.setup.exceptions import SetupServiceError
-from digitalkin.services.setup.setup_strategy import SetupData
+from digitalkin.services.setup.setup_strategy import SetupWrite
 from tests.community.agno.toolkits.registry_wire_setup import RegistryWorld, WireSetup
 
 pytestmark = [pytest.mark.comp_community]
@@ -614,7 +614,11 @@ class TestSetupCacheInvalidation:
             path="marker",
         )
 
-        assert env["metadata"] == {"success": True, "tool": "remove"}
+        assert env["metadata"] == {
+            "success": True,
+            "tool": "remove",
+            "target": {"target": "published", "held_by_other_mission": False},
+        }
         assert world.setup.setups["setups:service-b"].current_setup_version.content == {"items": [{"title": "t0"}]}
 
     async def test_a_context_without_the_callback_is_a_plain_write(self) -> None:
@@ -629,7 +633,11 @@ class TestSetupCacheInvalidation:
             path="marker",
         )
 
-        assert env["metadata"] == {"success": True, "tool": "remove"}
+        assert env["metadata"] == {
+            "success": True,
+            "tool": "remove",
+            "target": {"target": "published", "held_by_other_mission": False},
+        }
 
 
 @pytest.mark.validation
@@ -911,7 +919,11 @@ class TestContentSchemaGate:
 
         env, _ = await _call(world, "service", context, action=action, setup_id="setups:service-b", **fields)
 
-        assert env["metadata"] == {"success": True, "tool": action}
+        assert env["metadata"] == {
+            "success": True,
+            "tool": action,
+            "target": {"target": "published", "held_by_other_mission": False},
+        }
         context.get_module_config_schema.assert_not_awaited()
 
 
@@ -1113,7 +1125,11 @@ class TestDottedIndexOnReads:
 
         env, _ = await _call(world, "service", action="load", setup_id=setup_id, key=key)
 
-        assert env["metadata"] == {"success": True, "tool": "load"}
+        assert env["metadata"] == {
+            "success": True,
+            "tool": "load",
+            "target": {"target": "published", "held_by_other_mission": False},
+        }
         assert list(env["output"].values()) == [value]
 
     async def test_a_dotted_prefix_keeps_the_branch_of_that_item(self) -> None:
@@ -1169,7 +1185,11 @@ class TestDottedIndexOnReads:
 
         env, _ = await _call(world, "service", action="append", setup_id=setup_id, **fields)
 
-        assert env["metadata"] == {"success": True, "tool": "append"}, env
+        assert env["metadata"] == {
+            "success": True,
+            "tool": "append",
+            "target": {"target": "published", "held_by_other_mission": False},
+        }, env
         assert key in (world.setup.setups[setup_id].current_setup_version.structure or {})
 
     async def test_create_brackets_a_dotted_map_key_against_the_content_it_writes(self) -> None:
@@ -1257,7 +1277,11 @@ class TestEditBaseVersion:
 
         env, _ = await _call(world, "service", action=action, setup_id=setup_id, setup_version_id=first, **fields)
 
-        assert env["metadata"] == {"success": True, "tool": action}
+        assert env["metadata"] == {
+            "success": True,
+            "tool": action,
+            "target": {"target": "published", "held_by_other_mission": False},
+        }
         served = world.setup.setups[setup_id]
         assert served.current_setup_version.id == env["output"]["setup_version_id"]
         assert served.current_setup_version.content == content
@@ -1432,7 +1456,11 @@ class TestGenerateMerge:
         env = await asyncio.wait_for(generating, 1)
 
         version = world.setup.setups[setup_id].current_setup_version
-        assert patched["metadata"] == {"success": True, "tool": "patch"}
+        assert patched["metadata"] == {
+            "success": True,
+            "tool": "patch",
+            "target": {"target": "published", "held_by_other_mission": False},
+        }
         assert version.content == {"title": "new", "products": [{"id": 0}, {"id": 1}]}
         assert version.structure == {"title": "renamed", "products": "s"}
         assert env["output"]["setup_version_id"] == version.id
@@ -1479,7 +1507,11 @@ class TestGenerateMerge:
         env = await self._generate(world, "setups:service-b", writer, [{"path": "items", "instructions": "more"}])
 
         served = world.setup.setups["setups:service-b"]
-        assert env["metadata"] == {"success": True, "tool": "generate"}
+        assert env["metadata"] == {
+            "success": True,
+            "tool": "generate",
+            "target": {"target": "published", "held_by_other_mission": False},
+        }
         assert (served.name, served.current_setup_version.documentation) == ("service b", "service b documentation")
         assert served.current_setup_version.content == {
             "marker": "CONTENT-OF-service-b-v0",
@@ -1547,6 +1579,9 @@ class TestActionLabels:
             "delete",
             "change_visibility",
             "set_version",
+            "open_draft",
+            "publish_draft",
+            "discard_draft",
         }
         assert {
             member.model_fields["action"].default for member in get_args(get_args(KinActions)[0]) if member.writes
@@ -1571,29 +1606,39 @@ class TestWriteLockRegistry:
 
         assert "setups:locked" not in RegistryActionCtx.locks
 
+    @pytest.mark.regression
+    @pytest.mark.parametrize(("action", "fields"), [("delete", {}), ("change_visibility", {"visibility": "private"})])
+    async def test_delete_and_change_visibility_wait_for_a_write_in_progress(
+        self, action: str, fields: dict[str, Any]
+    ) -> None:
+        """Neither may land in the middle of a read-modify-write of the same service (DEV-1154)."""
+        world = RegistryWorld()
+        setup_id = await _service(world, {"n": 1})
+
+        async with RegistryActionCtx.lock(setup_id):
+            call = asyncio.create_task(_call(world, "service", action=action, setup_id=setup_id, **fields))
+            await asyncio.sleep(0.05)
+            assert not call.done()
+        env, _ = await call
+
+        assert env["metadata"]["success"] is True, env
+
     @pytest.mark.parametrize("action", ["patch", "update"])
     async def test_parallel_staged_writes_of_one_service_never_interleave(self, action: str) -> None:
-        """Each write saves and reads the history back before the next one starts, whatever the action."""
+        """Each write is saved before the next one starts, whatever the action."""
         world = RegistryWorld()
         setup_id = await _service(world, {"n": 1})
         steps: list[str] = []
-        save, history = world.setup.update_setup, world.setup.list_setup_versions
+        save = world.setup.write_revision
 
-        async def slow_save(data: dict[str, Any]) -> SetupData:
+        async def slow_save(data: dict[str, Any]) -> SetupWrite:
             steps.append(f"save {data['content']['n']}")
             await asyncio.sleep(0.01)
-            saved = await save(data)
+            written = await save(data)
             steps.append(f"saved {data['content']['n']}")
-            return saved
+            return written
 
-        async def slow_history(data: dict[str, Any]) -> Any:
-            await asyncio.sleep(0.01)
-            page = await history(data)
-            steps.append("history")
-            return page
-
-        world.setup.update_setup = slow_save  # type: ignore[method-assign]
-        world.setup.list_setup_versions = slow_history  # type: ignore[method-assign]
+        world.setup.write_revision = slow_save  # type: ignore[method-assign]
 
         writes: dict[int, dict[str, Any]] = {
             value: {"path": "n", "value": value, "structure": {}}
@@ -1609,9 +1654,7 @@ class TestWriteLockRegistry:
             )
         )
 
-        assert steps == [
-            "save 2", "saved 2", "history", "save 3", "saved 3", "history", "save 4", "saved 4", "history"
-        ]  # fmt: skip
+        assert steps == ["save 2", "saved 2", "save 3", "saved 3", "save 4", "saved 4"]
         staged = {version.id: version.content for version in world.setup.versions[setup_id]}
         assert [staged[env["output"]["setup_version_id"]] for env, _ in receipts] == [{"n": 2}, {"n": 3}, {"n": 4}]
         assert world.setup.setups[setup_id].current_setup_version.content == {"n": 1}

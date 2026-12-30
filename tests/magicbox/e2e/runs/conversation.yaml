@@ -1,0 +1,66 @@
+# Deux messages d'une même conversation : deux tâches, une seule mémoire.
+#
+# SDK      : StorageDb (session Agno de la mission : un enregistrement, réécrit à chaque run), FileHistoryMixin.
+# Stockage : contexte = la mission ; rien n'est rangé sous le setup, une autre conversation part de zéro.
+id: runs.conversation
+title: La mémoire d'une conversation tient entre deux runs et ne passe pas à une autre
+tags: [runs, storage, kin, db]
+requires:
+  identities: [member]
+  modules: ['repo:archetype-ada', 'repo:tool-rag-methods']
+setup:
+  - { use: kin, save: { kin: $.kin_id } }
+cases:
+  - name: le deuxième message retrouve ce que le premier a dit
+    steps:
+      - kind: kin_chat
+        as: member
+        kin: '{{ saved.kin }}'
+        message: 'Sans outil, retiens ce mot de code : OLIVE{{ run.tag }}. Réponds « noté ».'
+        save: { mission: '$.mission_id' }
+        expect:
+          - status: terminé
+      - kind: kin_chat
+        as: member
+        kin: '{{ saved.kin }}'
+        mission: '{{ saved.mission }}'
+        message: Sans outil, quel est le mot de code ? Réponds par ce mot seul.
+        expect:
+          - status: terminé
+          - { path: '$.text', contains: 'OLIVE{{ run.tag }}' }
+
+  - name: derrière — deux runs distincts, une seule session enregistrée pour la mission
+    steps:
+      - kind: db
+        vars: { mission: '{{ saved.mission }}', owner: '{{ id.member.user_id }}' }
+        query: |
+          LET $m = type::record($mission);
+          RETURN {
+            runs: array::len(array::distinct((SELECT VALUE run_id FROM messages WHERE mission_id = $m))),
+            sessions: array::len((SELECT VALUE id FROM storage WHERE context = $m AND collection = 'agno_sessions')),
+            foreign: array::len((SELECT VALUE id FROM storage WHERE context = $m AND owner_id != type::record($owner)))
+          };
+        expect:
+          - { path: '$[0].runs', equals: 2 }
+          - { path: '$[0].sessions', equals: 1 }
+          - { path: '$[0].foreign', equals: 0 }
+
+  - name: une nouvelle conversation du même kin ne connaît pas le mot
+    steps:
+      - kind: kin_chat
+        as: member
+        kin: '{{ saved.kin }}'
+        message: >-
+          Sans outil : si je t'ai déjà donné un mot de code dans cette conversation, écris-le ; sinon réponds « aucun ».
+        save: { mission_new: '$.mission_id' }
+        expect:
+          - status: terminé
+          - { path: '$.mission_id', not_equals: '{{ saved.mission }}' }
+      - kind: db
+        vars: { mission: '{{ saved.mission_new }}', word: 'OLIVE{{ run.tag }}' }
+        query: |
+          SELECT status, string::contains(<string> events, $word) AS leaked FROM messages
+            WHERE mission_id = type::record($mission);
+        expect:
+          - rows: 1
+          - { path: '$[0].leaked', equals: false }

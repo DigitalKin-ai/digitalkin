@@ -47,6 +47,7 @@ class WireSetup(DefaultSetup):
             documentation=version.documentation,
             content=version.content,
             structure=version.structure,
+            draft=version.draft,
         )
         message.created_at.FromDatetime(version.creation_date)
         return message
@@ -65,16 +66,16 @@ class WireSetup(DefaultSetup):
         return SetupVersionData(**ProtoUtils.proto_to_dict(received, with_defaults=True))
 
     @classmethod
-    def setup_over_the_wire(cls, setup: SetupData) -> SetupData:
-        """Send a stored setup over the wire and read it as ``GrpcSetup`` does.
+    def setup_message(cls, setup: SetupData) -> setup_messages_pb2.Setup:
+        """Encode a stored setup as the backend would send it.
 
         Args:
             setup: The stored setup.
 
         Returns:
-            The setup as a gRPC client receives it.
+            The ``Setup`` message.
         """
-        message = setup_messages_pb2.Setup(
+        return setup_messages_pb2.Setup(
             id=setup.id,
             organization_id=setup.organisation_id,
             owner_id=setup.owner_id,
@@ -84,7 +85,18 @@ class WireSetup(DefaultSetup):
             visibility=setup.visibility.name,
             current_setup_version=cls.version_message(setup.current_setup_version),
         )
-        received = setup_messages_pb2.Setup.FromString(message.SerializeToString())
+
+    @classmethod
+    def setup_over_the_wire(cls, setup: SetupData) -> SetupData:
+        """Send a stored setup over the wire and read it as ``GrpcSetup`` does.
+
+        Args:
+            setup: The stored setup.
+
+        Returns:
+            The setup as a gRPC client receives it.
+        """
+        received = setup_messages_pb2.Setup.FromString(cls.setup_message(setup).SerializeToString())
         return SetupData(**ProtoUtils.proto_to_dict(received, with_defaults=True))
 
     async def get_setup(self, setup_dict: dict[str, Any]) -> SetupData:

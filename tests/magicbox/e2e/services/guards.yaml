@@ -1,0 +1,95 @@
+# Refus que le modèle doit comprendre : un mauvais identifiant ou une mauvaise clé donne une raison lisible, jamais une
+# erreur de run ni le texte brut d'un appel gRPC.
+#
+# SDK : base.py `ensure_kind` (« kind mismatch », clé absente résolue localement), action.py SearchAction (« archived »
+#       refusé), SetupServiceError pour un id inconnu.
+id: services.guards
+title: services_manager refuse proprement un outil, une clé absente ou un service inconnu
+tags: [services, kin, db]
+requires:
+  identities: [member]
+  modules: ['repo:archetype-ada', 'repo:tool-rag-methods']
+setup:
+  - { use: kin, save: { kin: $.kin_id, rag: $.rag_id } }
+  - { use: service, with: { slug: gu }, save: { svc: $.setup_id } }
+cases:
+  - name: 'le setup d''un outil passé à {{ item.action }} → « kind mismatch », l''outil n''est pas touché'
+    each:
+      - { action: get, reste: '' }
+      - { action: load, reste: ', "key": "llm"' }
+      - { action: delete, reste: '' }
+    steps:
+      - kind: db
+        name: état de l'outil avant
+        vars: { tool: '{{ saved.rag }}' }
+        query: SELECT status, <string> current_setup_version_id AS version FROM type::record($tool);
+        save: { status_before: '$[0].status', version_before: '$[0].version' }
+        expect:
+          - rows: 1
+      - use: call_tool
+        with:
+          kin: '{{ saved.kin }}'
+          tool: services_manager
+          args: '{"action": {"action": "{{ item.action }}", "setup_id": "{{ saved.rag }}"{{ item.reste }}} }'
+          says: kind mismatch
+          also: '"success": false'
+      - kind: db
+        name: état de l'outil après
+        vars: { tool: '{{ saved.rag }}' }
+        query: SELECT status, <string> current_setup_version_id AS version FROM type::record($tool);
+        expect:
+          - { path: '$[0].status', same_as: '{{ saved.status_before }}' }
+          - { path: '$[0].version', same_as: '{{ saved.version_before }}' }
+
+  - name: load d'une clé absente → « no path », sans texte gRPC
+    steps:
+      - use: call_tool
+        with:
+          kin: '{{ saved.kin }}'
+          tool: services_manager
+          args: '{"action": {"action": "load", "setup_id": "{{ saved.svc }}", "key": "llm.absente"}}'
+          says: no path llm.absente in the configuration
+          also: '"success": false'
+
+  - name: tools_manager lit le même outil → chaque gestionnaire a son type
+    steps:
+      - use: call_tool
+        with:
+          kin: '{{ saved.kin }}'
+          tool: tools_manager
+          args: '{"action": {"action": "get", "setup_id": "{{ saved.rag }}"}}'
+          says: '"success": true'
+          also: '{{ saved.rag }}'
+  - name: load_manager sur un service → refusé avec son vrai type, rien de chargé dans la conversation
+    steps:
+      # Pas de `call_tool` : le résultat de `load_manager` n'est pas dans la conversation (voir m2m/load-tool), on lit
+      # celui que le modèle a reçu dans la session de l'agent.
+      - kind: kin_chat
+        as: member
+        kin: '{{ saved.kin }}'
+        message: |
+          Appelle l'outil `load_manager` une seule fois, avec exactement ces arguments JSON :
+          {"action": {"action": "tool", "setup_id": "{{ saved.svc }}"}}
+          N'appelle aucun autre outil. S'il refuse, ne réessaie pas. Réponds ensuite « fait » ou « refusé ».
+        timeout_s: 240
+        save: { mission_load: '$.mission_id' }
+        expect:
+          - status: terminé
+          - { path: "$.events[?(@.type=='TOOL_CALL_START' && @.toolCallName=='load_manager')]", count: 1 }
+      - kind: db
+        name: le modèle a reçu la raison du refus
+        vars: { mission: '{{ saved.mission_load }}' }
+        query: |
+          SELECT VALUE string::contains(<string> data, 'could not load setup')
+              AND string::contains(<string> data, 'only tool setups')
+            FROM storage WHERE context = type::record($mission) AND collection = 'agno_sessions';
+        expect:
+          - rows: 1
+          - { path: '$[0]', equals: true }
+      - kind: db
+        vars: { mission: '{{ saved.mission_load }}' }
+        query: SELECT id FROM storage WHERE context = type::record($mission) AND collection = 'loaded_tools';
+        expect:
+          - rows: 0
+teardown:
+  - { use: drop_service, with: { slug: gu } }

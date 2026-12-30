@@ -1,0 +1,13 @@
+description: Retire un service posé par le fragment service, avec toutes ses versions
+params:
+  slug: {}
+steps:
+  - kind: db
+    name: retrait du service
+    vars: { key: 'e2e_{{ run.tag }}_{{ params.slug }}' }
+    query: |
+      LET $setup = type::record(string::concat('setups:', $key));
+      LET $module = type::record(string::concat('modules:', $key));
+      DELETE setup_versions WHERE setup_id = $setup;
+      DELETE $setup;
+      DELETE $module;

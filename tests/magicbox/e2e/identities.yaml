@@ -1,0 +1,4 @@
+owner: { super_admin: true, org: A, org_role: admin, note: 'compte du profil (dk prepare)' }
+member: { super_admin: false, org: C, org_role: admin }
+member2: { super_admin: false, org: C, org_role: member }
+outsider: { super_admin: false, org: B, org_role: admin, note: 'seul dans son org' }

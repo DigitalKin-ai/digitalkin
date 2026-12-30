@@ -79,6 +79,12 @@ class Transcript:
         except SetupServiceError:
             self.steps.append((method, "refused: SetupServiceError"))
             return None
+        except ServerError:
+            # The backend refuses a published version's deletion by a status, which the client raises as it is.
+            if method != "delete_setup_version":
+                raise
+            self.steps.append((method, "refused: SetupServiceError"))
+            return None
         self.steps.append((method, self.plain(answer)))
         return answer
 
@@ -160,7 +166,7 @@ class Transcript:
         await told.call("delete_setup", {"setup_id": beta_id})
         await told.call("get_setup", {"setup_id": beta_id})
         await told.call("get_setup_version", {"setup_version_id": beta_first})
-        await told.call("update_setup", {"setup_id": beta_id, "name": "gone", "content": {}})
+        await told.call("update_setup", {"setup_id": beta_id, "name": "gone", "content": {"v": 1}})
         await told.call("list_setups", {})
         return told.steps
 

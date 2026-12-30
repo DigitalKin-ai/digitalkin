@@ -1,0 +1,43 @@
+# generate : chaque partie est écrite par son propre appel au modèle, mais le service ne gagne qu'une version, et ces
+# appels sont facturés à la mission.
+#
+# SDK : GenerateServiceAction (parties fusionnées sous le verrou du service, un seul enregistrement), coûts des appels
+#       au modèle par le même chemin que ceux du kin.
+id: services.generate
+title: generate écrit deux parties et n'enregistre qu'une version, coûts compris
+tags: [services, costs, kin, db, slow]
+requires:
+  identities: [member]
+  modules: ['repo:archetype-ada', 'repo:tool-rag-methods']
+setup:
+  - { use: kin, save: { kin: $.kin_id } }
+  - { use: service, with: { slug: ge }, save: { svc: $.setup_id } }
+cases:
+  - name: deux parties → une seule version de plus, l'existant est gardé
+    steps:
+      - use: call_tool
+        with:
+          kin: '{{ saved.kin }}'
+          tool: services_manager
+          args: >-
+            {"action": {"action": "generate", "setup_id": "{{ saved.svc }}",
+            "brief": "Catalogue fictif d'une boutique de test. Textes très courts, en français.",
+            "sections": [
+            {"path": "faq", "summary": "Questions fréquentes",
+            "instructions": "Une liste de 3 objets {question, reponse}, une phrase chacun."},
+            {"path": "politique", "summary": "Politique de retour",
+            "instructions": "Un objet avec les clés delai_jours (nombre) et texte (une phrase)."}]}}
+          says: '"success": true'
+          also: '"failed": []'
+        save: { mission: $.mission_id }
+      - kind: db
+        vars: { svc: '{{ saved.svc }}' }
+        query: '{{ vars.service_state }}'
+        expect:
+          - { path: '$[0].versions', length: 2 }
+          - { path: '$[0].content.faq', length: 3 }
+          - { path: '$[0].content.politique', type: object }
+          - { path: '$[0].content.note', equals: texte publié }
+          - { path: '$[0].structure.faq', equals: Questions fréquentes }
+teardown:
+  - { use: drop_service, with: { slug: ge } }

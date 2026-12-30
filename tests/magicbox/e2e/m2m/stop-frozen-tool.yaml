@@ -1,0 +1,60 @@
+# Arrêt pendant qu'un outil ne répond plus : l'utilisateur récupère la main tout de suite, l'appel ouvert est refermé.
+#
+# SDK : BaseModule.stop (les appels d'outil ouverts reçoivent `{"error":"run cancelled"}`), call_module annulé envoie son
+#       SendSignal(CANCEL) en 2 s au plus : un outil gelé ne retient pas l'arrêt du kin.
+id: m2m.stop-frozen-tool
+title: Arrêter un kin bloqué sur un outil gelé
+tags: [m2m, cancel, resilience, kin, db]
+requires:
+  identities: [member]
+  modules: ['repo:archetype-ada', 'repo:tool-rag-methods', 'repo:tool-storage']
+  disruptive: true
+setup:
+  - { use: kin_storage, save: { kin: $.kin_id, tool: $.tool } }
+cases:
+  - name: outil gelé, arrêt demandé → run « cancelled » en moins de 30 s, appel d'outil refermé
+    steps:
+      - { kind: service, service: 'repo:tool-storage', action: pause }
+      - kind: kin_chat
+        as: member
+        kin: '{{ saved.kin }}'
+        message: |
+          Appelle l'outil `{{ saved.tool }}__write_json` une seule fois, avec exactement ces arguments JSON :
+          {"collection": "e2e", "record_id": "gel", "content": {"n": 1}}
+        until: started
+        timeout_s: 120
+        save: { mission: '$.mission_id', run: '$.run_id' }
+      - kind: wait
+        name: le kin attend l'outil (tâche fille créée)
+        every_s: 1
+        timeout_s: 90
+        until:
+          kind: db
+          vars: { run: '{{ saved.run }}' }
+          query: SELECT sub_task_ids FROM messages WHERE run_id = $run;
+          expect: [{ path: '$[0].sub_task_ids[*]', count: { gte: 1 } }]
+      - kind: http
+        as: member
+        method: POST
+        path: '/v1/kins/{{ saved.kin | urlencode }}/missions/{{ saved.mission | urlencode }}/stop'
+        expect:
+          - status: 200
+      - kind: kin_wait
+        run: '{{ saved.run }}'
+        timeout_s: 30
+        expect:
+          - status: terminé
+          - { path: '$.event_types', sequence: [TOOL_CALL_START, TOOL_CALL_RESULT, RUN_FINISHED] }
+          - { path: "$.events[?(@.type=='TOOL_CALL_RESULT')].content", contains: run cancelled }
+          - { path: "$.events[?(@.type=='RUN_FINISHED')].outcome.type", equals: cancelled }
+      - { kind: service, service: 'repo:tool-storage', action: unpause }
+
+  - name: le kin et l'outil servent de nouveau
+    steps:
+      - use: call_tool
+        with:
+          kin: '{{ saved.kin }}'
+          mission: '{{ saved.mission }}'
+          tool: '{{ saved.tool }}__write_json'
+          args: '{"collection": "e2e", "record_id": "apres", "content": {"n": 2}}'
+          says: 'Record written: e2e/apres'

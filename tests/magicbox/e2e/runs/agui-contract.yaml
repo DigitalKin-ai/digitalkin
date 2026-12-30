@@ -1,0 +1,65 @@
+# Ce que le front reçoit d'un run, et ce que le SDK garde derrière.
+#
+# SDK   : AgUiMixin / AgUiRunState — RUN_STARTED puis STATE_SNAPSHOT, messages ouverts et fermés, un seul terminal,
+#         `usage` sur RUN_FINISHED (docs/gateway_protocol.md, docs/agui_events.md) ; ModuleRunner._on_output — une entrée Redis
+#         par sortie, `eos` en dernier, TTL ramené à 360 s ; GatewayServicer.StartStream — réservation `idem:<task>`.
+# Redis : task:<run>:stream, idem:<run>.
+id: runs.agui-contract
+title: Un run simple — ordre des événements, usage, flux Redis terminé
+tags: [runs, agui, redis, kin]
+requires:
+  identities: [member]
+  modules: ['repo:archetype-ada', 'repo:tool-rag-methods']
+setup:
+  - { use: kin, save: { kin: $.kin_id } }
+cases:
+  - name: événements dans l'ordre, un seul terminal, consommation rapportée
+    steps:
+      - kind: kin_chat
+        as: member
+        kin: '{{ saved.kin }}'
+        message: 'e2e-{{ run.tag }} — Réponds en une phrase, sans outil : à quoi sert un test ?'
+        save: { mission: '$.mission_id' }
+        expect:
+          - status: terminé
+          - { path: '$.event_types', last: RUN_FINISHED }
+          - { path: '$.event_types', sequence: [RUN_STARTED, TEXT_MESSAGE_START, TEXT_MESSAGE_END, RUN_FINISHED] }
+          # L'état arrive avant tout texte : le front a de quoi l'afficher dès l'ouverture du run.
+          - { path: '$.event_types', sequence: [RUN_STARTED, STATE_SNAPSHOT, TEXT_MESSAGE_START], sequence_strict: true }
+          - { path: "$.event_types[?(@=='RUN_STARTED')]", count: 1 }
+          - { path: "$.event_types[?(@=='RUN_FINISHED')]", count: 1 }
+          - { path: "$.event_types[?(@=='RUN_ERROR')]", count: 0 }
+          - { path: "$.events[?(@.type=='RUN_FINISHED')].usage", type: array }
+
+  - name: derrière — flux terminé par eos, conservé peu de temps, tâche réservée par sa mission
+    steps:
+      - kind: db
+        vars: { mission: '{{ saved.mission }}' }
+        query: SELECT run_id, status, error_code FROM messages WHERE mission_id = type::record($mission);
+        save: { run: '$[0].run_id' }
+        expect:
+          - rows: 1
+          - { path: '$[0].status', equals: completed }
+          - { path: '$[0].error_code', type: 'null' }
+      - kind: redis
+        name: la dernière entrée est la fin
+        command: XREVRANGE
+        key: 'task:{{ saved.run }}:stream'
+        window: 1
+        expect: [{ path: '$[0].fields.eos', equals: 'true' }]
+      - kind: redis
+        name: la première est stream.start, numérotée 0
+        command: XRANGE
+        key: 'task:{{ saved.run }}:stream'
+        window: 1
+        expect: [{ path: '$[0].fields.seq', equals: '0' }]
+      - kind: redis
+        name: le flux expire au plus 360 s après sa fin
+        command: TTL
+        key: 'task:{{ saved.run }}:stream'
+        expect: [{ path: '$', gte: 1 }, { path: '$', lte: 360 }]
+      - kind: redis
+        name: la réservation de la tâche expire avec lui
+        command: TTL
+        key: 'idem:{{ saved.run }}'
+        expect: [{ path: '$', gte: 1 }, { path: '$', lte: 360 }]

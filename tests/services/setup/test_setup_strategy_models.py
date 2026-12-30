@@ -155,6 +155,9 @@ class TestWireNames:
         assert setup.current_setup_version.creation_date == dt.datetime(2026, 1, 1, tzinfo=dt.timezone.utc)
         assert sorted(setup.model_dump()) == [
             "current_setup_version",
+            "draft_expires_at",
+            "draft_mission_id",
+            "draft_setup_version_id",
             "id",
             "module_id",
             "name",
@@ -171,7 +174,7 @@ class TestWireNames:
 
         assert SetupData(**setup.model_dump()) == setup
 
-    @pytest.mark.parametrize("missing", ["id", "setup_id", "version", "content", "created_at"])
+    @pytest.mark.parametrize("missing", ["id", "setup_id", "content", "created_at"])
     def test_a_version_missing_a_required_field_is_refused(self, missing: str) -> None:
         fields = Wire.version()
         del fields[missing]
@@ -228,3 +231,43 @@ class TestEnumCoercion:
     ) -> None:
         """``SetupData``: "an empty or unmirrored value becomes UNSPECIFIED", as for the status."""
         assert SetupData(**Wire.setup(visibility=raw)).visibility is expected
+
+
+@pytest.mark.unit
+class TestDraftFields:
+    """The draft fields are optional on the wire models."""
+
+    def test_setup_validates_with_and_without_the_draft_fields(self) -> None:
+        bare = SetupData.model_validate(Wire.setup(current_setup_version=Wire.version()))
+        assert (bare.draft_setup_version_id, bare.draft_mission_id, bare.draft_expires_at) == (None, None, None)
+
+        expires = dt.datetime(2026, 1, 1, 1, tzinfo=dt.timezone.utc)
+        drafted = SetupData.model_validate(
+            Wire.setup(
+                current_setup_version=Wire.version(),
+                draft_setup_version_id="setup_versions:d1",
+                draft_mission_id="m1",
+                draft_expires_at=expires,
+            )
+        )
+        assert (drafted.draft_setup_version_id, drafted.draft_mission_id, drafted.draft_expires_at) == (
+            "setup_versions:d1",
+            "m1",
+            expires,
+        )
+
+    def test_a_draft_version_has_no_label(self) -> None:
+        draft = SetupVersionData.model_validate(Wire.version(version="", draft=True))
+        assert (draft.version, draft.draft) == ("", True)
+        assert SetupVersionData.model_validate(Wire.version()).draft is False
+
+    @pytest.mark.parametrize("label", ["", None])
+    def test_a_published_version_without_a_label_is_refused(self, label: str | None) -> None:
+        fields = Wire.version()
+        if label is None:
+            del fields["version"]
+        else:
+            fields["version"] = label
+
+        with pytest.raises(ValidationError, match="a published version carries a label"):
+            SetupVersionData.model_validate(fields)
