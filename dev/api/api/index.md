@@ -3452,6 +3452,7 @@ Methods:
 - **`flush`** – Emit closing events for any active sequences at end of stream.
 - **`resume`** – Forget the pause: the same stream goes on, as when a load is resolved in-process.
 - **`set_toolkits`** – Replace the function -> toolkit map, e.g. after load_manager enlarged the tool list.
+- **`settle_loads`** – Close the load calls the runner has resolved, each with its result.
 - **`to_digitalkin_events`** – Convert one Agno event into one or more DigitalKin events.
 
 Attributes:
@@ -3521,6 +3522,24 @@ Parameters:
 - ###### **`toolkits`**
 
   (`dict[str, DkToolkit]`) – Function name -> owning toolkit, used to label tool calls for users.
+
+##### settle_loads
+
+```python
+settle_loads(run_output: Any) -> list[BaseAgentRunEvent]
+```
+
+Close the load calls the runner has resolved, each with its result.
+
+Parameters:
+
+- ###### **`run_output`**
+
+  (`Any`) – The paused Agno run, results written on its tools and member requirements.
+
+Returns:
+
+- `list[BaseAgentRunEvent]` – One ToolCallCompletedEvent per resolved load call.
 
 ##### to_digitalkin_events
 
@@ -3910,6 +3929,7 @@ Methods:
 - **`flush`** – Emit closing events for any active sequences at end of stream.
 - **`resume`** – Forget the pause: the same stream goes on, as when a load is resolved in-process.
 - **`set_toolkits`** – Replace the function -> toolkit map, e.g. after load_manager enlarged the tool list.
+- **`settle_loads`** – Close the load calls the runner has resolved, each with its result.
 - **`to_digitalkin_events`** – Convert one Agno event into one or more DigitalKin events.
 
 Attributes:
@@ -3979,6 +3999,24 @@ Parameters:
 - ###### **`toolkits`**
 
   (`dict[str, DkToolkit]`) – Function name -> owning toolkit, used to label tool calls for users.
+
+###### settle_loads
+
+```python
+settle_loads(run_output: Any) -> list[BaseAgentRunEvent]
+```
+
+Close the load calls the runner has resolved, each with its result.
+
+Parameters:
+
+- ###### **`run_output`**
+
+  (`Any`) – The paused Agno run, results written on its tools and member requirements.
+
+Returns:
+
+- `list[BaseAgentRunEvent]` – One ToolCallCompletedEvent per resolved load call.
 
 ###### to_digitalkin_events
 
@@ -17423,6 +17461,18 @@ Methods:
 
 - **`execute`** – Change the setup's visibility scope.
 
+Attributes:
+
+- **`target`** (`DraftTarget | None`) – The version this action worked on, set by actions that resolve a draft; None otherwise.
+
+###### target
+
+```python
+target: DraftTarget | None
+```
+
+The version this action worked on, set by actions that resolve a draft; `None` otherwise.
+
 ###### execute
 
 ```python
@@ -17471,6 +17521,18 @@ Methods:
 
 - **`execute`** – Delete the setup (soft delete via the setup service).
 
+Attributes:
+
+- **`target`** (`DraftTarget | None`) – The version this action worked on, set by actions that resolve a draft; None otherwise.
+
+###### target
+
+```python
+target: DraftTarget | None
+```
+
+The version this action worked on, set by actions that resolve a draft; `None` otherwise.
+
 ###### execute
 
 ```python
@@ -17510,6 +17572,18 @@ Methods:
 
 - **`execute`** – Read the setup (always its current version), refusing a foreign object type.
 
+Attributes:
+
+- **`target`** (`DraftTarget | None`) – The version this action worked on, set by actions that resolve a draft; None otherwise.
+
+###### target
+
+```python
+target: DraftTarget | None
+```
+
+The version this action worked on, set by actions that resolve a draft; `None` otherwise.
+
 ###### execute
 
 ```python
@@ -17548,6 +17622,18 @@ Every `update` cuts a new version rather than overwriting the old one, so this i
 Methods:
 
 - **`execute`** – List the setup's versions, refusing a foreign object type.
+
+Attributes:
+
+- **`target`** (`DraftTarget | None`) – The version this action worked on, set by actions that resolve a draft; None otherwise.
+
+###### target
+
+```python
+target: DraftTarget | None
+```
+
+The version this action worked on, set by actions that resolve a draft; `None` otherwise.
 
 ###### execute
 
@@ -17591,7 +17677,19 @@ Every filter the registry accepts is exposed here except the object type, which 
 Methods:
 
 - **`execute`** – Search invocable setups of the manager's type and trim each row for the LLM.
-- **`reject_unfilterable_statuses`** – Refuse the statuses the registry cannot filter on.
+- **`reject_unfilterable_statuses`** – Refuse the statuses the registry cannot filter on, or that name setups no action can open.
+
+Attributes:
+
+- **`target`** (`DraftTarget | None`) – The version this action worked on, set by actions that resolve a draft; None otherwise.
+
+###### target
+
+```python
+target: DraftTarget | None
+```
+
+The version this action worked on, set by actions that resolve a draft; `None` otherwise.
 
 ###### execute
 
@@ -17613,9 +17711,9 @@ reject_unfilterable_statuses(
 ) -> list[RegistrySetupStatus] | None
 ```
 
-Refuse the statuses the registry cannot filter on.
+Refuse the statuses the registry cannot filter on, or that name setups no action can open.
 
-`UNSPECIFIED` has no proto name to encode and the registry refuses `VALIDATING`.
+`UNSPECIFIED` has no proto name to encode and the registry refuses `VALIDATING`. An `ARCHIVED` setup is deleted: the registry still lists it when asked, but every read of its id answers not found.
 
 Parameters:
 
@@ -17629,7 +17727,7 @@ Returns:
 
 Raises:
 
-- `ValueError` – If the filter holds unspecified or validating.
+- `ValueError` – If the filter holds unspecified, validating or archived.
 
 ###### SetVersionAction
 
@@ -17659,6 +17757,18 @@ Scope: only which existing version is active. No version is created or edited.
 Methods:
 
 - **`execute`** – Make an existing version the current one.
+
+Attributes:
+
+- **`target`** (`DraftTarget | None`) – The version this action worked on, set by actions that resolve a draft; None otherwise.
+
+###### target
+
+```python
+target: DraftTarget | None
+```
+
+The version this action worked on, set by actions that resolve a draft; `None` otherwise.
 
 ###### execute
 
@@ -17701,6 +17811,18 @@ Methods:
 
 - **`execute`** – Cut a new version of the setup's content and rename it.
 
+Attributes:
+
+- **`target`** (`DraftTarget | None`) – The version this action worked on, set by actions that resolve a draft; None otherwise.
+
+###### target
+
+```python
+target: DraftTarget | None
+```
+
+The version this action worked on, set by actions that resolve a draft; `None` otherwise.
+
 ###### execute
 
 ```python
@@ -17731,6 +17853,7 @@ Classes:
 
 - **`BaseAction`** – Base for every manager's discriminated actions.
 - **`BaseActionCtx`** – Base for the per-manager action contexts passed to :meth:BaseAction.execute.
+- **`DraftTarget`** – Which version of a setup an action read or wrote, reported in the envelope's target.
 - **`RegistryAction`** – Base for the discriminated registry actions shared across the three CRUD managers.
 - **`RegistryActionCtx`** – What a registry action needs to run.
 - **`RegistryObjectToolKit`** – Base toolkit for one Registry object type (Tool / Service / Kin).
@@ -17778,6 +17901,36 @@ Base for the per-manager action contexts passed to :meth:`BaseAction.execute`.
 
 A marker base carrying no shared state — each manager family defines its own context (services + object type for the CRUD managers, live tool list + notifier for the loader).
 
+###### DraftTarget
+
+```
+              flowchart TD
+              digitalkin.community.agno.toolkits.registry.base.DraftTarget[DraftTarget]
+
+              
+
+              click digitalkin.community.agno.toolkits.registry.base.DraftTarget href "" "digitalkin.community.agno.toolkits.registry.base.DraftTarget"
+```
+
+Which version of a setup an action read or wrote, reported in the envelope's `target`.
+
+Attributes:
+
+- **`target`** (`Literal['draft', 'published']`) – draft when the action worked on this mission's draft, published otherwise.
+- **`draft_id`** (`str | None`) – The draft's version id, when target is draft.
+- **`draft_expires_at`** (`datetime | None`) – When this mission's draft expires (another mission may then replace it), or when another mission's draft, which blocks writes, expires. UTC.
+- **`held_by_other_mission`** (`bool`) – Another mission holds the setup's draft; the action saw the published version.
+
+###### draft_expires_in_minutes
+
+```python
+draft_expires_in_minutes: int | None
+```
+
+Whole minutes left before `draft_expires_at`, 0 once past; `None` without an expiry.
+
+A model reads a UTC timestamp as local time: the minutes left need no clock.
+
 ###### RegistryAction
 
 ```
@@ -17800,6 +17953,18 @@ Inherits the abstract :meth:`~BaseAction.execute` and binds it to :class:`Regist
 Methods:
 
 - **`execute`** – Run this action against its manager's context and return the raw result.
+
+Attributes:
+
+- **`target`** (`DraftTarget | None`) – The version this action worked on, set by actions that resolve a draft; None otherwise.
+
+###### target
+
+```python
+target: DraftTarget | None
+```
+
+The version this action worked on, set by actions that resolve a draft; `None` otherwise.
 
 ###### execute
 
@@ -17858,10 +18023,41 @@ Attributes:
 
 Methods:
 
+- **`base`** – Resolve the version an action reads and edits: this mission's draft, else the published one.
 - **`ensure_kind`** – Read a setup by id and assert its backing module is this manager's type.
 - **`lock`** – Return the lock that serializes the read-modify-writes of one setup in this process.
+- **`mission_id`** – Return the mission this module runs for.
+- **`owns_draft`** – Tell whether the setup's draft is held by this mission.
+- **`published_target`** – Describe the published version as an action's target, without reading any draft.
+- **`read_draft`** – Read a draft by the id the setup named, which may have closed since.
 - **`validate_content`** – Validate content against the module's config schema before a write (best-effort).
-- **`written_version`** – Return the version a revision cut: the one saved serves, or, staged, the newest one holding content.
+- **`write`** – Write an edited version where :meth:base read it: into the mission's draft, else as a new version.
+
+###### base
+
+```python
+base(
+    setup: SetupData, *, published: bool = False
+) -> tuple[SetupVersionData, DraftTarget]
+```
+
+Resolve the version an action reads and edits: this mission's draft, else the published one.
+
+Parameters:
+
+- ###### **`setup`**
+
+  (`SetupData`) – The setup as get_setup returned it, carrying its draft fields.
+
+- ###### **`published`**
+
+  (`bool`, default: `False` ) – Read the published version even when this mission's draft is open.
+
+Returns:
+
+- `SetupVersionData` – The base version and the target to report in the envelope. Another mission's draft is
+- `DraftTarget` – never read: the published version is returned, flagged as held with its expiry while the
+- `tuple[SetupVersionData, DraftTarget]` – draft still locks the setup. This mission's own draft is read whatever its expiry.
 
 ###### ensure_kind
 
@@ -17897,7 +18093,8 @@ Raises:
 
 - `ValueError` – The setup's backing module is not of this manager's type.
 - `RegistryModuleNotFoundError` – The backing module cannot be resolved and orphan_ok is not set.
-- `SetupServiceError` – The setup does not exist, or key names nothing in its configuration.
+- `SetupNotFoundError` – key names nothing in the configuration, whichever read found that out.
+- `SetupServiceError` – The setup does not exist.
 
 ###### lock
 
@@ -17916,6 +18113,82 @@ Parameters:
 Returns:
 
 - `Lock` – The setup's lock, created on first use.
+
+###### mission_id
+
+```python
+mission_id() -> str
+```
+
+Return the mission this module runs for.
+
+Returns:
+
+- `str` – The mission id, empty without a module context.
+
+###### owns_draft
+
+```python
+owns_draft(setup: SetupData) -> bool
+```
+
+Tell whether the setup's draft is held by this mission.
+
+SurrealDB escapes a record id holding anything outside `[A-Za-z0-9_]` (`missions:⟨8f2e-4a1b⟩`), and the same id may reach the module unescaped: both sides are compared with the brackets removed, except around a number, where they mark a string key apart from an integer one.
+
+Parameters:
+
+- ###### **`setup`**
+
+  (`SetupData`) – The setup as get_setup returned it.
+
+Returns:
+
+- `bool` – True when a draft is open and its mission is this one.
+
+###### published_target
+
+```python
+published_target(setup: SetupData) -> DraftTarget
+```
+
+Describe the published version as an action's target, without reading any draft.
+
+Parameters:
+
+- ###### **`setup`**
+
+  (`SetupData`) – The setup as get_setup returned it, carrying its draft fields.
+
+Returns:
+
+- `DraftTarget` – The target, flagged as held with its expiry while another mission's draft locks the setup.
+
+###### read_draft
+
+```python
+read_draft(setup_id: str, draft_id: str) -> SetupVersionData
+```
+
+Read a draft by the id the setup named, which may have closed since.
+
+Parameters:
+
+- ###### **`setup_id`**
+
+  (`str`) – The setup holding the draft.
+
+- ###### **`draft_id`**
+
+  (`str`) – The draft's version id.
+
+Returns:
+
+- `SetupVersionData` – The version: still a draft, or the published version it became (a draft keeps its id).
+
+Raises:
+
+- `SetupNotFoundError` – The draft was discarded, or replaced after it expired.
 
 ###### validate_content
 
@@ -17949,39 +18222,56 @@ Raises:
 
 - `ValueError` – The content is missing a required field or has a wrong-typed one.
 
-###### written_version
+###### write
 
 ```python
-written_version(
-    saved: SetupData, content: dict[str, Any], *, current: bool
-) -> SetupVersionData
+write(
+    setup_id: str,
+    target: DraftTarget,
+    *,
+    name: str,
+    content: dict[str, Any],
+    documentation: str,
+    structure: dict[str, str] | None,
+    set_as_current: bool,
+) -> SetupWrite
 ```
 
-Return the version a revision cut: the one `saved` serves, or, staged, the newest one holding `content`.
-
-The lock holds within one process only: another gateway may stage a version of the same setup in between, so a staged version is found by its content, never as the newest one.
+Write an edited version where :meth:`base` read it: into the mission's draft, else as a new version.
 
 Parameters:
 
-- ###### **`saved`**
+- ###### **`setup_id`**
 
-  (`SetupData`) – The setup update_setup returned.
+  (`str`) – The setup being written.
+
+- ###### **`target`**
+
+  (`DraftTarget`) – What base answered; a draft's expiry is updated to the one the write set.
+
+- ###### **`name`**
+
+  (`str`) – The setup's name.
 
 - ###### **`content`**
 
-  (`dict[str, Any]`) – The content the revision wrote.
+  (`dict[str, Any]`) – The whole configuration.
 
-- ###### **`current`**
+- ###### **`documentation`**
 
-  (`bool`) – Whether the revision was activated (set_as_current).
+  (`str`) – The version's documentation.
+
+- ###### **`structure`**
+
+  (`dict[str, str] | None`) – The version's key map.
+
+- ###### **`set_as_current`**
+
+  (`bool`) – Activate the new version; ignored for a draft, which is never current.
 
 Returns:
 
-- `SetupVersionData` – The version the revision cut.
-
-Raises:
-
-- `SetupServiceError` – A staged revision that the recent version history does not show; the write itself is saved.
+- `SetupWrite` – Where the write landed.
 
 ###### RegistryObjectToolKit
 
@@ -18894,14 +19184,18 @@ Classes:
 - **`AppendServiceAction`** – Add to a service's configuration, without resending the rest.
 - **`CreateServiceAction`** – Create a shareable service other kins can discover.
 - **`DescribedContent`** – Check that every structure key of a call carrying a whole configuration names an element of it.
+- **`DiscardDraftServiceAction`** – Throw away this mission's draft: the service stays as published.
 - **`GenerateReceipt`** – What generate answers: the receipt of the saved version, each written part, and each failed one.
 - **`GenerateServiceAction`** – Write a large configuration part by part, each by its own model call, and save it as one version.
-- **`GetServiceAction`** – Fetch one service by id, with its current version, status and visibility, without its configuration.
+- **`GetServiceAction`** – Fetch one service by id, with the version you read, status and visibility, without its configuration.
 - **`LiteralEscapes`** – Refuse a written text a model escaped twice, unless the call says its backslashes are meant.
 - **`LoadServiceAction`** – Load a service's configuration — one key from its structure, or the whole document — or a page of it.
+- **`OpenDraftServiceAction`** – Open a draft of a service: a working copy only this mission sees, edited by every other action.
 - **`PatchServiceAction`** – Change one existing element of a service's configuration, without resending the rest.
+- **`PublishDraftServiceAction`** – Publish this mission's draft as one new version of the service.
 - **`RemoveServiceAction`** – Remove one element of a service's configuration — a key or a list item — without resending the rest.
 - **`SearchStructureServiceAction`** – Find the entries of a service's structure map by the words of their key path or description.
+- **`ServiceDraftAction`** – Base of the actions that close this mission's open draft.
 - **`ServiceEditAction`** – Base of patch, append and remove: edit the one element at path.
 - **`ServiceReceipt`** – What a service write answers instead of the service: where it wrote, not what.
 - **`ServiceRevisionAction`** – Base of every partial service write: change part of a version and cut a new version from it.
@@ -18958,6 +19252,18 @@ Methods:
 - **`check_one_payload`** – Require exactly one of value and items.
 - **`execute`** – Edit the base version and cut a new version from it.
 
+Attributes:
+
+- **`target`** (`DraftTarget | None`) – The version this action worked on, set by actions that resolve a draft; None otherwise.
+
+###### target
+
+```python
+target: DraftTarget | None
+```
+
+The version this action worked on, set by actions that resolve a draft; `None` otherwise.
+
 ###### check_one_payload
 
 ```python
@@ -18990,7 +19296,7 @@ Returns:
 
 Raises:
 
-- `ValueError` – setup_version_id belongs to another setup, or the edit is refused.
+- `ValueError` – setup_version_id belongs to another setup or names a draft, or the edit is refused.
 
 ###### CreateServiceAction
 
@@ -19029,6 +19335,18 @@ Methods:
 
 - **`execute`** – Create the service setup from its name, content, documentation and authored key map.
 
+Attributes:
+
+- **`target`** (`DraftTarget | None`) – The version this action worked on, set by actions that resolve a draft; None otherwise.
+
+###### target
+
+```python
+target: DraftTarget | None
+```
+
+The version this action worked on, set by actions that resolve a draft; `None` otherwise.
+
 ###### execute
 
 ```python
@@ -19053,6 +19371,61 @@ Returns:
 ```
 
 Check that every `structure` key of a call carrying a whole configuration names an element of it.
+
+###### DiscardDraftServiceAction
+
+```
+              flowchart TD
+              digitalkin.community.agno.toolkits.registry.services.action.DiscardDraftServiceAction[DiscardDraftServiceAction]
+              digitalkin.community.agno.toolkits.registry.services.action.ServiceDraftAction[ServiceDraftAction]
+              digitalkin.community.agno.toolkits.registry.base.RegistryAction[RegistryAction]
+              digitalkin.community.agno.toolkits.registry.base.BaseAction[BaseAction]
+
+                              digitalkin.community.agno.toolkits.registry.services.action.ServiceDraftAction --> digitalkin.community.agno.toolkits.registry.services.action.DiscardDraftServiceAction
+                                digitalkin.community.agno.toolkits.registry.base.RegistryAction --> digitalkin.community.agno.toolkits.registry.services.action.ServiceDraftAction
+                                digitalkin.community.agno.toolkits.registry.base.BaseAction --> digitalkin.community.agno.toolkits.registry.base.RegistryAction
+                
+
+
+
+
+              click digitalkin.community.agno.toolkits.registry.services.action.DiscardDraftServiceAction href "" "digitalkin.community.agno.toolkits.registry.services.action.DiscardDraftServiceAction"
+              click digitalkin.community.agno.toolkits.registry.services.action.ServiceDraftAction href "" "digitalkin.community.agno.toolkits.registry.services.action.ServiceDraftAction"
+              click digitalkin.community.agno.toolkits.registry.base.RegistryAction href "" "digitalkin.community.agno.toolkits.registry.base.RegistryAction"
+              click digitalkin.community.agno.toolkits.registry.base.BaseAction href "" "digitalkin.community.agno.toolkits.registry.base.BaseAction"
+```
+
+Throw away this mission's draft: the service stays as published.
+
+Scope: deletes the open draft; nothing published changes.
+
+Methods:
+
+- **`execute`** – Delete the draft; one already gone counts as discarded (a delete whose answer was lost is sent again).
+
+Attributes:
+
+- **`target`** (`DraftTarget | None`) – The version this action worked on, set by actions that resolve a draft; None otherwise.
+
+###### target
+
+```python
+target: DraftTarget | None
+```
+
+The version this action worked on, set by actions that resolve a draft; `None` otherwise.
+
+###### execute
+
+```python
+execute(ctx: RegistryActionCtx) -> Any
+```
+
+Delete the draft; one already gone counts as discarded (a delete whose answer was lost is sent again).
+
+Returns:
+
+- `Any` – The service id and the discarded draft's id.
 
 ###### GenerateReceipt
 
@@ -19079,33 +19452,29 @@ Attributes:
 
 Methods:
 
-- **`of`** – Describe a saved write.
+- **`of`** – Describe a write the setup service answered with its location only.
 
 ###### of
 
 ```python
-of(
-    setup: SetupData, path: str, version: SetupVersionData | None = None
-) -> ServiceReceipt
+of(write: SetupWrite, path: str, content: dict[str, Any]) -> ServiceReceipt
 ```
 
-Describe a saved write.
-
-`content_chars` counts the version as the setup service answers it, as `get` does: a number sent as `1.0` is saved and read back as `1`.
+Describe a write the setup service answered with its location only.
 
 Parameters:
 
-- ###### **`setup`**
+- ###### **`write`**
 
-  (`SetupData`) – The setup the write returned.
+  (`SetupWrite`) – Where the write landed.
 
 - ###### **`path`**
 
   (`str`) – The written element's key path; empty for the whole configuration.
 
-- ###### **`version`**
+- ###### **`content`**
 
-  (`SetupVersionData | None`, default: `None` ) – The version the write cut, when it is not the one the setup serves (a staged write).
+  (`dict[str, Any]`) – The configuration the write sent.
 
 Returns:
 
@@ -19144,6 +19513,18 @@ Methods:
 
 - **`execute`** – Write every section concurrently, then merge them into the current version and save it once.
 
+Attributes:
+
+- **`target`** (`DraftTarget | None`) – The version this action worked on, set by actions that resolve a draft; None otherwise.
+
+###### target
+
+```python
+target: DraftTarget | None
+```
+
+The version this action worked on, set by actions that resolve a draft; `None` otherwise.
+
 ###### execute
 
 ```python
@@ -19160,7 +19541,7 @@ Returns:
 
 Raises:
 
-- `ValueError` – No writer model is bound, or every section failed.
+- `ValueError` – No writer model is bound, another mission holds a draft of the service, every section failed, or this mission's draft was published or discarded while the sections were written.
 
 ###### GetServiceAction
 
@@ -19185,11 +19566,25 @@ Raises:
               click digitalkin.community.agno.toolkits.registry.base.BaseAction href "" "digitalkin.community.agno.toolkits.registry.base.BaseAction"
 ```
 
-Fetch one service by id, with its current version, status and visibility, without its configuration.
+Fetch one service by id, with the version you read, status and visibility, without its configuration.
+
+The version you read is the one your mission's open draft holds, else the published current one: the answer's `target` says which.
 
 Methods:
 
 - **`execute`** – Read the service and replace its configuration by its size, and its map by its count on request.
+
+Attributes:
+
+- **`target`** (`DraftTarget | None`) – The version this action worked on, set by actions that resolve a draft; None otherwise.
+
+###### target
+
+```python
+target: DraftTarget | None
+```
+
+The version this action worked on, set by actions that resolve a draft; `None` otherwise.
 
 ###### execute
 
@@ -19203,9 +19598,9 @@ A large service's configuration would fill the model's context; `load` reads it,
 
 Returns:
 
-- `Any` – The setup as get answers it, its current_setup_version carrying content_chars
-- `Any` – instead of content, and structure_entries instead of structure when structure
-- `Any` – is false.
+- `Any` – The setup as get answers it, its current_setup_version (the mission's draft when one is
+- `Any` – open, else the published current version) carrying content_chars instead of content,
+- `Any` – and structure_entries instead of structure when structure is false.
 
 Raises:
 
@@ -19249,6 +19644,18 @@ Methods:
 
 - **`execute`** – Return the service's configuration, the part key names, or a page of it.
 
+Attributes:
+
+- **`target`** (`DraftTarget | None`) – The version this action worked on, set by actions that resolve a draft; None otherwise.
+
+###### target
+
+```python
+target: DraftTarget | None
+```
+
+The version this action worked on, set by actions that resolve a draft; `None` otherwise.
+
 ###### execute
 
 ```python
@@ -19268,6 +19675,59 @@ Returns:
 Raises:
 
 - `ValueError` – An unpaged part larger than one page, a list item or object value larger than one page, or offset / limit on a scalar.
+
+###### OpenDraftServiceAction
+
+```
+              flowchart TD
+              digitalkin.community.agno.toolkits.registry.services.action.OpenDraftServiceAction[OpenDraftServiceAction]
+              digitalkin.community.agno.toolkits.registry.base.RegistryAction[RegistryAction]
+              digitalkin.community.agno.toolkits.registry.base.BaseAction[BaseAction]
+
+                              digitalkin.community.agno.toolkits.registry.base.RegistryAction --> digitalkin.community.agno.toolkits.registry.services.action.OpenDraftServiceAction
+                                digitalkin.community.agno.toolkits.registry.base.BaseAction --> digitalkin.community.agno.toolkits.registry.base.RegistryAction
+                
+
+
+
+              click digitalkin.community.agno.toolkits.registry.services.action.OpenDraftServiceAction href "" "digitalkin.community.agno.toolkits.registry.services.action.OpenDraftServiceAction"
+              click digitalkin.community.agno.toolkits.registry.base.RegistryAction href "" "digitalkin.community.agno.toolkits.registry.base.RegistryAction"
+              click digitalkin.community.agno.toolkits.registry.base.BaseAction href "" "digitalkin.community.agno.toolkits.registry.base.BaseAction"
+```
+
+Open a draft of a service: a working copy only this mission sees, edited by every other action.
+
+Until `publish_draft` the published service is untouched. Opening again resumes the open draft as it is; its hour is renewed only when under 10 minutes are left, or none. `resumed` is false for a new draft, which starts from the published version: the edits of an earlier draft of yours that is gone are not in it.
+
+Scope: opens the draft; edits nothing.
+
+Methods:
+
+- **`execute`** – Open this mission's draft, or resume it, from the version the mission reads.
+
+Attributes:
+
+- **`target`** (`DraftTarget | None`) – The version this action worked on, set by actions that resolve a draft; None otherwise.
+
+###### target
+
+```python
+target: DraftTarget | None
+```
+
+The version this action worked on, set by actions that resolve a draft; `None` otherwise.
+
+###### execute
+
+```python
+execute(ctx: RegistryActionCtx) -> Any
+```
+
+Open this mission's draft, or resume it, from the version the mission reads.
+
+Returns:
+
+- `Any` – The draft's id, whether it is the one this mission already held, and when it expires.
 
 ###### PatchServiceAction
 
@@ -19314,6 +19774,18 @@ Methods:
 
 - **`execute`** – Edit the base version and cut a new version from it.
 
+Attributes:
+
+- **`target`** (`DraftTarget | None`) – The version this action worked on, set by actions that resolve a draft; None otherwise.
+
+###### target
+
+```python
+target: DraftTarget | None
+```
+
+The version this action worked on, set by actions that resolve a draft; `None` otherwise.
+
 ###### execute
 
 ```python
@@ -19330,7 +19802,70 @@ Returns:
 
 Raises:
 
-- `ValueError` – setup_version_id belongs to another setup, or the edit is refused.
+- `ValueError` – setup_version_id belongs to another setup or names a draft, or the edit is refused.
+
+###### PublishDraftServiceAction
+
+```
+              flowchart TD
+              digitalkin.community.agno.toolkits.registry.services.action.PublishDraftServiceAction[PublishDraftServiceAction]
+              digitalkin.community.agno.toolkits.registry.services.action.ServiceDraftAction[ServiceDraftAction]
+              digitalkin.community.agno.toolkits.registry.base.RegistryAction[RegistryAction]
+              digitalkin.community.agno.toolkits.registry.base.BaseAction[BaseAction]
+
+                              digitalkin.community.agno.toolkits.registry.services.action.ServiceDraftAction --> digitalkin.community.agno.toolkits.registry.services.action.PublishDraftServiceAction
+                                digitalkin.community.agno.toolkits.registry.base.RegistryAction --> digitalkin.community.agno.toolkits.registry.services.action.ServiceDraftAction
+                                digitalkin.community.agno.toolkits.registry.base.BaseAction --> digitalkin.community.agno.toolkits.registry.base.RegistryAction
+                
+
+
+
+
+              click digitalkin.community.agno.toolkits.registry.services.action.PublishDraftServiceAction href "" "digitalkin.community.agno.toolkits.registry.services.action.PublishDraftServiceAction"
+              click digitalkin.community.agno.toolkits.registry.services.action.ServiceDraftAction href "" "digitalkin.community.agno.toolkits.registry.services.action.ServiceDraftAction"
+              click digitalkin.community.agno.toolkits.registry.base.RegistryAction href "" "digitalkin.community.agno.toolkits.registry.base.RegistryAction"
+              click digitalkin.community.agno.toolkits.registry.base.BaseAction href "" "digitalkin.community.agno.toolkits.registry.base.BaseAction"
+```
+
+Publish this mission's draft as one new version of the service.
+
+A refused publish leaves the draft open: fix it and publish again.
+
+Scope: publishes the open draft; edits nothing.
+
+Methods:
+
+- **`execute`** – Cut the draft's content as a published version.
+
+Attributes:
+
+- **`target`** (`DraftTarget | None`) – The version this action worked on, set by actions that resolve a draft; None otherwise.
+
+###### target
+
+```python
+target: DraftTarget | None
+```
+
+The version this action worked on, set by actions that resolve a draft; `None` otherwise.
+
+###### execute
+
+```python
+execute(ctx: RegistryActionCtx) -> Any
+```
+
+Cut the draft's content as a published version.
+
+A publish whose answer was lost is sent again, and the second one finds no draft: the version the draft became is then answered.
+
+Returns:
+
+- `Any` – The receipt of the published version.
+
+Raises:
+
+- `SetupNotFoundError` – The draft was discarded, or replaced after it expired; nothing is published.
 
 ###### RemoveServiceAction
 
@@ -19369,6 +19904,18 @@ Methods:
 
 - **`execute`** – Edit the base version and cut a new version from it.
 
+Attributes:
+
+- **`target`** (`DraftTarget | None`) – The version this action worked on, set by actions that resolve a draft; None otherwise.
+
+###### target
+
+```python
+target: DraftTarget | None
+```
+
+The version this action worked on, set by actions that resolve a draft; `None` otherwise.
+
 ###### execute
 
 ```python
@@ -19385,7 +19932,7 @@ Returns:
 
 Raises:
 
-- `ValueError` – setup_version_id belongs to another setup, or the edit is refused.
+- `ValueError` – setup_version_id belongs to another setup or names a draft, or the edit is refused.
 
 ###### SearchStructureServiceAction
 
@@ -19412,6 +19959,18 @@ Methods:
 
 - **`execute`** – Return one page of the map entries matching every word of query.
 
+Attributes:
+
+- **`target`** (`DraftTarget | None`) – The version this action worked on, set by actions that resolve a draft; None otherwise.
+
+###### target
+
+```python
+target: DraftTarget | None
+```
+
+The version this action worked on, set by actions that resolve a draft; `None` otherwise.
+
 ###### execute
 
 ```python
@@ -19420,9 +19979,68 @@ execute(ctx: RegistryActionCtx) -> Any
 
 Return one page of the map entries matching every word of `query`.
 
+Searches the map of the version this mission reads (its open draft, else the published current one).
+
 Returns:
 
 - `Any` – {entries, offset, total, next_offset}, entries sorted by path, total the number of matches.
+
+###### ServiceDraftAction
+
+```
+              flowchart TD
+              digitalkin.community.agno.toolkits.registry.services.action.ServiceDraftAction[ServiceDraftAction]
+              digitalkin.community.agno.toolkits.registry.base.RegistryAction[RegistryAction]
+              digitalkin.community.agno.toolkits.registry.base.BaseAction[BaseAction]
+
+                              digitalkin.community.agno.toolkits.registry.base.RegistryAction --> digitalkin.community.agno.toolkits.registry.services.action.ServiceDraftAction
+                                digitalkin.community.agno.toolkits.registry.base.BaseAction --> digitalkin.community.agno.toolkits.registry.base.RegistryAction
+                
+
+
+
+              click digitalkin.community.agno.toolkits.registry.services.action.ServiceDraftAction href "" "digitalkin.community.agno.toolkits.registry.services.action.ServiceDraftAction"
+              click digitalkin.community.agno.toolkits.registry.base.RegistryAction href "" "digitalkin.community.agno.toolkits.registry.base.RegistryAction"
+              click digitalkin.community.agno.toolkits.registry.base.BaseAction href "" "digitalkin.community.agno.toolkits.registry.base.BaseAction"
+```
+
+Base of the actions that close this mission's open draft.
+
+Abstract: each subclass publishes or discards it.
+
+Methods:
+
+- **`execute`** – Run this action against its manager's context and return the raw result.
+
+Attributes:
+
+- **`target`** (`DraftTarget | None`) – The version this action worked on, set by actions that resolve a draft; None otherwise.
+
+###### target
+
+```python
+target: DraftTarget | None
+```
+
+The version this action worked on, set by actions that resolve a draft; `None` otherwise.
+
+###### execute
+
+```python
+execute(ctx: CtxT) -> Any
+```
+
+Run this action against its manager's context and return the raw result.
+
+Parameters:
+
+- ###### **`ctx`**
+
+  (`CtxT`) – The manager-specific action context.
+
+Returns:
+
+- `Any` – The raw result the manager's dispatcher normalises and wraps in the envelope.
 
 ###### ServiceEditAction
 
@@ -19453,6 +20071,18 @@ Methods:
 
 - **`execute`** – Edit the base version and cut a new version from it.
 
+Attributes:
+
+- **`target`** (`DraftTarget | None`) – The version this action worked on, set by actions that resolve a draft; None otherwise.
+
+###### target
+
+```python
+target: DraftTarget | None
+```
+
+The version this action worked on, set by actions that resolve a draft; `None` otherwise.
+
 ###### execute
 
 ```python
@@ -19469,7 +20099,7 @@ Returns:
 
 Raises:
 
-- `ValueError` – setup_version_id belongs to another setup, or the edit is refused.
+- `ValueError` – setup_version_id belongs to another setup or names a draft, or the edit is refused.
 
 ###### ServiceReceipt
 
@@ -19487,40 +20117,36 @@ What a service write answers instead of the service: where it wrote, not what.
 Attributes:
 
 - **`setup_id`** (`str`) – The written service.
-- **`setup_version_id`** (`str`) – The version the write cut: the one the service serves, or the staged one.
-- **`version`** (`str`) – That version's label.
+- **`setup_version_id`** (`str`) – The version the write cut: the published one, a staged one, or the open draft.
+- **`version`** (`str`) – That version's label; empty for a draft, and for a staged write the setup service does not label.
 - **`path`** (`str`) – The written element's key path (products[3] for an item pushed onto products); empty for a write of the whole configuration.
 - **`content_chars`** (`int`) – Size of the saved configuration, in JSON characters.
 
 Methods:
 
-- **`of`** – Describe a saved write.
+- **`of`** – Describe a write the setup service answered with its location only.
 
 ###### of
 
 ```python
-of(
-    setup: SetupData, path: str, version: SetupVersionData | None = None
-) -> ServiceReceipt
+of(write: SetupWrite, path: str, content: dict[str, Any]) -> ServiceReceipt
 ```
 
-Describe a saved write.
-
-`content_chars` counts the version as the setup service answers it, as `get` does: a number sent as `1.0` is saved and read back as `1`.
+Describe a write the setup service answered with its location only.
 
 Parameters:
 
-- ###### **`setup`**
+- ###### **`write`**
 
-  (`SetupData`) – The setup the write returned.
+  (`SetupWrite`) – Where the write landed.
 
 - ###### **`path`**
 
   (`str`) – The written element's key path; empty for the whole configuration.
 
-- ###### **`version`**
+- ###### **`content`**
 
-  (`SetupVersionData | None`, default: `None` ) – The version the write cut, when it is not the one the setup serves (a staged write).
+  (`dict[str, Any]`) – The configuration the write sent.
 
 Returns:
 
@@ -19553,6 +20179,18 @@ Methods:
 
 - **`execute`** – Edit the base version and cut a new version from it.
 
+Attributes:
+
+- **`target`** (`DraftTarget | None`) – The version this action worked on, set by actions that resolve a draft; None otherwise.
+
+###### target
+
+```python
+target: DraftTarget | None
+```
+
+The version this action worked on, set by actions that resolve a draft; `None` otherwise.
+
 ###### execute
 
 ```python
@@ -19569,7 +20207,7 @@ Returns:
 
 Raises:
 
-- `ValueError` – setup_version_id belongs to another setup, or the edit is refused.
+- `ValueError` – setup_version_id belongs to another setup or names a draft, or the edit is refused.
 
 ###### ServiceSection
 
@@ -19623,6 +20261,18 @@ Methods:
 
 - **`execute`** – Edit the base version and cut a new version from it.
 
+Attributes:
+
+- **`target`** (`DraftTarget | None`) – The version this action worked on, set by actions that resolve a draft; None otherwise.
+
+###### target
+
+```python
+target: DraftTarget | None
+```
+
+The version this action worked on, set by actions that resolve a draft; `None` otherwise.
+
 ###### execute
 
 ```python
@@ -19639,7 +20289,7 @@ Returns:
 
 Raises:
 
-- `ValueError` – setup_version_id belongs to another setup, or the edit is refused.
+- `ValueError` – setup_version_id belongs to another setup or names a draft, or the edit is refused.
 
 ###### SetServiceVersionAction
 
@@ -19673,6 +20323,18 @@ Scope: only which existing version is active. No version is created or edited.
 Methods:
 
 - **`execute`** – Make an existing version the current one, then describe it instead of echoing its configuration.
+
+Attributes:
+
+- **`target`** (`DraftTarget | None`) – The version this action worked on, set by actions that resolve a draft; None otherwise.
+
+###### target
+
+```python
+target: DraftTarget | None
+```
+
+The version this action worked on, set by actions that resolve a draft; `None` otherwise.
 
 ###### execute
 
@@ -19715,6 +20377,18 @@ Methods:
 
 - **`execute`** – Return the stored {key path: summary} map, one branch of it, or a page of it.
 
+Attributes:
+
+- **`target`** (`DraftTarget | None`) – The version this action worked on, set by actions that resolve a draft; None otherwise.
+
+###### target
+
+```python
+target: DraftTarget | None
+```
+
+The version this action worked on, set by actions that resolve a draft; `None` otherwise.
+
 ###### execute
 
 ```python
@@ -19723,7 +20397,7 @@ execute(ctx: RegistryActionCtx) -> Any
 
 Return the stored `{key path: summary}` map, one branch of it, or a page of it.
 
-The map is the one written by whoever created or updated the setup, read from the current version rather than from the search index, which may lag a write. A setup stored before the map existed has an empty one.
+The map is the one written by whoever created or updated the setup, read from the version this mission reads (its open draft, else the published current one) rather than from the search index, which may lag a write. A setup stored before the map existed has an empty one.
 
 Returns:
 
@@ -19769,11 +20443,23 @@ Update a service, refreshing the key map alongside the configuration.
 
 The map belongs to the content it describes, and an update rewrites all of it, so the call carries a new map, as create does; the stored one is replaced by it.
 
-Scope: rewrites the whole configuration and the whole structure map, and sets the name (required: send the current one to keep it); the documentation changes only when given. Cuts a new version; visibility and history are kept.
+Scope: rewrites the whole configuration and the whole structure map, and sets the name (required: send the current one to keep it; while a draft is open only the current one is accepted, pass the new one to `publish_draft`); the documentation changes only when given. Writes into the open draft, else cuts a new version; visibility and history are kept.
 
 Methods:
 
-- **`execute`** – Cut the new version under the service's lock (held within one process), then describe it.
+- **`execute`** – Write the new configuration and map into the mission's draft, else as a new published version.
+
+Attributes:
+
+- **`target`** (`DraftTarget | None`) – The version this action worked on, set by actions that resolve a draft; None otherwise.
+
+###### target
+
+```python
+target: DraftTarget | None
+```
+
+The version this action worked on, set by actions that resolve a draft; `None` otherwise.
 
 ###### execute
 
@@ -19781,11 +20467,17 @@ Methods:
 execute(ctx: RegistryActionCtx) -> Any
 ```
 
-Cut the new version under the service's lock (held within one process), then describe it.
+Write the new configuration and map into the mission's draft, else as a new published version.
+
+Runs under the service's lock (held within one process). The documentation not given is the base version's.
 
 Returns:
 
-- `Any` – The receipt of the new version.
+- `Any` – The receipt of the written version.
+
+Raises:
+
+- `ValueError` – The name differs from the service's while this mission's draft is open.
 
 ###### UpdateStructureServiceAction
 
@@ -19820,6 +20512,18 @@ Methods:
 
 - **`execute`** – Edit the base version and cut a new version from it.
 
+Attributes:
+
+- **`target`** (`DraftTarget | None`) – The version this action worked on, set by actions that resolve a draft; None otherwise.
+
+###### target
+
+```python
+target: DraftTarget | None
+```
+
+The version this action worked on, set by actions that resolve a draft; `None` otherwise.
+
 ###### execute
 
 ```python
@@ -19836,7 +20540,7 @@ Returns:
 
 Raises:
 
-- `ValueError` – setup_version_id belongs to another setup, or the edit is refused.
+- `ValueError` – setup_version_id belongs to another setup or names a draft, or the edit is refused.
 
 ###### kit
 
@@ -107555,7 +108259,7 @@ Deprecated: no longer kept equal to the setup service; use GrpcSetup.
 
 In-memory implementation of the setup strategy.
 
-A write is held to the rules the backend enforces (a name of 1 to 255 characters, a version label of at most 128, an object content a protobuf Struct can carry, a page offset of 0 or more), is built whole before it changes anything, and stores its content as the Struct carries it. Every answer is a copy: changing it, or the dict a write was given, leaves the store as is.
+A write is held to the rules the backend enforces (a name of 1 to 255 characters, a version label of at most 128, an object content a protobuf Struct can carry, a page offset of 0 or more), is built whole before it changes anything, and stores its content as the Struct carries it. Every answer is a copy: changing it, or the dict a write was given, leaves the store as is. It holds no draft: a draft write is refused.
 
 Methods:
 
@@ -107565,7 +108269,7 @@ Methods:
 - **`create_setup`** – Create a new setup; identifiers are generated locally.
 - **`create_setup_version`** – Cut a new version of a setup.
 - **`delete_setup`** – Archive a setup, as the backend's soft delete does.
-- **`delete_setup_version`** – Delete a setup version by its unique identifier.
+- **`delete_setup_version`** – Refuse to delete a setup version: the backend deletes drafts only, and this store holds none.
 - **`get_setup`** – Retrieve a setup by its unique identifier.
 - **`get_setup_version`** – Retrieve a setup version by its unique identifier.
 - **`list_setup_versions`** – List a setup's versions, most recent first.
@@ -107574,6 +108278,7 @@ Methods:
 - **`set_current_setup_version`** – Activate an existing version of a setup, making it the current one.
 - **`update_setup`** – Update a setup's name and current version content.
 - **`update_setup_version`** – Edit a setup version in place; only the supplied fields change.
+- **`write_revision`** – Write a published version of a setup, as update_setup does, without answering its content.
 
 ###### __post_init__
 
@@ -107714,7 +108419,7 @@ Returns:
 delete_setup_version(setup_dict: dict[str, Any]) -> bool
 ```
 
-Delete a setup version by its unique identifier.
+Refuse to delete a setup version: the backend deletes drafts only, and this store holds none.
 
 Parameters:
 
@@ -107722,9 +108427,10 @@ Parameters:
 
   (`dict[str, Any]`) – Dictionary with the 'setup_version_id'.
 
-Returns:
+Raises:
 
-- **`bool`** ( `bool` ) – True once deleted, False when the version does not exist or is the one its setup currently serves (activate another version first).
+- `SetupNotFoundError` – The version does not exist.
+- `SetupServiceError` – The version is published.
 
 ###### get_setup
 
@@ -107906,6 +108612,28 @@ Raises:
 - `ValueError` – If no field is supplied, content is not an object, the version label is over 128 characters, an output_format_spec reaches 4096 characters, or documentation is over 300.
 - `SetupServiceError` – setup_version_id does not exist.
 
+###### write_revision
+
+```python
+write_revision(setup_dict: dict[str, Any]) -> SetupWrite
+```
+
+Write a published version of a setup, as `update_setup` does, without answering its content.
+
+Parameters:
+
+- ###### **`setup_dict`**
+
+  (`dict[str, Any]`) – The update_setup payload. 'draft' and 'setup_version_id' are refused: only the setup service holds drafts.
+
+Returns:
+
+- `SetupWrite` – Where the write landed. Never the content.
+
+Raises:
+
+- `SetupServiceError` – setup_id does not exist, or the write targets a draft.
+
 #### exceptions
 
 Exceptions for the setup service.
@@ -108001,7 +108729,7 @@ Methods:
 - **`create_setup`** – Create a new setup; owner/organization/module derive from the request context.
 - **`create_setup_version`** – Cut a new version of a setup. Horizon does not serve it: it answers UNIMPLEMENTED (use update_setup).
 - **`delete_setup`** – Delete a setup by its unique identifier: the backend archives it, and an archived setup reads as not found.
-- **`delete_setup_version`** – Delete a setup version by its unique identifier. Horizon answers UNIMPLEMENTED.
+- **`delete_setup_version`** – Delete a setup version by its unique identifier. The setup service deletes drafts only.
 - **`evict_cached_channel`** – Drop a cached channel so the next dial to key opens a fresh connection.
 - **`exec_grpc_client_stream`** – Run a client-streaming RPC with circuit breaker protection and no retry.
 - **`exec_grpc_query`** – Execute a gRPC query with circuit breaker protection and retry.
@@ -108016,6 +108744,7 @@ Methods:
 - **`set_current_setup_version`** – Activate an existing version of a setup, making it the current one.
 - **`update_setup`** – Update a setup's name and current version content.
 - **`update_setup_version`** – Edit a setup version in place; only the supplied fields are sent. Horizon answers UNIMPLEMENTED.
+- **`write_revision`** – Write a draft or a published version of a setup through UpdateSetup, asking no content back.
 
 ###### __post_init__
 
@@ -108212,7 +108941,7 @@ Raises:
 delete_setup_version(setup_dict: dict[str, Any]) -> bool
 ```
 
-Delete a setup version by its unique identifier. Horizon answers `UNIMPLEMENTED`.
+Delete a setup version by its unique identifier. The setup service deletes drafts only.
 
 Parameters:
 
@@ -108222,13 +108951,14 @@ Parameters:
 
 Returns:
 
-- **`bool`** ( `bool` ) – True once deleted, False when the version does not exist (the NOT_FOUND status) or the result holds an OperationError.
+- **`bool`** ( `bool` ) – True once deleted; a refusal is raised.
 
 Raises:
 
 - `ValueError` – If the setup_version_id is missing.
-- `ServerError` – If gRPC operation fails.
-- `SetupServiceError` – For any unexpected internal error.
+- `ServerError` – If gRPC operation fails, the refusal to delete a published version included (FAILED_PRECONDITION, its text kept).
+- `SetupNotFoundError` – The version does not exist (the NOT_FOUND status).
+- `SetupServiceError` – For any unexpected internal error, or the result holds an OperationError, its code and message kept.
 
 ###### evict_cached_channel
 
@@ -108635,6 +109365,33 @@ Raises:
 - `ServerError` – If gRPC operation fails.
 - `SetupServiceError` – If the result holds an OperationError or an unexpected error occurs.
 
+###### write_revision
+
+```python
+write_revision(setup_dict: dict[str, Any]) -> SetupWrite
+```
+
+Write a draft or a published version of a setup through UpdateSetup, asking no content back.
+
+Parameters:
+
+- ###### **`setup_dict`**
+
+  (`dict[str, Any]`) – Dictionary with 'setup_id', 'name', 'content', optional 'documentation', 'structure', 'set_as_current' (defaults to True; never sent for a draft, which is never current), 'draft' (defaults to False), 'setup_version_id' (the draft being written or published) and 'mission_id', sent as the x-mission-id header.
+
+Returns:
+
+- `SetupWrite` – Where the write landed; the label is empty for a draft and for a version not made current. Never
+- `SetupWrite` – the content. A back that answers no written id (older than the draft fields) gives, for a write
+- `SetupWrite` – made current, the current version's id and label; otherwise an empty id.
+
+Raises:
+
+- `ValueError` – If setup_id, name or content is missing, content holds a NaN or infinite number, output_format_spec or documentation is oversized, or a draft write has no 'mission_id'.
+- `SetupNotFoundError` – The setup, or the draft 'setup_version_id' names, does not exist.
+- `ServerError` – If gRPC operation fails, a live draft of another mission included (FAILED_PRECONDITION, its text kept).
+- `SetupServiceError` – If the result holds an OperationError or an unexpected error occurs.
+
 ##### SetupServicesStub
 
 ```python
@@ -108671,6 +109428,7 @@ Classes:
 - **`SetupStrategy`** – Abstract base class for setup strategies.
 - **`SetupVersionData`** – Pydantic model for SetupVersion data validation.
 - **`SetupVersionPage`** – A page of a setup's versions, most recent first.
+- **`SetupWrite`** – What a revision write answers: where it landed, never its content.
 
 ##### SetupData
 
@@ -108690,6 +109448,8 @@ Pydantic model for Setup data validation.
 The setup's documentation lives on the version that carries it — read it at `current_setup_version.documentation`.
 
 `organisation_id` also validates from the wire name `organization_id`.
+
+The `draft_*` fields name the setup's open draft (its version id, the mission holding it and when it expires); they are `None` when there is none. An expired draft that no other write replaced stays reported, its `draft_expires_at` in the past: its mission can still publish it.
 
 A validation error never repeats its input: the content of its version may hold a secret.
 
@@ -108742,6 +109502,7 @@ Methods:
 - **`set_current_setup_version`** – Activate an existing version of a setup, making it the current one.
 - **`update_setup`** – Update a setup's name and current version content.
 - **`update_setup_version`** – Edit a setup version in place; only the supplied fields change.
+- **`write_revision`** – Write a revision of a setup: a draft, or a published version, without returning its content.
 
 ###### __post_init__
 
@@ -108876,7 +109637,13 @@ Parameters:
 
 Returns:
 
-- **`bool`** ( `bool` ) – True once deleted, False when the version could not be deleted.
+- **`bool`** ( `bool` ) – True once deleted; a refusal is raised.
+
+Raises:
+
+- `SetupNotFoundError` – The version does not exist.
+- `ServerError` – The setup service refused by a gRPC status, as Horizon does for a published version (GrpcSetup); its text is kept.
+- `SetupServiceError` – The deletion was refused in the answer (GrpcSetup) or by DefaultSetup.
 
 ###### get_setup
 
@@ -109026,6 +109793,24 @@ Returns:
 
 - `SetupVersionData` – The updated version.
 
+###### write_revision
+
+```python
+write_revision(setup_dict: dict[str, Any]) -> SetupWrite
+```
+
+Write a revision of a setup: a draft, or a published version, without returning its content.
+
+Parameters:
+
+- ###### **`setup_dict`**
+
+  (`dict[str, Any]`) – Dictionary with 'setup_id', 'name', 'content', optional 'documentation' and 'structure' (as update_setup), 'set_as_current' (bool), 'draft' (bool: write the setup's draft instead of a version), 'setup_version_id' (the draft being written or published, absent to open one) and 'mission_id' (the mission holding the draft). A draft write never renames the setup: 'name' is applied when a non-draft write lands.
+
+Returns:
+
+- `SetupWrite` – Where the write landed: the setup, the version id, its label and whether it is a draft.
+
 ##### SetupVersionData
 
 ```
@@ -109045,6 +109830,8 @@ Pydantic model for SetupVersion data validation.
 
 `creation_date` also validates from the wire name `created_at`.
 
+A draft is an unversioned working copy a mission edits in place: `draft` is True and `version` is empty until it is published as one numbered version.
+
 A validation error never repeats its input: the content may hold a secret, and the error is logged.
 
 ##### SetupVersionPage
@@ -109059,6 +109846,21 @@ A validation error never repeats its input: the content may hold a secret, and t
 ```
 
 A page of a setup's versions, most recent first.
+
+##### SetupWrite
+
+```
+              flowchart TD
+              digitalkin.services.setup.setup_strategy.SetupWrite[SetupWrite]
+
+              
+
+              click digitalkin.services.setup.setup_strategy.SetupWrite href "" "digitalkin.services.setup.setup_strategy.SetupWrite"
+```
+
+What a revision write answers: where it landed, never its content.
+
+`version` is the label of a published version; it is empty for a draft, or when the response does not show it. `draft_expires_at` is the expiry a draft write set, `None` for any other write.
 
 ### storage
 
@@ -115120,6 +115922,7 @@ Methods:
 - **`forget`** – Update a map for the removal of the element at path.
 - **`misplaced`** – List the entries that do not describe the element written at path.
 - **`nested`** – Find two paths where one names an element inside the other.
+- **`order`** – Give a key path its place in a sorted structure map: segment by segment, list indexes as numbers.
 - **`page`** – Cut one page out of a list or an object (its keys sorted).
 - **`patch`** – Replace, in place, the value at a path that already exists.
 - **`place`** – Write value at path in place, whatever is there.
@@ -115361,11 +116164,35 @@ Raises:
 
 - `ValueError` – A path is empty, malformed, or carries a negative list index.
 
+##### order
+
+```python
+order(path: str) -> tuple[tuple[tuple[int, int | str], ...], str]
+```
+
+Give a key path its place in a sorted structure map: segment by segment, list indexes as numbers.
+
+Parameters:
+
+- ###### **`path`**
+
+  (`str`) – A key path in the grammar above; a malformed one sorts by its text.
+
+Returns:
+
+- `tuple[tuple[int, int | str], ...]` – A sort key: items[2] sorts before items[10], a list index before an object key, and the
+- `str` – path's text settles two paths with the same segments.
+
 ##### page
 
 ```python
 page(
-    value: list[Any] | dict[str, Any], offset: int, limit: int | None, budget: int
+    value: list[Any] | dict[str, Any],
+    offset: int,
+    limit: int | None,
+    budget: int,
+    *,
+    paths: bool = False,
 ) -> tuple[list[Any] | dict[str, Any], int | None]
 ```
 
@@ -115390,6 +116217,10 @@ Parameters:
 - ###### **`budget`**
 
   (`int`) – The most JSON characters a page may take.
+
+- ###### **`paths`**
+
+  (`bool`, default: `False` ) – The object's keys are key paths (a structure map): sort them by their segments, list indexes as numbers (items[2] before items[10]).
 
 Returns:
 

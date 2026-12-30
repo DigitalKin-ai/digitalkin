@@ -1412,6 +1412,34 @@
   
   
     <li class="md-nav__item">
+      <a href="../changelog/1.3.0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    1.3.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../changelog/1.2.0/" class="md-nav__link">
         
   
@@ -4504,9 +4532,9 @@ are not deprecated (source: <code>services/storage/default_storage.py</code> · 
 </tr>
 <tr>
 <td>Setup</td>
-<td>delete the current version</td>
-<td>refused (<code>False</code>)</td>
-<td>the service decides</td>
+<td>delete a version</td>
+<td>refused: <code>SetupServiceError</code> (it holds no draft)</td>
+<td>drafts only; a published version: <code>ServerError</code>, a missing one: <code>SetupNotFoundError</code></td>
 <td><code>services/setup/default_setup.py</code> · <code>DefaultSetup.delete_setup_version</code></td>
 </tr>
 <tr>
