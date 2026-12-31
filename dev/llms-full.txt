@@ -637,7 +637,7 @@ sequenceDiagram
 
 `TaskSession.cleanup()` calls `module.stop()` before `context.cleanup()`; a second `stop()` is a no-op.
 
-Runtime loads outlive the turn through the mission's `loaded_tools` storage collection (`LoadedToolStore`): a tool module (`load_manager` action `tool`) comes back in `prepare()` through `rehydrate_loaded_tools()`; a user's connection (action `connection`) comes back in `AgnoHitlRunner.handle_agui_input`, before every run and resume, through `LoadManager.restore_connections()`, which rebuilds only the connections the run's `connection_tools` entry still lists. Neither adds a message to the history. `load_manager` action `unload_connection` drops a connection and its record.
+Runtime loads outlive the turn through the mission's `loaded_tools` storage collection (`LoadedToolStore`): a tool module (`load_manager` action `tool`) comes back in `prepare()` through `rehydrate_loaded_tools()`; a user's connection (action `connection`) comes back in `AgnoHitlRunner.handle_agui_input`, before every run and resume, through `LoadManager.restore_connections()`, which rebuilds only the connections the run's `connection_tools` entry still lists, and tells the model which loaded ones are gone. A resumed run's stored system message gets the same list. Neither adds a message to the history. `load_manager` action `unload_connection` drops a connection and its record.
 
 ### 4.2 Statuses
 
@@ -3251,8 +3251,7 @@ Each frame is the `data` Struct of one `StreamRequest` (the dial-back push) or `
   "tools": {"<toolCallId>": {"name": "rag__search", "toolDisplayName": "Document search",
                              "functionDisplayName": "Search documents", "status": "running",
                              "subagentRunId": null, "startedAt": 1759650000000, "error": null}},
-  "subagents": {"<subagentRunId>": {"name": "writer", "status": "running", "startedAt": 1759650000000, "error": null}},
-  "interrupts": [{"id": "…", "reason": "tool_call", "toolCallId": "…", "message": "Waiting for the result of …"}]
+  "subagents": {"<subagentRunId>": {"name": "writer", "status": "running", "startedAt": 1759650000000, "error": null}}
 }
 ```
 
@@ -3264,19 +3263,18 @@ Each frame is the `data` Struct of one `StreamRequest` (the dial-back push) or `
 | `tools.<id>.status`     | `running` → `completed`                                                                                                                                                   | `failed`                                                                               |
 | `tools.<id>.error`      | the error text; when the tool's error is a JSON object with an `error` key, that key's value (the JSON itself goes to `TOOL_CALL_RESULT`); `run cancelled` on a user stop | the tool failed                                                                        |
 | `subagents.<id>.status` | `running` → `completed`                                                                                                                                                   | `failed`                                                                               |
-| `interrupts`            | list                                                                                                                                                                      | the run pauses for a human; empty again on the resumed run                             |
 
 `SUBAGENT_FINISHED` and `SUBAGENT_ERROR` change the state only for a subagent announced by `SUBAGENT_STARTED`. Elapsed time is `now − startedAt`; `heartbeatAt` proves the task is alive while nothing else moves.
 
 ## Run lifecycle
 
-| Protocol              | Type           | Emitted when                                                          | Front usage                                                                                                                                                                                                                                                                                                          |
-| --------------------- | -------------- | --------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `agui_run_started`    | RUN_STARTED    | A run begins, including the resume after a pause                      | Open the run, show "working"                                                                                                                                                                                                                                                                                         |
-| `agui_state_snapshot` | STATE_SNAPSHOT | Right after RUN_STARTED                                               | Replace local state                                                                                                                                                                                                                                                                                                  |
-| `agui_state_delta`    | STATE_DELTA    | Any status change above, and the heartbeat                            | Apply the patch, re-render the pipeline                                                                                                                                                                                                                                                                              |
-| `agui_run_finished`   | RUN_FINISHED   | The run completed, paused for a human, **or** was stopped by the user | `outcome.type == "interrupt"`: show each `outcome.interrupts[i].message` and wait for the user. `outcome.type == "cancelled"`: neutral "stopped", keep the partial answer. Otherwise: close the run. Legacy clients read `result.status == "awaiting_tool_result"`. `usage`: the run's tokens per provider and model |
-| `agui_run_error`      | RUN_ERROR      | The run failed                                                        | Close the run as an error. `metadata.retryable == true`: offer a retry                                                                                                                                                                                                                                               |
+| Protocol              | Type           | Emitted when                                                                      | Front usage                                                                                                                                                                                                                                                                                                                                                                               |
+| --------------------- | -------------- | --------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `agui_run_started`    | RUN_STARTED    | A run begins, including the resume after a pause                                  | Open the run, show "working"                                                                                                                                                                                                                                                                                                                                                              |
+| `agui_state_snapshot` | STATE_SNAPSHOT | Right after RUN_STARTED                                                           | Replace local state                                                                                                                                                                                                                                                                                                                                                                       |
+| `agui_state_delta`    | STATE_DELTA    | Any status change above, and the heartbeat                                        | Apply the patch, re-render the pipeline                                                                                                                                                                                                                                                                                                                                                   |
+| `agui_run_finished`   | RUN_FINISHED   | The run completed, stopped on frontend tool calls, **or** was stopped by the user | `outcome.pendingToolCallIds` not empty: run those frontend tools and wait for the user; answer them in the next input (see [Human in the loop](#human-in-the-loop)). `outcome.type == "cancelled"`: neutral "stopped", keep the partial answer. Otherwise: close the run. Legacy clients read `result.status == "awaiting_tool_result"`. `usage`: the run's tokens per provider and model |
+| `agui_run_error`      | RUN_ERROR      | The run failed                                                                    | Close the run as an error. `metadata.retryable == true`: offer a retry                                                                                                                                                                                                                                                                                                                    |
 
 `RUN_ERROR.code` values are the `RunErrorCode` members listed with their `retryable` hint in [Gateway protocol](https://digitalkin.com/dev/gateway_protocol/#run_error-codes). Three of those the SDK raises itself:
 
@@ -3343,9 +3341,9 @@ Both are also in the state entry `tools.<id>`, where an absent label is `null` (
 ## Human in the loop
 
 1. `TOOL_CALL_START` / `ARGS` / `END` for the frontend tool, with no result.
-1. `STATE_DELTA`: `tools.<id>.status = awaiting_input`, `interrupts`, `run.status = interrupted`.
-1. `RUN_FINISHED` with `outcome = {type: "interrupt", interrupts: [{id, reason: "tool_call", toolCallId, message}]}` and the legacy `result`.
-1. The user answers in a message carrying every pending tool result. The resumed run sends `RUN_STARTED` + a fresh `STATE_SNAPSHOT`, then continues.
+1. `STATE_DELTA`: `tools.<id>.status = awaiting_input`, `run.status = completed`.
+1. `RUN_FINISHED` with `outcome = {type: "success", pendingToolCallIds: [...]}` and the legacy `result = {status: "awaiting_tool_result", pending_tool_call_ids}`. In AG-UI 1.0 a run stopped on frontend tool calls is completed, not interrupted. The list is exactly the run's tool calls left without a `TOOL_CALL_RESULT`, in order: a `load_manager` call of the same run is resolved by the SDK and has its result.
+1. The next input answers every pending call with a tool message keyed by `toolCallId`; no `resume[]`. A user message may follow them (the user answered in the chat instead of the widget): the model reads it right after the tool results. Several are read as one message, in order. The resumed run sends `RUN_STARTED` + a fresh `STATE_SNAPSHOT`, then continues. If it fails or is cut, the next turn still reads the answers.
 
 ## Sources
 
@@ -3458,7 +3456,7 @@ See [Gateway protocol](https://digitalkin.com/dev/gateway_protocol/#the-stream-s
 | Setup, preload or the task-slot wait runs long                     | `stream.heartbeat` every 30 s of silence                                                                                                                                                                                                     |
 | No output for 300 s on the dial-back                               | `stream.error DIAL_BACK_IDLE_TIMEOUT`, `stream.end`; the task is cancelled, nothing follows                                                                                                                                                  |
 | The module process dies                                            | the dial-back call fails with a gRPC transport error, no `stream.end`; a gateway `Stream` reader on another replica gets `stream.error STREAM_IDLE_TIMEOUT` after `DIGITALKIN_GATEWAY_STREAM_READ_IDLE_TIMEOUT_S` (300 s), then `stream.end` |
-| Waiting on the human                                               | open subagents `SUBAGENT_FINISHED outcome=suspended`, `RUN_FINISHED outcome.type = interrupt`                                                                                                                                                |
+| Waiting on the human                                               | open subagents `SUBAGENT_FINISHED outcome=suspended`, `RUN_FINISHED outcome = {type: success, pendingToolCallIds}`                                                                                                                           |
 | The run input is invalid                                           | `RUN_ERROR code=INPUT_INVALID` (no `RUN_STARTED`), `stream.error INPUT_VALIDATION_ERROR`, `stream.end`                                                                                                                                       |
 
 # Limits and refusals
@@ -6177,6 +6175,8 @@ forget_loaded_connection(connection_id: str) -> None
 
 Stop restoring a connection at this mission's next turns.
 
+Tools share the collection: an id that is not a recorded connection is left alone.
+
 Parameters:
 
 - #### **`connection_id`**
@@ -8000,6 +8000,8 @@ continue_paused_run(
     send: Callable[[BaseAgentRunEvent], Coroutine[Any, Any, None]],
     run_id: str | None = None,
     agui_tools: list[Tool] | None = None,
+    user_message: str | None = None,
+    user_images: list[Image] | None = None,
 ) -> PauseInfo | None
 ```
 
@@ -8026,6 +8028,14 @@ Parameters:
 - ###### **`agui_tools`**
 
   (`list[Tool] | None`, default: `None` ) – Frontend tool definitions (re-send the original list).
+
+- ###### **`user_message`**
+
+  (`str | None`, default: `None` ) – A user message sent with the tool results, given to the model after them.
+
+- ###### **`user_images`**
+
+  (`list[Image] | None`, default: `None` ) – Images of that user message.
 
 Returns:
 
@@ -8124,12 +8134,16 @@ try_resume(
     input_data: AgUiRunInput,
     *,
     send: Callable[[BaseAgentRunEvent], Coroutine[Any, Any, None]],
+    message: str | None = None,
+    images: list[Any] | None = None,
 ) -> tuple[bool, PauseInfo | None]
 ```
 
 Try to resume a paused run from an AG-UI input.
 
 Every pending tool call must be answered in one input: a partial set answers RUN_STARTED then RUN_ERROR `TOOL_RESULTS_PARTIAL` and keeps the paused run. A new user message with no tool result drops the paused run.
+
+The user messages placed after the tool results reach the model after them, as one message.
 
 Parameters:
 
@@ -8140,6 +8154,14 @@ Parameters:
 - ###### **`send`**
 
   (`Callable[[BaseAgentRunEvent], Coroutine[Any, Any, None]]`) – Digitalkin-event callback.
+
+- ###### **`message`**
+
+  (`str | None`, default: `None` ) – Override the text of the last of those user messages.
+
+- ###### **`images`**
+
+  (`list[Any] | None`, default: `None` ) – Images of that last message; the inline image parts of the others are appended to them, and its own ones without message.
 
 Returns:
 
@@ -8341,7 +8363,7 @@ AG-UI message conversion and event emission for the HITL flow.
 Methods:
 
 - **`agno_messages_to_agui`** – Convert Agno messages into AG-UI messages.
-- **`emit_awaiting_tool_result`** – Emit an AG-UI RunFinished with an interrupt outcome.
+- **`emit_awaiting_tool_result`** – Emit an AG-UI RunFinished for a run that stopped on frontend tool calls.
 - **`emit_messages_snapshot`** – Emit an AG-UI MessagesSnapshot event.
 
 ##### agno_messages_to_agui
@@ -8376,9 +8398,9 @@ emit_awaiting_tool_result(
 ) -> None
 ```
 
-Emit an AG-UI `RunFinished` with an interrupt outcome.
+Emit an AG-UI `RunFinished` for a run that stopped on frontend tool calls.
 
-This is the protocol signal telling the front "the run paused on a client-side tool; execute it and reply with a `ToolMessage`". The standard `outcome={type: "interrupt"}` carries one interrupt per pending tool; the legacy `result.status="awaiting_tool_result"` is kept for existing clients. When an AG-UI run is open, its state first moves the tools to `awaiting_input` and the run to `interrupted`.
+Per AG-UI 1.0 such a run is completed, not interrupted: the success outcome names the unanswered calls in `pendingToolCallIds` and the front answers them with `ToolMessage`s in the next run's input. The legacy `result.status="awaiting_tool_result"` is kept for existing clients. When an AG-UI run is open, its state first moves the tools to `awaiting_input` and the run to `completed`.
 
 Parameters:
 
@@ -8448,6 +8470,18 @@ Returned by :meth:`AgnoHitlRunner.run` and related methods whenever the run paus
 
 Snapshot of an Agno run paused on external tool execution.
 
+Attributes:
+
+- **`loader_instructions`** (`str | None`) – The connection list the paused run's stored system message holds.
+
+##### loader_instructions
+
+```python
+loader_instructions: str | None = None
+```
+
+The connection list the paused run's stored system message holds.
+
 #### PausedRunStore
 
 ```python
@@ -8497,7 +8531,11 @@ Returns:
 ##### save
 
 ```python
-save(run_output: RunOutput | TeamRunOutput, thread_id: str) -> PauseInfo
+save(
+    run_output: RunOutput | TeamRunOutput,
+    thread_id: str,
+    loader_instructions: str | None = None,
+) -> PauseInfo
 ```
 
 Serialize and store a paused `RunOutput` or `TeamRunOutput`.
@@ -8511,6 +8549,10 @@ Parameters:
 - ###### **`thread_id`**
 
   (`str`) – AG-UI thread identifier (the record key).
+
+- ###### **`loader_instructions`**
+
+  (`str | None`, default: `None` ) – The load_manager instructions the run's system message holds.
 
 Returns:
 
@@ -9937,7 +9979,7 @@ keep_request(session: dict[str, Any], run: dict[str, Any]) -> None
 
 Store a run holding only the user's request while the real run is under way.
 
-Agno saves a run only when it ends, and leaves an errored or cancelled run out of the history: a run cut by a timeout, a cancel or a crash took the request with it, and a retry in the mission found no history. The request run is appended to the stored session (`session` is stored when none is yet) and stays there until the real run is saved as completed (:meth:`upsert_session` drops it in that write). Not stored when the real run is already saved as completed. A failure is logged and never fails the run.
+Agno saves a run only when it ends, and leaves an errored or cancelled run out of the history: a run cut by a timeout, a cancel or a crash took the request with it, and a retry in the mission found no history. The request run is appended to the stored session (`session` is stored when none is yet) and stays there until the real run is saved as completed (:meth:`upsert_session` drops it in that write). When the run resumes from a pause, its messages so far, the answered tool calls included, replace those kept. Not stored when the real run is already saved as completed. A failure is logged and never fails the run.
 
 Parameters:
 
@@ -9947,7 +9989,7 @@ Parameters:
 
 - ###### **`run`**
 
-  (`dict[str, Any]`) – The request run: \<run_id>:request, status COMPLETED, the user message only.
+  (`dict[str, Any]`) – The request run: \<run_id>:request, status COMPLETED, the user message, and on a resume the messages that follow it up to the answers given.
 
 ###### rename_session
 
@@ -10139,6 +10181,8 @@ continue_paused_run(
     send: Callable[[BaseAgentRunEvent], Coroutine[Any, Any, None]],
     run_id: str | None = None,
     agui_tools: list[Tool] | None = None,
+    user_message: str | None = None,
+    user_images: list[Image] | None = None,
 ) -> PauseInfo | None
 ```
 
@@ -10165,6 +10209,14 @@ Parameters:
 - ###### **`agui_tools`**
 
   (`list[Tool] | None`, default: `None` ) – Frontend tool definitions (re-send the original list).
+
+- ###### **`user_message`**
+
+  (`str | None`, default: `None` ) – A user message sent with the tool results, given to the model after them.
+
+- ###### **`user_images`**
+
+  (`list[Image] | None`, default: `None` ) – Images of that user message.
 
 Returns:
 
@@ -10263,12 +10315,16 @@ try_resume(
     input_data: AgUiRunInput,
     *,
     send: Callable[[BaseAgentRunEvent], Coroutine[Any, Any, None]],
+    message: str | None = None,
+    images: list[Any] | None = None,
 ) -> tuple[bool, PauseInfo | None]
 ```
 
 Try to resume a paused run from an AG-UI input.
 
 Every pending tool call must be answered in one input: a partial set answers RUN_STARTED then RUN_ERROR `TOOL_RESULTS_PARTIAL` and keeps the paused run. A new user message with no tool result drops the paused run.
+
+The user messages placed after the tool results reach the model after them, as one message.
 
 Parameters:
 
@@ -10279,6 +10335,14 @@ Parameters:
 - ###### **`send`**
 
   (`Callable[[BaseAgentRunEvent], Coroutine[Any, Any, None]]`) – Digitalkin-event callback.
+
+- ###### **`message`**
+
+  (`str | None`, default: `None` ) – Override the text of the last of those user messages.
+
+- ###### **`images`**
+
+  (`list[Any] | None`, default: `None` ) – Images of that last message; the inline image parts of the others are appended to them, and its own ones without message.
 
 Returns:
 
@@ -10292,7 +10356,7 @@ AG-UI message conversion and event emission for the HITL flow.
 Methods:
 
 - **`agno_messages_to_agui`** – Convert Agno messages into AG-UI messages.
-- **`emit_awaiting_tool_result`** – Emit an AG-UI RunFinished with an interrupt outcome.
+- **`emit_awaiting_tool_result`** – Emit an AG-UI RunFinished for a run that stopped on frontend tool calls.
 - **`emit_messages_snapshot`** – Emit an AG-UI MessagesSnapshot event.
 
 ###### agno_messages_to_agui
@@ -10327,9 +10391,9 @@ emit_awaiting_tool_result(
 ) -> None
 ```
 
-Emit an AG-UI `RunFinished` with an interrupt outcome.
+Emit an AG-UI `RunFinished` for a run that stopped on frontend tool calls.
 
-This is the protocol signal telling the front "the run paused on a client-side tool; execute it and reply with a `ToolMessage`". The standard `outcome={type: "interrupt"}` carries one interrupt per pending tool; the legacy `result.status="awaiting_tool_result"` is kept for existing clients. When an AG-UI run is open, its state first moves the tools to `awaiting_input` and the run to `interrupted`.
+Per AG-UI 1.0 such a run is completed, not interrupted: the success outcome names the unanswered calls in `pendingToolCallIds` and the front answers them with `ToolMessage`s in the next run's input. The legacy `result.status="awaiting_tool_result"` is kept for existing clients. When an AG-UI run is open, its state first moves the tools to `awaiting_input` and the run to `completed`.
 
 Parameters:
 
@@ -10382,6 +10446,18 @@ Parameters:
 
 Snapshot of an Agno run paused on external tool execution.
 
+Attributes:
+
+- **`loader_instructions`** (`str | None`) – The connection list the paused run's stored system message holds.
+
+###### loader_instructions
+
+```python
+loader_instructions: str | None = None
+```
+
+The connection list the paused run's stored system message holds.
+
 ##### PausedRunStore
 
 ```python
@@ -10431,7 +10507,11 @@ Returns:
 ###### save
 
 ```python
-save(run_output: RunOutput | TeamRunOutput, thread_id: str) -> PauseInfo
+save(
+    run_output: RunOutput | TeamRunOutput,
+    thread_id: str,
+    loader_instructions: str | None = None,
+) -> PauseInfo
 ```
 
 Serialize and store a paused `RunOutput` or `TeamRunOutput`.
@@ -10445,6 +10525,10 @@ Parameters:
 - ###### **`thread_id`**
 
   (`str`) – AG-UI thread identifier (the record key).
+
+- ###### **`loader_instructions`**
+
+  (`str | None`, default: `None` ) – The load_manager instructions the run's system message holds.
 
 Returns:
 
@@ -35961,7 +36045,7 @@ AgUiRunState(thread_id: str = '', run_id: str = '', task_id: str | None = None)
 
 SDK-owned pipeline state of one task's AG-UI run.
 
-The front only renders it: `snapshot` replaces its state, `update` sends the matching JSON Patch. Shape: `run` (status, error, heartbeatAt), `tools` keyed by id (name, toolDisplayName, functionDisplayName, status, subagentRunId, startedAt, error), `subagents` keyed by id (name, status, startedAt, error), `interrupts`.
+The front only renders it: `snapshot` replaces its state, `update` sends the matching JSON Patch. Shape: `run` (status, error, heartbeatAt), `tools` keyed by id (name, toolDisplayName, functionDisplayName, status, subagentRunId, startedAt, error), `subagents` keyed by id (name, status, startedAt, error).
 
 It is also the single writer of the run's `sources` activity messages: one per owner (the agent, or each subagent), so a subagent's list never replaces its parent's.
 
@@ -40263,6 +40347,7 @@ Parameters:
 Methods:
 
 - **`forget`** – Drop a persisted id — a setup that no longer resolves, or an unloaded connection.
+- **`forget_connection`** – Drop an unloaded connection; a tool's record is left alone.
 - **`list_connection_ids`** – List the connections loaded so far in this mission.
 - **`list_ids`** – List what is loaded so far in this mission, in one read of the collection.
 - **`list_setup_ids`** – List the tool setup ids loaded so far in this mission.
@@ -40282,6 +40367,20 @@ Parameters:
 - ###### **`record_id`**
 
   (`str`) – The setup id or connection id to remove from the mission's loaded set.
+
+##### forget_connection
+
+```python
+forget_connection(connection_id: str) -> None
+```
+
+Drop an unloaded connection; a tool's record is left alone.
+
+Parameters:
+
+- ###### **`connection_id`**
+
+  (`str`) – The unloaded connection. The model writes it, so it may be a tool's setup id.
 
 ##### list_connection_ids
 
@@ -40546,6 +40645,8 @@ forget_loaded_connection(connection_id: str) -> None
 ```
 
 Stop restoring a connection at this mission's next turns.
+
+Tools share the collection: an id that is not a recorded connection is left alone.
 
 Parameters:
 
@@ -43513,6 +43614,7 @@ Parameters:
 Methods:
 
 - **`forget`** – Drop a persisted id — a setup that no longer resolves, or an unloaded connection.
+- **`forget_connection`** – Drop an unloaded connection; a tool's record is left alone.
 - **`list_connection_ids`** – List the connections loaded so far in this mission.
 - **`list_ids`** – List what is loaded so far in this mission, in one read of the collection.
 - **`list_setup_ids`** – List the tool setup ids loaded so far in this mission.
@@ -43532,6 +43634,20 @@ Parameters:
 - ###### **`record_id`**
 
   (`str`) – The setup id or connection id to remove from the mission's loaded set.
+
+###### forget_connection
+
+```python
+forget_connection(connection_id: str) -> None
+```
+
+Drop an unloaded connection; a tool's record is left alone.
+
+Parameters:
+
+- ###### **`connection_id`**
+
+  (`str`) – The unloaded connection. The model writes it, so it may be a tool's setup id.
 
 ###### list_connection_ids
 
@@ -43870,6 +43986,8 @@ forget_loaded_connection(connection_id: str) -> None
 ```
 
 Stop restoring a connection at this mission's next turns.
+
+Tools share the collection: an id that is not a recorded connection is left alone.
 
 Parameters:
 
@@ -121145,7 +121263,7 @@ inline_refs(schema: dict, max_chars: int | None = None) -> dict
 
 Recursively resolve and inline all $ref in the schema.
 
-A `$ref` is read only where a subschema is expected (`properties` values, `items`, `anyOf` entries, `$defs`...), never inside `default`, `const`, `enum` or `examples`, and never as a property name. The keys beside a `$ref` (a field's description, default) are kept over the definition's. A definition met again inside itself is not inlined: only the keys beside that `$ref` remain.
+A `$ref` is read only where a subschema is expected (`properties` values, `items`, `anyOf` entries, `$defs`...), never inside `default`, `const`, `enum` or `examples`, and never as a property name. The keys beside a `$ref` (a field's description, default) are kept over the definition's. A `true` definition leaves only those keys; a `false` one stays `false`, or adds `not: {}` to them. A definition met again inside itself is not inlined: only the keys beside that `$ref` remain.
 
 Parameters:
 

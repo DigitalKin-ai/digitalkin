@@ -1462,6 +1462,8 @@ forget_loaded_connection(connection_id: str) -> None
 
 Stop restoring a connection at this mission's next turns.
 
+Tools share the collection: an id that is not a recorded connection is left alone.
+
 Parameters:
 
 - #### **`connection_id`**
@@ -3285,6 +3287,8 @@ continue_paused_run(
     send: Callable[[BaseAgentRunEvent], Coroutine[Any, Any, None]],
     run_id: str | None = None,
     agui_tools: list[Tool] | None = None,
+    user_message: str | None = None,
+    user_images: list[Image] | None = None,
 ) -> PauseInfo | None
 ```
 
@@ -3311,6 +3315,14 @@ Parameters:
 - ###### **`agui_tools`**
 
   (`list[Tool] | None`, default: `None` ) – Frontend tool definitions (re-send the original list).
+
+- ###### **`user_message`**
+
+  (`str | None`, default: `None` ) – A user message sent with the tool results, given to the model after them.
+
+- ###### **`user_images`**
+
+  (`list[Image] | None`, default: `None` ) – Images of that user message.
 
 Returns:
 
@@ -3409,12 +3421,16 @@ try_resume(
     input_data: AgUiRunInput,
     *,
     send: Callable[[BaseAgentRunEvent], Coroutine[Any, Any, None]],
+    message: str | None = None,
+    images: list[Any] | None = None,
 ) -> tuple[bool, PauseInfo | None]
 ```
 
 Try to resume a paused run from an AG-UI input.
 
 Every pending tool call must be answered in one input: a partial set answers RUN_STARTED then RUN_ERROR `TOOL_RESULTS_PARTIAL` and keeps the paused run. A new user message with no tool result drops the paused run.
+
+The user messages placed after the tool results reach the model after them, as one message.
 
 Parameters:
 
@@ -3425,6 +3441,14 @@ Parameters:
 - ###### **`send`**
 
   (`Callable[[BaseAgentRunEvent], Coroutine[Any, Any, None]]`) – Digitalkin-event callback.
+
+- ###### **`message`**
+
+  (`str | None`, default: `None` ) – Override the text of the last of those user messages.
+
+- ###### **`images`**
+
+  (`list[Any] | None`, default: `None` ) – Images of that last message; the inline image parts of the others are appended to them, and its own ones without message.
 
 Returns:
 
@@ -3626,7 +3650,7 @@ AG-UI message conversion and event emission for the HITL flow.
 Methods:
 
 - **`agno_messages_to_agui`** – Convert Agno messages into AG-UI messages.
-- **`emit_awaiting_tool_result`** – Emit an AG-UI RunFinished with an interrupt outcome.
+- **`emit_awaiting_tool_result`** – Emit an AG-UI RunFinished for a run that stopped on frontend tool calls.
 - **`emit_messages_snapshot`** – Emit an AG-UI MessagesSnapshot event.
 
 ##### agno_messages_to_agui
@@ -3661,9 +3685,9 @@ emit_awaiting_tool_result(
 ) -> None
 ```
 
-Emit an AG-UI `RunFinished` with an interrupt outcome.
+Emit an AG-UI `RunFinished` for a run that stopped on frontend tool calls.
 
-This is the protocol signal telling the front "the run paused on a client-side tool; execute it and reply with a `ToolMessage`". The standard `outcome={type: "interrupt"}` carries one interrupt per pending tool; the legacy `result.status="awaiting_tool_result"` is kept for existing clients. When an AG-UI run is open, its state first moves the tools to `awaiting_input` and the run to `interrupted`.
+Per AG-UI 1.0 such a run is completed, not interrupted: the success outcome names the unanswered calls in `pendingToolCallIds` and the front answers them with `ToolMessage`s in the next run's input. The legacy `result.status="awaiting_tool_result"` is kept for existing clients. When an AG-UI run is open, its state first moves the tools to `awaiting_input` and the run to `completed`.
 
 Parameters:
 
@@ -3733,6 +3757,18 @@ Returned by :meth:`AgnoHitlRunner.run` and related methods whenever the run paus
 
 Snapshot of an Agno run paused on external tool execution.
 
+Attributes:
+
+- **`loader_instructions`** (`str | None`) – The connection list the paused run's stored system message holds.
+
+##### loader_instructions
+
+```python
+loader_instructions: str | None = None
+```
+
+The connection list the paused run's stored system message holds.
+
 #### PausedRunStore
 
 ```python
@@ -3782,7 +3818,11 @@ Returns:
 ##### save
 
 ```python
-save(run_output: RunOutput | TeamRunOutput, thread_id: str) -> PauseInfo
+save(
+    run_output: RunOutput | TeamRunOutput,
+    thread_id: str,
+    loader_instructions: str | None = None,
+) -> PauseInfo
 ```
 
 Serialize and store a paused `RunOutput` or `TeamRunOutput`.
@@ -3796,6 +3836,10 @@ Parameters:
 - ###### **`thread_id`**
 
   (`str`) – AG-UI thread identifier (the record key).
+
+- ###### **`loader_instructions`**
+
+  (`str | None`, default: `None` ) – The load_manager instructions the run's system message holds.
 
 Returns:
 
@@ -5222,7 +5266,7 @@ keep_request(session: dict[str, Any], run: dict[str, Any]) -> None
 
 Store a run holding only the user's request while the real run is under way.
 
-Agno saves a run only when it ends, and leaves an errored or cancelled run out of the history: a run cut by a timeout, a cancel or a crash took the request with it, and a retry in the mission found no history. The request run is appended to the stored session (`session` is stored when none is yet) and stays there until the real run is saved as completed (:meth:`upsert_session` drops it in that write). Not stored when the real run is already saved as completed. A failure is logged and never fails the run.
+Agno saves a run only when it ends, and leaves an errored or cancelled run out of the history: a run cut by a timeout, a cancel or a crash took the request with it, and a retry in the mission found no history. The request run is appended to the stored session (`session` is stored when none is yet) and stays there until the real run is saved as completed (:meth:`upsert_session` drops it in that write). When the run resumes from a pause, its messages so far, the answered tool calls included, replace those kept. Not stored when the real run is already saved as completed. A failure is logged and never fails the run.
 
 Parameters:
 
@@ -5232,7 +5276,7 @@ Parameters:
 
 - ###### **`run`**
 
-  (`dict[str, Any]`) – The request run: \<run_id>:request, status COMPLETED, the user message only.
+  (`dict[str, Any]`) – The request run: \<run_id>:request, status COMPLETED, the user message, and on a resume the messages that follow it up to the answers given.
 
 ###### rename_session
 
@@ -5424,6 +5468,8 @@ continue_paused_run(
     send: Callable[[BaseAgentRunEvent], Coroutine[Any, Any, None]],
     run_id: str | None = None,
     agui_tools: list[Tool] | None = None,
+    user_message: str | None = None,
+    user_images: list[Image] | None = None,
 ) -> PauseInfo | None
 ```
 
@@ -5450,6 +5496,14 @@ Parameters:
 - ###### **`agui_tools`**
 
   (`list[Tool] | None`, default: `None` ) – Frontend tool definitions (re-send the original list).
+
+- ###### **`user_message`**
+
+  (`str | None`, default: `None` ) – A user message sent with the tool results, given to the model after them.
+
+- ###### **`user_images`**
+
+  (`list[Image] | None`, default: `None` ) – Images of that user message.
 
 Returns:
 
@@ -5548,12 +5602,16 @@ try_resume(
     input_data: AgUiRunInput,
     *,
     send: Callable[[BaseAgentRunEvent], Coroutine[Any, Any, None]],
+    message: str | None = None,
+    images: list[Any] | None = None,
 ) -> tuple[bool, PauseInfo | None]
 ```
 
 Try to resume a paused run from an AG-UI input.
 
 Every pending tool call must be answered in one input: a partial set answers RUN_STARTED then RUN_ERROR `TOOL_RESULTS_PARTIAL` and keeps the paused run. A new user message with no tool result drops the paused run.
+
+The user messages placed after the tool results reach the model after them, as one message.
 
 Parameters:
 
@@ -5564,6 +5622,14 @@ Parameters:
 - ###### **`send`**
 
   (`Callable[[BaseAgentRunEvent], Coroutine[Any, Any, None]]`) – Digitalkin-event callback.
+
+- ###### **`message`**
+
+  (`str | None`, default: `None` ) – Override the text of the last of those user messages.
+
+- ###### **`images`**
+
+  (`list[Any] | None`, default: `None` ) – Images of that last message; the inline image parts of the others are appended to them, and its own ones without message.
 
 Returns:
 
@@ -5577,7 +5643,7 @@ AG-UI message conversion and event emission for the HITL flow.
 Methods:
 
 - **`agno_messages_to_agui`** – Convert Agno messages into AG-UI messages.
-- **`emit_awaiting_tool_result`** – Emit an AG-UI RunFinished with an interrupt outcome.
+- **`emit_awaiting_tool_result`** – Emit an AG-UI RunFinished for a run that stopped on frontend tool calls.
 - **`emit_messages_snapshot`** – Emit an AG-UI MessagesSnapshot event.
 
 ###### agno_messages_to_agui
@@ -5612,9 +5678,9 @@ emit_awaiting_tool_result(
 ) -> None
 ```
 
-Emit an AG-UI `RunFinished` with an interrupt outcome.
+Emit an AG-UI `RunFinished` for a run that stopped on frontend tool calls.
 
-This is the protocol signal telling the front "the run paused on a client-side tool; execute it and reply with a `ToolMessage`". The standard `outcome={type: "interrupt"}` carries one interrupt per pending tool; the legacy `result.status="awaiting_tool_result"` is kept for existing clients. When an AG-UI run is open, its state first moves the tools to `awaiting_input` and the run to `interrupted`.
+Per AG-UI 1.0 such a run is completed, not interrupted: the success outcome names the unanswered calls in `pendingToolCallIds` and the front answers them with `ToolMessage`s in the next run's input. The legacy `result.status="awaiting_tool_result"` is kept for existing clients. When an AG-UI run is open, its state first moves the tools to `awaiting_input` and the run to `completed`.
 
 Parameters:
 
@@ -5667,6 +5733,18 @@ Parameters:
 
 Snapshot of an Agno run paused on external tool execution.
 
+Attributes:
+
+- **`loader_instructions`** (`str | None`) – The connection list the paused run's stored system message holds.
+
+###### loader_instructions
+
+```python
+loader_instructions: str | None = None
+```
+
+The connection list the paused run's stored system message holds.
+
 ##### PausedRunStore
 
 ```python
@@ -5716,7 +5794,11 @@ Returns:
 ###### save
 
 ```python
-save(run_output: RunOutput | TeamRunOutput, thread_id: str) -> PauseInfo
+save(
+    run_output: RunOutput | TeamRunOutput,
+    thread_id: str,
+    loader_instructions: str | None = None,
+) -> PauseInfo
 ```
 
 Serialize and store a paused `RunOutput` or `TeamRunOutput`.
@@ -5730,6 +5812,10 @@ Parameters:
 - ###### **`thread_id`**
 
   (`str`) – AG-UI thread identifier (the record key).
+
+- ###### **`loader_instructions`**
+
+  (`str | None`, default: `None` ) – The load_manager instructions the run's system message holds.
 
 Returns:
 
@@ -31246,7 +31332,7 @@ AgUiRunState(thread_id: str = '', run_id: str = '', task_id: str | None = None)
 
 SDK-owned pipeline state of one task's AG-UI run.
 
-The front only renders it: `snapshot` replaces its state, `update` sends the matching JSON Patch. Shape: `run` (status, error, heartbeatAt), `tools` keyed by id (name, toolDisplayName, functionDisplayName, status, subagentRunId, startedAt, error), `subagents` keyed by id (name, status, startedAt, error), `interrupts`.
+The front only renders it: `snapshot` replaces its state, `update` sends the matching JSON Patch. Shape: `run` (status, error, heartbeatAt), `tools` keyed by id (name, toolDisplayName, functionDisplayName, status, subagentRunId, startedAt, error), `subagents` keyed by id (name, status, startedAt, error).
 
 It is also the single writer of the run's `sources` activity messages: one per owner (the agent, or each subagent), so a subagent's list never replaces its parent's.
 
@@ -35548,6 +35634,7 @@ Parameters:
 Methods:
 
 - **`forget`** – Drop a persisted id — a setup that no longer resolves, or an unloaded connection.
+- **`forget_connection`** – Drop an unloaded connection; a tool's record is left alone.
 - **`list_connection_ids`** – List the connections loaded so far in this mission.
 - **`list_ids`** – List what is loaded so far in this mission, in one read of the collection.
 - **`list_setup_ids`** – List the tool setup ids loaded so far in this mission.
@@ -35567,6 +35654,20 @@ Parameters:
 - ###### **`record_id`**
 
   (`str`) – The setup id or connection id to remove from the mission's loaded set.
+
+##### forget_connection
+
+```python
+forget_connection(connection_id: str) -> None
+```
+
+Drop an unloaded connection; a tool's record is left alone.
+
+Parameters:
+
+- ###### **`connection_id`**
+
+  (`str`) – The unloaded connection. The model writes it, so it may be a tool's setup id.
 
 ##### list_connection_ids
 
@@ -35831,6 +35932,8 @@ forget_loaded_connection(connection_id: str) -> None
 ```
 
 Stop restoring a connection at this mission's next turns.
+
+Tools share the collection: an id that is not a recorded connection is left alone.
 
 Parameters:
 
@@ -38798,6 +38901,7 @@ Parameters:
 Methods:
 
 - **`forget`** – Drop a persisted id — a setup that no longer resolves, or an unloaded connection.
+- **`forget_connection`** – Drop an unloaded connection; a tool's record is left alone.
 - **`list_connection_ids`** – List the connections loaded so far in this mission.
 - **`list_ids`** – List what is loaded so far in this mission, in one read of the collection.
 - **`list_setup_ids`** – List the tool setup ids loaded so far in this mission.
@@ -38817,6 +38921,20 @@ Parameters:
 - ###### **`record_id`**
 
   (`str`) – The setup id or connection id to remove from the mission's loaded set.
+
+###### forget_connection
+
+```python
+forget_connection(connection_id: str) -> None
+```
+
+Drop an unloaded connection; a tool's record is left alone.
+
+Parameters:
+
+- ###### **`connection_id`**
+
+  (`str`) – The unloaded connection. The model writes it, so it may be a tool's setup id.
 
 ###### list_connection_ids
 
@@ -39155,6 +39273,8 @@ forget_loaded_connection(connection_id: str) -> None
 ```
 
 Stop restoring a connection at this mission's next turns.
+
+Tools share the collection: an id that is not a recorded connection is left alone.
 
 Parameters:
 
@@ -116430,7 +116550,7 @@ inline_refs(schema: dict, max_chars: int | None = None) -> dict
 
 Recursively resolve and inline all $ref in the schema.
 
-A `$ref` is read only where a subschema is expected (`properties` values, `items`, `anyOf` entries, `$defs`...), never inside `default`, `const`, `enum` or `examples`, and never as a property name. The keys beside a `$ref` (a field's description, default) are kept over the definition's. A definition met again inside itself is not inlined: only the keys beside that `$ref` remain.
+A `$ref` is read only where a subschema is expected (`properties` values, `items`, `anyOf` entries, `$defs`...), never inside `default`, `const`, `enum` or `examples`, and never as a property name. The keys beside a `$ref` (a field's description, default) are kept over the definition's. A `true` definition leaves only those keys; a `false` one stays `false`, or adds `not: {}` to them. A definition met again inside itself is not inlined: only the keys beside that `$ref` remain.
 
 Parameters:
 

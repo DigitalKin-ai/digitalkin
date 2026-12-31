@@ -1989,8 +1989,7 @@ AG-UI state (source: <code>mixins/agui_mixin.py</code> · <code>AgUiMixin</code>
 <span class="w">  </span><span class="nt">"tools"</span><span class="p">:</span><span class="w"> </span><span class="p">{</span><span class="nt">"&lt;toolCallId&gt;"</span><span class="p">:</span><span class="w"> </span><span class="p">{</span><span class="nt">"name"</span><span class="p">:</span><span class="w"> </span><span class="s2">"rag__search"</span><span class="p">,</span><span class="w"> </span><span class="nt">"toolDisplayName"</span><span class="p">:</span><span class="w"> </span><span class="s2">"Document search"</span><span class="p">,</span>
 <span class="w">                             </span><span class="nt">"functionDisplayName"</span><span class="p">:</span><span class="w"> </span><span class="s2">"Search documents"</span><span class="p">,</span><span class="w"> </span><span class="nt">"status"</span><span class="p">:</span><span class="w"> </span><span class="s2">"running"</span><span class="p">,</span>
 <span class="w">                             </span><span class="nt">"subagentRunId"</span><span class="p">:</span><span class="w"> </span><span class="kc">null</span><span class="p">,</span><span class="w"> </span><span class="nt">"startedAt"</span><span class="p">:</span><span class="w"> </span><span class="mi">1759650000000</span><span class="p">,</span><span class="w"> </span><span class="nt">"error"</span><span class="p">:</span><span class="w"> </span><span class="kc">null</span><span class="p">}},</span>
-<span class="w">  </span><span class="nt">"subagents"</span><span class="p">:</span><span class="w"> </span><span class="p">{</span><span class="nt">"&lt;subagentRunId&gt;"</span><span class="p">:</span><span class="w"> </span><span class="p">{</span><span class="nt">"name"</span><span class="p">:</span><span class="w"> </span><span class="s2">"writer"</span><span class="p">,</span><span class="w"> </span><span class="nt">"status"</span><span class="p">:</span><span class="w"> </span><span class="s2">"running"</span><span class="p">,</span><span class="w"> </span><span class="nt">"startedAt"</span><span class="p">:</span><span class="w"> </span><span class="mi">1759650000000</span><span class="p">,</span><span class="w"> </span><span class="nt">"error"</span><span class="p">:</span><span class="w"> </span><span class="kc">null</span><span class="p">}},</span>
-<span class="w">  </span><span class="nt">"interrupts"</span><span class="p">:</span><span class="w"> </span><span class="p">[{</span><span class="nt">"id"</span><span class="p">:</span><span class="w"> </span><span class="s2">"…"</span><span class="p">,</span><span class="w"> </span><span class="nt">"reason"</span><span class="p">:</span><span class="w"> </span><span class="s2">"tool_call"</span><span class="p">,</span><span class="w"> </span><span class="nt">"toolCallId"</span><span class="p">:</span><span class="w"> </span><span class="s2">"…"</span><span class="p">,</span><span class="w"> </span><span class="nt">"message"</span><span class="p">:</span><span class="w"> </span><span class="s2">"Waiting for the result of …"</span><span class="p">}]</span>
+<span class="w">  </span><span class="nt">"subagents"</span><span class="p">:</span><span class="w"> </span><span class="p">{</span><span class="nt">"&lt;subagentRunId&gt;"</span><span class="p">:</span><span class="w"> </span><span class="p">{</span><span class="nt">"name"</span><span class="p">:</span><span class="w"> </span><span class="s2">"writer"</span><span class="p">,</span><span class="w"> </span><span class="nt">"status"</span><span class="p">:</span><span class="w"> </span><span class="s2">"running"</span><span class="p">,</span><span class="w"> </span><span class="nt">"startedAt"</span><span class="p">:</span><span class="w"> </span><span class="mi">1759650000000</span><span class="p">,</span><span class="w"> </span><span class="nt">"error"</span><span class="p">:</span><span class="w"> </span><span class="kc">null</span><span class="p">}}</span>
 <span class="p">}</span>
 </code></pre></div>
 <table>
@@ -2004,8 +2003,8 @@ AG-UI state (source: <code>mixins/agui_mixin.py</code> · <code>AgUiMixin</code>
 <tbody>
 <tr>
 <td><code>run.status</code></td>
-<td><code>running</code> → <code>completed</code> | <code>failed</code> | <code>cancelled</code> | <code>interrupted</code></td>
-<td><code>RUN_FINISHED</code>, <code>RUN_ERROR</code>, cancel, HITL pause</td>
+<td><code>running</code> → <code>completed</code> | <code>failed</code> | <code>cancelled</code></td>
+<td><code>RUN_FINISHED</code> (a HITL pause included), <code>RUN_ERROR</code>, cancel</td>
 </tr>
 <tr>
 <td><code>run.error</code></td>
@@ -2031,11 +2030,6 @@ AG-UI state (source: <code>mixins/agui_mixin.py</code> · <code>AgUiMixin</code>
 <td><code>subagents.&lt;id&gt;.status</code></td>
 <td><code>running</code> → <code>completed</code> | <code>failed</code> | <code>suspended</code></td>
 <td>subagent start, end, failure, HITL pause; a user stop sets <code>failed</code> with error <code>run cancelled</code></td>
-</tr>
-<tr>
-<td><code>interrupts</code></td>
-<td>list</td>
-<td>the run pauses for a human; empty again on the resumed run</td>
 </tr>
 </tbody>
 </table>
@@ -2073,8 +2067,8 @@ Elapsed time is <code>now − startedAt</code>; <code>heartbeatAt</code> proves 
 <tr>
 <td><code>agui_run_finished</code></td>
 <td>RUN_FINISHED</td>
-<td>The run completed, paused for a human, <strong>or</strong> was stopped by the user</td>
-<td><code>outcome.type == "interrupt"</code>: show each <code>outcome.interrupts[i].message</code> and wait for the user. <code>outcome.type == "cancelled"</code>: neutral "stopped", keep the partial answer. Otherwise: close the run. Legacy clients read <code>result.status == "awaiting_tool_result"</code>. <code>usage</code>: the run's tokens per provider and model</td>
+<td>The run completed, stopped on frontend tool calls, <strong>or</strong> was stopped by the user</td>
+<td><code>outcome.pendingToolCallIds</code> not empty: run those frontend tools and wait for the user; answer them in the next input (see <a href="#human-in-the-loop">Human in the loop</a>). <code>outcome.type == "cancelled"</code>: neutral "stopped", keep the partial answer. Otherwise: close the run. Legacy clients read <code>result.status == "awaiting_tool_result"</code>. <code>usage</code>: the run's tokens per provider and model</td>
 </tr>
 <tr>
 <td><code>agui_run_error</code></td>
@@ -2269,11 +2263,15 @@ the run completes, with <code>outcome.type == "suspended"</code> on a HITL pause
 <h2 id="human-in-the-loop">Human in the loop<a class="headerlink" href="#human-in-the-loop" title="Permanent link">¤</a></h2>
 <ol>
 <li><code>TOOL_CALL_START</code> / <code>ARGS</code> / <code>END</code> for the frontend tool, with no result.</li>
-<li><code>STATE_DELTA</code>: <code>tools.&lt;id&gt;.status = awaiting_input</code>, <code>interrupts</code>, <code>run.status = interrupted</code>.</li>
-<li><code>RUN_FINISHED</code> with <code>outcome = {type: "interrupt", interrupts: [{id, reason: "tool_call", toolCallId, message}]}</code>
-   and the legacy <code>result</code>.</li>
-<li>The user answers in a message carrying every pending tool result. The resumed run sends <code>RUN_STARTED</code> + a fresh
-   <code>STATE_SNAPSHOT</code>, then continues.</li>
+<li><code>STATE_DELTA</code>: <code>tools.&lt;id&gt;.status = awaiting_input</code>, <code>run.status = completed</code>.</li>
+<li><code>RUN_FINISHED</code> with <code>outcome = {type: "success", pendingToolCallIds: [...]}</code> and the legacy
+   <code>result = {status: "awaiting_tool_result", pending_tool_call_ids}</code>. In AG-UI 1.0 a run stopped on frontend tool
+   calls is completed, not interrupted. The list is exactly the run's tool calls left without a <code>TOOL_CALL_RESULT</code>,
+   in order: a <code>load_manager</code> call of the same run is resolved by the SDK and has its result.</li>
+<li>The next input answers every pending call with a tool message keyed by <code>toolCallId</code>; no <code>resume[]</code>. A user message
+   may follow them (the user answered in the chat instead of the widget): the model reads it right after the tool
+   results. Several are read as one message, in order. The resumed run sends <code>RUN_STARTED</code> + a fresh
+   <code>STATE_SNAPSHOT</code>, then continues. If it fails or is cut, the next turn still reads the answers.</li>
 </ol>
 <h2 id="sources">Sources<a class="headerlink" href="#sources" title="Permanent link">¤</a></h2>
 <p>The sources the agent used travel as an AG-UI <strong>activity</strong>, not a custom event: in an AG-UI 1.x client they are
@@ -2532,7 +2530,7 @@ event and the <code>sources</code> activity (<a href="../changelog/1.0.5/">chang
 </tr>
 <tr>
 <td>Waiting on the human</td>
-<td>open subagents <code>SUBAGENT_FINISHED outcome=suspended</code>, <code>RUN_FINISHED outcome.type = interrupt</code></td>
+<td>open subagents <code>SUBAGENT_FINISHED outcome=suspended</code>, <code>RUN_FINISHED outcome = {type: success, pendingToolCallIds}</code></td>
 </tr>
 <tr>
 <td>The run input is invalid</td>

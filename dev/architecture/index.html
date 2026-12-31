@@ -2969,8 +2969,8 @@ invalidation local and still answers <code>success=true</code> (source: <code>gr
 module (<code>load_manager</code> action <code>tool</code>) comes back in <code>prepare()</code> through <code>rehydrate_loaded_tools()</code>; a user's connection
 (action <code>connection</code>) comes back in <code>AgnoHitlRunner.handle_agui_input</code>, before every run and resume, through
 <code>LoadManager.restore_connections()</code>, which rebuilds only the connections the run's <code>connection_tools</code> entry still
-lists. Neither adds a message to the history. <code>load_manager</code> action <code>unload_connection</code> drops a connection and its
-record.</p>
+lists, and tells the model which loaded ones are gone. A resumed run's stored system message gets the same list.
+Neither adds a message to the history. <code>load_manager</code> action <code>unload_connection</code> drops a connection and its record.</p>
 <h3 id="42-statuses">4.2 Statuses<a class="headerlink" href="#42-statuses" title="Permanent link">¤</a></h3>
 <p><code>ModuleStatus</code>: <code>CREATED</code>, <code>STARTING</code>, <code>RUNNING</code>, <code>STOPPING</code>, <code>STOPPED</code>, <code>FAILED</code>, <code>CANCELLED</code>, <code>NOT_FOUND</code>. On the
 run path: a run that ends goes <code>CREATED → STOPPING → STOPPED</code>; a cancel sets <code>CANCELLED</code>, which <code>stop()</code> moves to
