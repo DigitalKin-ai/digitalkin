@@ -269,6 +269,34 @@ class TestInlineRefsAtTheEdges:
             "default": {},
         }
 
+    def test_a_true_definition_leaves_what_the_field_says(self) -> None:
+        """JSON Schema allows ``true`` as a definition; an MCP server that sends one must not break the schema."""
+        schema = {
+            "$defs": {"Any": True},
+            "properties": {
+                "value": {"$ref": "#/$defs/Any", "description": "Anything"},
+                "bare": {"$ref": "#/$defs/Any"},
+            },
+        }
+
+        assert LlmReadySchema.inline_refs(schema) == {"properties": {"value": {"description": "Anything"}, "bare": {}}}
+
+    def test_a_false_definition_still_accepts_nothing(self) -> None:
+        """``false`` refuses every value: read as ``{}``, the model would be told that anything goes."""
+        nothing = {"$ref": "#/$defs/No"}
+        schema = {
+            "$defs": {"No": False},
+            "properties": {"old": {**nothing, "description": "Removed"}},
+            "additionalProperties": nothing,
+            "not": nothing,
+        }
+
+        assert LlmReadySchema.inline_refs(schema) == {
+            "properties": {"old": {"description": "Removed", "not": {}}},
+            "additionalProperties": False,
+            "not": False,
+        }
+
     def test_a_ref_key_inside_data_is_data(self) -> None:
         """A tool that takes a JSON pointer as input shows one in its default and its examples."""
         pointer = {"$ref": "#/$defs/Box", "note": "the value a caller sends"}

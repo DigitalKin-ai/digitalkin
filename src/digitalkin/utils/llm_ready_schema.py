@@ -53,6 +53,7 @@ class LlmReadySchema:
         entries, ``$defs``...), never inside ``default``, ``const``, ``enum`` or ``examples``, and never as a
         property name.
         The keys beside a ``$ref`` (a field's description, default) are kept over the definition's.
+        A ``true`` definition leaves only those keys; a ``false`` one stays ``false``, or adds ``not: {}`` to them.
         A definition met again inside itself is not inlined: only the keys beside that ``$ref`` remain.
 
         Args:
@@ -71,7 +72,9 @@ class LlmReadySchema:
         sizes = {} if max_chars is None else {name: len(str(definition)) for name, definition in defs.items()}
         inlined = 0
 
-        def _resolve(obj: Any, seen: frozenset[str]) -> Any:  # ruff: ignore[complex-structure]
+        def _resolve(  # ruff: ignore[complex-structure, too-many-branches]
+            obj: Any, seen: frozenset[str]
+        ) -> Any:
             """Resolve the ``$ref`` of a subschema; data keywords (default, const, examples...) are left alone.
 
             Returns:
@@ -134,6 +137,12 @@ class LlmReadySchema:
                 )
                 return walked
             resolved = _resolve(defs[ref_key], seen | {ref_key})
+            if isinstance(resolved, bool):
+                # TODO(validate): LLM-SCHEMA-BOOL-DEF a $ref to a boolean definition no longer fails the schema
+                logger.info(
+                    "[VALIDATE LLM-SCHEMA-BOOL-DEF] llm schema: %s is %r beside %s", ref, resolved, list(walked)
+                )
+                return walked if resolved else ({**walked, "not": {}} if walked else False)
             if walked:
                 # TODO(validate): LLM-SCHEMA-REF-SIBLINGS a field description/default by its $ref is kept
                 logger.debug(

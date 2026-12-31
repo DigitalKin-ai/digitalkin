@@ -335,6 +335,129 @@ class TestPausedRuns:
 
         assert mission.sent(1) == [("user", "ORNITHORYNQUE-47"), ("assistant", None), ("tool", "42")]
 
+    async def test_a_user_message_sent_with_the_answer_stays_in_the_history(self) -> None:
+        """DEV-1113: the chat answer follows the tool result, once each, and the next turn still reads it."""
+        mission = Mission("tool_calls", "stop", "stop")
+        await mission.turn("Remplis le formulaire", form=True)
+
+        async def quiet(_event: Any) -> None:  # ruff: ignore[unused-async] - the runner awaits its callback
+            return None
+
+        await mission.runner.continue_paused_run(
+            "t1", {"call-ask": "42"}, send=quiet, agui_tools=list(Mission.FORM), user_message="ORNITHORYNQUE-47"
+        )
+        await mission.turn("et ensuite ?")
+
+        resumed = [
+            ("user", "Remplis le formulaire"),
+            ("assistant", None),
+            ("tool", "42"),
+            ("user", "ORNITHORYNQUE-47"),
+        ]
+        assert mission.sent(1) == resumed
+        assert mission.sent(2) == [*resumed, ("assistant", "Voici."), ("user", "et ensuite ?")]
+
+    @staticmethod
+    async def resume(mission: Mission, message: str | None) -> Any:
+        """Answer the form, with a chat message when one is given.
+
+        Returns:
+            The runner's answer.
+        """
+
+        async def quiet(_event: Any) -> None:  # ruff: ignore[unused-async] - the runner awaits its callback
+            return None
+
+        return await mission.runner.continue_paused_run(
+            "t1", {"call-ask": "42"}, send=quiet, agui_tools=list(Mission.FORM), user_message=message
+        )
+
+    @pytest.mark.parametrize("team", [False, True], ids=["agent", "team"])
+    async def test_a_resume_that_fails_leaves_its_user_message_to_the_next_turn(self, team: bool) -> None:
+        mission = Mission("tool_calls", "content_filter", "stop", team=team)
+        await mission.turn("Remplis le formulaire", form=True)
+
+        await self.resume(mission, "ORNITHORYNQUE-47")
+        await mission.turn("réessaie")
+
+        assert mission.sent(2) == [
+            ("user", "Remplis le formulaire"),
+            ("assistant", None),
+            ("tool", "42"),
+            ("user", "ORNITHORYNQUE-47"),
+            ("user", "réessaie"),
+        ]
+        call, result = [message for message in mission.requests[2] if message["role"] in {"assistant", "tool"}]
+        assert [item["function"]["name"] for item in call["tool_calls"]] == ["ask_form"]
+        assert call["tool_calls"][0]["id"] == result["tool_call_id"]
+
+    @pytest.mark.parametrize("team", [False, True], ids=["agent", "team"])
+    async def test_a_form_answered_then_cut_is_not_asked_again(self, team: bool) -> None:
+        """No chat message: the next turn still reads that the form was asked and what it answered."""
+        mission = Mission("tool_calls", "hang", "stop", team=team)
+        await mission.turn("Remplis le formulaire", form=True)
+
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(self.resume(mission, None), 0.5)
+        await mission.turn("réessaie")
+
+        assert mission.sent(2) == [
+            ("user", "Remplis le formulaire"),
+            ("assistant", None),
+            ("tool", "42"),
+            ("user", "réessaie"),
+        ]
+
+    async def test_a_kept_resume_leaves_the_earlier_turns_out(self) -> None:
+        """The paused run carries the mission's history: its kept copy holds its own turn only."""
+        mission = Mission("stop", "tool_calls", "content_filter", "stop")
+        await mission.turn("Bonjour")
+        await mission.turn("Remplis le formulaire", form=True)
+
+        await self.resume(mission, "ORNITHORYNQUE-47")
+        await mission.turn("réessaie")
+
+        assert mission.sent(3) == [
+            ("user", "Bonjour"),
+            ("assistant", "Voici."),
+            ("user", "Remplis le formulaire"),
+            ("assistant", None),
+            ("tool", "42"),
+            ("user", "ORNITHORYNQUE-47"),
+            ("user", "réessaie"),
+        ]
+
+    async def test_a_resume_cut_then_tried_again_keeps_its_user_message_once(self) -> None:
+        """The cut leaves the pause in place: the same answer comes back, then the run completes."""
+        mission = Mission("tool_calls", "hang", "content_filter", "stop")
+        await mission.turn("Remplis le formulaire", form=True)
+
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(self.resume(mission, "ORNITHORYNQUE-47"), 0.5)
+        await self.resume(mission, "ORNITHORYNQUE-47")
+
+        assert mission.stored()["R1:request"][1] == [
+            ("user", "Remplis le formulaire"),
+            ("assistant", None),
+            ("tool", "42"),
+            ("user", "ORNITHORYNQUE-47"),
+        ]
+
+    async def test_a_resume_that_completes_releases_every_kept_message(self) -> None:
+        mission = Mission("tool_calls", "tool_calls", "stop")
+        await mission.turn("Remplis le formulaire", form=True)
+
+        assert await self.resume(mission, "un") is not None
+        assert mission.stored()["R1:request"][1] == [
+            ("user", "Remplis le formulaire"),
+            ("assistant", None),
+            ("tool", "42"),
+            ("user", "un"),
+        ]
+        assert await self.resume(mission, "deux") is None
+
+        assert list(mission.stored()) == ["R1"]
+
 
 @pytest.mark.edge_case
 class TestOwnerAndRefusals:

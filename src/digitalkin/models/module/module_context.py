@@ -501,11 +501,13 @@ class ModuleContext:
     async def forget_loaded_connection(self, connection_id: str) -> None:
         """Stop restoring a connection at this mission's next turns.
 
+        Tools share the collection: an id that is not a recorded connection is left alone.
+
         Args:
             connection_id: The unloaded connection.
         """
         self._loaded_connection_ids = None
-        await LoadedToolStore(self.storage).forget(connection_id)
+        await LoadedToolStore(self.storage).forget_connection(connection_id)
 
     async def rehydrate_loaded_tools(self) -> int:
         """Re-resolve this mission's previously-loaded tools into the ``dynamic`` layer.

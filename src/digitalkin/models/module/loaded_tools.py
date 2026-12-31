@@ -193,3 +193,26 @@ class LoadedToolStore:
             await self._storage.remove(collection=self.COLLECTION, record_id=record_id)
         except Exception:
             logger.debug("LoadedToolStore: could not forget '%s'", record_id, exc_info=True)
+
+    async def forget_connection(self, connection_id: str) -> None:
+        """Drop an unloaded connection; a tool's record is left alone.
+
+        Args:
+            connection_id: The unloaded connection. The model writes it, so it may be a tool's setup id.
+        """
+        try:
+            if self.COLLECTION not in self._storage.config:
+                return
+            record = await self._storage.read(collection=self.COLLECTION, record_id=connection_id)
+            if record is None or not isinstance(record.data, LoadedToolRecord) or not record.data.connection_id:
+                # TODO(validate): UNLOAD-KEEPS-TOOL unload_connection given a tool's setup id does not forget that tool
+                logger.info(
+                    "[VALIDATE UNLOAD-KEEPS-TOOL] %s is not a recorded connection, nothing forgotten", connection_id
+                )
+                return
+        except Exception:
+            # Left in place, the connection would come back at the next turn after the model was told it is unloaded.
+            logger.warning(
+                "LoadedToolStore: could not read '%s', forgetting it unchecked", connection_id, exc_info=True
+            )
+        await self.forget(connection_id)

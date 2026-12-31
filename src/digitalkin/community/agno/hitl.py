@@ -15,7 +15,7 @@ import time
 from typing import TYPE_CHECKING, Any, ClassVar
 from uuid import uuid4
 
-from ag_ui.core.events import Interrupt, RunFinishedInterruptOutcome
+from ag_ui.core.events import RunFinishedSuccessOutcome
 from ag_ui.core.types import (
     AssistantMessage as AgUiAssistantMessage,
 )
@@ -35,6 +35,7 @@ from ag_ui.core.types import (
 )
 from agno.db.base import SessionType
 from agno.media import Image
+from agno.models.message import Message as AgnoMessage
 from agno.run.agent import RunCompletedEvent as AgentRunCompleted
 from agno.run.agent import RunOutput
 from agno.run.base import RunStatus
@@ -55,7 +56,6 @@ if TYPE_CHECKING:
     from ag_ui.core.types import Message as AgUiMessage
     from ag_ui.core.types import Tool as AgUiTool
     from agno.agent import Agent
-    from agno.models.message import Message as AgnoMessage
 
     from digitalkin.community.agno.toolkits.base import DkToolkit
     from digitalkin.community.agno.toolkits.registry.loader.kit import LoadManager
@@ -78,6 +78,8 @@ class PausedRunRecord(BaseModel):
     run_id: str
     pending_tool_call_ids: list[str] = Field(default_factory=list)
     payload: dict[str, Any] = Field(default_factory=dict, description="RunOutput.to_dict()")
+    loader_instructions: str | None = None
+    """The connection list the paused run's stored system message holds."""
 
 
 HITL_STORAGE_CONFIG: dict[str, type[BaseModel]] = {_PAUSED_RUNS_COLLECTION: PausedRunRecord}
@@ -99,12 +101,15 @@ class PausedRunStore:
         """
         self._storage = storage
 
-    async def save(self, run_output: RunOutput | TeamRunOutput, thread_id: str) -> PauseInfo:
+    async def save(
+        self, run_output: RunOutput | TeamRunOutput, thread_id: str, loader_instructions: str | None = None
+    ) -> PauseInfo:
         """Serialize and store a paused ``RunOutput`` or ``TeamRunOutput``.
 
         Args:
             run_output: The paused Agno run (``is_paused=True``).
             thread_id: AG-UI thread identifier (the record key).
+            loader_instructions: The ``load_manager`` instructions the run's system message holds.
 
         Returns:
             A :class:`PauseInfo` describing what was persisted.
@@ -139,6 +144,7 @@ class PausedRunStore:
             run_id=run_output.run_id or "",
             pending_tool_call_ids=pending,
             payload=payload,
+            loader_instructions=loader_instructions,
         )
         await self._storage.upsert(
             collection=self.COLLECTION,
@@ -278,14 +284,13 @@ class HitlEvents:
         run_id: str,
         pending_tool_call_ids: list[str],
     ) -> None:
-        """Emit an AG-UI ``RunFinished`` with an interrupt outcome.
+        """Emit an AG-UI ``RunFinished`` for a run that stopped on frontend tool calls.
 
-        This is the protocol signal telling the front "the run paused on a
-        client-side tool; execute it and reply with a ``ToolMessage``". The
-        standard ``outcome={type: "interrupt"}`` carries one interrupt per pending
-        tool; the legacy ``result.status="awaiting_tool_result"`` is kept for
-        existing clients. When an AG-UI run is open, its state first moves the
-        tools to ``awaiting_input`` and the run to ``interrupted``.
+        Per AG-UI 1.0 such a run is completed, not interrupted: the success outcome names the
+        unanswered calls in ``pendingToolCallIds`` and the front answers them with ``ToolMessage``s
+        in the next run's input. The legacy ``result.status="awaiting_tool_result"`` is kept for
+        existing clients. When an AG-UI run is open, its state first moves the tools to
+        ``awaiting_input`` and the run to ``completed``.
 
         Args:
             context: Current module context.
@@ -303,31 +308,32 @@ class HitlEvents:
         )
 
         run = context.agui_run
-        tools = run.state["tools"] if run is not None else {}
-        interrupts = [
-            Interrupt(
-                id=tool_call_id,
-                reason="tool_call",
-                tool_call_id=tool_call_id,
-                message=f"Waiting for the result of {tools.get(tool_call_id, {}).get('name') or 'a frontend tool'}",
-            )
-            for tool_call_id in pending_tool_call_ids
-        ]
         usage = None
         if run is not None and run.open:
             usage = run.close()
+            tools = run.state["tools"]
             await run.update(
                 context,
                 *((("tools", tid, "status"), "awaiting_input") for tid in pending_tool_call_ids if tid in tools),
-                (("interrupts",), [i.model_dump(mode="json", by_alias=True, exclude_none=True) for i in interrupts]),
-                (("run", "status"), "interrupted"),
+                (("run", "status"), "completed"),
             )
+        # TODO(validate): AGUI-PENDING-TOOLS the front pauses on success + pendingToolCallIds and resumes
+        logger.info(
+            "[VALIDATE AGUI-PENDING-TOOLS] run %s of thread %s finishes as success, pending %s",
+            run_id,
+            thread_id,
+            pending_tool_call_ids,
+        )
         output = AgUiOutput(
             root=AgUiRunFinishedOutput(
                 event=AgUiRunFinishedEvent(
                     thread_id=thread_id,
                     run_id=run_id,
-                    outcome=RunFinishedInterruptOutcome(interrupts=interrupts) if interrupts else None,
+                    outcome=(
+                        RunFinishedSuccessOutcome(pending_tool_call_ids=pending_tool_call_ids)
+                        if pending_tool_call_ids
+                        else None
+                    ),
                     usage=usage,
                     result={
                         "status": _AWAITING_STATUS,
@@ -337,11 +343,6 @@ class HitlEvents:
             )
         )
         await context.callbacks.send_message(output)
-        logger.info(
-            "emit_awaiting_tool_result: thread_id=%s pending=%s",
-            thread_id,
-            pending_tool_call_ids,
-        )
 
 
 class AgnoHitlRunner:
@@ -518,7 +519,11 @@ class AgnoHitlRunner:
         )
         db, session_id = self._agent.db, self._agent.session_id
         if isinstance(db, StorageDb) and session_id is not None:
-            stream = self._keeping_request(stream, run_id, message)
+            stream = self._keeping_request(
+                stream,
+                run_id,
+                [{"id": str(uuid4()), "role": "user", "content": message, "created_at": int(time.time())}],
+            )
         try:
             return await self._drive(
                 stream=stream,
@@ -531,8 +536,8 @@ class AgnoHitlRunner:
             # A failed or cancelled run still leaves its request stored before the turn ends.
             await asyncio.gather(*self._requests)
 
-    async def _keeping_request(self, stream: Any, run_id: str, message: str) -> AsyncIterator[Any]:
-        """Forward a fresh run's events, storing the user's request as soon as the run has started.
+    async def _keeping_request(self, stream: Any, run_id: str, messages: list[dict[str, Any]]) -> AsyncIterator[Any]:
+        """Forward a run's events, storing the user's request as soon as the run has started or resumed.
 
         Stored on the first event, once Agno has loaded the session for this run, so the run's own
         history never holds it twice (a continue of the run leaves it out, see :meth:`_continue_stream`),
@@ -543,7 +548,7 @@ class AgnoHitlRunner:
         Args:
             stream: The Agno event stream of the run.
             run_id: The run's id; the request is stored as ``<run_id>:request``.
-            message: The user's request.
+            messages: The user's request; on a resume, the run's own messages up to the answers given.
 
         Yields:
             The stream's events, unchanged.
@@ -574,7 +579,7 @@ class AgnoHitlRunner:
                             "user_id": self._agent.user_id,
                             "status": RunStatus.completed.value,
                             "created_at": now,
-                            "messages": [{"id": str(uuid4()), "role": "user", "content": message, "created_at": now}],
+                            "messages": messages,
                         },
                     )
                 )
@@ -582,7 +587,7 @@ class AgnoHitlRunner:
                 task.add_done_callback(self._requests.discard)
             yield event
 
-    async def continue_paused_run(
+    async def continue_paused_run(  # ruff: ignore[complex-structure, too-many-branches, too-many-locals, too-many-statements]
         self,
         thread_id: str,
         tool_results: dict[str, str],
@@ -590,6 +595,8 @@ class AgnoHitlRunner:
         send: Callable[[BaseAgentRunEvent], Coroutine[Any, Any, None]],
         run_id: str | None = None,
         agui_tools: list[AgUiTool] | None = None,
+        user_message: str | None = None,
+        user_images: list[Image] | None = None,
     ) -> PauseInfo | None:
         """Resume a previously paused run with tool results.
 
@@ -600,6 +607,8 @@ class AgnoHitlRunner:
             send: Digitalkin-event callback.
             run_id: AG-UI run id for this resume turn.
             agui_tools: Frontend tool definitions (re-send the original list).
+            user_message: A user message sent with the tool results, given to the model after them.
+            user_images: Images of that user message.
 
         Returns:
             ``None`` on completion or missing record; a new
@@ -643,17 +652,113 @@ class AgnoHitlRunner:
             if tool_exec is not None and req.needs_external_execution and tool_exec.tool_call_id in tool_results:
                 req.set_external_execution_result(tool_results[tool_exec.tool_call_id])
 
+        # Agno continues on the stored system message: give it this turn's connection list.
+        offered = self._tool_loader.instructions if self._tool_loader is not None else None
+        listed = record.loader_instructions
+        system = next((message for message in run_output.messages or [] if message.role == "system"), None)
+        if offered != listed and system is not None and isinstance(system.content, str):
+            if listed and listed in system.content:
+                system.content = system.content.replace(listed, offered or "")
+            elif offered:
+                system.content = f"{system.content}\n{offered}"
+            # TODO(validate): HITL-RESUME-CONNECTIONS a resumed run reads the connections of its own turn
+            logger.info(
+                "[VALIDATE HITL-RESUME-CONNECTIONS] thread_id=%s connection list refreshed (%d -> %d chars)",
+                thread_id,
+                len(listed or ""),
+                len(offered or ""),
+            )
+
+        # Agno appends each answered call's tool message after the run's messages on continue, so a
+        # user message placed there would precede them. Write the tool messages first (Agno skips a
+        # call that already has one), then the user message, closing the paused tool-call turn. A tool
+        # that answered media in that turn is followed by Agno's own user message carrying it: the
+        # results go before it, next to the other ones.
+        messages = run_output.messages or []
+        turn = next((i for i in reversed(range(len(messages))) if messages[i].role == "assistant"), None)
+        calls = [call["id"] for call in messages[turn].tool_calls or []] if turn is not None else []
+        tail = messages[turn + 1 :] if turn is not None else []
+        unanswered = [call for call in calls if all(message.tool_call_id != call for message in tail)]
+        # Answered by the front, or in-process before the pause (a load_manager call of the same turn).
+        executions = {
+            tool.tool_call_id: tool
+            for tool in run_output.tools or []
+            if tool.external_execution_required and tool.result is not None
+        }
+        # What a resume cut or failed leaves to the next turn. Without the answered call, that turn reads a
+        # request for the form with no trace of it, and the model asks for the form again.
+        kept = messages[:turn]
+        answered = False
+        if turn is not None and calls and set(unanswered) <= executions.keys():
+            answered = True
+            at = next((i for i, message in enumerate(tail, turn + 1) if message.role != "tool"), len(messages))
+            kept = [
+                *messages[:at],
+                *(
+                    AgnoMessage(
+                        role=self._agent.model.tool_message_role,  # type: ignore[union-attr]
+                        content=executions[call].result,
+                        tool_call_id=call,
+                        tool_name=executions[call].tool_name,
+                        tool_args=executions[call].tool_args,
+                    )
+                    for call in unanswered
+                ),
+                *messages[at:],
+            ]
+        if user_message is not None:
+            kept.append(AgnoMessage(role="user", content=user_message, images=user_images or None))
+            # TODO(validate): HITL-RESUME-USER-MESSAGE the model reads the user message after the tool results
+            if answered:
+                run_output.messages = kept
+                logger.info(
+                    "[VALIDATE HITL-RESUME-USER-MESSAGE] thread_id=%s user message (%d chars) after tool results %s",
+                    thread_id,
+                    len(user_message),
+                    calls,
+                )
+            else:
+                logger.warning(
+                    "[VALIDATE HITL-RESUME-USER-MESSAGE] thread_id=%s user message (%d chars) dropped, the paused "
+                    "turn's tool calls %s are not all answered here (%s)",
+                    thread_id,
+                    len(user_message),
+                    calls,
+                    sorted(tool_results),
+                )
+
         if isinstance(self._agent, Team):
             # A Team's acontinue_run never resolves a tools factory; _drive restores it after.
             self._resolve_tools_for_continue(agui_tools)
-        pause_info = await self._drive(
-            stream=self._continue_stream(run_output, agui_tools),
-            send=send,
-            thread_id=thread_id,
-            run_output_cls=self._run_output_cls,
-            agui_tools=agui_tools,
-            continuing=run_output,
-        )
+        stream = self._continue_stream(run_output, agui_tools)
+        # vars(): test fakes may carry no db.
+        if isinstance(vars(self._agent).get("db"), StorageDb) and self._agent.session_id is not None:
+            # The turn's own messages, as text: media would push older turns out of the session's size cap.
+            stream = self._keeping_request(
+                stream,
+                record.run_id,
+                [
+                    {
+                        key: value
+                        for key, value in message.to_dict().items()
+                        if key not in {"images", "audio", "videos", "files", "audio_output"}
+                    }
+                    for message in kept
+                    if message.role != "system" and not message.from_history
+                ],
+            )
+        try:
+            pause_info = await self._drive(
+                stream=stream,
+                send=send,
+                thread_id=thread_id,
+                run_output_cls=self._run_output_cls,
+                agui_tools=agui_tools,
+                continuing=run_output,
+            )
+        finally:
+            # A failed or cancelled resume still leaves the user's answers stored before the turn ends.
+            await asyncio.gather(*self._requests)
 
         if pause_info is None:
             await self._store.delete(thread_id)
@@ -665,6 +770,8 @@ class AgnoHitlRunner:
         input_data: AgUiRunInput,
         *,
         send: Callable[[BaseAgentRunEvent], Coroutine[Any, Any, None]],
+        message: str | None = None,
+        images: list[Any] | None = None,
     ) -> tuple[bool, PauseInfo | None]:
         """Try to resume a paused run from an AG-UI input.
 
@@ -672,9 +779,14 @@ class AgnoHitlRunner:
         RUN_ERROR ``TOOL_RESULTS_PARTIAL`` and keeps the paused run. A new user message with no tool
         result drops the paused run.
 
+        The user messages placed after the tool results reach the model after them, as one message.
+
         Args:
             input_data: The AG-UI run input.
             send: Digitalkin-event callback.
+            message: Override the text of the last of those user messages.
+            images: Images of that last message; the inline image parts of the others are appended to
+                them, and its own ones without ``message``.
 
         Returns:
             ``(False, None)`` if no resume should happen, ``(True, None)``
@@ -753,12 +865,22 @@ class AgnoHitlRunner:
             thread_id,
             len(tool_results),
         )
+        answered = max(i for i, m in enumerate(messages) if isinstance(m, ToolMessage) and m.tool_call_id in pending)
+        # Several when an earlier resume was stopped: its user message comes back before the new one.
+        sent = [m for m in messages[answered + 1 :] if isinstance(m, UserMessage)]
+        user_images = list(images or [])
+        texts = [
+            message if message is not None and m is sent[-1] else self._content_text(m.id, m.content, user_images)
+            for m in sent
+        ]
         pause_info = await self.continue_paused_run(
             thread_id=thread_id,
             tool_results=tool_results,
             send=send,
             run_id=input_data.run_id,
             agui_tools=input_data.tools,
+            user_message="\n\n".join(texts) if sent else None,
+            user_images=user_images,
         )
         return True, pause_info
 
@@ -793,7 +915,7 @@ class AgnoHitlRunner:
             entries = ConnectionCatalog.from_context(input_data.context)
             self._tool_loader.offer_connections(entries)
             await self._tool_loader.restore_connections(entries)
-        resumed, pause_info = await self.try_resume(input_data=input_data, send=send)
+        resumed, pause_info = await self.try_resume(input_data=input_data, send=send, message=message, images=images)
         if resumed:
             if pause_info is not None and context is not None:
                 await HitlEvents.emit_awaiting_tool_result(
@@ -952,7 +1074,11 @@ class AgnoHitlRunner:
 
                 for event in adapter.flush():
                     await send(event)
-                pause_info = await self._store.save(run_output=paused_run, thread_id=thread_id)
+                pause_info = await self._store.save(
+                    run_output=paused_run,
+                    thread_id=thread_id,
+                    loader_instructions=self._tool_loader.instructions if self._tool_loader is not None else None,
+                )
                 # Attach AG-UI-shaped messages so the front can materialise the tool_call.
                 pause_info.new_messages = HitlEvents.agno_messages_to_agui(paused_run.messages or [])
                 return pause_info

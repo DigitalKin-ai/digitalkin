@@ -588,12 +588,14 @@ class StorageDb(AsyncBaseDb):
         a run cut by a timeout, a cancel or a crash took the request with it, and a retry in the
         mission found no history. The request run is appended to the stored session (``session`` is
         stored when none is yet) and stays there until the real run is saved as completed
-        (:meth:`upsert_session` drops it in that write). Not stored when the real run is already saved as
-        completed. A failure is logged and never fails the run.
+        (:meth:`upsert_session` drops it in that write). When the run resumes from a pause, its messages so
+        far, the answered tool calls included, replace those kept. Not stored
+        when the real run is already saved as completed. A failure is logged and never fails the run.
 
         Args:
             session: The session to store when none is: its id, type and owner, no runs.
-            run: The request run: ``<run_id>:request``, status ``COMPLETED``, the user message only.
+            run: The request run: ``<run_id>:request``, status ``COMPLETED``, the user message, and on a
+                resume the messages that follow it up to the answers given.
         """
         session_id = session["session_id"]
         try:  # ruff: ignore[too-many-statements-in-try-clause] - one read-modify-write under the session lock
@@ -605,7 +607,11 @@ class StorageDb(AsyncBaseDb):
                 if any(r.get("run_id") == real and r.get("status") == done for r in data.get("runs") or []):
                     logger.info("Session %s: run %s already saved as completed, request not kept", session_id, real)
                     return
-                data["runs"] = [*(data.get("runs") or []), run]
+                kept = next((r for r in data.get("runs") or [] if r.get("run_id") == run["run_id"]), None)
+                if kept is None:
+                    data["runs"] = [*(data.get("runs") or []), run]
+                else:
+                    kept["messages"] = run["messages"]
                 self._fit(session_id, data)
                 await self.storage.upsert(self.sessions_collection, session_id, data)
         except Exception:

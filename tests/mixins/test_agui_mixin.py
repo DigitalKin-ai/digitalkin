@@ -983,7 +983,6 @@ class TestRunEndings:
                 "run": {"status": "running", "error": None, "heartbeatAt": None},
                 "tools": {},
                 "subagents": {},
-                "interrupts": [],
             },
         }
         assert ctx.agui_run is not first

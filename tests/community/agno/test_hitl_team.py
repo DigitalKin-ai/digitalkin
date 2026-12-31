@@ -783,6 +783,25 @@ class TestLeaderReadsTheMembersAnswer:
 
         assert crew.delegated() == ["found doc-7"]
 
+    async def test_a_user_message_sent_with_the_answer_follows_every_result_of_the_paused_turn(self) -> None:
+        """DEV-1113: the user answers in the chat while the member is mid-load."""
+        crew = Crew(
+            TestMemberAcrossAHumanPause._leader, await LoadRig().populate(), setups=("setups:crm", "setups:rag")
+        )
+        assert (await crew.turn())[0] is not None
+        answer = Crew.answer("call-ask", '{"cancelled": true}')
+        answer.messages.append(UserMessage(id="u2", content="ORNITHORYNQUE-47"))
+
+        assert (await crew.turn(answer))[0] == (True, None)
+
+        final = crew.readings[-1]
+        turn = max(i for i, message in enumerate(final) if message.role == "assistant" and message.tool_calls)
+        assert [(message.role, message.tool_call_id, message.content) for message in final[turn + 1 :]] == [
+            ("tool", "call-delegate", "found doc-7"),
+            ("tool", "call-ask", '{"cancelled": true}'),
+            ("user", None, "ORNITHORYNQUE-47"),
+        ]
+
     @pytest.mark.parametrize("ask", [False, True], ids=["load-only", "beside-a-question"])
     async def test_a_fan_out_keeps_every_members_answer(self, ask: bool) -> None:
         """``delegate_task_to_members``: the writer answers at once, the analyst pauses on its load."""
