@@ -9,6 +9,7 @@ registry, the remote module and storage outages are faked.
 import logging
 from collections.abc import AsyncIterator
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import pytest
 from pydantic import BaseModel
@@ -30,6 +31,7 @@ from digitalkin.models.module.loaded_tools import (
 from digitalkin.models.module.module_context import ModuleContext
 from digitalkin.models.module.tool_cache import SelectedTool, ToolCache, ToolDefinition, ToolModuleInfo
 from digitalkin.models.services.registry import SetupInfo
+from digitalkin.services.storage.exceptions import StorageServiceError
 from digitalkin.services.storage.storage_strategy import StorageRecord
 
 pytestmark = [pytest.mark.comp_modules]
@@ -190,9 +192,7 @@ class TestLoadedToolStoreFailSoft:
             saved = await store.save(DOCS)
 
         assert saved is False
-        assert logs.problems() == [
-            f"LoadedToolStore: could not persist '{DOCS}'; it will not survive this turn"
-        ]
+        assert logs.problems() == [f"LoadedToolStore: could not persist '{DOCS}'; it will not survive this turn"]
         assert logs.at(logging.INFO, "persisted") == []
         storage.down.clear()
         assert await store.list_setup_ids() == [FILES]
@@ -452,6 +452,31 @@ class TestLoadedConnections:
         await context.forget_loaded_connection("conn_1")
 
         assert await stage.turn(CappedStorage(MISSION)).loaded_connection_ids() == []
+
+    async def test_forgetting_a_connection_never_drops_a_tool(self, stage: Stage) -> None:
+        """Tools share the collection: a model that unloads a connection with a tool's setup id must not lose it."""
+        storage = CappedStorage(MISSION)
+        context = stage.turn(storage)
+        await context.persist_loaded_tool(DOCS)
+
+        await context.forget_loaded_connection(DOCS)
+
+        assert await LoadedToolStore(storage).list_setup_ids() == [DOCS]
+
+    @pytest.mark.parametrize("failing", ["read", "list_page"])
+    async def test_a_connection_is_forgotten_when_its_record_cannot_be_read(
+        self, stage: Stage, monkeypatch: pytest.MonkeyPatch, failing: str
+    ) -> None:
+        """The model was told it is unloaded: a failed read must not bring it back at the next turn."""
+        storage = CappedStorage(MISSION)
+        context = stage.turn(storage)
+        await context.persist_loaded_connection("conn_1")
+
+        with monkeypatch.context() as outage:
+            outage.setattr(storage, failing, AsyncMock(side_effect=StorageServiceError("storage down")))
+            await context.forget_loaded_connection("conn_1")
+
+        assert await context.loaded_connection_ids() == []
 
     async def test_without_the_collection_a_connection_lasts_the_turn(self, stage: Stage) -> None:
         """A module that never registered the collection keeps the old behaviour, at no storage call."""
