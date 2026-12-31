@@ -5,8 +5,6 @@ patch wrote) names nothing in a later request. The shard refuses such a binding 
 anything runs; ``DefaultGraph`` used to let it reach the stored node by its label.
 """
 
-import logging
-
 import pytest
 from agentic_mesh_protocol.graph.v1 import graph_dto_pb2, graph_enums_pb2, graph_messages_pb2
 from tests.services.graph.conftest import EX, Build
@@ -203,23 +201,3 @@ class TestNamedQueryParameters:
             async with kg.queries.run(sha, "term", over=[kg.personal("g")], parameters={"s": BlankNode(shown)}) as rows:
                 [row async for row in rows]
         assert Bound.refusal(info.value) == (Bound.REFUSED, "term: s takes an IRI or a literal", [])
-
-
-@pytest.mark.parity
-class TestRefusalIsLogged:
-    """The in-process engines log what they refuse; the shard has its own logs."""
-
-    async def test_each_refusal_logs_the_variable(self, harness: Harness, caplog: pytest.LogCaptureFixture) -> None:
-        harness.skip_live("the in-process engine logs its [VALIDATE] lines")
-        caplog.set_level(logging.INFO, logger="digitalkin")
-        alice = await harness.caller("alice", "org-a")
-        shown = await Bound.seeded(alice)
-        sha = await Bound.named(alice)
-        with pytest.raises(QueryRefusedError):
-            [f async for f in alice.query(Req.select("g", sparql=Bound.SELECT, bindings=[Bound.blank("s", shown)]))]
-        with pytest.raises(QueryRefusedError):
-            [f async for f in alice.run_named_query(Bound.run(sha, "iri", Bound.blank("s", shown)))]
-        assert Build.logged(caplog, "GRAPH-BINDING-BLANK-NODE") == [
-            "[VALIDATE GRAPH-BINDING-BLANK-NODE] ?s is bound to a blank node: refused",
-            "[VALIDATE GRAPH-BINDING-BLANK-NODE] parameter s is a blank node: refused",
-        ]

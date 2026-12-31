@@ -313,7 +313,7 @@ class TestRequestsOnTheWire:
         page = backend.requests("ListFiles")[0].pagination
         assert (page.order, page.descending) == ("name", True)
         assert log.messages(logging.WARNING) == [
-            "ListFiles orders by 'name:desc' only, dropped sort keys: size_bytes:desc,created_at"
+            "Files sorted by 'name:desc' only, sort keys ignored: size_bytes:desc,created_at"
         ]
 
     @pytest.mark.parametrize(
@@ -473,7 +473,7 @@ class TestRecordsFromTheService:
         assert not without_content.content
         assert without_content.model_dump(exclude={"content"}) == with_content.model_dump(exclude={"content"})
 
-    async def test_a_taken_name_is_dropped_from_the_batch_and_named(
+    async def test_a_taken_name_is_dropped_from_the_batch_and_logged_without_it(
         self, filesystem: GrpcFilesystem, backend: FilesystemBackend
     ) -> None:
         taken = backend.put("b.txt", b"first writer", owner="missions:m1")
@@ -487,8 +487,9 @@ class TestRecordsFromTheService:
 
         assert ([record.name for record in records], uploaded, failed) == (["a.txt", "c.txt"], 2, 1)
         assert log.messages(logging.WARNING) == [
-            "UploadFiles dropped result b.txt: ALREADY_EXISTS File b.txt already exists"
+            "File 2 of 3 (application/octet-stream, 13 bytes) not stored by UploadFiles: [ALREADY_EXISTS]"
         ]
+        assert not [message for level, message in log.entries if level > logging.DEBUG and "b.txt" in message]
         assert backend.contents[taken.id] == b"first writer"
         assert sorted(file.name for file in backend.files.values()) == ["a.txt", "b.txt", "c.txt"]
 
@@ -535,7 +536,7 @@ class TestRecordsFromTheService:
         assert backend.rpcs() == ["DeleteFiles", "DeleteFiles"]
         assert (
             log.messages(logging.WARNING)
-            == [f"DeleteFiles dropped result {kept.id}: INTERNAL The file could not be deleted"] * 2
+            == [f"Result #{rank} of DeleteFiles dropped: [INTERNAL]" for rank in (1, 3)]
         )
 
 
@@ -745,8 +746,8 @@ class TestAnswersFromAPeer:
             ("files:bare000", "bare.bin", FileType.OTHER, "FILE_STATUS_UNSPECIFIED", Visibility.UNSPECIFIED, {}),
         ]
         assert log.messages(logging.WARNING) == [
-            "ListFiles dropped result files:broken1: INTERNAL blob missing",
-            "ListFiles dropped result files:denied1: PERMISSION_DENIED owner mismatch",
+            "Result #1 of ListFiles dropped: [INTERNAL]",
+            "Result #3 of ListFiles dropped: [PERMISSION_DENIED]",
         ]
 
     @pytest.mark.parametrize("unknown", [{"type": 99}, {"type": 1, "status": 42}, {"type": 1, "visibility": 17}])
@@ -838,11 +839,8 @@ class TestHorizonLimits:
         assert [len(request.files) for request in backend.requests("UploadFiles")] == [100, 100, 50]
         assert ([record.name for record in records], uploaded, failed) == (stored, 150, 100)
         assert sorted(file.name for file in backend.files.values()) == stored
-        unconfirmed = log.messages(logging.WARNING, containing="FS-UPLOAD-CHUNK-FAILED")
-        assert unconfirmed == [
-            f"[VALIDATE FS-UPLOAD-CHUNK-FAILED] UploadFiles did not confirm file f{index:03d}.txt (1 bytes): "
-            "[gRPC-client:FilesystemService.UploadFiles] [INTERNAL] Error uploading files: socket hang up (after 1 attempts)"
-            for index in range(100, 200)
+        assert log.messages(logging.WARNING, containing="Upload of") == [
+            "Upload of 100 files (100 bytes) among files 101 to 200 of 250 not confirmed, counted as failed"
         ]
 
     async def test_a_failed_first_upload_call_raises_and_sends_no_other(
@@ -890,7 +888,7 @@ class TestHorizonLimits:
         assert backend.deadlines[0] is not None
         assert backend.deadlines[0] == pytest.approx(600, abs=10)
 
-    async def test_a_file_dropped_for_its_metadata_is_logged_by_name_and_size_only(
+    async def test_a_file_dropped_for_its_metadata_is_logged_by_size_and_reason_only(
         self, filesystem: GrpcFilesystem, backend: FilesystemBackend
     ) -> None:
         class Meta(BaseModel, extra="forbid"):
@@ -905,14 +903,28 @@ class TestHorizonLimits:
             ])
 
         assert (uploaded, failed) == (1, 1)
-        dropped = log.messages(logging.WARNING, containing="bad.txt")
-        assert dropped == [
-            (
-                "[VALIDATE FS-GRPC-BATCH-INVALID-METADATA] UploadFiles dropped file bad.txt (4 bytes): "
-                "its metadata does not match the schema"
-            )
-        ]
-        assert not [message for _level, message in log.entries if "1-85-07" in message]
+        (dropped,) = log.messages(logging.WARNING)
+        assert dropped.startswith("File 2 of 2 (no content type, 4 bytes) not uploaded, its metadata does not match the schema")
+        assert "author: Field required" in dropped
+        assert not [message for _level, message in log.entries if "1-85-07" in message or "bad.txt" in message]
+
+    @pytest.mark.security
+    async def test_invalid_metadata_of_a_single_file_is_logged_without_its_name_or_values(
+        self, filesystem: GrpcFilesystem
+    ) -> None:
+        class Meta(BaseModel):
+            pages: int
+
+        filesystem.config = {"metadata_model": Meta}
+
+        with SdkLogTap() as log, pytest.raises(FilesystemServiceError):
+            await filesystem.upload_files([
+                UploadFileData(content=b"x", name="pr1vate.txt", type=FileType.DOCUMENT, metadata={"pages": "s3cret"})
+            ])
+
+        (refused,) = log.messages(logging.WARNING)
+        assert refused.startswith("UploadFiles failed on invalid data: ")
+        assert not [message for _level, message in log.entries if "pr1vate" in message or "s3cret" in message]
 
     @pytest.mark.parametrize("permanent", [True, False])
     async def test_a_prefix_deletion_past_100_files_deletes_every_match(
@@ -955,11 +967,9 @@ class TestHorizonLimits:
         assert results == {identifier: not 100 <= index < 200 for index, identifier in enumerate(ids)}
         assert (deleted, failed) == (150, 100)
         assert sorted(backend.files) == sorted(ids[100:200])
-        unconfirmed = log.messages(logging.WARNING, containing="FS-DELETE-CHUNK-FAILED")
+        unconfirmed = log.messages(logging.WARNING, containing="Deletion of")
         assert unconfirmed == [
-            f"[VALIDATE FS-DELETE-CHUNK-FAILED] DeleteFiles did not confirm file {identifier}: "
-            "[gRPC-client:FilesystemService.DeleteFiles] [INTERNAL] Error deleting files: socket hang up (after 3 attempts)"
-            for identifier in ids[100:200]
+            f"Deletion of 100 files not confirmed, counted as failed: {', '.join(ids[100:200])}"
         ]
 
     async def test_a_failed_first_id_deletion_call_raises_and_sends_no_other(

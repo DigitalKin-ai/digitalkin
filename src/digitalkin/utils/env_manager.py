@@ -110,11 +110,9 @@ class EnvManager:
             key, cert, ca = get_certificate_settings().get_server_certificate_paths(mtls=channel.mtls)
             credentials = Credentials(key_path=key, cert_path=cert, root_cert_path=ca)
         elif not channel.mtls and credentials.root_cert_path is not None:
-            # TODO(validate): SERVER-ROOT-WITHOUT-MTLS an explicit root CA no longer demands client certificates
             logger.warning(
-                "[VALIDATE SERVER-ROOT-WITHOUT-MTLS] SERVER_CHANNEL_MTLS is off: root CA %s dropped, "
-                "clients are not authenticated; set SERVER_CHANNEL_MTLS=true to require client certificates",
-                credentials.root_cert_path,
+                "SERVER_CHANNEL_CREDENTIALS__ROOT_CERT_PATH is ignored because SERVER_CHANNEL_MTLS is off: clients are "
+                "not authenticated; set SERVER_CHANNEL_MTLS=true to require client certificates"
             )
             credentials = credentials.model_copy(update={"root_cert_path": None})
         elif channel.mtls and credentials.root_cert_path is None:
@@ -122,11 +120,7 @@ class EnvManager:
                 update={"root_cert_path": get_certificate_settings().get_server_ca_path()}
             )
         if channel.mtls:
-            # TODO(validate): SERVER-MTLS-FAIL-CLOSED an mTLS server authenticates clients, or refuses to start
-            logger.info(
-                "[VALIDATE SERVER-MTLS-FAIL-CLOSED] SERVER_CHANNEL_MTLS: clients authenticated against %s",
-                credentials.root_cert_path,
-            )
+            logger.debug("Clients must present a certificate: SERVER_CHANNEL_MTLS is on")
         return credentials
 
     @classmethod
@@ -145,24 +139,13 @@ class EnvManager:
         Returns:
             The variable name.
         """
-        field = settings.model_fields[field_name]
-        name = field.validation_alias
-        if not isinstance(name, str | None):
-            # TODO(validate): ENV-NAME-ALIAS-CHOICES an AliasChoices or AliasPath field is named by its first variable
-            logger.debug("[VALIDATE ENV-NAME-ALIAS-CHOICES] %s.%s: %r", settings.__name__, field_name, name)
-            if isinstance(name, AliasChoices):
-                name = name.choices[0]
-            if isinstance(name, AliasPath):
-                name = str(name.path[0])
-        if field.alias not in {None, name}:
-            # TODO(validate): ENV-NAME-VALIDATION-ALIAS a field with alias and validation_alias is named by the latter
-            logger.debug("[VALIDATE ENV-NAME-VALIDATION-ALIAS] %s.%s read as %s", settings.__name__, field_name, name)
+        name = settings.model_fields[field_name].validation_alias
+        if isinstance(name, AliasChoices):
+            name = name.choices[0]
+        if isinstance(name, AliasPath):
+            name = str(name.path[0])
         name = name or f"{settings.model_config.get('env_prefix', '')}{field_name}"
-        if settings.model_config.get("case_sensitive"):
-            # TODO(validate): ENV-NAME-CASE-SENSITIVE a case_sensitive class is named in its exact case
-            logger.debug("[VALIDATE ENV-NAME-CASE-SENSITIVE] %s.%s read as %s", settings.__name__, field_name, name)
-            return name
-        return name.upper()
+        return name if settings.model_config.get("case_sensitive") else name.upper()
 
     @classmethod
     def unset_required(cls, *settings: BaseSettings) -> list[str]:
@@ -186,12 +169,6 @@ class EnvManager:
             for field_name, value in instance:
                 if isinstance(value, BaseSettings):
                     # Composed settings carry their own prefix, as the template renders them under their own class.
-                    # TODO(validate): ENV-UNSET-REQUIRED-NESTED unset_required reports what .env.minimum lists
-                    logger.debug(
-                        "[VALIDATE ENV-UNSET-REQUIRED-NESTED] descending into %s.%s",
-                        type(instance).__name__,
-                        field_name,
-                    )
                     missing += cls.unset_required(value)
                     continue
                 extra = fields[field_name].json_schema_extra
@@ -200,14 +177,6 @@ class EnvManager:
                 secret = value.get_secret_value() if isinstance(value, SecretStr) else value
                 if secret is None or (isinstance(secret, Sized) and not secret):
                     missing.append(cls.variable_name(type(instance), field_name))
-                elif not secret:
-                    # TODO(validate): ENV-REQUIRED-FALSY-SET a required variable set to 0 or false lets the module boot
-                    logger.info(
-                        "[VALIDATE ENV-REQUIRED-FALSY-SET] %s.%s=%r counts as set",
-                        type(instance).__name__,
-                        field_name,
-                        secret,
-                    )
         return missing
 
     @classmethod

@@ -166,15 +166,12 @@ class TestContextResolution:
             "remove_collection": lambda: storage.remove_collection("notes", context=kind),
         }
 
-        with SdkLogTap() as log, pytest.raises(ValueError) as refusal:
+        with pytest.raises(ValueError) as refusal:
             await calls[operation]()
 
         assert str(refusal.value) == (
             f"Storage has no {kind.name} context: use MISSIONS, SETUP or (listing only) USERS"
         )
-        assert log.messages(logging.WARNING) == [
-            f"[VALIDATE STORAGE-CONTEXT-REFUSED] storage context {kind.name} refused"
-        ]
         assert storage.trace == []
         assert storage._record_locks == {}
 
@@ -316,7 +313,7 @@ class TestVisibilityFilterNormalization:
         # The caller's own list is left as it was.
         assert given == original
 
-    async def test_the_dropped_scope_is_logged_with_the_collection_and_the_filter(self) -> None:
+    async def test_the_dropped_scope_is_logged_with_the_collection(self) -> None:
         storage = TracedStorage()
 
         with SdkLogTap() as log:
@@ -324,11 +321,9 @@ class TestVisibilityFilterNormalization:
             await storage.list("notes2", visibilities=[Visibility.INTERNAL])
             await storage.list("notes2", visibilities=None)
 
-        dropped = log.messages(logging.INFO, "dropped from the visibility filter")
-        assert len(dropped) == 1
-        assert "collection=notes " in dropped[0]
-        assert "Visibility.UNSPECIFIED" in dropped[0]
-        assert "Visibility.INTERNAL" in dropped[0]
+        assert log.messages(containing="visibility filter") == [
+            "UNSPECIFIED ignored in the visibility filter of collection notes: it filters nothing"
+        ]
 
 
 @pytest.mark.edge_case
@@ -352,7 +347,7 @@ class TestPaging:
 
         assert [call[-2:] for call in storage.trace] == [(sent, 1)]
         assert log.messages(logging.WARNING) == (
-            [f"[VALIDATE STORAGE-LIST-CAP] ListRecords limit {asked} on notes capped to 100 (proto maximum)"]
+            [f"Listing of collection notes limited to 100 records, the largest page, instead of {asked}"]
             if asked > 100
             else []
         )

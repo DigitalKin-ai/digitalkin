@@ -18,6 +18,7 @@ from digitalkin.core.task_manager.task_session import TaskSession
 from digitalkin.mixins.agui_mixin import AgUiRunState
 from digitalkin.models.core.task_monitor import CancellationReason
 from digitalkin.models.module.module import ModuleStatus
+from digitalkin.modules.tool_error import ToolError
 from tests.core.task_manager_harness import ProbeModule, Rig
 
 if TYPE_CHECKING:
@@ -277,6 +278,38 @@ class TestCleanup:
         assert journal == ["module.stop(timeout)", "storage.close"]
         assert session.module is None
         assert session._cleanup_done
+
+    @pytest.mark.security
+    @pytest.mark.parametrize(
+        ("step", "line"),
+        [
+            ("stop", "Module stop failed during the task cleanup"),
+            ("context", "Module context cleanup failed"),
+            ("service", "Failed to close service storage (OwnedService)"),
+        ],
+    )
+    async def test_the_message_of_a_tool_error_stays_out_of_the_log(
+        self, rig: Rig, caplog: pytest.LogCaptureFixture, step: str, line: str
+    ) -> None:
+        error = ToolError("Server says: pr1vate")
+        module = rig.module("t")
+        Journal.wire(module, close_error=error if step == "service" else None)
+
+        async def fails(cancel_reason: str | None = None) -> None:
+            await asyncio.sleep(0)
+            raise error
+
+        if step == "stop":
+            module.stop = fails  # type: ignore[method-assign]
+        elif step == "context":
+            module.context.cleanup = fails  # type: ignore[method-assign]
+
+        with caplog.at_level("INFO", logger="digitalkin"):
+            await TaskSession("t", "missions:alpha", module).cleanup()
+
+        assert line in caplog.text
+        assert "Traceback" in caplog.text
+        assert "pr1vate" not in caplog.text
 
     async def test_a_service_that_fails_to_close_does_not_block_the_cleanup(self, rig: Rig) -> None:
         module = rig.module("t")

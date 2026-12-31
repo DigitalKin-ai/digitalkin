@@ -196,8 +196,8 @@ class TestSendSignalFailures:
         assert published == []
         assert handler.calls == []
         assert await Harness.keys(redis) == set()
-        failures = [r.getMessage() for r in caplog.records if "SendSignal_failed" in r.getMessage()]
-        assert failures == ["[gateway] SendSignal_failed: failure=NoSignal task_id="]
+        failures = [r.getMessage() for r in caplog.records if r.getMessage().startswith("Signal ")]
+        assert failures == ["Signal refused: the request names none"]
 
     async def test_cancel_reports_failure_when_redis_is_down(
         self, redis: RedisClient, monkeypatch: pytest.MonkeyPatch

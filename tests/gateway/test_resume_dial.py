@@ -476,19 +476,26 @@ class TestResumeAttempt:
 
         assert _wire(consumer.connections[0][1:]) == _labelled([9, 10], 12)
 
-    async def test_cursor_past_the_end_of_the_stream_is_refused_and_the_stream_left_intact(self, stack) -> None:
+    async def test_cursor_past_the_end_of_the_stream_is_refused_and_the_stream_left_intact(
+        self, stack, caplog: pytest.LogCaptureFixture
+    ) -> None:
         """A resume cursor the stream never issued is no cursor to serve: no push, no re-dial, no write."""
         redis, build = stack
         gateway = build(_Producer(redis))
         await _seed(redis, "t-past", range(4))
         before = await _stream_entries(redis, "t-past")
         consumer = _ScriptedConsumer(_ScriptedConsumer.answering(_reply(seq=99)))
-        async with _serving(consumer) as address:
-            verdict, spawned = await _attempt(gateway, "t-past", address, resume=True)
+        with caplog.at_level("INFO"):
+            async with _serving(consumer) as address:
+                verdict, spawned = await _attempt(gateway, "t-past", address, resume=True)
 
         assert _wire(consumer.connections[0][1:]) == []
         assert (verdict, spawned) == (False, [])
         assert await _stream_entries(redis, "t-past") == before
+        # The consumer did reply: the refusal is the only line.
+        assert [r.getMessage() for r in caplog.records if "esume" in r.getMessage()] == [
+            "Resume refused: the consumer's cursor 99 is past the last seq 5"
+        ]
 
     async def test_a_redis_error_reading_the_streams_end_still_serves_the_resume(
         self, stack, monkeypatch: pytest.MonkeyPatch
@@ -1364,8 +1371,8 @@ class TestServerSideReconnect:
         assert _wire(worker.connections[1]) == [(0, "stream.resume")]
         assert _wire(worker.connections[2][1:]) == [(5, "chunk:4"), (6, "chunk:5"), (7, "stream.end")]
         assert (len(runner.calls), runner.cancels) == (1, [])
-        assert [r.getMessage() for r in caplog.records if "DIAL-RESUME-SILENT" in r.getMessage()] == [
-            "[VALIDATE DIAL-RESUME-SILENT-REDIAL] resume 1/1 left unanswered; call cut, resume re-dialed"
+        assert [r.getMessage() for r in caplog.records if "did not answer the resume" in r.getMessage()] == [
+            "Consumer did not answer the resume, attempt 1 of 1: the call is cut and dialed again"
         ]
 
     async def test_a_worker_that_stored_nothing_gets_the_whole_stream_after_one_silent_re_dial(
@@ -1410,11 +1417,11 @@ class TestServerSideReconnect:
         )
         assert runner.cancels == [("t-silent-window", CancellationReason.GRPC_SERVICE_ERROR)]
         messages = [r.getMessage() for r in caplog.records]
-        assert not [m for m in messages if "DIAL-WINDOW-REARMED" in m or "DIAL-RESUME-SILENT-FROM-START" in m]
-        assert [m for m in messages if "DIAL-GIVE-UP-CANCELS-TASK" in m] == [
+        assert not [m for m in messages if "resumed after a cut" in m or "sent from its start" in m]
+        assert [m for m in messages if m.startswith("Consumer given up")] == [
             (
-                "[VALIDATE DIAL-GIVE-UP-CANCELS-TASK] dial-back gave up before stream.end "
-                "(reconnect window of 0.8s elapsed); task cancelled=True"
+                "Consumer given up before the end of the stream (reconnect window of 0.8s elapsed): "
+                "the running task is cancelled"
             )
         ]
 

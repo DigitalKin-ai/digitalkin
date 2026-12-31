@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 
 from redis.exceptions import RedisError
 
+from digitalkin.debug_value import DebugValue
 from digitalkin.logger import logger
 from digitalkin.models.settings.redis import get_redis_settings
 
@@ -54,11 +55,15 @@ class RedisOutbox:
         try:
             await pipe.execute()
         except RedisError as error:
-            # TODO(validate): OUTBOX-UNAVAILABLE a Redis outage leaves the write in memory only, the task goes on
-            logger.warning("[VALIDATE OUTBOX-UNAVAILABLE] %s write key=%s kept in memory only: %s", service, key, error)
+            # Not at the top: digitalkin.modules imports the services.
+            from digitalkin.modules.tool_error import ToolError
+
+            # Redacted: the error of a pipeline quotes the refused command, the write included.
+            logger.warning(
+                "Unconfirmed %s write %s not stored in Redis: %s", service, key, ToolError.redact_exception(error)
+            )
             return False
-        # TODO(validate): OUTBOX-KEPT a parked write is in outbox:{service} until confirmed or refused
-        logger.info("[VALIDATE OUTBOX-KEPT] %s write key=%s kept in outbox:%s", service, key, service)
+        logger.debug("Unconfirmed %s write %s kept in outbox:%s", service, key, service)
         return True
 
     async def release(self, service: str, key: str) -> None:
@@ -72,16 +77,20 @@ class RedisOutbox:
             await self._redis.hdel(f"outbox:{service}", key)
         except RedisError as error:
             # A copy left behind is resent at the next start, and answered with the recorded write.
-            logger.warning("Outbox could not release %s write key=%s: %s", service, key, error)
+            logger.warning(
+                "Confirmed %s write %s not removed from outbox:%s: %s", service, key, service, DebugValue.visible(error)
+            )
 
     async def bury(self, service: str, key: str, entry: str, reason: str) -> None:
-        """Move a write the backend refused for good to the dead letters, with the refusal.
+        """Move a write that is never sent again (refused, or unreadable) to the dead letters, with the reason.
+
+        The strategy that gives the write up logs it, with what the write was: only a failed move is an event here.
 
         Args:
             service: The service the write went to.
             key: The write's idempotency key.
             entry: The write, serialized by its strategy.
-            reason: The refusal.
+            reason: The refusal, or why the entry cannot be read.
         """
         pipe = self._redis.pipeline()
         pipe.hdel(f"outbox:{service}", key)
@@ -90,10 +99,18 @@ class RedisOutbox:
         try:
             await pipe.execute()
         except RedisError as error:
-            logger.warning("Outbox could not bury %s write key=%s (%s): %s", service, key, reason, error)
+            # Not at the top: digitalkin.modules imports the services.
+            from digitalkin.modules.tool_error import ToolError
+
+            logger.warning(
+                "Abandoned %s write %s not moved to outbox:dead:%s, it may be sent again at the next start: %s",
+                service,
+                key,
+                service,
+                ToolError.redact_exception(error),
+            )
             return
-        # TODO(validate): OUTBOX-DEAD a refused write is kept in outbox:dead:{service} with its refusal
-        logger.error("[VALIDATE OUTBOX-DEAD] %s write key=%s refused, kept in outbox:dead:%s", service, key, service)
+        logger.debug("The %s write %s will not be sent again, kept in outbox:dead:%s", service, key, service)
 
     async def entries(self, service: str) -> dict[str, str]:
         """Read every write still waiting for a confirmation.
@@ -107,6 +124,8 @@ class RedisOutbox:
         try:
             stored = await self._redis.hgetall(f"outbox:{service}")
         except RedisError as error:
-            logger.warning("Outbox could not read outbox:%s: %s", service, error)
+            logger.warning(
+                "Unconfirmed %s writes not read from outbox:%s: %s", service, service, DebugValue.visible(error)
+            )
             return {}
         return {key.decode(): entry.decode() for key, entry in stored.items()}

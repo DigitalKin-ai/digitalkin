@@ -212,9 +212,14 @@ class TestBeatEnds:
         stack.script = script
         await stack.run("t-crash", setup.id)
         await stack.wait_task("t-crash")
+        entries = await stack.redis.entries("t-crash")
         await asyncio.sleep(_INTERVAL * 3)
 
-        assert await stack.redis.protocols("t-crash") == ["<code:MODULE_FAILED>", "<eos>"]
+        protocols = await stack.redis.protocols("t-crash")
+        # A loaded machine may let a legitimate beat land before the crash.
+        assert [name for name in protocols if name != "stream.heartbeat"] == ["<code:MODULE_FAILED>", "<eos>"]
+        assert protocols[-1] == "<eos>"
+        assert await stack.redis.entries("t-crash") == entries
         assert [m.status for m in stack.modules] == [ModuleStatus.FAILED]
 
     async def test_cancelled_task_beats_no_more_after_its_terminator(self, stack: RunnerStack) -> None:
@@ -260,11 +265,29 @@ class TestBeatEnds:
         protocols = await stack.redis.protocols("t-blip")
         assert protocols[-2:] == ["script_out", "<eos>"]
         assert protocols[:-2].count("stream.heartbeat") >= 2, protocols
-        failed = [r for r in caplog.records if r.getMessage().startswith("[VALIDATE HEARTBEAT-SURVIVES-FAILED-BEAT]")]
+        failed = [r for r in caplog.records if r.getMessage().startswith("Heartbeat failed; ")]
         assert len(failed) == 1
         assert failed[0].task_id == "t-blip"  # type: ignore[attr-defined]
         assert [m.status for m in stack.modules] == [ModuleStatus.STOPPED]
         assert stack.fatals == []
+
+    async def test_a_beat_redis_refuses_is_told_without_the_refused_command(
+        self, stack: RunnerStack, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        setup = await stack.create_setup("s", {})
+
+        async def script(_input: Any, _setup: Any, _context: Any) -> None:
+            await stack.redis.raw.set("task:t-type:stream", "not a stream")
+            await asyncio.sleep(_INTERVAL * 1.5)
+            await stack.redis.raw.delete("task:t-type:stream")
+
+        stack.script = script
+        with caplog.at_level("WARNING"):
+            await stack.run("t-type", setup.id)
+            await stack.wait_task("t-type")
+
+        assert "ResponseError: WRONGTYPE Operation" in caplog.text
+        assert "Command #" not in caplog.text
 
     @staticmethod
     async def _run_with_failing_cleanup(stack: RunnerStack, task_id: str) -> list[dict[str, Any]]:
@@ -367,19 +390,6 @@ class _Slow:
         stack.servicer.setup.get_setup = get_setup  # type: ignore[method-assign]
 
     @staticmethod
-    def early_beats(caplog: pytest.LogCaptureFixture, task_id: str) -> list[str]:
-        """``HEARTBEAT-FROM-START`` messages logged for ``task_id``, in order.
-
-        Returns:
-            The messages.
-        """
-        return [
-            r.getMessage()
-            for r in caplog.records
-            if r.getMessage().startswith("[VALIDATE HEARTBEAT-FROM-START]") and r.task_id == task_id  # type: ignore[attr-defined]
-        ]
-
-    @staticmethod
     def beat_tasks(task_id: str) -> list[asyncio.Task[Any]]:
         return [task for task in asyncio.all_tasks() if task.get_name() == f"{task_id}_heartbeat"]
 
@@ -388,20 +398,22 @@ class _Slow:
 class TestBeatBeforeTheTask:
     """The gateway's dial-back idle guard runs from the seed: setup, preload and the slot wait beat like a silent task."""
 
-    async def test_a_slow_setup_resolution_beats_once_per_interval_from_the_start(
-        self, stack: RunnerStack, caplog: pytest.LogCaptureFixture
-    ) -> None:
+    async def test_a_slow_setup_resolution_beats_once_per_interval_from_the_start(self, stack: RunnerStack) -> None:
         setup = await stack.create_setup("s", {})
         _Slow.setup(stack, _INTERVAL * 3.5)
+        before_module: list[str] = []
+
+        async def on_initialize(_module: Any, _context: Any, _setup: Any) -> None:
+            before_module.extend(await stack.redis.protocols("t-slow-setup"))
 
         async def script(_input: Any, _setup: Any, context: Any) -> None:
             await stack.emit(context, "done")
 
+        stack.on_initialize = on_initialize  # type: ignore[method-assign]
         stack.script = script
         started = time.monotonic()
-        with caplog.at_level("INFO"):
-            await stack.run("t-slow-setup", setup.id)
-            await stack.wait_task("t-slow-setup")
+        await stack.run("t-slow-setup", setup.id)
+        await stack.wait_task("t-slow-setup")
 
         protocols = await stack.redis.protocols("t-slow-setup")
         assert protocols[-2:] == ["script_out", "<eos>"]
@@ -411,42 +423,35 @@ class TestBeatBeforeTheTask:
         # The first beat is one interval after the run started, not after the task did.
         assert _INTERVAL - 0.005 <= stack.redis.write_times[0] - started <= _INTERVAL + _SLACK
         assert all(gap <= _INTERVAL + _SLACK for gap in _gaps(stack))
-        early = _Slow.early_beats(caplog, "t-slow-setup")
-        assert (
-            early[:3] == ["[VALIDATE HEARTBEAT-FROM-START] beat before the task started (module preloaded=False)"] * 3
-        )
+        assert before_module[:3] == ["stream.heartbeat"] * 3, "the setup was still being resolved"
         assert stack.fatals == []
 
-    async def test_a_slow_initialize_beats_before_the_module_is_preloaded(
-        self, stack: RunnerStack, caplog: pytest.LogCaptureFixture
-    ) -> None:
+    async def test_a_slow_initialize_beats_before_the_module_is_preloaded(self, stack: RunnerStack) -> None:
         setup = await stack.create_setup("s", {})
+        while_initializing: list[str] = []
 
         async def on_initialize(_module: Any, _context: Any, _setup: Any) -> None:
             await asyncio.sleep(_INTERVAL * 3.5)
+            while_initializing.extend(await stack.redis.protocols("t-slow-init"))
 
         async def script(_input: Any, _setup: Any, context: Any) -> None:
             await stack.emit(context, "done")
 
         stack.on_initialize = on_initialize  # type: ignore[method-assign]
         stack.script = script
-        with caplog.at_level("INFO"):
-            await stack.run("t-slow-init", setup.id)
-            await stack.wait_task("t-slow-init")
+        await stack.run("t-slow-init", setup.id)
+        await stack.wait_task("t-slow-init")
 
         protocols = await stack.redis.protocols("t-slow-init")
         assert protocols[-2:] == ["script_out", "<eos>"]
         assert set(protocols[:-2]) == {"stream.heartbeat"}
         assert 3 <= len(protocols) - 2 <= 4
         assert all(gap <= _INTERVAL + _SLACK for gap in _gaps(stack))
-        early = _Slow.early_beats(caplog, "t-slow-init")
-        assert (
-            early[:3] == ["[VALIDATE HEARTBEAT-FROM-START] beat before the task started (module preloaded=False)"] * 3
-        )
+        assert while_initializing[:3] == ["stream.heartbeat"] * 3
         assert stack.events == ["initialize", "handle", "cleanup", "context_cleanup"]
 
     async def test_a_long_wait_for_a_task_slot_beats_with_the_module_preloaded(
-        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+        self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """``DIGITALKIN_TASK_MANAGER_QUEUE_SLOT_TIMEOUT`` (600 s) outlasts the dial-back idle guard (300 s)."""
         env = {
@@ -469,26 +474,23 @@ class TestBeatBeforeTheTask:
             stack.script = script
             await stack.run("t-holder", setup.id, {"root": {"protocol": "script", "text": "hold"}})
             await holding.wait()
-            with caplog.at_level("INFO"):
-                waiting = asyncio.create_task(
-                    stack.run("t-waiting", setup.id, {"root": {"protocol": "script", "text": "queued"}})
-                )
-                await asyncio.sleep(_INTERVAL * 3.5)
-                assert not waiting.done(), "the run waits for the only slot"
-                release.set()
-                await waiting
-                await stack.wait_task("t-waiting")
+            waiting = asyncio.create_task(
+                stack.run("t-waiting", setup.id, {"root": {"protocol": "script", "text": "queued"}})
+            )
+            await asyncio.sleep(_INTERVAL * 3.5)
+            assert not waiting.done(), "the run waits for the only slot"
+            assert stack.events.count("initialize") == 2, "the waiting run's module is prepared"
+            while_waiting = await stack.redis.protocols("t-waiting")
+            release.set()
+            await waiting
+            await stack.wait_task("t-waiting")
             await stack.wait_task("t-holder")
 
             protocols = await stack.redis.protocols("t-waiting")
             assert protocols[-2:] == ["script_out", "<eos>"]
             assert set(protocols[:-2]) == {"stream.heartbeat"}
             assert 3 <= len(protocols) - 2 <= 4
-            early = _Slow.early_beats(caplog, "t-waiting")
-            assert len(early) >= 3
-            assert set(early) == {
-                "[VALIDATE HEARTBEAT-FROM-START] beat before the task started (module preloaded=True)"
-            }
+            assert while_waiting[:3] == ["stream.heartbeat"] * 3
             assert stack.fatals == []
 
 

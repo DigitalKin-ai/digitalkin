@@ -7,9 +7,12 @@ from typing import TYPE_CHECKING
 from agno.media import Audio, Image, Video
 from agno.tools import Toolkit
 from agno.tools.function import ToolResult
+from grpc import RpcError, StatusCode
 
+from digitalkin.grpc_servers.exceptions import OperationRefusedError, PermissionDeniedError
 from digitalkin.logger import logger
 from digitalkin.models.services.services import Context
+from digitalkin.modules.tool_error import ToolError
 
 if TYPE_CHECKING:
     from digitalkin.services.filesystem.filesystem_strategy import FilesystemRecord, FilesystemStrategy
@@ -77,11 +80,7 @@ class MediaViewerTools(Toolkit):
         if not subtype:
             return None
         if subtype == "mpeg" and main_type != "audio":
-            # TODO(validate): MEDIA-VIEWER-VIDEO-MPEG-FORMAT a video/mpeg upload reaches the provider as format mpeg
-            # (Bedrock accepts it) instead of the audio format mp3
-            logger.info(
-                "[VALIDATE MEDIA-VIEWER-VIDEO-MPEG-FORMAT] MediaViewerTools: %s keeps format mpeg", content_type
-            )
+            # Not the audio format mp3.
             return subtype
         return {
             "jpg": "jpeg",
@@ -111,7 +110,6 @@ class MediaViewerTools(Toolkit):
         if isinstance(fetched, ToolResult):
             return fetched
         record, mime_type, short_format = fetched
-        logger.info("MediaViewerTools: returning image %s (%s)", record.name, record.content_type)
         return ToolResult(
             content=f"Image: {record.name} ({record.size_bytes} bytes)",
             images=[
@@ -136,7 +134,6 @@ class MediaViewerTools(Toolkit):
         if isinstance(fetched, ToolResult):
             return fetched
         record, mime_type, short_format = fetched
-        logger.info("MediaViewerTools: returning audio %s (%s)", record.name, record.content_type)
         return ToolResult(
             content=f"Audio: {record.name} ({record.size_bytes} bytes)",
             audios=[
@@ -161,7 +158,6 @@ class MediaViewerTools(Toolkit):
         if isinstance(fetched, ToolResult):
             return fetched
         record, mime_type, short_format = fetched
-        logger.info("MediaViewerTools: returning video %s (%s)", record.name, record.content_type)
         return ToolResult(
             content=f"Video: {record.name} ({record.size_bytes} bytes)",
             videos=[
@@ -186,19 +182,31 @@ class MediaViewerTools(Toolkit):
         try:
             record = await self._filesystem.get_file(file_id, context=Context.MISSIONS, include_content=True)
         except Exception as error:
-            logger.warning("MediaViewerTools: failed to fetch %s: %s", file_id, error)
+            root: BaseException = error
+            while root.__cause__ is not None:
+                root = root.__cause__
+            # Told by the gRPC client, which keeps a missing file at debug; the local files tell nothing.
+            if isinstance(root, (PermissionDeniedError, OperationRefusedError)) or (
+                isinstance(root, RpcError) and root.code() != StatusCode.NOT_FOUND
+            ):
+                logger.debug("Media %s could not be read: %s", file_id, type(root).__name__)
+            else:
+                logger.warning(
+                    "Media %s could not be read: the model does not get it",
+                    file_id,
+                    exc_info=ToolError.bare_exception(error),
+                )
             return ToolResult(content=f"Error: could not fetch media {file_id}: {error}")
         if not record.content:
             return ToolResult(content=f"Media '{record.name}' has no content available.")
         short_format = self.media_format(record.content_type)
+        logger.debug(
+            "Media %s given to the model: stored as %s, format %s, %d bytes",
+            record.id,
+            record.content_type,
+            short_format or "left to detect",
+            len(record.content),
+        )
         if short_format is None:
-            # TODO(validate): MEDIA-VIEWER-NON-MEDIA-MIME-DROPPED an upload stored without a media MIME type reaches
-            # the provider typed by Agno (data:image/png from magic bytes), not as data:application/octet-stream
-            logger.info(
-                "[VALIDATE MEDIA-VIEWER-NON-MEDIA-MIME-DROPPED] MediaViewerTools: content type %r of %s (%s) dropped",
-                record.content_type,
-                record.name,
-                record.id,
-            )
             return record, None, None
         return record, record.content_type, short_format

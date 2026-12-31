@@ -15,7 +15,8 @@ from agentic_mesh_protocol.module.v1 import module_dto_pb2, module_service_pb2_g
 from google.protobuf import json_format, struct_pb2
 
 from digitalkin.core.profiling.step_timer import StepTimer
-from digitalkin.grpc_servers.exceptions import CircuitOpenError, TransientServerError
+from digitalkin.debug_value import DebugValue
+from digitalkin.grpc_servers.exceptions import CircuitOpenError
 from digitalkin.grpc_servers.interceptors.request_ids import RequestContext
 from digitalkin.grpc_servers.utils.grpc_client_wrapper import GrpcClientWrapper
 from digitalkin.grpc_servers.utils.grpc_error_handler import GrpcErrorHandlerMixin
@@ -102,8 +103,6 @@ class GrpcCommunication(CommunicationStrategy, GrpcClientWrapper, GrpcErrorHandl
         self._gateway_backend = (
             _GatewayBackendClient(gateway_backend_config) if gateway_backend_config is not None else None
         )
-
-        logger.debug("Initialized GrpcCommunication (security=%s)", client_config.security)
 
     def _channel_config(self, host: str, port: int) -> ClientConfig:
         """Build the client config for a target, inheriting this client's transport settings.
@@ -249,10 +248,6 @@ class GrpcCommunication(CommunicationStrategy, GrpcClientWrapper, GrpcErrorHandl
         stub = self._create_stub(module_address, module_port)
         # A unary client call: CLIENT_TIMEOUT bounds each schema read.
         timeout = get_client_settings().timeout
-        # TODO(validate): SCHEMA-READ-DEADLINE a target that never answers a schema RPC fails after CLIENT_TIMEOUT
-        logger.debug(
-            "[VALIDATE SCHEMA-READ-DEADLINE] schema reads of %s:%d bounded by %ss", module_address, module_port, timeout
-        )
 
         # Cost always uses llm_format=False — rates/units must come from config.
         input_response, output_response, setup_response, secret_response, cost_response = await asyncio.gather(
@@ -275,12 +270,7 @@ class GrpcCommunication(CommunicationStrategy, GrpcClientWrapper, GrpcErrorHandl
         for response in (input_response, output_response, setup_response, secret_response, cost_response):
             self.raise_on_error(response.result, CommunicationServiceError)
 
-        logger.debug(
-            "Retrieved module schemas from %s:%d (llm_format=%s)",
-            module_address,
-            module_port,
-            llm_format,
-        )
+        logger.debug("Schemas of module %s read from %s:%d", module_id, module_address, module_port)
 
         return {
             "input": json_format.MessageToDict(input_response.result.input_schema),
@@ -387,10 +377,11 @@ class GrpcCommunication(CommunicationStrategy, GrpcClientWrapper, GrpcErrorHandl
         log_extra = {
             "setup_id": setup_id,
             "mission_id": mission_id,
-            "target_key": target_key,
         }
 
         task_id = ""
+        # Reason of a failure raised below, for the single line that tells it.
+        msg = ""
         breaker = m2m.breaker_for(target_key)
 
         last_mark = "init"
@@ -409,14 +400,10 @@ class GrpcCommunication(CommunicationStrategy, GrpcClientWrapper, GrpcErrorHandl
                 # Half-open lets one probe through; the others fail fast like an open breaker.
                 probe = breaker.check()
             except CircuitOpenError as exc:
-                logger.warning("[m2m] breaker %s — fast-failing target=%s", exc, target_key, extra=log_extra)
                 msg = f"circuit breaker open for {target_key}"
                 raise M2MTargetUnavailable(msg) from exc
             # Every outcome is tagged with the admission epoch: one landing after a state change is ignored.
             epoch = breaker.epoch
-            if probe:
-                # TODO(validate): M2M-HALF-OPEN-PROBE a half-open breaker lets a single probe call through
-                logger.info("[VALIDATE M2M-HALF-OPEN-PROBE] call is the half-open probe", extra=log_extra)
             timer.mark("breaker_check")
             last_mark = "breaker_check"
 
@@ -436,25 +423,14 @@ class GrpcCommunication(CommunicationStrategy, GrpcClientWrapper, GrpcErrorHandl
             parent_task_id = RequestContext.current().get("task_id", "")
             if not parent_task_id:
                 msg = "call_module needs a running parent task: AssociateTask requires parent_task_id"
-                # TODO(validate): M2M-ASSOCIATE-NO-PARENT a call outside a task fails before any AssociateTask
-                logger.warning("[VALIDATE M2M-ASSOCIATE-NO-PARENT] %s", msg, extra=log_extra)
                 raise RuntimeError(msg)  # ruff: ignore[raise-within-try]
             idem_key = uuid.uuid4().hex  # idempotency nonce, NOT a task_id (backend mints the id)
-            try:
-                assoc = await self._gateway_backend.exec_grpc_query(
-                    "AssociateTask",
-                    gateway_dto_pb2.AssociateTaskRequest(parent_task_id=parent_task_id),
-                    timeout=m2m_settings.call_associate_timeout_s,
-                    metadata=(("x-idempotency-key", idem_key),),
-                )
-            except TransientServerError:
-                # TODO(validate): M2M-ASSOCIATE-UNCONFIRMED an unconfirmed AssociateTask fails the call, nothing started
-                logger.warning(
-                    "[VALIDATE M2M-ASSOCIATE-UNCONFIRMED] AssociateTask unconfirmed under key=%s: no call started",
-                    idem_key,
-                    extra=log_extra,
-                )
-                raise
+            assoc = await self._gateway_backend.exec_grpc_query(
+                "AssociateTask",
+                gateway_dto_pb2.AssociateTaskRequest(parent_task_id=parent_task_id),
+                timeout=m2m_settings.call_associate_timeout_s,
+                metadata=(("x-idempotency-key", idem_key),),
+            )
             task_id = assoc.task_id
             if not task_id:
                 msg = f"backend returned no task_id from AssociateTask (parent={parent_task_id})"
@@ -462,8 +438,6 @@ class GrpcCommunication(CommunicationStrategy, GrpcClientWrapper, GrpcErrorHandl
             # A backend that echoes the parent must echo this one; an older one leaves it empty.
             if assoc.parent_task_id and assoc.parent_task_id != parent_task_id:
                 msg = f"AssociateTask under key {idem_key} answered parent {assoc.parent_task_id}, not {parent_task_id}"
-                # TODO(validate): M2M-ASSOCIATE-PARENT-ECHO an answer for another parent fails before StartStream
-                logger.error("[VALIDATE M2M-ASSOCIATE-PARENT-ECHO] %s", msg, extra=log_extra)
                 raise RuntimeError(msg)  # ruff: ignore[raise-within-try]
             log_extra["task_id"] = task_id
             timer.mark("associate_task")
@@ -505,11 +479,10 @@ class GrpcCommunication(CommunicationStrategy, GrpcClientWrapper, GrpcErrorHandl
                     bad_key = not re.fullmatch(r"[0-9a-z_.-]+", key)
                     if bad_key or not re.fullmatch(r"[ -~]*", value):
                         # The value is never logged: a header is often a credential (Authorization, x-api-key).
-                        # TODO(validate): M2M-METADATA-DROPPED a header gRPC cannot carry is dropped, the call goes on
                         logger.warning(
-                            "[VALIDATE M2M-METADATA-DROPPED] header %r dropped, gRPC cannot carry its %s (value not "
-                            "logged)",
+                            "Header %r not sent to %s: gRPC cannot carry its %s",
                             name,
+                            target_key,
                             "name" if bad_key else "value",
                             extra=log_extra,
                         )
@@ -526,19 +499,7 @@ class GrpcCommunication(CommunicationStrategy, GrpcClientWrapper, GrpcErrorHandl
                     )
                 except grpc.aio.AioRpcError as exc:
                     breaker.record_failure(epoch)
-                    if exc.code() == grpc.StatusCode.DEADLINE_EXCEEDED:
-                        # TODO(validate): M2M-START-DEADLINE a target that never answers StartStream fails the call
-                        logger.info(
-                            "[VALIDATE M2M-START-DEADLINE] StartStream unanswered after %ss",
-                            m2m_settings.call_timeout_s,
-                            extra=log_extra,
-                        )
-                    logger.warning(
-                        "[m2m] StartStream failed: [%s] %s",
-                        exc.code().name,
-                        exc.details() or "",
-                        extra=log_extra,
-                    )
+                    msg = f"StartStream answered [{exc.code().name}] {exc.details() or 'no details'}"
                     raise
                 timer.mark("start_stream")
                 last_mark = "start_stream"
@@ -547,10 +508,13 @@ class GrpcCommunication(CommunicationStrategy, GrpcClientWrapper, GrpcErrorHandl
                     breaker.record_failure(epoch)
                     msg = f"target {target_key} rejected StartStream task_id={task_id}"
                     raise RuntimeError(msg)
-                logger.info("[m2m] StartStream accepted task_id=%s", task_id, extra=log_extra)
+                # The only line that ties the tool's task, in ``extra``, to its caller's.
+                logger.info("Call of task %s to %s accepted", parent_task_id, target_key, extra=log_extra)
+                logger.debug("Query sent to %s: %s", target_key, DebugValue(query), extra=log_extra)
 
                 first_seen = False
                 error_observed = False
+                last_output: struct_pb2.Struct | None = None
                 while True:
                     try:
                         item = await asyncio.wait_for(
@@ -561,8 +525,6 @@ class GrpcCommunication(CommunicationStrategy, GrpcClientWrapper, GrpcErrorHandl
                         breaker.record_failure(epoch)
                         # The target went silent but may still run: nobody reads its output any more.
                         cancel_target = True
-                        # TODO(validate): M2M-TIMEOUT-CANCELS-TARGET a call silent past call_timeout_s cancels target
-                        logger.info("[VALIDATE M2M-TIMEOUT-CANCELS-TARGET] cancelling the target task", extra=log_extra)
                         msg = (
                             f"call_module timed out after {m2m_settings.call_timeout_s}s "
                             f"waiting for output target={target_key} task_id={task_id}"
@@ -577,16 +539,8 @@ class GrpcCommunication(CommunicationStrategy, GrpcClientWrapper, GrpcErrorHandl
                         reaped = m2m.get(task_id) is not entry
                         if not reaped:
                             breaker.record_failure(epoch)
-                        # TODO(validate): M2M-CUT-IS-FAILURE a dial-back cut or reaped before stream.end fails the call
-                        logger.warning(
-                            "[VALIDATE M2M-CUT-IS-FAILURE] dial-back ended before stream.end (reaped=%s)",
-                            reaped,
-                            extra=log_extra,
-                        )
                         # The target may still run: nobody reads its output any more.
                         cancel_target = True
-                        # TODO(validate): M2M-CUT-CANCELS-TARGET a cut or reaped call sends CANCEL to its target task
-                        logger.info("[VALIDATE M2M-CUT-CANCELS-TARGET] cancelling the target task", extra=log_extra)
                         msg = (
                             f"call to {target_key} "
                             f"{'reaped past its TTL' if reaped else 'cut and not resumed'} before stream.end "
@@ -615,8 +569,15 @@ class GrpcCommunication(CommunicationStrategy, GrpcClientWrapper, GrpcErrorHandl
                         error_observed = True
                         # Charged before the yield: a caller that stops at the error never resumes this generator.
                         breaker.record_failure(epoch)
-                        # TODO(validate): M2M-FATAL-CHARGED-FIRST a caller stopping at a fatal error still charges
-                        logger.info("[VALIDATE M2M-FATAL-CHARGED-FIRST] fatal stream.error charged", extra=log_extra)
+                        logger.debug(
+                            "Call to %s answered a fatal error as output %d: %s",
+                            target_key,
+                            chunks_seen,
+                            DebugValue(item),
+                            extra=log_extra,
+                        )
+                    if not isinstance(kind, EndOfStreamOutput):
+                        last_output = item
                     if callback:
                         await callback(item)
                     yield item
@@ -624,33 +585,29 @@ class GrpcCommunication(CommunicationStrategy, GrpcClientWrapper, GrpcErrorHandl
                         break
 
                 if not error_observed:
-                    if breaker.epoch != epoch:
-                        # TODO(validate): M2M-BREAKER-EPOCH an outcome from before a breaker state change is ignored
-                        logger.info(
-                            "[VALIDATE M2M-BREAKER-EPOCH] success of epoch %d not counted, breaker at epoch %d",
-                            epoch,
-                            breaker.epoch,
-                            extra=log_extra,
-                        )
                     breaker.record_success(epoch)
                 timer.mark("stream_end")
                 last_mark = "stream_end"
 
-                gaps_ms_sorted = sorted(g / 1e6 for g in gaps_ns)
-                max_gap_ms = gaps_ms_sorted[-1] if gaps_ms_sorted else 0.0
-                p95_gap_ms = gaps_ms_sorted[int(0.95 * (len(gaps_ms_sorted) - 1))] if gaps_ms_sorted else 0.0
                 logger.debug(
-                    "[perf] [m2m] call_module: %s chunks=%d max_gap_ms=%.2f "
-                    "p95_gap_ms=%.2f max_qdepth=%d total=%.2fms task_id=%s",
-                    timer.format_steps(),
-                    chunks_seen,
-                    max_gap_ms,
-                    p95_gap_ms,
-                    max_qdepth,
+                    "Call to %s done in %.0f ms: %d outputs, at most %d queued; steps %s; last output %s",
+                    target_key,
                     timer.total_ms(),
-                    task_id,
+                    chunks_seen,
+                    max_qdepth,
+                    timer.format_steps(),
+                    DebugValue(last_output),
                     extra=log_extra,
                 )
+                if gaps_ns:
+                    gaps_ns.sort()
+                    logger.debug(
+                        "Longest wait between two outputs of %s: %.0f ms (p95 %.0f ms)",
+                        target_key,
+                        gaps_ns[-1] / 1e6,
+                        gaps_ns[int(0.95 * (len(gaps_ns) - 1))] / 1e6,
+                        extra=log_extra,
+                    )
 
             except asyncio.CancelledError:
                 cancel_target = True
@@ -660,14 +617,11 @@ class GrpcCommunication(CommunicationStrategy, GrpcClientWrapper, GrpcErrorHandl
                 # Python 3.10 cannot tell a cancelled caller from a plain close: the child is left running there.
                 current = asyncio.current_task()
                 cancel_target = sys.version_info >= (3, 11) and current is not None and current.cancelling() > 0
-                if cancel_target:
-                    # TODO(validate): M2M-CANCEL-ON-CLOSE a caller cancelled between outputs still cancels the child
-                    logger.info("[VALIDATE M2M-CANCEL-ON-CLOSE] closed by a cancelled caller", extra=log_extra)
                 raise
             finally:
                 if cancel_target and stub is not None and task_id:
                     sig_t0 = time.perf_counter_ns()
-                    sig_failure = ""
+                    sig_failure: Exception | None = None
                     try:
                         await asyncio.wait_for(
                             stub.SendSignal(
@@ -678,37 +632,37 @@ class GrpcCommunication(CommunicationStrategy, GrpcClientWrapper, GrpcErrorHandl
                             timeout=m2m_settings.call_cancel_signal_timeout_s,
                         )
                     except (TimeoutError, grpc.aio.AioRpcError, Exception) as exc:
-                        sig_failure = type(exc).__name__
+                        sig_failure = exc
                     sig_ms = (time.perf_counter_ns() - sig_t0) / 1e6
-                    if not sig_failure:
+                    if sig_failure is None:
                         logger.debug(
-                            "[perf] [m2m] send_signal: action=CANCEL rpc_ms=%.2f task_id=%s",
-                            sig_ms,
-                            task_id,
-                            extra=log_extra,
+                            "Cancel of task %s received by %s in %.0f ms", task_id, target_key, sig_ms, extra=log_extra
                         )
                     else:
                         logger.warning(
-                            "[m2m] send_signal_failed: failure=%s action=CANCEL elapsed_ms=%.2f task_id=%s",
-                            sig_failure,
-                            sig_ms,
+                            "Cancel of task %s not confirmed by %s after %.0f ms, the task may still run: %s",
                             task_id,
+                            target_key,
+                            sig_ms,
+                            type(sig_failure).__name__,
                             extra=log_extra,
                         )
+                        DebugValue.tell_failure(sig_failure)
 
         except asyncio.CancelledError:
             raise
         except Exception as exc:
             logger.warning(
-                "[m2m] call_module_failed: failure=%s at_step=%s elapsed_ms=%.2f breaker=%s chunks_seen=%d task_id=%s",
-                type(exc).__name__,
-                last_mark,
+                "Call to %s failed after %.0f ms (last step done: %s, %d outputs received, circuit %s): %s",
+                target_key,
                 timer.elapsed_now_ms(),
-                breaker.state.name,
+                last_mark,
                 chunks_seen,
-                task_id,
+                breaker.state.name,
+                DebugValue.visible(msg or type(exc).__name__),
                 extra=log_extra,
             )
+            DebugValue.tell_failure(exc)
             raise
         finally:
             if probe:

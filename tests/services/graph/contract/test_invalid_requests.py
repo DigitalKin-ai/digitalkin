@@ -127,16 +127,11 @@ class TestEveryPathRefuses:
     async def test_refused_before_sending(
         self, name: str, harness: Harness, alice: GraphStrategy, caplog: pytest.LogCaptureFixture
     ) -> None:
-        caplog.set_level(logging.INFO, logger="digitalkin")
+        caplog.set_level(logging.DEBUG, logger="digitalkin")
         call, named = Malformed.cases()[name]
         with pytest.raises(GraphInvalidRequestError, match=named):
             await call(alice)
-        logged = [m for m in caplog.messages if m.startswith("[VALIDATE GRAPH-")]
-        if harness.kind == "default":
-            assert len(logged) == 1
-            assert re.fullmatch(r"\[VALIDATE GRAPH-EMBEDDED-PREPARE\] \w+Request refused by the proto rules", logged[0])
-        else:
-            assert logged == []
+        assert len([m for m in caplog.messages if " refused: [INVALID_ARGUMENT] (" in m]) == 1
 
 
 @pytest.mark.wire
@@ -145,16 +140,11 @@ class TestServerValidation:
 
     @pytest.mark.parametrize("kind", Backend.all()[1:])
     @pytest.mark.parametrize("name", Malformed.names())
-    async def test_server_refuses_what_the_client_did_not_check(
-        self, name: str, harness: Harness, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        caplog.set_level(logging.INFO, logger="digitalkin")
+    async def test_server_refuses_what_the_client_did_not_check(self, name: str, harness: Harness) -> None:
         client = await harness.caller("alice", client_cls=UncheckedGrpcGraph)
         call, named = Malformed.cases()[name]
         with pytest.raises(GraphInvalidRequestError, match=named):
             await call(client)
-        logged = [m for m in caplog.messages if m.startswith("[VALIDATE GRAPH-ERROR-MAP]")]
-        assert logged == ["[VALIDATE GRAPH-ERROR-MAP] INVALID_ARGUMENT -> GraphInvalidRequestError"]
         breaker = CircuitBreaker.get_or_create("GraphService")
         assert (breaker.state, breaker._failure_count) == (CBState.CLOSED, 0)
 

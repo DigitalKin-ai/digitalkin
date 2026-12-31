@@ -288,21 +288,10 @@ class TestDescribeBudget:
         assert small["classes"] == Expect.CLASSES
         assert small["graph"] == Expect.SECTION
 
-    async def test_the_answer_fits_budget_tokens_when_items_are_left_to_cut(
-        self, seeded: GraphTools, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        with KitLog.captured(caplog):
-            small = Out.ok(await seeded.describe(graph_id="main", budget_tokens=400))
+    async def test_the_answer_fits_budget_tokens_when_items_are_left_to_cut(self, seeded: GraphTools) -> None:
+        small = Out.ok(await seeded.describe(graph_id="main", budget_tokens=400))
         assert Budget.tokens(small) <= 400
-        assert KitLog.lines(caplog, "[VALIDATE GRAPH-TOOLKIT-DESCRIBE-BUDGET]") == [
-            (
-                "INFO",
-                (
-                    "[VALIDATE GRAPH-TOOLKIT-DESCRIBE-BUDGET] describe cut "
-                    f"{small['truncated']['cut']}: {Budget.tokens(small)} tokens for a budget of 400"
-                ),
-            )
-        ]
+        assert small["truncated"]["cut"]
 
     async def test_a_budget_below_the_graph_section_cuts_every_section(self, seeded: GraphTools) -> None:
         out = Out.ok(await seeded.describe(graph_id="main", budget_tokens=1))
@@ -406,20 +395,14 @@ class TestEdit:
             Look.nt("step_b", "dependsOn", "step_a"),
         ]
 
-    async def test_untyping_an_object_still_referenced_is_refused_by_range(
-        self, seeded: GraphTools, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        with KitLog.captured(caplog):
-            refusal = Out.refused(
-                await seeded.edit(
-                    "main", remove_entities=["step_a"], remove_entities_mode="subject_only", expected_version=1
-                )
+    async def test_untyping_an_object_still_referenced_is_refused_by_range(self, seeded: GraphTools) -> None:
+        refusal = Out.refused(
+            await seeded.edit(
+                "main", remove_entities=["step_a"], remove_entities_mode="subject_only", expected_version=1
             )
+        )
         assert (refusal["reason"], [g["gate"] for g in refusal["gates"]]) == ("GATE_VIOLATION", ["RANGE"])
         assert await Look.head(seeded) == (1, 3)
-        assert KitLog.lines(caplog, "[VALIDATE GRAPH-RANGE-UNTYPED-REFERRERS]") == [
-            ("INFO", "[VALIDATE GRAPH-RANGE-UNTYPED-REFERRERS] 1 referrer(s) of an untyped node re-gated on main")
-        ]
 
     async def test_removing_a_triple(self, seeded: GraphTools) -> None:
         edge = TripleIn(subject="step_b", predicate="dependsOn", object="step_a")
@@ -1547,9 +1530,7 @@ class TestImportExport:
         failed = GateReport(
             passed=False,
             verdicts=(
-                GateVerdict(
-                    gate_id="NON-EMPTY", status=GateStatus.FAIL, severity=GateSeverity.BLOCKING, row_count=1
-                ),
+                GateVerdict(gate_id="NON-EMPTY", status=GateStatus.FAIL, severity=GateSeverity.BLOCKING, row_count=1),
             ),
         )
 

@@ -235,9 +235,10 @@ class TestSourceLimits:
         assert wire.events[-1]["messageId"] == f"sources-{run.sources_id}-member-1"
         assert {"url": "https://a.io/7", "title": "enriched at the cap"} in wire.events[-1]["content"]["sources"]
         assert sum(len(listed) for listed in run.sources.values()) == 50
-        assert [message for message in sdk_log.messages(logging.WARNING) if "per-run cap" in message] == [
-            f"dropped source over the per-run cap: https://a.io/over {'T' * 300!r:.300} 'why'",
-            "dropped source over the per-run cap: https://a.io/over-too None None",
+        # The first drop warns, the next ones stay at debug.
+        assert [(record.levelno, record.getMessage()) for record in sdk_log.records if "dropped" in record.msg] == [
+            (logging.WARNING, "Source from a.io dropped: the AG-UI run already has 50 sources"),
+            (logging.DEBUG, "Source from a.io dropped: the AG-UI run already has 50 sources"),
         ]
 
     async def test_the_cap_follows_its_environment_variable(
@@ -273,10 +274,9 @@ class TestSourceLimits:
 
         (source,) = _Cite.lists(wire)[0]
         assert source == {"url": "https://a.io/", field: text[:limit]}
-        truncated = [message for message in sdk_log.messages(logging.INFO) if message.startswith("truncated ")]
-        assert len(truncated) == (1 if length > limit else 0)
-        if truncated:
-            assert truncated[0].startswith(f"truncated {field} of https://a.io/ to {limit} chars: ")
+        assert [message for message in sdk_log.messages() if " cut from " in message] == (
+            [f"Source {field} from a.io cut from {length} to {limit} characters"] if length > limit else []
+        )
 
     async def test_a_truncated_field_counts_as_filled(self, ctx: ModuleContext, wire: Wire) -> None:
         run = AgUiRunState()
@@ -342,9 +342,8 @@ class TestSourceInput:
         assert "CUSTOM" not in wire.types
         assert ctx.agui_run.open is True
         assert ctx.agui_run.sources.get("member-1", {}) == {}
-        dropped = [message for message in sdk_log.messages(logging.WARNING) if "Dropped source citation" in message]
-        assert len(dropped) == 1
-        assert dropped[0].startswith(f"Dropped source citation {bad!r}: ")
+        (dropped,) = sdk_log.messages(logging.WARNING)
+        assert dropped.startswith(f"Source citation dropped: invalid {type(bad).__name__}: ")
         Front().replay(wire)
 
     async def test_a_citation_outside_any_run_is_logged_and_dropped(
@@ -353,9 +352,7 @@ class TestSourceInput:
         await _Trigger().send_message(ctx, SourceCitationEvent(value=_Cite.of("https://x.io/a", "T")))
 
         assert wire.frames == []
-        assert [message for message in sdk_log.messages(logging.WARNING) if "source citation" in message] == [
-            "Dropped source citation https://x.io/a: no AG-UI run open"
-        ]
+        assert sdk_log.messages(logging.WARNING) == ["Source citation from x.io dropped: no AG-UI run was started"]
 
     @pytest.mark.parametrize("ending", ["completed", "failed", "cancelled"])
     async def test_a_citation_after_the_run_ended_is_logged_and_dropped(
@@ -364,7 +361,7 @@ class TestSourceInput:
         """The run state is the single writer of its sources; a 1.x client rejects any event after the terminal one.
 
         A late citation (a tool module's relay, a run closed by ``ModuleContext.cleanup``) is dropped like one
-        arriving with ``no AG-UI run open``.
+        arriving with no AG-UI run started.
         """
         trigger = _Trigger()
         await trigger.send_message(ctx, RunStartedEvent(run_id="r1", thread_id="t1"))
@@ -380,7 +377,7 @@ class TestSourceInput:
         await trigger.send_message(ctx, SourceCitationEvent(value=_Cite.of("https://late.io/")))
 
         assert wire.since(mark).frames == []
-        assert [message for message in sdk_log.messages(logging.WARNING) if "https://late.io/" in message]
+        assert [message for message in sdk_log.messages(logging.WARNING) if "Source from late.io dropped" in message]
         Front().replay(wire)
 
     async def test_a_citation_is_an_activity_and_never_a_custom_event(self, ctx: ModuleContext, wire: Wire) -> None:

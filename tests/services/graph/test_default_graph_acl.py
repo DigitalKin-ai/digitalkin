@@ -1,6 +1,5 @@
 """DefaultGraph rights: the GraphScope matrix, GraphAction per RPC, refusal reasons and the ACL RPCs."""
 
-import logging
 from collections.abc import Awaitable, Callable
 from typing import Any, ClassVar
 
@@ -24,7 +23,6 @@ from tests.services.graph.conftest import EX, Build, make
 
 from digitalkin.services.graph import (
     DefaultGraph,
-    EmbeddedGraphDb,
     GraphInvalidRequestError,
     GraphNotFoundError,
     GraphPermissionError,
@@ -177,16 +175,12 @@ class TestPersonalGraphRights:
 class TestPersonalGraphVisibilityRules:
     """A personal graph is never PUBLIC: the request validation refuses it at creation and at every change."""
 
-    async def test_public_is_refused_at_creation(self, alice, caplog) -> None:
-        caplog.set_level(logging.INFO, logger="digitalkin")
+    async def test_public_is_refused_at_creation(self, alice) -> None:
         with pytest.raises(GraphInvalidRequestError) as e:
             await Build.create(alice, visibility=PUBLIC)
         assert (
             str(e.value) == "invalid CreateGraphRequest: create_graph.users_not_public: a USERS graph cannot be PUBLIC"
         )
-        assert Build.logged(caplog, "GRAPH-EMBEDDED-PREPARE") == [
-            "[VALIDATE GRAPH-EMBEDDED-PREPARE] CreateGraphRequest refused by the proto rules"
-        ]
         assert await Matrix.listed(alice) == []
 
     async def test_public_is_refused_when_a_write_creates_the_graph(self, alice) -> None:
@@ -471,17 +465,13 @@ class TestOrganizationGraphRights:
             ("set_graph_responsible", "NOT_RESPONSIBLE", "GRANT"),
         ],
     )
-    async def test_a_member_is_refused_every_action_beyond_view(self, alice, bob, caplog, rpc, reason, action) -> None:
-        caplog.set_level(logging.INFO, logger="digitalkin")
+    async def test_a_member_is_refused_every_action_beyond_view(self, alice, bob, rpc, reason, action) -> None:
         await Build.create(alice, "shared", ORGANIZATIONS)
         await Build.create(bob, "mine")
         with pytest.raises(GraphPermissionError) as e:
             await self._calls(bob)[rpc]()
         assert e.value.reason_name == reason
         assert e.value.batch_item_index == (1 if rpc == "apply_batch" else None)
-        assert Build.logged(caplog, "GRAPH-ACL-MATRIX") == [
-            f"[VALIDATE GRAPH-ACL-MATRIX] {action} refused on graph shared"
-        ]
         details = await Build.get(alice, "shared", ORGANIZATIONS, include_acl=True)
         assert (details.graph.version, details.graph.triple_count, details.graph.status) == (
             1,

@@ -71,9 +71,10 @@ every unary request against its `buf.validate` rules before the servicer runs:
 - a validator that cannot run aborts `INTERNAL` with `could not validate <Message>`;
 - a request above `SERVER_GRPC_VALIDATION_OFFLOAD_BYTES` (96 KiB) is validated in a worker thread.
 
-A sync-mode server logs `sync server: buf.validate request checks disabled` and checks nothing. `Stream` frames are
-never refused this way: a bad frame is answered in-band (source: `grpc_servers/interceptors/validation.py` ·
-`ValidationServerInterceptor.intercept_service`; `grpc_servers/module_server.py` · `ModuleServer.__init__`).
+A sync-mode server logs `Requests are not checked against their buf.validate rules: the server is sync` and checks
+nothing. `Stream` frames are never refused this way: a bad frame is answered in-band (source:
+`grpc_servers/interceptors/validation.py` · `ValidationServerInterceptor.intercept_service`;
+`grpc_servers/module_server.py` · `ModuleServer.__init__`).
 
 ### `StartStream`
 
@@ -92,13 +93,13 @@ Returns `{ accepted: bool, task_id: string }`. `accepted=true` means the task is
 dial-back scheduled. `accepted=false` carries no reason; the checks run in this order (source:
 `grpc_servers/gateway_servicer.py` · `GatewayServicer.StartStream`):
 
-1. An ID fails the gateway's character check (logged `Invalid ID in StartStream`).
-2. `x-client-address` is missing or invalid (logged `StartStream rejected: <reason>`).
-3. A session for this `task_id` is live in this process (no log).
-4. Redis fails on the claim (no log).
+1. An ID fails the gateway's character check (logged `Task refused: <reason>`).
+2. `x-client-address` is missing or invalid (logged `Task refused: <reason>, received <value>`).
+3. A session for this `task_id` is live in this process (logged at debug only).
+4. Redis fails on the claim (logged `Task refused, its claim failed in Redis: <error type>: <text>`).
 5. The `idem:{task_id}` claim is already held, by this or another replica.
 6. The process holds `DIGITALKIN_GATEWAY_MAX_STREAMS` (20000) sessions; the claim is released (logged
-   `Session rejected (capacity)`).
+   `Task refused: too many streams, <count> are open`).
 7. Redis fails while seeding the stream; claim and session are released.
 
 A request cut while the stream is seeded releases both and re-raises. Before all of these, the validation interceptor
@@ -126,7 +127,7 @@ A client opens the gateway's `Stream` to read a task's output from Redis, from `
 ```
 
 - **First message** (mandatory): `task_id` and the cursor `from_seq` (`0` replays the whole stream). Its `data` is
-  not used. With a live session in this process the gateway logs its size and top-level keys (never its content),
+  not used. With a live session in this process the gateway logs it at debug, its secrets masked,
   otherwise it drops it silently.
 - **Later messages**: not used; logged the same way while a session is live, then dropped. `task_id` and `from_seq`
   are read from the first message only.
@@ -270,7 +271,7 @@ The `message` names the failure, never a peer's own text (which can name interna
 | `INVALID_ARGUMENT` | gateway `Stream` | Invalid `task_id`; a cursor past the stream's end. | `invalid task_id`, `seq out of range` | `grpc_servers/gateway_servicer.py` · `GatewayServicer.Stream` |
 
 `SETUP_ACCESS_CHECK_FAILED` keeps the gRPC status and details in the module's log
-(`[VALIDATE RUNNER-ACCESS-CHECK-FAILED]`): they can name internal addresses.
+(error "Task refused: the access check of setup `<id>` failed: …"): they can name internal addresses.
 
 ### Sequence numbers
 
@@ -339,7 +340,7 @@ A run the user stops (`SendSignal(cancel)`, or the internal `stop` signal) did n
 | `PERMISSION_DENIED` | A platform service refused the module | `false` | `BaseModule` |
 | `MODULE_FAILED` | The module raised while running (`message` `module execution failed`) | — | `BaseModule` |
 | `MODULE_INIT_FAILED` | The module raised while initializing (sent as `ModuleCodeModel.code`; on the dial-back path the run ends on `stream.error` `MODULE_RUNTIME_ERROR` instead, or `SETUP_ACCESS_DENIED` for a `PermissionDeniedError`) | — | `BaseModule` |
-| `UNKNOWN` | Any other failure (logged as `[VALIDATE RUN-ERROR-CODE-UNMAPPED]` with its type and text), and an agno `model_provider_error` whose wording names no cause | — | `AgnoStreamAdapter` |
+| `UNKNOWN` | Any other failure (error "Agno run `<id>` failed on `<type>`, reported as UNKNOWN"), and an agno `model_provider_error` whose wording names no cause | — | `AgnoStreamAdapter` |
 | `RUN_INTERRUPTED` | The task was cancelled by the platform, not the user: shutdown, timeout, a failed service, a dial-back give-up, an unknown cause (`message` = `run interrupted (<cause>)`) | `true` | `BaseModule` |
 
 ---
@@ -445,7 +446,7 @@ On the **consumer → gateway** upstream:
 
 - The first `StreamResponse.data` is the query, handed to the module by value. On a re-dial the first reply carries
   the cursor in `seq` and no `data`.
-- Later upstream messages are not used: logged (size and keys, never content) and dropped.
+- Later upstream messages are not used: logged at debug and dropped.
 
 ### Buffer and recovery
 
@@ -754,7 +755,7 @@ then `stream.end`, then closes. Treat the iteration as data; keep gRPC exception
 
 `StreamResponse` carries no timestamp field. Module frames carry `created_at` in `root` (`createdAt` on AG-UI
 frames), and `stream.start` carries `started_at`. The gateway logs the time to the first frame of each read
-(`Stream: cursor=… xread_wait=… total_to_first=…`), not end-to-end latency (source: `grpc_servers/gateway_servicer.py`
+(debug `First stream entry after cursor … read in … ms`), not end-to-end latency (source: `grpc_servers/gateway_servicer.py`
 · `GatewayServicer._consume_from_redis`).
 
 ---

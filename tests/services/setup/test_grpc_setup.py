@@ -667,8 +667,8 @@ class TestResultsFromTheBackend:
             deleted = await wire.client.delete_setup({"setup_id": "setups:s1"})
 
         assert deleted is False
-        assert [r.getMessage() for r in caplog.records if "deletion refused" in r.getMessage()] == [
-            f"Setup 'setups:s1' deletion refused: {code} kept"
+        assert [r.getMessage() for r in caplog.records if "setups:s1" in r.getMessage()] == [
+            f"Setup setups:s1 not deleted: [{code}]"
         ]
 
     @pytest.mark.parametrize("code", ["NOT_FOUND", "FAILED_PRECONDITION", "PERMISSION_DENIED"])
@@ -682,7 +682,7 @@ class TestResultsFromTheBackend:
     async def test_a_page_keeps_its_readable_setups_in_order_and_the_backend_total(
         self, wire: SetupWire, caplog: pytest.LogCaptureFixture
     ) -> None:
-        """A refused item and a setup with no version yet are dropped, each logged with its content.
+        """A refused item and a setup with no version yet are dropped, each logged with its id.
 
         The dropped ones come first and in the middle, and ``total_count`` stays the backend's:
         a page shorter than its limit is therefore not the last page.
@@ -711,8 +711,8 @@ class TestResultsFromTheBackend:
         assert [s.id for s in page.setups] == ["setups:b", "setups:a"]
         assert page.total_count == 37
         assert [r.getMessage() for r in caplog.records if "dropped" in r.getMessage()] == [
-            "ListSetups dropped result setups:broken: INTERNAL index unavailable",
-            "ListSetups dropped setup setups:bare (bare): no setup version yet",
+            "Result #1 of ListSetups dropped: [INTERNAL]",
+            "Setup setups:bare dropped from the listing: it has no version yet",
         ]
 
     async def test_a_version_page_keeps_its_readable_versions_and_the_serving_id(
@@ -749,7 +749,7 @@ class TestResultsFromTheBackend:
         ]
         assert (page.total_count, page.current_setup_version_id) == (12, "setup_versions:v1")
         assert [r.getMessage() for r in caplog.records if "dropped" in r.getMessage()] == [
-            "ListSetupVersions dropped result setup_versions:v2: INTERNAL row unreadable"
+            "Result setup_versions:v2 of ListSetupVersions dropped: [INTERNAL]"
         ]
 
     @pytest.mark.parametrize(
@@ -1097,12 +1097,13 @@ class TestDraftsOnTheWire:
     async def test_write_revision_returns_written_id_without_content(self, wire: SetupWire, caplog: Any) -> None:
         setup = await wire.client.create_setup({"name": "seeded", "content": {"v": 0}})
 
-        with caplog.at_level(logging.INFO):
+        with caplog.at_level(logging.INFO, logger="digitalkin"):
             opened = await wire.client.write_revision(self.payload(setup.id, draft=True))
             published = await wire.client.write_revision(
                 self.payload(setup.id, setup_version_id=opened.setup_version_id, set_as_current=True)
             )
 
+        assert caplog.messages == []
         assert (opened.setup_id, opened.version, opened.draft) == (setup.id, "", True)
         assert opened.setup_version_id.startswith("setup_versions:")
         assert (published.setup_version_id, published.version, published.draft) == (
@@ -1113,7 +1114,6 @@ class TestDraftsOnTheWire:
         served = await wire.client.get_setup({"setup_id": setup.id})
         assert served.current_setup_version.id == published.setup_version_id
         assert served.current_setup_version.content == {"v": 1}
-        assert caplog.text.count("[VALIDATE SETUP-WRITE-LEAN]") == 2
 
     async def test_publish_without_set_as_current_keeps_the_serving_version(self, wire: SetupWire) -> None:
         setup = await wire.client.create_setup({"name": "seeded", "content": {"v": 0}})
@@ -1204,18 +1204,19 @@ class TestDraftsOnTheWire:
             ),
         )
 
-        with caplog.at_level(logging.INFO):
+        with caplog.at_level(logging.DEBUG, logger="digitalkin"):
             written = await wire.client.write_revision(
                 self.payload("setups:s1", mission_id="", set_as_current=set_as_current)
             )
 
         if set_as_current:
             assert (written.setup_version_id, written.version) == ("setup_versions:v9", "1.0.9")
-            assert "[VALIDATE SETUP-WRITE-ID-FALLBACK] setup setups:s1 answered no written id" in caplog.text
-            assert "setup_versions:v9" in caplog.text
+            assert "The write of setup setups:s1 answered no version id: read as its current version setup_versions:v9" in (
+                caplog.text
+            )
         else:
             assert (written.setup_version_id, written.version) == ("", "")
-            assert "[VALIDATE SETUP-WRITE-ID-FALLBACK]" not in caplog.text
+            assert "answered no version id" not in caplog.text
 
     async def test_deleting_a_draft_sends_its_id_alone(self, wire: SetupWire) -> None:
         setup = await wire.client.create_setup({"name": "seeded", "content": {"v": 0}})

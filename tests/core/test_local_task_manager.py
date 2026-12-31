@@ -164,12 +164,12 @@ class TestRunPipeline:
         assert session.cancellation_reason == CancellationReason.COMPLETED
         assert module.status == ModuleStatus.STOPPED
         assert module.calls == ["initialize", "run", "cleanup"]
-        assert "[VALIDATE STOP-ERROR-KEEPS-OUTCOME]" in caplog.text
-        assert "[VALIDATE TASK-STATUS-MODULE-FAILED]" not in caplog.text
+        assert "Cleanup of module probe failed, the run's outcome is unchanged" in caplog.text
+        assert "Task done: completed in " in caplog.text
         assert manager.tasks_sessions == {}
         assert SlotLedger.free(manager) == (1, 1, 0, 0)
 
-    async def test_a_failed_module_is_logged_under_its_validation_marker(
+    async def test_a_failed_module_ends_its_task_as_failed_in_the_log(
         self, rig: Rig, caplog: pytest.LogCaptureFixture
     ) -> None:
         rig.settings(max_concurrent=1)
@@ -181,9 +181,10 @@ class TestRunPipeline:
             await manager.create_task("subject", "missions:alpha", module, module.launch())
             await manager.tasks["subject"]
 
-        marked = [record for record in caplog.records if "[VALIDATE TASK-STATUS-MODULE-FAILED]" in record.message]
-        assert len(marked) == 1
-        assert (marked[0].mission_id, marked[0].task_id) == ("missions:alpha", "subject")
+        done = [record for record in caplog.records if record.message.startswith("Task done: ")]
+        assert len(done) == 1
+        assert done[0].message.startswith("Task done: failed in ")
+        assert (done[0].mission_id, done[0].task_id) == ("missions:alpha", "subject")
 
     async def test_a_module_without_a_signal_service_runs_unregistered(self, rig: Rig) -> None:
         """No ``context.task_manager``: the task runs, the listener never hears of it."""
@@ -229,7 +230,7 @@ class TestCancelDuringFinalize:
         await rig.until(entered.is_set)
         assert session.status == "completed"
 
-        with caplog.at_level("WARNING", logger="digitalkin"):
+        with caplog.at_level("INFO", logger="digitalkin"):
             task.cancel()
             await asyncio.sleep(0.01)
             assert not task.done()
@@ -246,7 +247,7 @@ class TestCancelDuringFinalize:
         )
         assert module.frames == [("stream.end",)]
         assert module.calls == ["initialize", "run", "cleanup"]
-        assert "task cancelled before its first step" not in caplog.text
+        assert "before it started" not in caplog.text
         assert manager.tasks_sessions == {}
         assert manager.tasks == {}
         assert SlotLedger.free(manager) == (1, 1, 0, 0)

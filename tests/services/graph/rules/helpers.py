@@ -3,7 +3,7 @@
 import contextlib
 import datetime as dt
 import logging
-from collections.abc import Callable, Generator, Iterable, Iterator
+from collections.abc import Callable, Generator, Iterable
 from typing import ClassVar
 
 import pyoxigraph as ox
@@ -210,16 +210,11 @@ class Logs:
     @staticmethod
     @contextlib.contextmanager
     def attached(caplog: pytest.LogCaptureFixture) -> Generator[None, None, None]:
-        """Capture ``digitalkin`` records at INFO into ``caplog`` while the block runs."""
+        """Capture ``digitalkin`` records at DEBUG into ``caplog`` while the block runs."""
         log = logging.getLogger("digitalkin")
         log.addHandler(caplog.handler)
         try:
-            with caplog.at_level(logging.INFO, logger="digitalkin"):
+            with caplog.at_level(logging.DEBUG, logger="digitalkin"):
                 yield
         finally:
             log.removeHandler(caplog.handler)
-
-    @staticmethod
-    def validate(caplog: pytest.LogCaptureFixture, marker: str) -> list[str]:
-        """The messages carrying ``[VALIDATE <marker>]``."""
-        return [r.getMessage() for r in caplog.records if r.getMessage().startswith(f"[VALIDATE {marker}]")]

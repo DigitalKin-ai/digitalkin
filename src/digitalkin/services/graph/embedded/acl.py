@@ -11,7 +11,6 @@ from agentic_mesh_protocol.common.v1 import common_enums_pb2
 from agentic_mesh_protocol.graph.v1 import graph_dto_pb2, graph_enums_pb2, graph_messages_pb2
 from google.protobuf.timestamp_pb2 import Timestamp
 
-from digitalkin.logger import logger
 from digitalkin.services.graph.embedded.db import EmbeddedSetup, GraphRecord
 from digitalkin.services.graph.embedded.idempotency import IdempotencyMixin
 from digitalkin.services.graph.errors import GraphInvalidRequestError, GraphServiceError
@@ -261,8 +260,6 @@ class AclMixin(IdempotencyMixin):  # RPCs are added by the mixins
                 raise GraphServiceError.of(graph_enums_pb2.READ_ONLY_SCOPE, "the graph is read-only")
             return
         name = graph_enums_pb2.GraphAction.Name(action)
-        # TODO(validate): GRAPH-ACL-MATRIX refusal reasons follow the service matrix (DEV-1000)
-        logger.info("[VALIDATE GRAPH-ACL-MATRIX] %s refused on graph %s", name, rec.graph_id)
         if rec.scope == graph_enums_pb2.SETUP_VERSIONS:
             if action == graph_enums_pb2.VIEW:
                 raise GraphServiceError.of(

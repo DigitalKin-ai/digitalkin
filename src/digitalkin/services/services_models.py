@@ -57,6 +57,6 @@ class ServicesStrategy(BaseModel, Generic[T]):
         """
         modes: dict[str, type[T]] = {ServicesMode.LOCAL.value: self.local, ServicesMode.REMOTE.value: self.remote}
         if mode not in modes:
-            logger.error("Unknown mode: %s, available modes are: %s. Falling back to LOCAL.", mode, list(modes))
+            logger.error("Services mode %r unknown, the local service is used: expected %s", mode, " or ".join(modes))
             return self.local
         return modes[mode]

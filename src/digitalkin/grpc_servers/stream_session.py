@@ -10,8 +10,6 @@ from __future__ import annotations
 
 import asyncio
 
-from digitalkin.logger import logger
-
 
 class StreamSession:
     """Per-task session descriptor in the Gateway.
@@ -45,4 +43,3 @@ class StreamSession:
     async def teardown(self) -> None:
         """Signal stop to readers (the dial-back task is reaped by the registry)."""
         self._stop_event.set()
-        logger.debug("StreamSession teardown: task_id=%s", self.task_id)

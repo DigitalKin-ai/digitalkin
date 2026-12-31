@@ -3,7 +3,6 @@
 import time
 from typing import Any, ClassVar, Literal
 
-from digitalkin.logger import logger
 from digitalkin.mixins import BaseMixin
 from digitalkin.models.module.module_context import ModuleContext
 from digitalkin.models.module.module_types import DataModel
@@ -43,17 +42,6 @@ class HealthcheckStatusTrigger(TriggerHandler, BaseMixin):
             setup_data: The setup configuration (unused for healthcheck).
             context: The module context.
         """
-        # TODO(validate): HEALTHCHECK-ROOT-ENVELOPE healthcheck frames reach the caller as {"root": {"protocol": ...}}
-        logger.info(
-            "[VALIDATE HEALTHCHECK-ROOT-ENVELOPE] healthcheck_status output sent under root",
-            extra=context.session.current_ids(),
-        )
-        # TODO(validate): HEALTHCHECK-MODULE-NAME module_name is the module's name, no longer its setup id
-        logger.info(
-            "[VALIDATE HEALTHCHECK-MODULE-NAME] healthcheck_status reports module_name %s",
-            context.metadata.name,
-            extra=context.session.current_ids(),
-        )
         await context.callbacks.send_message(
             DataModel[HealthcheckStatusOutput](
                 root=HealthcheckStatusOutput(

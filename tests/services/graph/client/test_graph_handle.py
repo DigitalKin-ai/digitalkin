@@ -207,15 +207,14 @@ class TestGraphIdRules:
         assert str(caught.value) == f"invalid CreateGraphRequest: {rule}"
         assert [i async for i in kg.graphs()] == []
 
-    async def test_a_refusal_never_reaches_the_server_and_the_local_engine_logs_it(
+    async def test_a_refusal_never_reaches_the_server_and_is_logged_without_the_id(
         self, kind: str, kg: KnowledgeGraph, engine: RecordingGraph, caplog: pytest.LogCaptureFixture
     ) -> None:
         with Logs.capture(caplog), pytest.raises(GraphInvalidRequestError):
             await kg.personal("a/b").create()
         local = kind == "default"
-        assert Logs.validated(caplog, "GRAPH-EMBEDDED-PREPARE") == (
-            ["[VALIDATE GRAPH-EMBEDDED-PREPARE] CreateGraphRequest refused by the proto rules"] if local else []
-        )
+        told = [m for m in caplog.messages if m.startswith("CreateGraph")]
+        assert [m.split(" (")[0] for m in told] == ["CreateGraph refused: [INVALID_ARGUMENT]"]
         assert len(engine.sent("create_graph")) == int(local)
 
     @pytest.mark.parametrize("graph_id", ["x" * 255, "été-日本-ü", "a.b c"])
@@ -967,16 +966,10 @@ class TestVersions:
         assert newest.committed_at is not None
         assert newest.committed_at.utcoffset() is not None
 
-    async def test_receipts_with_the_default_page_size(
-        self, five: GraphHandle, engine: RecordingGraph, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        with Logs.capture(caplog):
-            versions = [v async for v in five.versions.list(receipts=True)]
+    async def test_receipts_with_the_default_page_size(self, five: GraphHandle, engine: RecordingGraph) -> None:
+        versions = [v async for v in five.versions.list(receipts=True)]
         assert [v.version for v in versions] == [5, 4, 3, 2, 1]
         assert [(r.pagination.offset, r.pagination.limit) for r in engine.sent("list_versions")] == [(0, 10)]
-        assert Logs.validated(caplog, "GRAPH-RECEIPTS-PAGE") == [
-            "[VALIDATE GRAPH-RECEIPTS-PAGE] page_size 50 lowered to 10 with receipts"
-        ]
 
     async def test_receipts_with_a_page_of_ten(self, five: GraphHandle, engine: RecordingGraph) -> None:
         versions = [v async for v in five.versions.list(receipts=True, page_size=10)]
@@ -1224,13 +1217,10 @@ class TestAcl:
         assert [(r.pagination.offset, r.pagination.limit) for r in engine.sent("list_acl_history")] == [(0, 2), (2, 2)]
 
     @pytest.mark.parametrize("subjects", [{}, {"user_id": "users:a", "org_id": "organizations:b"}])
-    def test_an_entry_has_exactly_one_subject(self, subjects: dict[str, str], caplog: pytest.LogCaptureFixture) -> None:
+    def test_an_entry_has_exactly_one_subject(self, subjects: dict[str, str]) -> None:
         msg = "an ACL entry needs exactly one of user_id, org_id or role"
-        with Logs.capture(caplog), pytest.raises(GraphInvalidRequestError, match=msg):
+        with pytest.raises(GraphInvalidRequestError, match=msg):
             AclEntry(action=GraphAction.VIEW, **subjects)
-        assert Logs.validated(caplog, "GRAPH-MODEL-INVALID-REQUEST") == [
-            f"[VALIDATE GRAPH-MODEL-INVALID-REQUEST] AclEntry refused: {msg}"
-        ]
 
 
 @pytest.mark.contract

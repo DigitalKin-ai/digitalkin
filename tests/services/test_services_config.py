@@ -465,9 +465,9 @@ class TestClosing:
             await config.update_mode(ServicesMode.LOCAL)
 
         assert sorted(ledger.closed) == ["communication", "registry"]
-        assert sorted(call.args for call in log.exception.call_args_list) == [
-            ("Error closing cached %s singleton", "communication"),
-            ("Error closing cached %s singleton", "registry"),
+        assert sorted(call.args for call in log.error.call_args_list) == [
+            ("Failed to close the shared %s service: its channel may stay open", "communication"),
+            ("Failed to close the shared %s service: its channel may stay open", "registry"),
         ]
         assert [
             config.init_strategy(name, *Wiring.IDS) is old for name, old in zip(("registry", "communication"), stale)
@@ -540,9 +540,9 @@ class TestClosing:
             await context.cleanup()
 
         assert sorted(ledger.closed) == ["cost", "filesystem", "graph", "identity", "secret", "storage", "user_profile"]
-        assert sorted(call.args for call in log.exception.call_args_list) == [
-            ("Error closing %s", "RecordingDefaultCost"),
-            ("Error closing %s", "RecordingDefaultStorage"),
+        assert sorted(call.args for call in log.error.call_args_list) == [
+            ("Failed to close service %s (%s)", "cost", "RecordingDefaultCost"),
+            ("Failed to close service %s (%s)", "storage", "RecordingDefaultStorage"),
         ]
 
     async def test_a_context_borrowing_nothing_closes_all_nine_services_but_never_the_task_manager(self) -> None:

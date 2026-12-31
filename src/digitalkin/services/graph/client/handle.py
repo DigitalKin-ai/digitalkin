@@ -5,7 +5,6 @@ from collections.abc import AsyncIterable, AsyncIterator, Iterable, Sequence
 from agentic_mesh_protocol.graph.v1 import graph_dto_pb2, graph_enums_pb2
 from pydantic import BaseModel, ConfigDict
 
-from digitalkin.logger import logger
 from digitalkin.services.graph.client import models as m
 from digitalkin.services.graph.client.codec import GraphCodec
 from digitalkin.services.graph.client.enums import (
@@ -47,8 +46,6 @@ class Versions:
             The versions.
         """
         if receipts and page_size > 10:  # ruff: ignore[magic-value-comparison]  # proto ceiling with include_receipts
-            # TODO(validate): GRAPH-RECEIPTS-PAGE versions.list(receipts=True) asks 10 versions a page, not refused
-            logger.info("[VALIDATE GRAPH-RECEIPTS-PAGE] page_size %d lowered to 10 with receipts", page_size)
             page_size = 10
 
         async def fetch(offset: int, limit: int) -> tuple[list[m.VersionInfo], int]:

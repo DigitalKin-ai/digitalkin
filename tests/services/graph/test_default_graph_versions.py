@@ -1,6 +1,5 @@
 """DefaultGraph refuses a raw version past Number.MAX_SAFE_INTEGER on every request, as the service does."""
 
-import logging
 from collections.abc import Callable
 from typing import Any
 
@@ -19,14 +18,13 @@ class Raw:
     TOO_BIG = 2**53
 
     @staticmethod
-    def calls() -> list[tuple[str, str, str, Callable[[GraphStrategy, int], Any]]]:
-        """``(id, field, holding message, call)`` per version field of the graph requests."""
+    def calls() -> list[tuple[str, str, Callable[[GraphStrategy, int], Any]]]:
+        """``(id, field, call)`` per version field of the graph requests."""
         ref = Build.ref("g")
         return [
             (
                 "apply_patch",
                 "expected_version",
-                "ApplyPatchRequest",
                 lambda g, v: g.apply_patch(
                     Build.patch("g", graph_enums_pb2.USERS, ("a", "p", "1"), expected_version=v)
                 ),
@@ -34,13 +32,11 @@ class Raw:
             (
                 "drop_graph",
                 "expected_version",
-                "DropGraphRequest",
                 lambda g, v: g.drop_graph(graph_dto_pb2.DropGraphRequest(ref=ref, expected_version=v)),
             ),
             (
                 "restore_version.target",
                 "target_version",
-                "RestoreVersionRequest",
                 lambda g, v: g.restore_version(
                     graph_dto_pb2.RestoreVersionRequest(ref=ref, target_version=v, expected_version=1)
                 ),
@@ -48,7 +44,6 @@ class Raw:
             (
                 "restore_version.expected",
                 "expected_version",
-                "RestoreVersionRequest",
                 lambda g, v: g.restore_version(
                     graph_dto_pb2.RestoreVersionRequest(ref=ref, target_version=1, expected_version=v)
                 ),
@@ -56,7 +51,6 @@ class Raw:
             (
                 "apply_batch.item",
                 "expected_version",
-                "BatchItem",
                 lambda g, v: g.apply_batch(
                     graph_dto_pb2.ApplyBatchRequest(
                         items=[
@@ -71,7 +65,6 @@ class Raw:
             (
                 "export_graph",
                 "version",
-                "ExportRequest",
                 lambda g, v: Build.frames(
                     g.export_graph(graph_dto_pb2.ExportRequest(ref=ref, version=v, format=graph_enums_pb2.N_TRIPLES))
                 ),
@@ -79,7 +72,6 @@ class Raw:
             (
                 "diff.from",
                 "from_version",
-                "DiffVersionsRequest",
                 lambda g, v: Build.frames(
                     g.diff_versions(graph_dto_pb2.DiffVersionsRequest(ref=ref, from_version=v, to_version=v + 1))
                 ),
@@ -87,7 +79,6 @@ class Raw:
             (
                 "diff.to",
                 "to_version",
-                "DiffVersionsRequest",
                 lambda g, v: Build.frames(
                     g.diff_versions(graph_dto_pb2.DiffVersionsRequest(ref=ref, from_version=1, to_version=v))
                 ),
@@ -95,7 +86,6 @@ class Raw:
             (
                 "query.at_version",
                 "at_version",
-                "DatasetGraph",
                 lambda g, v: Build.frames(
                     g.query(graph_dto_pb2.QueryRequest(sparql="ASK {}", graphs=Build.named("g", at=v)))
                 ),
@@ -107,15 +97,11 @@ class Raw:
 class TestRawVersionBounds:
     """A version field above 2**53 - 1 is INVALID_ARGUMENT whichever request carries it."""
 
-    @pytest.mark.parametrize(("name", "field", "holder", "call"), Raw.calls(), ids=[c[0] for c in Raw.calls()])
-    async def test_refused_on_every_version_field(self, name, field, holder, call, alice, caplog) -> None:
-        caplog.set_level(logging.INFO, logger="digitalkin")
+    @pytest.mark.parametrize(("field", "call"), [c[1:] for c in Raw.calls()], ids=[c[0] for c in Raw.calls()])
+    async def test_refused_on_every_version_field(self, field, call, alice) -> None:
         await Build.create(alice)
-        caplog.clear()
         with pytest.raises(GraphInvalidRequestError, match=f"{field} {Raw.TOO_BIG} is outside 0..2"):
             await call(alice, Raw.TOO_BIG)
-        line = f"[VALIDATE GRAPH-VERSION-MAX-SAFE-RAW] {field} {Raw.TOO_BIG} is outside 0..2**53 - 1 (JS safe integers)"
-        assert [m for m in caplog.messages if m.startswith("[VALIDATE")] == [f"{line} in {holder}"]
         assert (await Build.get(alice)).graph.version == 1
 
     async def test_the_max_safe_version_is_a_conflict_not_a_refusal(self, alice) -> None:

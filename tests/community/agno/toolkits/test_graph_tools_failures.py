@@ -596,14 +596,16 @@ class TestCancellation:
         kit = GraphTools(Setup.graph(engine=Broken, error=asyncio.CancelledError()))
         with KitLog.captured(caplog), pytest.raises(asyncio.CancelledError):
             await call(kit)
-        assert KitLog.lines(caplog, "GraphTools.") == []
-        assert KitLog.lines(caplog, "[VALIDATE GRAPH-TOOLKIT-ERROR-FAMILY]") == []
+        assert KitLog.lines(caplog, "Graph tool ") == []
 
 
 @pytest.mark.grpc
 @pytest.mark.contract
 class TestFailureLogs:
-    """A failure is logged once with the session ids; a refusal of the graph or of the input is not a failure."""
+    """An unexpected failure is an error with the session ids; a refusal and a failed call are one info line.
+
+    The gRPC client tells a failed call itself, at the level its code deserves.
+    """
 
     IDS: ClassVar[dict[str, str]] = {
         "job_id": "jobs:j1",
@@ -630,37 +632,29 @@ class TestFailureLogs:
         ]
 
     @pytest.mark.parametrize(
-        ("code", "logged", "error_type", "family"),
+        ("code", "family"),
         [
-            (grpc.StatusCode.UNAVAILABLE, "UNAVAILABLE [GRAPH_SUSPECT]: x", "GraphTransportError", "unavailable"),
-            (
-                grpc.StatusCode.UNAUTHENTICATED,
-                "UNAUTHENTICATED [GRAPH_SUSPECT]: x",
-                "GraphTransportError",
-                "permission",
-            ),
-            (grpc.StatusCode.INTERNAL, "INTERNAL [GRAPH_SUSPECT]: x", "GraphTransportError", "service_failure"),
-            (grpc.StatusCode.INVALID_ARGUMENT, "x", "GraphInvalidRequestError", "invalid_input"),
-            (grpc.StatusCode.UNIMPLEMENTED, "x", "GraphUnsupportedError", "unsupported"),
+            (grpc.StatusCode.UNAVAILABLE, "unavailable"),
+            (grpc.StatusCode.UNAUTHENTICATED, "permission"),
+            (grpc.StatusCode.INTERNAL, "service_failure"),
+            (grpc.StatusCode.INVALID_ARGUMENT, "invalid_input"),
+            (grpc.StatusCode.UNIMPLEMENTED, "unsupported"),
         ],
     )
-    async def test_a_known_failure_warns_once_with_the_session_ids(
-        self,
-        peer: Peer,
-        caplog: pytest.LogCaptureFixture,
-        code: grpc.StatusCode,
-        logged: str,
-        error_type: str,
-        family: str,
+    async def test_a_failed_call_is_told_once_above_info_and_ends_the_tool_with_its_family(
+        self, peer: Peer, caplog: pytest.LogCaptureFixture, code: grpc.StatusCode, family: str
     ) -> None:
         peer.faults.always("GetGraph", GraphFault(code, "GRAPH_SUSPECT", message="x"))
         with KitLog.captured(caplog):
-            Out.refused(await peer.kit.describe(graph_id="g"))
-        assert KitLog.lines(caplog, "GraphTools.") == [("WARNING", f"GraphTools.describe refused: {logged}")]
-        assert self.ids(caplog, "GraphTools.") == [self.IDS]
-        assert KitLog.lines(caplog, "[VALIDATE GRAPH-TOOLKIT-ERROR-FAMILY]") == [
-            ("INFO", f"[VALIDATE GRAPH-TOOLKIT-ERROR-FAMILY] {error_type} -> {family}")
-        ]
+            assert Out.refused(await peer.kit.describe(graph_id="g"))["family"] == family
+        ((level, line),) = KitLog.lines(caplog, "Graph tool ")
+        assert level == "INFO"
+        assert line.startswith("Graph tool describe refused in ")
+        assert f": {family} (" in line
+        assert self.ids(caplog, "Graph tool ") == [self.IDS]
+        warned = [message for level, message in KitLog.lines(caplog) if level in {"WARNING", "ERROR"}]
+        assert warned
+        assert all(message.startswith("gRPC call GraphService.GetGraph failed: ") for message in warned)
 
     async def test_an_unexpected_failure_logs_its_traceback_with_the_session_ids(
         self, caplog: pytest.LogCaptureFixture
@@ -669,20 +663,19 @@ class TestFailureLogs:
         kit = GraphTools(Setup.graph(engine=Broken, error=error), Setup.context())
         with KitLog.captured(caplog):
             Out.refused(await kit.edit("g", add_triples=[TripleIn(subject="a", predicate="p", object="c")]))
-        assert KitLog.lines(caplog, "GraphTools.") == [("ERROR", "GraphTools.edit failed")]
-        (record,) = [r for r in caplog.records if r.getMessage() == "GraphTools.edit failed"]
+        message = "Graph tool edit failed on an unexpected error"
+        assert KitLog.lines(caplog, "Graph tool ") == [("ERROR", message)]
+        (record,) = [r for r in caplog.records if r.getMessage() == message]
         assert record.exc_info is not None
-        assert record.exc_info[1] is error
-        assert self.ids(caplog, "GraphTools.") == [self.IDS]
-        assert KitLog.lines(caplog, "[VALIDATE GRAPH-TOOLKIT-ERROR-FAMILY]") == [
-            ("INFO", "[VALIDATE GRAPH-TOOLKIT-ERROR-FAMILY] RuntimeError -> unavailable")
-        ]
+        assert record.exc_info[2] is error.__traceback__, "the frames are kept"
+        assert "boom" not in str(record.exc_info[1]), "the text of the error can quote the graph"
+        assert self.ids(caplog, "Graph tool ") == [self.IDS]
 
     async def test_without_a_context_no_session_id_is_attached(self, caplog: pytest.LogCaptureFixture) -> None:
         kit = GraphTools(Setup.graph(engine=Broken, error=RuntimeError("boom")))
         with KitLog.captured(caplog):
             Out.refused(await kit.edit("g", add_triples=[TripleIn(subject="a", predicate="p", object="c")]))
-        assert self.ids(caplog, "GraphTools.") == [dict.fromkeys(self.IDS)]
+        assert self.ids(caplog, "Graph tool ") == [dict.fromkeys(self.IDS)]
 
     async def test_a_graph_refusal_is_not_logged_as_a_failure(
         self, peer: Peer, caplog: pytest.LogCaptureFixture
@@ -690,22 +683,21 @@ class TestFailureLogs:
         peer.faults.add("GetGraph", TestServiceReasons.answer("ROLE_DENIED", message="no"))
         with KitLog.captured(caplog):
             assert Out.refused(await peer.kit.describe(graph_id="g"))["family"] == "permission"
-        ((level, line),) = KitLog.lines(caplog, "GraphTools.")
+        ((level, line),) = KitLog.lines(caplog, "Graph tool ")
         assert level == "INFO"
-        assert line.startswith("GraphTools.describe refused in ")
-        assert "'reason': 'ROLE_DENIED'" in line
-        assert self.ids(caplog, "GraphTools.") == [self.IDS]
-        assert KitLog.lines(caplog, "[VALIDATE GRAPH-TOOLKIT-ERROR-FAMILY]") == []
+        assert line.startswith("Graph tool describe refused in ")
+        assert "permission (ROLE_DENIED)" in line
+        assert self.ids(caplog, "Graph tool ") == [self.IDS]
 
     async def test_a_success_is_logged_at_info_with_the_session_ids(
         self, peer: Peer, caplog: pytest.LogCaptureFixture
     ) -> None:
         with KitLog.captured(caplog):
             await peer.kit.describe()
-        ((level, line),) = KitLog.lines(caplog, "GraphTools.")
+        ((level, line),) = KitLog.lines(caplog, "Graph tool ")
         assert level == "INFO"
-        assert line.startswith("GraphTools.describe ok in ")
-        assert self.ids(caplog, "GraphTools.") == [self.IDS]
+        assert line.startswith("Graph tool describe done in ")
+        assert self.ids(caplog, "Graph tool ") == [self.IDS]
 
     @pytest.mark.parametrize(("graph_id", "reason"), [("a/b", "GRAPH_ID_INVALID"), ("g\ud800", "LONE_SURROGATE")])
     async def test_an_input_refusal_is_logged_at_info_and_sends_nothing(
@@ -714,8 +706,8 @@ class TestFailureLogs:
         change = [TripleIn(subject="a", predicate="p", object="c")]
         with KitLog.captured(caplog):
             assert Out.refused(await peer.kit.edit(graph_id, add_triples=change))["reason"] == reason
-        ((level, line),) = KitLog.lines(caplog, "GraphTools.")
+        ((level, line),) = KitLog.lines(caplog, "Graph tool ")
         assert level == "INFO"
-        assert line.startswith("GraphTools.edit refused in ")
-        assert f"'reason': '{reason}'" in line
+        assert line.startswith("Graph tool edit refused in ")
+        assert f"({reason})" in line
         assert peer.faults.attempts == []

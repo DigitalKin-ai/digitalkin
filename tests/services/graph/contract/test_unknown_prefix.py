@@ -5,7 +5,6 @@ query, a gate and every form of SPARQL update (ApplyBatch included); a ``PREFIX`
 any other undeclared prefix is ``UNKNOWN_PREFIX``.
 """
 
-import logging
 from collections.abc import Awaitable, Callable
 from typing import Any
 
@@ -118,8 +117,7 @@ class TestUnknownPrefix:
     """Class, reason, message and hints of the refusal, as the shard words them."""
 
     @pytest.mark.parametrize("name", Entry.NAMES)
-    async def test_refusal_per_entry_point(self, name: str, harness: Harness, caplog: pytest.LogCaptureFixture) -> None:
-        caplog.set_level(logging.INFO, logger="digitalkin")
+    async def test_refusal_per_entry_point(self, name: str, harness: Harness) -> None:
         alice = await harness.caller("alice", "org-a")
         await Entry.graphs(alice)
         with pytest.raises(GraphServiceError) as refused:
@@ -134,14 +132,6 @@ class TestUnknownPrefix:
         )
         if name == "batch_update":
             assert error.batch_item_index == 0
-            if not harness.live:
-                assert Build.logged(caplog, "GRAPH-BATCH-ITEM-MESSAGE") == [
-                    "[VALIDATE GRAPH-BATCH-ITEM-MESSAGE] Batch item 0: The prefix 'ex:' is not defined"
-                ]
-        if not harness.live:
-            assert Build.logged(caplog, "GRAPH-UNKNOWN-PREFIX") == [
-                "[VALIDATE GRAPH-UNKNOWN-PREFIX] undeclared prefix 'ex:'"
-            ]
 
     async def test_the_first_undeclared_prefix_is_named(self, harness: Harness) -> None:
         alice = await harness.caller("alice", "org-a")
@@ -194,34 +184,18 @@ class TestPredeclaredPrefixes:
         await Entry.seed(alice, f"{Entry.TELOS}p")
         await Entry.calls("kg:p", Entry.TELOS_HEAD)[name](alice)
 
-    @pytest.mark.parametrize(
-        ("head", "used"),
-        [("", "kg, rdf"), (Entry.TELOS_HEAD, "rdf"), (f"PREFIX rdf: <{Entry.KG}> PREFIX kg: <{Entry.TELOS}> ", "")],
-    )
-    async def test_the_predeclared_prefixes_a_query_relies_on_are_logged(
-        self, head: str, used: str, harness: Harness, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        harness.skip_live("the in-process engine logs its [VALIDATE] lines")
-        caplog.set_level(logging.INFO, logger="digitalkin")
+    @pytest.mark.parametrize("head", ["", Entry.TELOS_HEAD, f"PREFIX rdf: <{Entry.KG}> PREFIX kg: <{Entry.TELOS}> "])
+    async def test_a_query_relies_on_the_predeclared_prefixes(self, head: str, harness: Harness) -> None:
         alice = await harness.caller("alice", "org-a")
         await Entry.graphs(alice)
         sparql = f"{head}SELECT ?s WHERE {{ ?s rdf:type kg:X }}"
-        await Entry.drain(alice.query(Req.select("g", sparql=sparql, check_only=True)))
-        assert Build.logged(caplog, "GRAPH-PREDECLARED-PREFIXES") == (
-            [f"[VALIDATE GRAPH-PREDECLARED-PREFIXES] {used} used without PREFIX"] if used else []
-        )
+        assert await Entry.drain(alice.query(Req.select("g", sparql=sparql, check_only=True)))
 
-    async def test_the_predeclared_prefixes_an_update_relies_on_are_logged(
-        self, harness: Harness, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        harness.skip_live("the in-process engine logs its [VALIDATE] lines")
-        caplog.set_level(logging.INFO, logger="digitalkin")
+    async def test_an_update_relies_on_the_predeclared_prefixes(self, harness: Harness) -> None:
         alice = await harness.caller("alice", "org-a")
         await Entry.graphs(alice)
-        await Entry.update(f"INSERT DATA {{ <{EX}s> rdf:type kg:X }}")(alice)
-        assert Build.logged(caplog, "GRAPH-PREDECLARED-PREFIXES") == [
-            "[VALIDATE GRAPH-PREDECLARED-PREFIXES] kg, rdf used without PREFIX"
-        ]
+        written = await Entry.update(f"INSERT DATA {{ <{EX}s> rdf:type kg:X }}")(alice)
+        assert written.triples_added == 1
 
     async def test_the_five_prefixes_read_their_namespaces(self, harness: Harness) -> None:
         alice = await harness.caller("alice", "org-a")

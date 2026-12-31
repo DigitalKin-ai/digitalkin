@@ -10,7 +10,6 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from digitalkin.community.agno.toolkits.graph.ontology import OntologyIndex
 from digitalkin.community.agno.toolkits.graph.text import Clip, InvalidInputError, InvalidReason
-from digitalkin.logger import logger
 from digitalkin.services.graph.client import IRI, BlankNode, Term
 from digitalkin.services.graph.client import Literal as RdfLiteral
 from digitalkin.services.graph.xsd import XsdLexical
@@ -171,8 +170,6 @@ class TermMaker:
         try:
             ox.NamedNode(iri)
         except ValueError as error:
-            # TODO(validate): GRAPH-TOOLKIT-IRI-CHECK an invalid IRI is refused before the call
-            logger.info("[VALIDATE GRAPH-TOOLKIT-IRI-CHECK] field %s is not a valid IRI", field)
             msg = f"'{field}' is not a valid IRI ({error})"
             raise InvalidInputError(
                 InvalidReason.INVALID_IRI,
@@ -265,8 +262,6 @@ class TermMaker:
                 datatype = info.range[0]
         if not XsdLexical.valid(text, datatype):
             name = XsdLexical.local(datatype)
-            # TODO(validate): GRAPH-TOOLKIT-XSD the XsdLexical pre-check is stricter: "2026-11-18" is no xsd:dateTime
-            logger.info("[VALIDATE GRAPH-TOOLKIT-XSD] literal of field %s refused as %s", field, name)
             msg = f"'{field}' is not a valid {name} lexical form"
             hint = f"write a {name} value such as {XsdLexical.sample(name)}, or drop the datatype to store text"
             raise InvalidInputError(InvalidReason.LITERAL_FORMAT, field, msg, [hint], value=text)

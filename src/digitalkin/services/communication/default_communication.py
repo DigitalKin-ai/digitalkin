@@ -36,7 +36,6 @@ class DefaultCommunication(CommunicationStrategy):
             setup_version_id: Setup version identifier
         """
         super().__init__(mission_id, setup_id, setup_version_id)
-        logger.debug("Initialized DefaultCommunication (local)")
 
     async def get_module_schemas(  # Default stub implementation; self available for subclass overrides # ruff: ignore[no-self-use]
         self,
@@ -44,7 +43,7 @@ class DefaultCommunication(CommunicationStrategy):
         module_port: int,
         *,
         module_id: str,
-        llm_format: bool = False,
+        llm_format: bool = False,  # ruff: ignore[unused-method-argument]
     ) -> dict[str, dict]:
         """Get module schemas (local implementation returns empty schemas).
 
@@ -57,14 +56,11 @@ class DefaultCommunication(CommunicationStrategy):
         Returns:
             Empty input, output, setup, secret and cost schemas, the keys GrpcCommunication answers.
         """
-        # TODO(validate): LOCAL-SCHEMAS-COST local mode answers an empty "cost" schema like gRPC mode
         logger.debug(
-            "[VALIDATE LOCAL-SCHEMAS-COST] DefaultCommunication.get_module_schemas called for %s "
-            "(%s:%d, llm_format=%s) — returns empty input/output/setup/secret/cost",
+            "Schemas of module %s at %s:%d answered empty: local mode reaches no module",
             module_id,
             module_address,
             module_port,
-            llm_format,
         )
         return {
             "input": {},
@@ -102,13 +98,10 @@ class DefaultCommunication(CommunicationStrategy):
             Nothing.
         """
         logger.debug(
-            "DefaultCommunication.call_module is a local-mode no-op",
-            extra={
-                "module_address": module_address,
-                "module_port": module_port,
-                "setup_id": setup_id,
-                "mission_id": mission_id,
-            },
+            "Call to %s:%d ignored: local mode reaches no module",
+            module_address,
+            module_port,
+            extra={"setup_id": setup_id, "mission_id": mission_id},
         )
         if False:
             yield None

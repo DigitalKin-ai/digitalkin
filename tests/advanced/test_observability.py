@@ -1,8 +1,9 @@
 """What an operator reads in the log while a backend flaps: breaker transitions and failed calls.
 
 Contract: ``CircuitBreaker`` announces each transition of its documented machine (CLOSED → OPEN → HALF_OPEN →
-CLOSED) with the service it protects; ``exec_grpc_query`` warns on every retry, logs the final failure once at
-ERROR — at DEBUG for ``NOT_FOUND``, which callers use as a lookup miss — and never writes a request payload or
+CLOSED) with the service it protects; ``exec_grpc_query`` warns on every retry, logs the final failure once — ERROR
+when the service failed, WARNING when it refused the request, DEBUG for ``NOT_FOUND``, which callers use as a
+lookup miss — and never writes a request payload or
 its metadata to the log.
 
 The records are those of real calls: a ``GrpcClientWrapper`` on a real channel to a ``grpc.aio`` peer that
@@ -88,7 +89,7 @@ class TestBreakerTransitionLog:
     async def test_outage_failed_probe_and_recovery_are_each_announced_once(
         self, fault: FaultServer, clock: ManualClock, caplog: pytest.LogCaptureFixture
     ) -> None:
-        with caplog.at_level(logging.DEBUG, logger="digitalkin"):
+        with caplog.at_level(logging.INFO, logger="digitalkin"):
             for index in range(3):
                 await Journal.failed(fault, b"down-%d" % index, grpc.StatusCode.UNKNOWN)
             for index in range(4):
@@ -102,14 +103,20 @@ class TestBreakerTransitionLog:
             assert await fault.call(b"probe-2") == b"reply:probe-2"
             assert await fault.call(b"after") == b"reply:after"
 
-        service = "Circuit breaker FaultInjectedService: "
-        assert Journal.lines(caplog, "Circuit breaker") == [
-            ("WARNING", service + "CLOSED -> OPEN (3 consecutive failures)"),
-            ("INFO", service + "OPEN -> HALF_OPEN"),
-            ("WARNING", service + "HALF_OPEN -> OPEN (probe failed)"),
-            ("INFO", service + "OPEN -> HALF_OPEN"),
-            ("INFO", service + "HALF_OPEN -> CLOSED (probe succeeded)"),
+        circuit = "Circuit of FaultInjectedService"
+        refused = "calls are refused for at least 30 s"
+        assert Journal.lines(caplog, "Circuit of") == [
+            ("WARNING", f"{circuit} opened after 3 failures in a row: {refused}"),
+            ("INFO", f"{circuit} half-open: the next call tests the service"),
+            ("WARNING", f"{circuit} open again, its test call failed: {refused}"),
+            ("INFO", f"{circuit} half-open: the next call tests the service"),
+            ("INFO", f"{circuit} closed: the service answers again"),
         ]
+        not_sent = Journal.lines(caplog, "not sent")
+        # A call kept back is a failure for the run that made it: visible at the default level, once per method and run
+        # until the service answers. The capture holds info and above.
+        assert [level for level, _ in not_sent] == ["WARNING"]
+        assert all(line.startswith("gRPC call FaultInjectedService.Call not sent: ") for _, line in not_sent)
 
     async def test_failures_interrupted_by_an_answer_announce_nothing(
         self, fault: FaultServer, caplog: pytest.LogCaptureFixture
@@ -120,7 +127,7 @@ class TestBreakerTransitionLog:
                 await Journal.failed(fault, b"down-b-%d" % index, grpc.StatusCode.UNKNOWN)
                 await Journal.failed(fault, b"miss-%d" % index, grpc.StatusCode.NOT_FOUND)
 
-        assert Journal.lines(caplog, "Circuit breaker") == []
+        assert Journal.lines(caplog, "Circuit of") == []
 
     async def test_calls_in_flight_when_the_circuit_opens_do_not_announce_a_second_opening(
         self, fault: FaultServer, caplog: pytest.LogCaptureFixture
@@ -139,10 +146,11 @@ class TestBreakerTransitionLog:
 
         assert [type(outcome) for outcome in outcomes] == [ServerError] * 5
         # The two calls admitted before the opening fail in the old epoch: each is logged as ignored, none reopens.
-        assert Journal.lines(caplog, "Circuit breaker") == [
-            ("WARNING", "Circuit breaker FaultInjectedService: CLOSED -> OPEN (3 consecutive failures)"),
-            ("DEBUG", "Circuit breaker FaultInjectedService: failure of epoch 0 ignored (epoch 1)"),
-            ("DEBUG", "Circuit breaker FaultInjectedService: failure of epoch 0 ignored (epoch 1)"),
+        circuit = "Circuit of FaultInjectedService"
+        assert Journal.lines(caplog, "Circuit of") == [
+            ("WARNING", f"{circuit} opened after 3 failures in a row: calls are refused for at least 30 s"),
+            ("DEBUG", f"{circuit}: late failure ignored, the call predates its current state"),
+            ("DEBUG", f"{circuit}: late failure ignored, the call predates its current state"),
         ]
 
 
@@ -153,7 +161,7 @@ class TestCallFailureLog:
     async def test_retried_call_warns_per_attempt_then_logs_the_final_status_once(
         self, fault: FaultServer, caplog: pytest.LogCaptureFixture
     ) -> None:
-        with caplog.at_level(logging.DEBUG, logger="digitalkin"):
+        with caplog.at_level(logging.INFO, logger="digitalkin"):
             await Journal.failed(
                 fault,
                 b"flap",
@@ -163,11 +171,10 @@ class TestCallFailureLog:
             )
 
         target = "FaultInjectedService.Call"
-        assert Journal.lines(caplog, "gRPC", "circuit-breaker") == [
-            ("WARNING", f"gRPC transient error on {target} [UNAVAILABLE] (attempt 1/3), retrying in 1ms"),
-            ("WARNING", f"gRPC transient error on {target} [DEADLINE_EXCEEDED] (attempt 2/3), retrying in 2ms"),
-            ("WARNING", f"circuit-breaker tick: {target} [INTERNAL]"),
-            ("ERROR", f"gRPC call failed: {target} [INTERNAL] injected INTERNAL (bytes)"),
+        assert Journal.lines(caplog, "gRPC") == [
+            ("WARNING", f"gRPC call {target} failed: [UNAVAILABLE], attempt 1 of 3, retrying in 1 ms"),
+            ("WARNING", f"gRPC call {target} failed: [DEADLINE_EXCEEDED], attempt 2 of 3, retrying in 2 ms"),
+            ("ERROR", f"gRPC call {target} failed: [INTERNAL] injected INTERNAL"),
         ]
 
     async def test_call_that_recovers_on_retry_logs_no_error(
@@ -175,13 +182,13 @@ class TestCallFailureLog:
     ) -> None:
         fault.outcomes[b"flap"] = [grpc.StatusCode.UNAVAILABLE, b"recovered"]
 
-        with caplog.at_level(logging.DEBUG, logger="digitalkin"):
+        with caplog.at_level(logging.INFO, logger="digitalkin"):
             assert await fault.call(b"flap") == b"recovered"
 
-        assert Journal.lines(caplog, "gRPC", "circuit-breaker") == [
+        assert Journal.lines(caplog, "gRPC") == [
             (
                 "WARNING",
-                "gRPC transient error on FaultInjectedService.Call [UNAVAILABLE] (attempt 1/3), retrying in 1ms",
+                "gRPC call FaultInjectedService.Call failed: [UNAVAILABLE], attempt 1 of 3, retrying in 1 ms",
             ),
         ]
 
@@ -192,8 +199,8 @@ class TestCallFailureLog:
             error = await Journal.failed(fault, b"missing", grpc.StatusCode.NOT_FOUND)
 
         assert str(error) == "[gRPC-client:FaultInjectedService.Call] [NOT_FOUND] injected NOT_FOUND"
-        assert Journal.lines(caplog, "gRPC", "circuit-breaker") == [
-            ("DEBUG", "gRPC call failed: FaultInjectedService.Call [NOT_FOUND] injected NOT_FOUND (bytes)"),
+        assert Journal.lines(caplog, "gRPC call FaultInjectedService.Call failed") == [
+            ("DEBUG", "gRPC call FaultInjectedService.Call failed: [NOT_FOUND] injected NOT_FOUND"),
         ]
         assert [record.getMessage() for record in caplog.records if record.levelno >= logging.WARNING] == []
 
@@ -201,14 +208,14 @@ class TestCallFailureLog:
         "code",
         [grpc.StatusCode.INVALID_ARGUMENT, grpc.StatusCode.ALREADY_EXISTS, grpc.StatusCode.FAILED_PRECONDITION],
     )
-    async def test_application_refusal_is_one_error_line_and_no_breaker_tick(
+    async def test_application_refusal_is_one_warning_line(
         self, fault: FaultServer, caplog: pytest.LogCaptureFixture, code: grpc.StatusCode
     ) -> None:
-        with caplog.at_level(logging.DEBUG, logger="digitalkin"):
+        with caplog.at_level(logging.INFO, logger="digitalkin"):
             await Journal.failed(fault, b"refused", code)
 
-        assert Journal.lines(caplog, "gRPC", "circuit-breaker") == [
-            ("ERROR", f"gRPC call failed: FaultInjectedService.Call [{code.name}] injected {code.name} (bytes)"),
+        assert Journal.lines(caplog, "gRPC") == [
+            ("WARNING", f"gRPC call FaultInjectedService.Call failed: [{code.name}] injected {code.name}"),
         ]
 
 

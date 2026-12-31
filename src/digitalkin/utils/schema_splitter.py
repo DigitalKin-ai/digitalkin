@@ -81,13 +81,8 @@ class SchemaSplitter:
                 # Resolve $ref and extract UI properties from the referenced definition
                 def_name = value[8:]
                 if def_name in seen:
-                    # TODO(validate): SCHEMA-SPLIT-SELF-REF a recursive setup/input model (root or nested) publishes its
-                    # schema with its widgets; its uiSchema stops at the reference back to itself
                     logger.debug(
-                        "[VALIDATE SCHEMA-SPLIT-SELF-REF] %s reached again through %s: its ui:* keywords are not "
-                        "repeated below it",
-                        value,
-                        " > ".join(seen),
+                        "Schema definition %s refers to itself: its ui:* keywords are not repeated below it", def_name
                     )
                 elif def_name in defs:
                     cls._extract_ui_properties(defs[def_name], ui_target, defs, (*seen, def_name))
@@ -139,8 +134,6 @@ class SchemaSplitter:
                 if items_ui:
                     ui_target[key] = items_ui
             elif key == "patternProperties" and isinstance(value, dict):
-                # TODO(validate): SCHEMA-SPLIT-ROOT-KEYWORDS no ui:* left under additionalProperties, patternProperties
-                logger.debug("[VALIDATE SCHEMA-SPLIT-ROOT-KEYWORDS] patternProperties stripped of ui:* at the root")
                 cls._strip_ui_properties({key: value}, json_target)
             elif key == "allOf" and isinstance(value, list):
                 json_target["allOf"] = []
@@ -165,10 +158,6 @@ class SchemaSplitter:
                         json_target[key].append(item_json_oneof_anyof)
                         cls._extract_ui_properties(item, item_ui_oneof_anyof, schema_defs)
                     else:
-                        # TODO(validate): SCHEMA-SPLIT-BOOL-SLOT a true/false variant keeps its slot in the ui list
-                        logger.debug(
-                            "[VALIDATE SCHEMA-SPLIT-BOOL-SLOT] %s variant %r keeps an empty ui slot", key, item
-                        )
                         json_target[key].append(item)
                     ui_target[key].append(item_ui_oneof_anyof)
             elif key in {"if", "then", "else"} and isinstance(value, dict):
@@ -184,7 +173,7 @@ class SchemaSplitter:
                 json_target[key] = value
 
     @classmethod
-    def _process_property(  # Complex: recursive property splitting with $ref resolution # ruff: ignore[complex-structure, too-many-branches, too-many-statements]
+    def _process_property(  # Complex: recursive property splitting with $ref resolution # ruff: ignore[complex-structure, too-many-branches]
         cls,
         source: dict[str, Any],
         json_target: dict[str, Any],
@@ -229,9 +218,6 @@ class SchemaSplitter:
                 cls._process_property(value, json_target[key], items_ui, defs_ui)
                 if items_ui:
                     ui_target[key] = items_ui
-                    # TODO(validate): SCHEMA-SPLIT-PROPERTY-SUBSCHEMA a dict[str, Model] field gets the model's ui under
-                    # additionalProperties, with no ui:* left in its JSON schema
-                    logger.debug("[VALIDATE SCHEMA-SPLIT-PROPERTY-SUBSCHEMA] %s below a property: ui %s", key, items_ui)
             elif key == "patternProperties" and isinstance(value, dict):
                 cls._strip_ui_properties({key: value}, json_target)
             elif key in {"if", "then", "else"} and isinstance(value, dict):
@@ -245,9 +231,6 @@ class SchemaSplitter:
                         cls._process_property(item, json_target[key][-1], ui_target, defs_ui)
                     else:
                         json_target[key].append(item)
-                # TODO(validate): SCHEMA-SPLIT-PROPERTY-SUBSCHEMA a field written allOf:[{$ref}] gets its definition's
-                # ui; no ui:* is left under its allOf, if/then/else
-                logger.debug("[VALIDATE SCHEMA-SPLIT-PROPERTY-SUBSCHEMA] allOf below a property: ui %s", ui_target)
             elif key in {"oneOf", "anyOf", "prefixItems"} and isinstance(value, list):
                 json_target[key] = []
                 ui_target[key] = []  # Mirror structure in ui_schema
@@ -256,15 +239,6 @@ class SchemaSplitter:
                     if isinstance(item, dict):
                         json_target[key].append({})
                         cls._process_property(item, json_target[key][-1], ui_target[key][-1], defs_ui)
-                        if ui_target[key][-1]:
-                            # TODO(validate): SCHEMA-SPLIT-VARIANT-UI an inline oneOf/anyOf variant below a property
-                            # keeps its ui:* in the uiSchema
-                            logger.debug(
-                                "[VALIDATE SCHEMA-SPLIT-VARIANT-UI] %s variant %d: ui %s",
-                                key,
-                                len(ui_target[key]) - 1,
-                                ui_target[key][-1],
-                            )
                     else:
                         json_target[key].append(item)
             else:

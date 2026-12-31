@@ -74,7 +74,7 @@ class RedisClient:  # ruff: ignore[too-many-public-methods]
         )
 
         logger.debug(
-            "RedisClient created for %s (default_pool=%d, blocking_pool=%d)",
+            "Redis client created for %s: at most %d connections, plus %d for blocking reads",
             GatewayValidator.mask_redis_url(self.url),
             default_size,
             blocking_size,
@@ -110,15 +110,9 @@ class RedisClient:  # ruff: ignore[too-many-public-methods]
         """
         try:
             await self._client.aclose()
-        except Exception as e:
-            # TODO(validate): REDIS-CLOSE-BOTH-POOLS blocking pool closed even when closing the default pool raises
-            logger.warning(
-                "[VALIDATE REDIS-CLOSE-BOTH-POOLS] Default pool failed to close (%r), closing the blocking pool", e
-            )
-            raise
         finally:
             await self._blocking_client.aclose()
-        logger.debug("RedisClient closed")
+        logger.debug("Redis client closed")
 
     async def hset(self, name: str, mapping: dict[str, str | bytes]) -> int:
         """Set fields in a Redis hash.

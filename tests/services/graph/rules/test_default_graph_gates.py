@@ -168,7 +168,8 @@ class TestBudgets:
         assert {(v.status, v.over_budget, v.elapsed_ms) for v in verdicts} == {
             (graph_enums_pb2.GATE_ERROR, True, 1000.0)
         }
-        assert Logs.validate(caplog, "GRAPH-GATE-BUDGETS") == [
-            f"[VALIDATE GRAPH-GATE-BUDGETS] gate {g.gate_id} took 1000.0 ms, budget 250 ms" for g in bound.rules.gates
+        assert [m for m in caplog.messages if m.startswith("Gate with")] == [
+            f"Gate with sparql_sha256 {v.sparql_sha256} failed closed: it took 1000 ms, over its budget of 250 ms"
+            for v in verdicts
         ]
         assert await bound.head() == (1, 0)

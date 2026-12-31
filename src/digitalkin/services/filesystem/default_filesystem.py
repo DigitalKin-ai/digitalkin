@@ -12,6 +12,7 @@ from agentic_mesh_protocol.filesystem.v1 import filesystem_enums_pb2
 from anyio import Path as AsyncPath
 from typing_extensions import deprecated
 
+from digitalkin.debug_value import DebugValue
 from digitalkin.logger import logger
 from digitalkin.models.services.filesystem import FileType
 from digitalkin.models.services.services import Context
@@ -58,7 +59,7 @@ class DefaultFilesystem(FilesystemStrategy):
         self.db: dict[str, FilesystemRecord] = {}
         # (created, updated) per file id: a FilesystemRecord carries no dates.
         self.times: dict[str, tuple[datetime, datetime]] = {}
-        logger.debug("DefaultFilesystem initialized with temp_root: %s", self.temp_root)
+        logger.debug("Files of mission %s stored under %s", mission_id, self.temp_root)
 
     def _file_path(self, name: str) -> str:
         """Map a file name to its path under the mission directory, creating its folders.
@@ -79,14 +80,8 @@ class DefaultFilesystem(FilesystemStrategy):
         context_dir = os.path.join(self.temp_root, self.mission_id.replace(":", "_"))
         file_path = os.path.join(context_dir, name)
         if not file_path.startswith(context_dir + os.sep) or os.path.normpath(file_path) != file_path:
-            # TODO(validate): FS-LOCAL-NAME-ESCAPE a '..' or absolute file name is refused, nothing is written
-            logger.warning(
-                "[VALIDATE FS-LOCAL-NAME-ESCAPE] refused file name %r: not a path inside %s", name, context_dir
-            )
             msg = f"File name {name!r} is not a path inside the mission directory"
             raise FilesystemServiceError(msg)
-        # TODO(validate): FS-LOCAL-FOLDER-NAME a name holding a folder ('folder1/a.txt') is stored under that folder
-        logger.debug("[VALIDATE FS-LOCAL-FOLDER-NAME] file name %r stored at %s", name, file_path)
         os.makedirs(os.path.dirname(file_path), exist_ok=True)
         return file_path
 
@@ -137,22 +132,10 @@ class DefaultFilesystem(FilesystemStrategy):
         Returns:
             list[FilesystemRecord]: List of files matching the filters
         """
-        logger.debug("Filtering db with filters: %s", filters)
         status = (filters.status or "").upper().removeprefix("FILE_STATUS_")
         created_after, created_before, updated_after, updated_before = (
             None if bound is None else bound.replace(tzinfo=bound.tzinfo or UTC)
             for bound in (filters.created_after, filters.created_before, filters.updated_after, filters.updated_before)
-        )
-        # TODO(validate): FS-LOCAL-CONTEXT a mission or setup context lists and reads the files of that owner only
-        # TODO(validate): FS-LOCAL-STATUS-SPELLING 'archived', 'FILE_STATUS_ARCHIVED' match ARCHIVED
-        # TODO(validate): FS-LOCAL-DATE-FILTER the created/updated date filters exclude files outside their range
-        # TODO(validate): FS-LOCAL-DELETED-HIDDEN a soft-deleted file is listed, read and deleted only by its status
-        logger.debug(
-            "[VALIDATE FS-LOCAL-CONTEXT] [VALIDATE FS-LOCAL-STATUS-SPELLING] [VALIDATE FS-LOCAL-DATE-FILTER] "
-            "[VALIDATE FS-LOCAL-DELETED-HIDDEN] filtering the %s context on status %r and dates %s",
-            filters.context.name,
-            status,
-            (created_after, created_before, updated_after, updated_before),
         )
         return [
             f
@@ -203,18 +186,15 @@ class DefaultFilesystem(FilesystemStrategy):
         total_uploaded = 0
         total_failed = 0
 
-        for file in files:
+        for position, file in enumerate(files, 1):
             try:  # ruff: ignore[too-many-statements-in-try-clause]
                 if not file.content:
-                    # TODO(validate): FS-LOCAL-EMPTY-FILE an empty upload fails locally as on the wire
-                    logger.warning("[VALIDATE FS-LOCAL-EMPTY-FILE] refused the empty file %s", file.name)
                     msg = f"File {file.name} is empty: the filesystem service stores 1 byte or more."
                     raise FilesystemServiceError(msg)  # Intentional: wrap in domain exception for caller # ruff: ignore[raise-within-try]
                 metadata = self._validate_metadata(file)
                 file_path = self._file_path(file.name)
                 if await AsyncPath(file_path).exists() and not file.replace_if_exists:
                     msg = f"File with name {file.name} already exists."
-                    logger.error(msg)
                     raise FilesystemServiceError(msg)  # Intentional: wrap in domain exception for caller # ruff: ignore[raise-within-try]
 
                 await AsyncPath(file_path).write_bytes(file.content)
@@ -223,15 +203,7 @@ class DefaultFilesystem(FilesystemStrategy):
                 if file_id is None:
                     file_id = str(uuid.uuid4())
                 else:
-                    # TODO(validate): FS-LOCAL-REPLACE-ONE-RECORD a replaced file keeps one record, not two
-                    logger.debug(
-                        "[VALIDATE FS-LOCAL-REPLACE-ONE-RECORD] file %s replaced in record %s", file.name, file_id
-                    )
-                if file.visibility is Visibility.UNSPECIFIED:
-                    # TODO(validate): FS-LOCAL-DEFAULT-VISIBILITY a file uploaded without a scope is PRIVATE
-                    logger.debug(
-                        "[VALIDATE FS-LOCAL-DEFAULT-VISIBILITY] file %s uploaded without a scope: PRIVATE", file.name
-                    )
+                    logger.debug("Content of file %s replaced by the upload of a file of the same name", file_id)
                 file_data = FilesystemRecord(
                     id=file_id,
                     # local uploads now stamp the mission context, like the gRPC path
@@ -253,13 +225,21 @@ class DefaultFilesystem(FilesystemStrategy):
                 self.db[file_id] = file_data
                 uploaded_files.append(file_data)
                 total_uploaded += 1
-                # TODO(validate): FS-LOCAL-STATUS-PREFIX local records report FILE_STATUS_* like GrpcFilesystem
-                logger.debug("[VALIDATE FS-LOCAL-STATUS-PREFIX] Uploaded file %s as %s", file_id, file_data.status)
+                logger.debug("File %s stored (%s, %d bytes)", file_id, file_data.content_type, file_data.size_bytes)
             except Exception as e:  # Exception in loop: per-file error isolation in batch upload
-                logger.exception("Error uploading file %s: %s", file.name, e)
                 total_failed += 1
                 if len(files) == 1:
                     raise
+                logger.warning(
+                    "File %d of %d not stored (%s, %d bytes): %s",
+                    position,
+                    len(files),
+                    file.content_type or "no content type",
+                    len(file.content),
+                    type(e).__name__,
+                    extra={"mission_id": self.mission_id},
+                )
+                DebugValue.tell_failure(e)
 
         return uploaded_files, total_uploaded, total_failed
 
@@ -297,13 +277,11 @@ class DefaultFilesystem(FilesystemStrategy):
         """
         self._check_context(filters.context, listing=True)
         if not 1 <= list_size <= 100 or offset < 0:  # Bounds of the protocol # ruff: ignore[magic-value-comparison]
-            # TODO(validate): FS-LOCAL-PAGE-BOUNDS a page outside 1..100 files or a negative offset is refused
-            logger.warning("[VALIDATE FS-LOCAL-PAGE-BOUNDS] refused a page of %d files at offset %d", list_size, offset)
             msg = f"Invalid page: list_size {list_size} (1 to 100), offset {offset} (0 or more)"
             raise FilesystemServiceError(msg)
         first, _, dropped = (order or "").partition(",")
         if dropped:
-            logger.warning("ListFiles orders by %r only, dropped sort keys: %s", first, dropped)
+            logger.warning("Files sorted by %r only, sort keys ignored: %s", first, dropped)
         field, _, direction = first.partition(":")
         fields = ("name", "size_bytes", "created_at", "updated_at")
         if field and field not in fields:
@@ -311,12 +289,9 @@ class DefaultFilesystem(FilesystemStrategy):
             raise FilesystemServiceError(msg)
 
         try:  # ruff: ignore[too-many-statements-in-try-clause]
-            logger.debug("Listing files with filters: %s", filters)
             filtered_files = self._filter_db(filters)
             if field:
                 index = fields.index(field)
-                # TODO(validate): FS-LOCAL-ORDER the order argument sorts the local listing
-                logger.debug("[VALIDATE FS-LOCAL-ORDER] files ordered by %s %s", field, direction or "asc")
                 filtered_files.sort(
                     key=lambda f: (f.name, f.size_bytes, *self.times[f.id])[index],
                     reverse=direction.lower() == "desc",
@@ -324,10 +299,6 @@ class DefaultFilesystem(FilesystemStrategy):
             paginated_files = filtered_files[offset : offset + list_size]
 
             if include_content:
-                # TODO(validate): FS-LOCAL-NO-CACHED-CONTENT a read without content carries none, not stale bytes
-                logger.debug(
-                    "[VALIDATE FS-LOCAL-NO-CACHED-CONTENT] %d listed files read with content", len(paginated_files)
-                )
                 paginated_files = [
                     file.model_copy(update={"content": await AsyncPath(file.storage_uri).read_bytes()})
                     for file in paginated_files
@@ -335,7 +306,6 @@ class DefaultFilesystem(FilesystemStrategy):
 
         except Exception as e:
             msg = f"Error listing files: {e!s}"
-            logger.exception(msg)
             raise FilesystemServiceError(msg) from e
         else:
             return paginated_files, len(filtered_files)
@@ -360,33 +330,23 @@ class DefaultFilesystem(FilesystemStrategy):
         Raises:
             FilesystemServiceError: If there is an error retrieving the file, or the context is refused
         """
-        logger.debug("Getting file with id: %s", file_id)
         file_data = self.db.get(file_id) if file_id else None
         if file_data is None or file_data.visibility is not Visibility.PUBLIC:
             self._check_context(context, listing=False)
             if file_data is not None and not self._in_context(file_data, context):
                 file_data = None
-        elif not self._in_context(file_data, context):
-            # TODO(validate): FS-LOCAL-PUBLIC-ANY-CONTEXT a PUBLIC file is read under any context, as on the wire
-            logger.debug("[VALIDATE FS-LOCAL-PUBLIC-ANY-CONTEXT] PUBLIC file %s read under %s", file_id, context.name)
         try:  # ruff: ignore[too-many-statements-in-try-clause]
             if not file_data or file_data.status == "FILE_STATUS_DELETED":
-                # TODO(validate): FS-LOCAL-DELETED-HIDDEN a soft-deleted file is not found, as on the wire
-                logger.debug("[VALIDATE FS-LOCAL-DELETED-HIDDEN] file %s is absent, soft-deleted or elsewhere", file_id)
                 msg = f"File not found with id {file_id}"
-                logger.error(msg)
                 raise FilesystemServiceError(msg)  # Intentional: wrap in domain exception for caller # ruff: ignore[raise-within-try]
 
             if include_content:
                 file_path = file_data.storage_uri
                 if await AsyncPath(file_path).exists():
-                    # TODO(validate): FS-LOCAL-NO-CACHED-CONTENT a read without content carries none, not stale bytes
-                    logger.debug("[VALIDATE FS-LOCAL-NO-CACHED-CONTENT] file %s read with content on a copy", file_id)
                     file_data = file_data.model_copy(update={"content": await AsyncPath(file_path).read_bytes()})
 
         except Exception as e:
             msg = f"Error getting file: {e!s}"
-            logger.exception(msg)
             raise FilesystemServiceError(msg) from e
         else:
             return file_data
@@ -429,40 +389,27 @@ class DefaultFilesystem(FilesystemStrategy):
         Raises:
             FilesystemServiceError: If there is an error during update, or no change is requested
         """
-        logger.debug("Updating file with id: %s", file_id)
         if status is not None:
             name = status.upper().removeprefix("FILE_STATUS_")
             if name == "UNSPECIFIED" or name not in filesystem_enums_pb2.FileStatus.DESCRIPTOR.values_by_name:
-                # TODO(validate): FS-LOCAL-UNSET-VALUES an UNSPECIFIED or unknown status or type is no change
-                logger.warning(
-                    "[VALIDATE FS-LOCAL-UNSET-VALUES] status %r of file %s ignored: not a change", status, file_id
-                )
+                logger.debug("Status %r ignored in the update of file %s: not a status to set", status, file_id)
                 status = None
             else:
                 status = f"FILE_STATUS_{name}"
         if type is FileType.UNSPECIFIED:
-            logger.warning("[VALIDATE FS-LOCAL-UNSET-VALUES] type %r of file %s ignored: not a change", type, file_id)
+            logger.debug("Type UNSPECIFIED ignored in the update of file %s", file_id)
             type = None  # ruff: ignore[builtin-variable-shadowing]
         if (
             not metadata
             and visibility is Visibility.UNSPECIFIED
             and all(v is None for v in (new_name, content, content_type, type, status))
         ):
-            # TODO(validate): FS-LOCAL-EMPTY-UPDATE an update that changes nothing is refused, as the service does
-            logger.warning("[VALIDATE FS-LOCAL-EMPTY-UPDATE] refused updating the file %s with no change", file_id)
             msg = "At least one of new_name, content, content_type, type, status, visibility or metadata must be set."
             raise FilesystemServiceError(msg)
         if (
             new_name is not None
             and not (len(new_name) in range(1, 256) and re.fullmatch(r"[^.]*([.][^.]+)*[.]?", new_name))
         ) or (content_type is not None and len(content_type) not in range(1, 256)):
-            # TODO(validate): FS-LOCAL-UPDATE-FIELD-RULES an invalid new_name or content_type is refused
-            logger.warning(
-                "[VALIDATE FS-LOCAL-UPDATE-FIELD-RULES] refused updating the file %s: new_name %r, content_type %r",
-                file_id,
-                new_name,
-                content_type,
-            )
             msg = (
                 "new_name must be 1 to 255 characters matching ^[^.]*([.][^.]+)*[.]?$ "
                 "and content_type 1 to 255 characters."
@@ -474,24 +421,15 @@ class DefaultFilesystem(FilesystemStrategy):
             or existing_file.status == "FILE_STATUS_DELETED"
             or not self._in_context(existing_file, context)
         ):
-            # TODO(validate): FS-LOCAL-DELETED-NOT-FOUND a soft-deleted file cannot be updated
-            logger.debug("[VALIDATE FS-LOCAL-DELETED-NOT-FOUND] file %s is absent or soft-deleted", file_id)
             msg = f"File with id {file_id} does not exist."
-            logger.error(msg)
             raise FilesystemServiceError(msg)
         if content is not None and not content:
-            # TODO(validate): FS-LOCAL-EMPTY-FILE an update cannot empty a file, as the service refuses it
-            logger.warning("[VALIDATE FS-LOCAL-EMPTY-FILE] refused emptying the file %s", file_id)
             msg = f"File {file_id} cannot be emptied: the filesystem service stores 1 byte or more."
             raise FilesystemServiceError(msg)
         new_path = None
         if new_name is not None:
             new_path = self._file_path(new_name)
             if new_name != existing_file.name and await AsyncPath(new_path).exists():
-                # TODO(validate): FS-LOCAL-RENAME-TAKEN a rename onto a taken name is refused, both files kept
-                logger.warning(
-                    "[VALIDATE FS-LOCAL-RENAME-TAKEN] refused renaming %s to the taken name %s", file_id, new_name
-                )
                 msg = f"File {new_name} already exists."
                 raise FilesystemServiceError(msg)
 
@@ -512,10 +450,6 @@ class DefaultFilesystem(FilesystemStrategy):
                 changes["content_type"] = content_type
 
             if metadata:
-                # TODO(validate): FS-LOCAL-METADATA-REPLACE new metadata replaces the file's metadata, not merged
-                logger.debug(
-                    "[VALIDATE FS-LOCAL-METADATA-REPLACE] file %s metadata replaced by %d keys", file_id, len(metadata)
-                )
                 changes["metadata"] = dict(metadata)
 
             if status is not None:
@@ -530,17 +464,13 @@ class DefaultFilesystem(FilesystemStrategy):
                 # file_url used to keep pointing at the pre-rename path
                 changes.update(name=new_name, storage_uri=storage_uri, file_url=storage_uri)
 
-            # TODO(validate): FS-LOCAL-FRESH-RECORDS a record handed out earlier is not rewritten by an update
-            logger.debug(
-                "[VALIDATE FS-LOCAL-FRESH-RECORDS] file %s updated in a new record: %s", file_id, sorted(changes)
-            )
+            logger.debug("Fields of file %s updated: %s", file_id, ", ".join(sorted(changes)))
             updated_file = existing_file.model_copy(update=changes)
             self.db[file_id] = updated_file
             self.times[file_id] = (self.times[file_id][0], datetime.now(UTC))
 
         except Exception as e:
             msg = f"Error updating file {file_id}: {e!s}"
-            logger.exception(msg)
             raise FilesystemServiceError(msg) from e
         else:
             return updated_file
@@ -576,10 +506,7 @@ class DefaultFilesystem(FilesystemStrategy):
                 deleting the files
         """
         self._check_context(filters.context, listing=False)
-        logger.debug("Deleting files with filters: %s", filters)
         if not (filters.file_ids or filters.names or filters.prefix):
-            # TODO(validate): FS-LOCAL-DELETE-NEEDS-NAMES a deletion naming no file by ids, names or prefix is refused
-            logger.warning("[VALIDATE FS-LOCAL-DELETE-NEEDS-NAMES] refused a deletion naming no file: %s", filters)
             msg = "A deletion filter must name the files by ids, names or prefix."
             raise FilesystemServiceError(msg)
         results: dict[str, bool] = {}  # id -> success
@@ -590,7 +517,6 @@ class DefaultFilesystem(FilesystemStrategy):
             files_to_delete = [f.id for f in self._filter_db(filters)]
 
             if not files_to_delete:
-                logger.info("No files match the deletion criteria.")
                 return results, total_deleted, total_failed
 
             for file_id in files_to_delete:
@@ -616,13 +542,13 @@ class DefaultFilesystem(FilesystemStrategy):
                         results[file_id] = False
                         total_failed += 1
                 except Exception as e:
-                    logger.exception("Error deleting file %s: %s", file_id, e)
+                    logger.warning("File %s not deleted: %s", file_id, type(e).__name__)
+                    DebugValue.tell_failure(e)
                     results[file_id] = False
                     total_failed += 1
 
         except Exception as e:
             msg = f"Error in delete_files: {e!s}"
-            logger.exception(msg)
             raise FilesystemServiceError(msg) from e
 
         else:

@@ -6,7 +6,6 @@ from typing import TYPE_CHECKING, Any
 
 from digitalkin.community.agno.toolkits.base import DkToolkit
 from digitalkin.grpc_servers.exceptions import PermissionDeniedError
-from digitalkin.logger import logger
 from digitalkin.models.services.knowledge import Citation, Modality
 from digitalkin.services.knowledge.exceptions import KnowledgeServiceError
 
@@ -105,8 +104,7 @@ class KnowledgeTools(DkToolkit):
             citations = await self._knowledge.search(query, sources=sources, limit=limit)
         except ValueError as error:
             return self._fail(str(error), tool="search_knowledge_base")
-        except (KnowledgeServiceError, PermissionDeniedError) as error:
-            logger.warning("KnowledgeTools: search failed: %s", error)
+        except (KnowledgeServiceError, PermissionDeniedError):
             return self._fail("the knowledge base could not be reached", tool="search_knowledge_base")
 
         rows = [self._row(citation) for citation in citations]

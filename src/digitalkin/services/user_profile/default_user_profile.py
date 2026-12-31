@@ -44,17 +44,10 @@ class DefaultUserProfile(UserProfileStrategy):
             A copy of the stored profile plus ``mission_cost``, or None if not found.
         """
         if self.mission_id not in self.db:
-            logger.warning("No user profile found for mission_id: %s", self.mission_id)
+            logger.warning("Mission %s has no user profile", self.mission_id, extra={"mission_id": self.mission_id})
             return None
 
-        profile = {"mission_cost": 0.0, **self.db[self.mission_id]}
-        # TODO(validate): LOCAL-PROFILE-MISSION-COST local mode answers mission_cost next to the profile like gRPC mode
-        logger.debug(
-            "[VALIDATE LOCAL-PROFILE-MISSION-COST] Retrieved user profile for mission_id: %s (mission_cost=%s)",
-            self.mission_id,
-            profile["mission_cost"],
-        )
-        return profile
+        return {"mission_cost": 0.0, **self.db[self.mission_id]}
 
     async def check_resource_access(  # ruff: ignore[no-self-use]
         self,
@@ -81,4 +74,3 @@ class DefaultUserProfile(UserProfileStrategy):
             user_profile_data: Dictionary containing user profile data
         """
         self.db[self.mission_id] = user_profile_data
-        logger.debug("Added user profile for mission_id: %s", self.mission_id)

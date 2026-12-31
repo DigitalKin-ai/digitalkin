@@ -16,6 +16,7 @@ from pydantic import BaseModel, ConfigDict
 from typing_extensions import override
 
 from digitalkin.logger import logger
+from digitalkin.modules.tool_error import ToolError
 
 if TYPE_CHECKING:
     from agno.run.agent import RunOutput
@@ -186,16 +187,10 @@ class StorageDb(AsyncBaseDb):
             The session dicts.
         """
         sessions: list[dict[str, Any]] = []
-        pages = 0
         offset: int | None = 0
         while offset is not None:
             page, offset = await self.storage.list_page(self.sessions_collection, limit=100, offset=offset)
             sessions.extend(record.data.model_dump() for record in page)
-            pages += 1
-        # TODO(validate): SESSION-LISTING-PAST-SHORT-PAGE a session stored after a page of unreadable records is listed
-        logger.info(
-            "[VALIDATE SESSION-LISTING-PAST-SHORT-PAGE] %d session(s) listed from %d page(s)", len(sessions), pages
-        )
         return sessions
 
     # --- Sessions ---
@@ -212,20 +207,12 @@ class StorageDb(AsyncBaseDb):
         """
         try:
             if user_id is not None and await self.get_session(session_id, user_id=user_id, deserialize=False) is None:
-                # TODO(validate): SESSION-DELETE-OWNER a delete scoped to a user spares another user's session
-                logger.info(
-                    "[VALIDATE SESSION-DELETE-OWNER] Session %s not deleted: absent or not owned by user %s",
-                    session_id,
-                    user_id,
-                )
+                logger.debug("Session %s not deleted: it is absent or owned by another user", session_id)
                 return False
-            deleted = await self.storage.remove(self.sessions_collection, session_id)
-        except Exception:
-            logger.exception("Deleting session %s failed", session_id)
+            return await self.storage.remove(self.sessions_collection, session_id)
+        except Exception as error:
+            logger.error("Session %s not deleted", session_id, exc_info=ToolError.redact_exception(error))
             return False
-        # TODO(validate): SESSION-DELETE-RESULT a delete the storage service refused reports False
-        logger.info("[VALIDATE SESSION-DELETE-RESULT] Session %s deleted: %s", session_id, deleted)
-        return deleted
 
     @override
     async def delete_sessions(self, session_ids: list[str], user_id: str | None = None) -> None:
@@ -271,14 +258,6 @@ class StorageDb(AsyncBaseDb):
         if deserialize:
             for run in [run for run in data.get("runs") or [] if run.get("run_id") in self.continued_requests]:
                 data["runs"].remove(run)
-                # TODO(validate): CONTINUE-READS-REQUEST-ONCE a continued run's model call holds the user's request once
-                logger.info(
-                    "[VALIDATE CONTINUE-READS-REQUEST-ONCE] Session %s: kept request %s (%d messages) left out of"
-                    " its continued run's history",
-                    session_id,
-                    run.get("run_id"),
-                    len(run.get("messages") or []),
-                )
         if runs_limit is not None and runs_limit >= 0:
             data["runs"] = (data.get("runs") or [])[-runs_limit:] if runs_limit else []
         if not deserialize:
@@ -286,8 +265,13 @@ class StorageDb(AsyncBaseDb):
         try:
             self._patch_null_fields(data.get("runs") or [])
             return deserialize_session(session_type or SessionType(data.get("session_type") or SessionType.AGENT), data)
-        except Exception:
-            logger.exception("Session %s is stored but cannot be deserialized", session_id)
+        except Exception as error:
+            # Without its text, which can quote the stored conversation.
+            logger.error(
+                "Session %s is stored but cannot be rebuilt",
+                session_id,
+                exc_info=ToolError.bare_exception(error),
+            )
             raise
 
     @override
@@ -343,8 +327,6 @@ class StorageDb(AsyncBaseDb):
             sessions.append(data)
         total = len(sessions)
         if sort_by:
-            # TODO(validate): SESSION-SORT-NULL-FIELD a session whose sort field is null no longer fails the listing
-            logger.info("[VALIDATE SESSION-SORT-NULL-FIELD] %d session(s) sorted on %s", total, sort_by)
             sessions.sort(key=lambda s: s.get(sort_by, 0) or 0, reverse=sort_order == "desc")
         if limit is not None:
             start = (page - 1) * limit if page else 0
@@ -380,14 +362,10 @@ class StorageDb(AsyncBaseDb):
         session["session_data"] = {**(session.get("session_data") or {}), "session_name": session_name}
         session["updated_at"] = int(time.time())
         await self.storage.update(self.sessions_collection, session_id, session)
-        # TODO(validate): SESSION-RENAME-IN-DATA a renamed session reads back with its name in session_data
-        logger.info("[VALIDATE SESSION-RENAME-IN-DATA] Session %s renamed %r", session_id, session_name)
-        # TODO(validate): SESSION-RENAME-OWNER a rename by another user_id finds no session and changes nothing
-        logger.info("[VALIDATE SESSION-RENAME-OWNER] Session %s renamed for user %s", session_id, user_id)
         return deserialize_session(session_type, session) if deserialize else session
 
     @override
-    async def upsert_session(  # ruff: ignore[complex-structure, too-many-branches, too-many-statements]
+    async def upsert_session(  # ruff: ignore[complex-structure, too-many-branches]
         self,
         session: Session,
         deserialize: bool | None = True,
@@ -413,7 +391,7 @@ class StorageDb(AsyncBaseDb):
         data = session.to_dict()
         session_id = data.get("session_id") or session.session_id
         if not session_id:
-            logger.error("upsert_session: session_id is required")
+            logger.error("Agno session not saved: it has no id")
             return None
         data["session_id"] = session_id
         # ``to_dict`` carries no type: without one, the session reads back and is listed as no type.
@@ -443,14 +421,6 @@ class StorageDb(AsyncBaseDb):
                 for run in incoming:
                     position = positions.get(run.get("run_id")) if run.get("run_id") else None
                     if position is None:
-                        if runs and (run.get("created_at") or 0) < (runs[-1].get("created_at") or 0):
-                            # TODO(validate): AGNO-SESSION-RUN-ORDER a run the cap dropped is not replayed out of order
-                            logger.info(
-                                "[VALIDATE AGNO-SESSION-RUN-ORDER] Session %s: run %s is older than the last stored"
-                                " run, put back in creation order",
-                                session_id,
-                                run.get("run_id"),
-                            )
                         runs.append(run)
                     else:
                         runs[position] = run
@@ -459,7 +429,7 @@ class StorageDb(AsyncBaseDb):
                 runs.sort(key=lambda run: run.get("created_at") or 0)
                 if kept:
                     logger.warning(
-                        "Session %s: save carried %d run(s), kept %d stored run(s) it lacked: %s",
+                        "Save of session %s carried %d runs but lacked %d stored ones, which are kept: %s",
                         session_id,
                         len(incoming),
                         len(kept),
@@ -469,12 +439,7 @@ class StorageDb(AsyncBaseDb):
                 done = {
                     f"{run.get('run_id')}:request" for run in incoming if run.get("status") == RunStatus.completed.value
                 }
-                released = [run.get("run_id") for run in runs if run.get("run_id") in done]
-                if released:
-                    runs = [run for run in runs if run.get("run_id") not in done]
-                    # TODO(validate): REQUEST-RELEASED-ON-SAVE a completed run's kept request goes with its own save
-                    logger.info("[VALIDATE REQUEST-RELEASED-ON-SAVE] Session %s: released %s", session_id, released)
-                data["runs"] = runs
+                data["runs"] = runs = [run for run in runs if run.get("run_id") not in done]
                 # An assistant turn with no text and no tool call is dropped from every request anyway.
                 empty = [
                     (run, msg)
@@ -487,13 +452,14 @@ class StorageDb(AsyncBaseDb):
                 ]
                 for run, msg in empty:
                     run["messages"].remove(msg)
-                    logger.info(
-                        "Session %s: empty assistant message %s of run %s not stored",
+                if empty:
+                    logger.debug(
+                        "Empty assistant messages left out of session %s (run, message): %s",
                         session_id,
-                        msg.get("id"),
-                        run.get("run_id"),
+                        [(run.get("run_id"), msg.get("id")) for run, msg in empty],
                     )
                 seen = 0
+                cut: list[tuple[Any, Any, int]] = []
                 for run in reversed(runs):
                     for msg in reversed(run.get("messages") or []):
                         if msg.get("role") != "tool":
@@ -511,37 +477,39 @@ class StorageDb(AsyncBaseDb):
                             f"{content[: self.tool_result_chars]}\n\n"
                             f"[... truncated, original tool result was {len(content)} chars]"
                         )
-                        logger.info(
-                            "Session %s: old tool result %s (%s) cut from %d to %d chars",
-                            session_id,
-                            msg.get("tool_call_id"),
-                            msg.get("tool_name"),
-                            len(content),
-                            self.tool_result_chars,
-                        )
+                        cut.append((msg.get("tool_call_id"), msg.get("tool_name"), len(content)))
+                if cut:
+                    logger.debug(
+                        "Old tool results of session %s cut to %d characters (call, tool, original length): %s",
+                        session_id,
+                        self.tool_result_chars,
+                        cut,
+                    )
                 size = self._fit(session_id, data)
                 try:
                     await self.storage.upsert(self.sessions_collection, session_id, data)
-                except Exception:
-                    logger.exception("Writing session %s (%d bytes) failed", session_id, size)
+                except Exception as error:
+                    logger.error(
+                        "Session %s not saved: writing its %d bytes failed",
+                        session_id,
+                        size,
+                        exc_info=ToolError.bare_exception(error),
+                    )
                     return None
-        except Exception:
-            logger.exception("Writing session %s failed", session_id)
+        except Exception as error:
+            logger.error(
+                "Session %s not saved: reading or merging the stored one failed",
+                session_id,
+                exc_info=ToolError.bare_exception(error),
+            )
             return None
-        # TODO(validate): SESSION-TYPE-STORED a saved session reads back and is listed under its own type
-        logger.info(
-            "[VALIDATE SESSION-TYPE-STORED] Session %s saved as %s with %d runs",
-            session_id,
-            data["session_type"],
-            len(data["runs"]),
-        )
         return session if deserialize else data
 
     def _fit(self, session_id: str, data: dict[str, Any]) -> int:
         """Drop the oldest runs of a session until it fits ``max_session_bytes``; never the newest run.
 
         The size is measured as the storage service measures a payload, UTF-8 bytes of compact
-        JSON. Each dropped run is logged with its id and size.
+        JSON. The dropped runs are logged with their ids and sizes.
 
         Args:
             session_id: The session about to be written.
@@ -552,17 +520,18 @@ class StorageDb(AsyncBaseDb):
         """
         runs = data.get("runs") or []
         size = len(json.dumps(data, separators=(",", ":"), ensure_ascii=False, default=str).encode())
+        dropped: list[tuple[Any, int]] = []
         while size > self.max_session_bytes and len(runs) > 1:
             run = runs.pop(0)
             run_size = len(json.dumps(run, separators=(",", ":"), ensure_ascii=False, default=str).encode()) + 1
             size -= run_size
-            # TODO(validate): AGNO-SESSION-CAP a session over the record cap drops its oldest runs and is still saved
+            dropped.append((run.get("run_id"), run_size))
+        if dropped:
             logger.warning(
-                "[VALIDATE AGNO-SESSION-CAP] Session %s over %d bytes: oldest run %s (%d bytes) dropped",
+                "Session %s is over %d bytes, its oldest runs are dropped (run, bytes): %s",
                 session_id,
                 self.max_session_bytes,
-                run.get("run_id"),
-                run_size,
+                dropped,
             )
         return size
 
@@ -603,16 +572,22 @@ class StorageDb(AsyncBaseDb):
                 real = str(run.get("run_id")).removesuffix(":request")
                 done = RunStatus.completed.value
                 if any(r.get("run_id") == real and r.get("status") == done for r in data.get("runs") or []):
-                    logger.info("Session %s: run %s already saved as completed, request not kept", session_id, real)
+                    logger.debug(
+                        "Request of run %s not kept in session %s: the run is already saved as completed",
+                        real,
+                        session_id,
+                    )
                     return
                 data["runs"] = [*(data.get("runs") or []), run]
                 self._fit(session_id, data)
                 await self.storage.upsert(self.sessions_collection, session_id, data)
-        except Exception:
-            logger.exception("Session %s: keeping the request %s failed", session_id, run.get("run_id"))
-            return
-        # TODO(validate): KEPT-REQUEST a run cut (timeout, cancel, crash) or left paused keeps its request
-        logger.info("[VALIDATE KEPT-REQUEST] Session %s: request %s kept", session_id, run.get("run_id"))
+        except Exception as error:
+            logger.error(
+                "Request %s not kept in session %s: it is lost if its run does not complete",
+                run.get("run_id"),
+                session_id,
+                exc_info=ToolError.bare_exception(error),
+            )
 
     # --- Compaction ---
     async def get_compaction_record(self, session_id: str) -> dict[str, Any] | None:
@@ -644,8 +619,12 @@ class StorageDb(AsyncBaseDb):
         """
         try:
             await self.storage.upsert(self.compactions_collection, session_id, {**record, "session_id": session_id})
-        except Exception:
-            logger.warning("Writing the compaction record of session %s failed", session_id, exc_info=True)
+        except Exception as error:
+            logger.warning(
+                "Compaction record of session %s not saved: its update is lost",
+                session_id,
+                exc_info=ToolError.bare_exception(error),
+            )
             return False
         return True
 
@@ -739,8 +718,13 @@ class StorageDb(AsyncBaseDb):
             if not deserialize:
                 return runs, total
             return [self._deserialize_run(run) for run in runs]
-        except Exception:
-            logger.exception("Listing runs failed")
+        except Exception as error:
+            # Without its text, which can quote the stored conversation.
+            logger.error(
+                "Agno runs not listed, an empty list is returned (session %s)",
+                session_id,
+                exc_info=ToolError.bare_exception(error),
+            )
             return [] if deserialize else ([], 0)
 
     # --- Surfaces without a collection (see the class docstring) ---

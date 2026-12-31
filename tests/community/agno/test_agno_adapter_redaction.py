@@ -18,6 +18,7 @@ from digitalkin.models.events import RunErrorCode, RunErrorEvent, SubagentErrorE
 from digitalkin.modules.tool_error import ToolError
 from tests.community.agno.agno_adapter_events import ScriptedModel, Speaker
 from tests.mixins.agui_harness import Contexts, Wire
+from tests.written_log import WrittenLog
 
 pytestmark = [pytest.mark.comp_community, pytest.mark.security]
 
@@ -37,6 +38,7 @@ class _Logs(logging.Handler):
 
     def __init__(self) -> None:
         super().__init__(level=logging.DEBUG)
+        self.addFilter(WrittenLog.hides_content)
         self.messages: list[str] = []
 
     def emit(self, record: logging.LogRecord) -> None:
@@ -114,7 +116,7 @@ class TestToolFailureText:
 
 
 class TestProviderFailureText:
-    """A provider's failure text reaches RUN_ERROR, SUBAGENT_ERROR and the log redacted; its code is read raw."""
+    """A provider's failure text reaches RUN_ERROR and SUBAGENT_ERROR redacted, the log never; its code is read raw."""
 
     @pytest.mark.parametrize(
         ("text", "code"),
@@ -134,7 +136,7 @@ class TestProviderFailureText:
         ],
         ids=["key-in-url-and-field", "mask-over-the-cause"],
     )
-    async def test_a_provider_error_quoting_a_key_reaches_the_front_and_the_log_redacted(
+    async def test_a_provider_error_quoting_a_key_reaches_the_front_redacted_and_the_log_by_its_code(
         self, logs: _Logs, text: str, code: RunErrorCode
     ) -> None:
         lead = Speaker("r1", name="Ada", ident="ada")
@@ -157,13 +159,9 @@ class TestProviderFailureText:
         assert (run_failed.content, run_failed.error_type) == (ToolError.redact(text), code)
         assert "S3CR3T" not in json.dumps(wire.frames)
         assert [message for message in logs.messages if "S3CR3T" in message] == []
-        masked = [message for message in logs.messages if "[VALIDATE AGNO-RUN-ERROR-REDACT]" in message]
-        size = len(ToolError.redact(text))
-        assert masked == [
-            f"[VALIDATE AGNO-RUN-ERROR-REDACT] run {run} failure text masked ({size} chars)" for run in ("m1", "r1")
-        ]
+        assert f"Agno run r1 failed on model_provider_error, reported as {code.value}" in logs.messages
 
-    def test_an_unmapped_failure_is_logged_with_its_redacted_text(self, logs: _Logs) -> None:
+    def test_an_unmapped_failure_is_sent_redacted_and_logged_without_its_text(self, logs: _Logs) -> None:
         lead = Speaker("r1", name="Ada", ident="ada")
         adapter = AgnoStreamAdapter()
         adapter.to_digitalkin_events(lead.started())
@@ -172,12 +170,11 @@ class TestProviderFailureText:
 
         assert isinstance(failed, RunErrorEvent)
         assert failed.content == "bad config: api_key=<redacted>"
-        assert "[VALIDATE RUN-ERROR-CODE-UNMAPPED] ValueError: bad config: api_key=<redacted>" in logs.messages
-        assert [message for message in logs.messages if "S3CR3T" in message] == []
+        assert [message for message in logs.messages if "bad config" in message] == []
 
 
 class TestContentStaysOutOfTheLog:
-    def test_a_repeated_reasoning_step_logs_lengths_not_the_reasoning(self, logs: _Logs) -> None:
+    def test_a_repeated_reasoning_step_stays_out_of_the_log(self, logs: _Logs) -> None:
         lead = Speaker("r1", name="Ada", ident="ada")
         adapter = AgnoStreamAdapter()
         adapter.to_digitalkin_events(lead.started())
@@ -185,12 +182,9 @@ class TestContentStaysOutOfTheLog:
         adapter.to_digitalkin_events(lead.reasoning_step("PRIVATE plan. "))
         adapter.to_digitalkin_events(lead.reasoning_step("PRIVATE plan. PRIVATE next."))
 
-        cut = [message for message in logs.messages if "[VALIDATE AGNO-REASONING-STEP-DELTA]" in message]
-        assert len(cut) == 1
-        assert cut[0].endswith("step repeats, cut 14 of 27 chars")
         assert [message for message in logs.messages if "PRIVATE" in message] == []
 
-    def test_a_held_delegation_logs_its_call_and_result_length_not_the_answer(self, logs: _Logs) -> None:
+    def test_the_answer_of_a_held_delegation_stays_out_of_the_log(self, logs: _Logs) -> None:
         team = Speaker("t1", name="Crew", ident="crew", team=True)
         member = Speaker("m1", name="Bo", ident="bo", parent="t1")
         marker = "Member 'Bo' requires human input before continuing."
@@ -209,6 +203,4 @@ class TestContentStaysOutOfTheLog:
         for agno_event in (member.continued(), member.content("PRIVATE sunny"), member.completed("PRIVATE sunny")):
             adapter.to_digitalkin_events(agno_event)
 
-        held = [message for message in logs.messages if "[VALIDATE AGNO-HELD-DELEGATION-RESULT]" in message]
-        assert held == ["[VALIDATE AGNO-HELD-DELEGATION-RESULT] held delegation d1 closes with a 13-char result"]
         assert [message for message in logs.messages if "PRIVATE" in message] == []

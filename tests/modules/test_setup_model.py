@@ -104,15 +104,14 @@ class TestCleanModelFiltering:
             scopes: list[str] = Field(default_factory=lambda: ["read"], json_schema_extra={"config": True})
             retries: int = Field(default=7, json_schema_extra={"config": True})
 
-        with LogTap.capture() as logs:
-            runtime = await Setup.get_clean_model(config_fields=False, hidden_fields=False)
-            config = await Setup.get_clean_model(config_fields=True, hidden_fields=False)
-            await Setup.get_clean_model(config_fields=True, hidden_fields=True)
+        runtime = await Setup.get_clean_model(config_fields=False, hidden_fields=False)
+        config = await Setup.get_clean_model(config_fields=True, hidden_fields=False)
+        whole = await Setup.get_clean_model(config_fields=True, hidden_fields=True)
 
-        assert logs.at(logging.DEBUG, "[VALIDATE SETUP-CLEAN-ON-CLASS]") == [
-            "[VALIDATE SETUP-CLEAN-ON-CLASS] Setup clean model hides ['resolved_tools', 'retries', 'scopes', 'token']",
-            "[VALIDATE SETUP-CLEAN-ON-CLASS] Setup clean model hides ['resolved_tools']",
-            "[VALIDATE SETUP-CLEAN-ON-CLASS] Setup clean model hides []",
+        assert [sorted(model.model_json_schema()["properties"]) for model in (runtime, config, whole)] == [
+            ["name"],
+            ["name", "retries", "scopes", "token"],
+            ["name", "resolved_tools", "retries", "scopes", "token"],
         ]
         first, second = runtime(name="a"), runtime(name="b")
         assert (first.token, first.scopes, first.retries) == (None, ["read"], 7)
@@ -606,9 +605,9 @@ class TestDynamicRefresh:
         }
         assert good.calls == 1
         assert forced(broken="anything").broken == "anything"
-        assert sorted(logs.at(logging.WARNING, "Failed to resolve")) == [
-            "Failed to resolve 'enum' for field 'broken': provider down",
-            "Failed to resolve 'enum' for field 'half': provider down",
+        assert sorted(logs.at(logging.WARNING, "Dynamic values")) == [
+            "Dynamic values of setup field broken could not be resolved: enum (RuntimeError)",
+            "Dynamic values of setup field half could not be resolved: enum (RuntimeError)",
         ]
 
     async def test_a_fetched_value_replaces_the_placeholder_declared_under_the_same_key(self) -> None:

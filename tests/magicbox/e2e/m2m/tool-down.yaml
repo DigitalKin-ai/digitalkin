@@ -1,6 +1,6 @@
 # Un outil en panne ne fait pas tomber le kin : il le dit, et l'outil resert dès qu'il est revenu.
 #
-# SDK : GrpcCommunication.call_module (`[m2m] StartStream failed` / `call_module_failed`), disjoncteur par cible (5 échecs,
+# SDK : GrpcCommunication.call_module (« Call to … failed after … »), disjoncteur par cible (5 échecs,
 #       30 s) ; l'échec est rendu au modèle comme résultat d'outil, jamais comme erreur du run.
 id: m2m.tool-down
 title: Outil arrêté — le kin finit sa réponse, puis l'outil remarche dans la même conversation
@@ -31,7 +31,7 @@ cases:
           - { path: '$.event_types', last: RUN_FINISHED }
       - kind: logs
         services: ['repo:archetype-ada']
-        match: '\[m2m\] (StartStream failed|call_module_failed|breaker)'
+        match: 'Call to .+ failed after '
         since: case
       - kind: db
         vars: { mission: '{{ saved.mission }}' }

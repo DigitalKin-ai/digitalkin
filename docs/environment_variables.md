@@ -128,7 +128,7 @@ unit, what it governs, what happens when the limit is reached, and the class and
 | `CLIENT_BACKOFF_BASE_MS` | `50.0` | ≥ 0 | ms | wait before retry *i*: base × 2^*i* | — | `ClientSettings` · `backoff_base_ms` |
 | `CLIENT_TIMEOUT` | `30.0` | ≥ 0 | s | deadline of each attempt; a retry gets a fresh one, so one call can last about 3 × 30 s | `DEADLINE_EXCEEDED`, retried | `ClientSettings` · `timeout` |
 | `CLIENT_UPLOAD_TIMEOUT` | `300.0` | > 0 | s | deadline of one `UploadFiles` call (up to 100 files), never resent | first call: `FilesystemServiceError`; later call: its files counted failed | `ClientSettings` · `upload_timeout` |
-| `CLIENT_COST_FLUSH_TIMEOUT` | `10.0` | ≥ 0 | s | time `stop()` spends resending parked costs before `stream.end`, and `close()` after it | `[VALIDATE COST-FLUSH-BUDGET]`; the rest stays parked | `ClientSettings` · `cost_flush_timeout` |
+| `CLIENT_COST_FLUSH_TIMEOUT` | `10.0` | ≥ 0 | s | time `stop()` spends resending parked costs before `stream.end`, and `close()` after it | warning "Resend of the parked costs stopped after …"; the rest stays parked | `ClientSettings` · `cost_flush_timeout` |
 
 `ClientChannelSettings` (`models/settings/client/channel.py`, prefix `CLIENT_CHANNEL_`, nested delimiter `__`).
 
@@ -192,7 +192,7 @@ while `CLIENT_GRPC_OPTIONS_ENABLE_RETRIES` is `false`.
 | `SERVICE_MODE` | `remote` | `remote`, `local` | — | gRPC strategies or in-process `Default*` stubs (deprecated, `DefaultGraph` and `DefaultIdentity` excepted: a `DeprecationWarning` when built); the `-d/--dev-mode` flag wins | — | `ModuleSettings` · `services_mode` |
 | `DIGITALKIN_MODULE_TIMEZONE` | `Europe/Paris` | IANA name | — | timezone of session timestamps | unknown name: every task's context fails at run time, not at boot | `ModuleSettings` · `timezone` |
 | `DIGITALKIN_MODULE_TOOL_RESOLVE_TIMEOUT` | `10.0` | — | s | per-tool resolution deadline | past it: the tool is left out, logged | `ModuleSettings` · `tool_resolve_timeout` |
-| `DIGITALKIN_MODULE_FILE_HISTORY_FLUSH_THRESHOLD` | `10` | — | entries | dirty file-history entries that trigger a flush | reached: flush, `[VALIDATE FILE-HISTORY-ENTRY-THRESHOLD]` | `ModuleSettings` · `file_history_flush_threshold` |
+| `DIGITALKIN_MODULE_FILE_HISTORY_FLUSH_THRESHOLD` | `10` | — | entries | dirty file-history entries that trigger a flush | reached: flush | `ModuleSettings` · `file_history_flush_threshold` |
 | `DIGITALKIN_MODULE_HEARTBEAT_INTERVAL_S` | `30.0` | > 0 | s | silence after which a run writes a liveness frame, from the start of `ModuleRunner.run` (setup, preload and slot wait included): `stream.heartbeat`, or an AG-UI `STATE_DELTA` once a run is open; keep it below the gateway idle timeouts | — | `ModuleSettings` · `heartbeat_interval_s` |
 
 `ProfilingSettings` (`models/settings/profiling.py`, prefix `DIGITALKIN_`).
@@ -278,7 +278,7 @@ composes `stream`, `queue`, `m2m` and `dial_reconnect`.
 |---|---|---|---|---|---|---|
 | `DIGITALKIN_M2M_CALL_TTL_S` | `300.0` | — | s | lease of a call, renewed by every output the caller reads | lapsed: the sweeper ends the call and counts a breaker failure; the caller's next read raises `RuntimeError` "reaped past its TTL before stream.end" and cancels the target | `GatewayM2MSettings` · `call_ttl_s` |
 | `DIGITALKIN_M2M_CALL_SWEEPER_INTERVAL_S` | `30.0` | — | s | sweep period | — | `GatewayM2MSettings` · `call_sweeper_interval_s` |
-| `DIGITALKIN_M2M_CALL_TIMEOUT_S` | `120.0` | — | s | per-output deadline; also how long a full output queue holds the producer | `M2MCallTimeout`, the target is cancelled; full queue: the output is dropped, `[VALIDATE M2M-DROP-BY-SIZE]` | `GatewayM2MSettings` · `call_timeout_s` |
+| `DIGITALKIN_M2M_CALL_TIMEOUT_S` | `120.0` | — | s | per-output deadline; also how long a full output queue holds the producer | `M2MCallTimeout`, the target is cancelled; full queue: the output is dropped, warning "Output of `<target>` dropped, …" | `GatewayM2MSettings` · `call_timeout_s` |
 | `DIGITALKIN_M2M_CALL_RESUME_GRACE_S` | `10.0` | ≥ 0 | s | wait for the target's `stream.resume` after a cut dial-back; keep below `CALL_TIMEOUT_S` | `RuntimeError` "cut and not resumed before stream.end", the target is cancelled | `GatewayM2MSettings` · `call_resume_grace_s` |
 | `DIGITALKIN_M2M_CALL_MAX_CONCURRENT` | `200` | > 0 | calls | in-flight outbound calls per process | waits `CALL_ACQUIRE_TIMEOUT_S` | `GatewayM2MSettings` · `call_max_concurrent` |
 | `DIGITALKIN_M2M_CALL_ACQUIRE_TIMEOUT_S` | `30.0` | — | s | wait for a call slot | `M2MAtCapacityError` | `GatewayM2MSettings` · `call_acquire_timeout_s` |
@@ -304,7 +304,7 @@ composes `stream`, `queue`, `m2m` and `dial_reconnect`.
 
 | Variable | Default | Bounds | Unit | Governs | At the bound | Source |
 |---|---|---|---|---|---|---|
-| `DIGITALKIN_JOB_MANAGER_CONFIG_SETUP_TIMEOUT` | `30.0` | — | s | `ConfigSetupModule` answer deadline | the answer is `DEADLINE_EXCEEDED`, `[VALIDATE CONFIG-SETUP-TIMEOUT]` | `JobManagerSettings` · `config_setup_timeout` |
+| `DIGITALKIN_JOB_MANAGER_CONFIG_SETUP_TIMEOUT` | `30.0` | — | s | `ConfigSetupModule` answer deadline | the answer is `DEADLINE_EXCEEDED` | `JobManagerSettings` · `config_setup_timeout` |
 
 ### Logging
 
@@ -313,11 +313,13 @@ composes `stream`, `queue`, `m2m` and `dial_reconnect`.
 
 | Variable | Default | Bounds | Unit | Governs | At the bound | Source |
 |---|---|---|---|---|---|---|
-| `DIGITALKIN_LOG_LEVEL` | `INFO` | level name | — | console level | unknown name: `INFO` | `LoggingSettings` · `level` |
-| `DIGITALKIN_LOG_FILE_LEVEL` | `DEBUG` | level name | — | file handler level | unknown name: `DEBUG` | `LoggingSettings` · `file_level` |
+| `DIGITALKIN_LOG_LEVEL` | `INFO` | level name | — | SDK console level. `DEBUG` prints the content of the runs (messages, prompts, tool calls and results, setups), secrets masked: not for production; see [Debug a run](module_authoring.md#debug-a-run) | unknown name: `INFO`, with a warning. `DEBUG` also warns | `LoggingSettings` · `level` |
+| `DIGITALKIN_LOG_MODULE_LEVEL` | unset | level name | — | module console level; unset: the `level` given to `setup_logger`, else the SDK level | unknown name: as unset, with a warning | `LoggingSettings` · `module_level` |
+| `DIGITALKIN_LOG_LIBS_LEVEL` | unset (`WARNING`) | level name | — | third-party library console level; unset: the library's `additional_loggers` entry in `setup_logger`, else `WARNING`. `DEBUG` and `INFO` can print prompts, tool arguments, documents and provider texts: not for production. Unless this variable is `DEBUG`, the warnings and errors of agno and LiteLLM name an error by its type, status and frames, without its text, and agno's keep only the fixed part of their line; a `DEBUG` entry in `additional_loggers` does not change that. A library can still print other content | unknown name: as unset, with a warning. `DEBUG` also warns | `LoggingSettings` · `libs_level` |
+| `DIGITALKIN_LOG_FORMAT` | `auto` | `auto`, `json`, `text` | — | log format; `auto`: `text` on a terminal, `json` otherwise. `setup_logger(is_production=True)` forces `json` | unknown name: `auto`, with a warning | `LoggingSettings` · `format` |
+| `DIGITALKIN_LOG_FILE_LEVEL` | unset | level name | — | file level of SDK and module records, independent of the console; unset, the file holds what the console shows. `DEBUG` writes the content of the runs to the file: not for production | unknown name: as unset, with a warning. `DEBUG` with a file log also warns, once with the console's | `LoggingSettings` · `file_level` |
 | `DIGITALKIN_LOG_DIR` | `""` | existing directory | — | enables the rotating plain-JSON file log, 10 MiB × 5 backups | empty or missing directory: no file log, silently | `LoggingSettings` · `dir` |
 | `DIGITALKIN_LOG_FILE` | `""` | — | path | file path, read only when `DIGITALKIN_LOG_DIR` is set; empty = `<dir>/<logger name>.log` | alone: enables nothing | `LoggingSettings` · `file` |
-| `RAILWAY_SERVICE_NAME` | unset | any | — | production log format (unprefixed alias) | set, to any value even empty: compact one-line JSON | `LoggingSettings` · `railway_service_name` |
 
 ### Registry, AG-UI and the services_manager toolkit
 
@@ -325,7 +327,7 @@ composes `stream`, `queue`, `m2m` and `dial_reconnect`.
 
 | Variable | Default | Bounds | Unit | Governs | At the bound | Source |
 |---|---|---|---|---|---|---|
-| `DIGITALKIN_REGISTRY_SEARCH_TIMEOUT_S` | `10.0` | — | s | per-call deadline of agent-facing registry searches | the error is logged "(deadline …s)" | `RegistrySettings` · `search_timeout_s` |
+| `DIGITALKIN_REGISTRY_SEARCH_TIMEOUT_S` | `10.0` | — | s | per-call deadline of agent-facing registry searches | the error is logged "gRPC call RegistryService.… failed: [DEADLINE_EXCEEDED] …" | `RegistrySettings` · `search_timeout_s` |
 
 `KnowledgeSettings` (`models/settings/knowledge.py`, prefix `DIGITALKIN_KNOWLEDGE_`).
 
@@ -610,7 +612,7 @@ it configures a provider the module calls (an LLM proxy, a vector store, a traci
 
 | Situation | Pattern | Example |
 |---|---|---|
-| unprefixed or historical name | `validation_alias="NAME"` | `ModuleSettings.services_mode` → `SERVICE_MODE`; `LoggingSettings.railway_service_name` → `RAILWAY_SERVICE_NAME` |
+| unprefixed or historical name | `validation_alias="NAME"` | `ModuleSettings.services_mode` → `SERVICE_MODE` |
 | name built at runtime | pass `_env_prefix` from `__init__`; the generator skips a field whose class has no `env_prefix` and that has no alias, so no template lists it | none in the SDK today (`utils/env_template.py`) |
 | secret | `SecretStr`, rendered in clear only in the templates | `RedisPoolSettings.url` |
 | list, dict, tuple, nested model | the template writes the default as JSON, as pydantic-settings parses it | `X_TAGS='["a","b"]'` |

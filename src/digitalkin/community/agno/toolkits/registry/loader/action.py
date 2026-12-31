@@ -19,9 +19,11 @@ from pydantic import Field
 
 from digitalkin.community.agno.toolkits.connection import ConnectionToolkit
 from digitalkin.community.agno.toolkits.registry.base import BaseAction, BaseActionCtx
+from digitalkin.debug_value import DebugValue
 from digitalkin.grpc_servers.exceptions import PermissionDeniedError, ServerError
 from digitalkin.logger import logger
 from digitalkin.models.services.registry import RegistryModuleType
+from digitalkin.modules.tool_error import ToolError
 from digitalkin.services.knowledge.exceptions import ConnectionToolError, KnowledgeServiceError
 from digitalkin.services.registry.exceptions import RegistryModuleNotFoundError, RegistryServiceError
 
@@ -90,8 +92,6 @@ class LoadAction(BaseAction[LoadActionCtx], ABC):
         """
         schema = handler(core_schema)
         target = handler.resolve_ref_schema(schema)
-        # TODO(validate): LOAD-ACTION-REQUIRED a Kimi kin loads a connection at its first load_manager call
-        logger.debug("[VALIDATE LOAD-ACTION-REQUIRED] %s: action required in the schema", cls.__name__)
         target["required"] = ["action", *target.get("required", ())]
         return schema
 
@@ -187,21 +187,22 @@ class LoadToolAction(LoadAction):
                 module = await registry.discover_by_id(setup.module_id)
         except PermissionDeniedError:
             return LoadOutcome(ok=False, message=f"permission denied: cannot load setup {self.setup_id}")
-        except RegistryModuleNotFoundError as error:
+        except RegistryModuleNotFoundError:
             # discover_by_id raises this on NOT_FOUND (get_setup returns None instead): the setup
             # points at a module the registry no longer knows, which reads as an absent id.
-            logger.warning("LoadToolAction: setup %s points at an unknown module: %s", self.setup_id, error)
+            logger.warning(
+                "Tool setup %s not loaded: the registry does not know its module",
+                self.setup_id,
+                extra=ctx.context.session.current_ids(),
+            )
             return LoadOutcome(ok=False, message=f"could not load setup {self.setup_id}: no setup with that id exists")
         except (RegistryServiceError, ServerError) as error:
             # Any other registry read failure (UNAVAILABLE, INTERNAL, ...) says nothing about the id:
             # answer it apart so the model retries instead of dropping a valid tool. Never let it
             # escape: an uncaught error here crashes the whole module through the HITL runner.
-            # TODO(validate): LOAD-REGISTRY-OUTAGE a registry read failure during a tool load answers
-            # "the registry failed to answer", not "no setup with that id exists"
-            logger.warning(
-                "[VALIDATE LOAD-REGISTRY-OUTAGE] LoadToolAction: registry read failed for setup %s: %s",
-                self.setup_id,
-                error,
+            # The registry service tells the failure with its cause.
+            logger.debug(
+                "Tool setup %s not loaded, the registry did not answer: %s", self.setup_id, type(error).__name__
             )
             return LoadOutcome(
                 ok=False, message=f"could not load setup {self.setup_id}: the registry failed to answer; retry the load"
@@ -227,7 +228,12 @@ class LoadToolAction(LoadAction):
         except PermissionDeniedError:
             return LoadOutcome(ok=False, message=f"permission denied: cannot load setup {self.setup_id}")
         except Exception as error:
-            logger.warning("LoadToolAction: failed to resolve setup %s: %s", self.setup_id, error)
+            logger.warning(
+                "Tool setup %s not loaded: its module could not be resolved",
+                self.setup_id,
+                exc_info=ToolError.bare_exception(error),
+                extra=ctx.context.session.current_ids(),
+            )
             return LoadOutcome(ok=False, message=f"could not load setup {self.setup_id}: resolution failed")
         if info is None:
             return LoadOutcome(ok=False, message=f"could not load setup {self.setup_id}: no setup with that id exists")
@@ -301,8 +307,11 @@ class LoadConnectionAction(LoadAction):
             )
         failed = f"could not load connection {self.connection_id}"
         if ctx.offered_connections is not None and self.connection_id not in ctx.offered_connections:
-            # TODO(validate): CONNECTION-NOT-OFFERED only a connection the run lists is loaded, whatever the id
-            logger.info("[VALIDATE CONNECTION-NOT-OFFERED] %s refused, not offered to this run", self.connection_id)
+            logger.warning(
+                "Connection %s not loaded: it is not offered to this run",
+                self.connection_id,
+                extra=ctx.context.session.current_ids(),
+            )
             return LoadOutcome(
                 ok=False,
                 message=f"{failed}: it is not one of the connections available in this conversation right now",
@@ -310,15 +319,19 @@ class LoadConnectionAction(LoadAction):
         try:
             toolset = await ctx.context.knowledge.get_connection_tools(self.connection_id)
         except (ConnectionToolError, ValueError) as error:
+            logger.warning(
+                "Connection %s not loaded: %s",
+                self.connection_id,
+                error.code if isinstance(error, ConnectionToolError) else type(error).__name__,
+                extra=ctx.context.session.current_ids(),
+            )
+            DebugValue.tell_failure(error)
             return LoadOutcome(ok=False, message=ConnectionToolkit.failure_text(f"{failed}: {error}"))
         except PermissionDeniedError:
             return LoadOutcome(ok=False, message=f"{failed}: permission denied")
         except KnowledgeServiceError as error:
-            logger.warning(
-                "LoadConnectionAction: %s unreachable: %s",
-                self.connection_id,
-                ConnectionToolkit.failure_text(str(error)),
-            )
+            # The knowledge service tells the failure with its cause.
+            logger.debug("Connection %s not loaded: %s", self.connection_id, type(error).__name__)
             return LoadOutcome(ok=False, message=f"{failed}: the connection service is unreachable right now")
         if not toolset.tools:
             return LoadOutcome(
@@ -335,9 +348,8 @@ class LoadConnectionAction(LoadAction):
         notes = ""
         if toolset.instructions:
             if len(toolset.instructions) > 2000:  # ruff: ignore[magic-value-comparison]
-                # TODO(validate): CONNECTION-NOTES-CUT a server's notes take at most 2000 characters of the context
-                logger.info(
-                    "[VALIDATE CONNECTION-NOTES-CUT] %s: notes of %d characters cut to 2000",
+                logger.debug(
+                    "Notes of connection %s cut to 2000 of their %d characters",
                     self.connection_id,
                     len(toolset.instructions),
                 )

@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Any
 from agentic_mesh_protocol.gateway.v1 import gateway_service_pb2, gateway_service_pb2_grpc
 from agentic_mesh_protocol.module.v1 import module_service_pb2, module_service_pb2_grpc
 
+from digitalkin.__version__ import __version__
 from digitalkin.core.task_manager.module_runner import ModuleRunner
 from digitalkin.core.task_manager.redis import RedisClient
 from digitalkin.core.task_manager.redis.redis_signal import SharedRedisListener
@@ -59,7 +60,7 @@ class ModuleServer(BaseServer):
         if get_server_settings().channel.communication_mode == ControlFlow.ASYNC:
             super().__init__(interceptors=[ValidationServerInterceptor(), *(interceptors or ())])
         else:
-            logger.warning("sync server: buf.validate request checks disabled")
+            logger.warning("Requests are not checked against their buf.validate rules: the server is sync")
             super().__init__(interceptors=interceptors)
         self.module_class = module_class
         if client_config is None and EnvManager.services_mode() == ServicesMode.REMOTE:
@@ -82,7 +83,6 @@ class ModuleServer(BaseServer):
             msg = "Server must be created before registering servicers"
             raise RuntimeError(msg)
 
-        logger.debug("Registering module servicer for %s", self.module_class.__name__)
         self.module_servicer = ModuleServicer(self.module_class)
         self.register_servicer(
             self.module_servicer,
@@ -96,7 +96,6 @@ class ModuleServer(BaseServer):
         if self.client_config is not None:
             self.module_servicer.setup.__post_init__(self.client_config)
 
-        logger.debug("Registered Module servicer")
         self._register_gateway_servicer()
 
     def _register_gateway_servicer(self) -> None:
@@ -153,6 +152,10 @@ class ModuleServer(BaseServer):
             scope: ``CacheScope`` value name (e.g. ``SETUP``).
             setup_id: Setup identifier for scoped invalidation; ignored by full-wipe scopes.
         """
+        scoped = scope in {"SETUP", "TOOLS"}
+        if scoped and not setup_id:
+            logger.warning("Cache invalidation ignored: scope %s needs a setup id and none was given", scope)
+            return
         match scope:
             case "ALL":
                 await self._invalidate_all()
@@ -167,9 +170,12 @@ class ModuleServer(BaseServer):
             case "SHARED":
                 await self._invalidate_shared()
             case _:
-                logger.warning("Unknown cache scope: %s", scope)
+                logger.warning("Cache invalidation ignored: unknown scope %s", scope)
                 return
-        logger.info("Cache invalidated: %s setup_id=%s", scope, setup_id or "<all>")
+        if scoped:
+            logger.info("Cache invalidated: %s of setup %s", scope, setup_id)
+        else:
+            logger.info("Cache invalidated: %s", scope)
 
     async def _invalidate_all(self) -> None:
         if self.module_servicer is not None:
@@ -182,17 +188,11 @@ class ModuleServer(BaseServer):
     async def _invalidate_setup(self, setup_id: str = "") -> None:
         if self.module_servicer is None:
             return
-        if not setup_id:
-            logger.warning("SETUP invalidation received without setup_id — skipping (scoped-only policy)")
-            return
         self.module_servicer._setup_cache.pop(setup_id, None)  # ruff: ignore[private-member-access]
         self.module_servicer._setup_inflight.pop(setup_id, None)  # ruff: ignore[private-member-access]
 
     async def _invalidate_tools(self, setup_id: str = "") -> None:
         if self.module_servicer is None:
-            return
-        if not setup_id:
-            logger.warning("TOOLS invalidation received without setup_id — skipping (scoped-only policy)")
             return
         self.module_servicer._tool_cache_by_setup.pop(setup_id, None)  # ruff: ignore[private-member-access]
 
@@ -262,14 +262,6 @@ class ModuleServer(BaseServer):
 
         advertise_address, advertise_port = get_server_settings().channel.advertise_address
 
-        logger.info(
-            "Registering module with registry at %s:%d version=%s module_id=%s",
-            advertise_address,
-            advertise_port,
-            version,
-            module_id,
-        )
-
         result = await self.registry.register(
             module_id=module_id,
             address=advertise_address,
@@ -285,10 +277,11 @@ class ModuleServer(BaseServer):
             raise RuntimeError(msg)
 
         logger.info(
-            "Module registered successfully at %s:%d module_id=%s",
+            "Module %s registered at %s:%d in version %s",
+            result.module_id,
             advertise_address,
             advertise_port,
-            result.module_id,
+            version,
         )
 
     async def start_async(self) -> None:
@@ -297,14 +290,18 @@ class ModuleServer(BaseServer):
         Raises:
             RuntimeError: If module_servicer failed to initialize.
         """
-        logger.info("Starting module server")
+        logger.info(
+            "Module %s %s starting with digitalkin %s",
+            self.module_class.__name__,
+            self.module_class.metadata.get("version", "0.0.0"),
+            __version__,
+        )
         await super().start_async()
 
         if self.module_servicer is None:
             msg = "module_servicer was not initialized during server startup"
             raise RuntimeError(msg)
 
-        logger.debug("debug:start_async job_manager type=%s", type(self.module_servicer.job_manager).__name__)
         await self.module_servicer.job_manager.start()
 
         if self._gateway_servicer is not None:
@@ -330,42 +327,38 @@ class ModuleServer(BaseServer):
             try:
                 module_id = self.module_class.get_module_id()
                 if module_id and module_id != "unknown":
-                    logger.debug("debug:stop_async deregistering module_id=%s", module_id)
                     await self.registry.deregister(module_id)
             except Exception:
-                logger.exception("Failed to deregister from registry")
+                logger.exception("Failed to deregister the module from the registry")
 
-        logger.debug("debug:stop_async stopping gRPC server grace=%s", grace)
+        logger.debug("gRPC server stopping")
         await self._stop_async(grace)
 
         if self.module_servicer is not None:
-            logger.info(
-                "server stopped; cancelling %d running tasks",
-                len(self.module_servicer.job_manager.tasks),
-            )
+            logger.debug("gRPC server stopped, %d tasks still running", len(self.module_servicer.job_manager.tasks))
             try:
                 await self.module_servicer.job_manager.stop()
             except Exception:
-                logger.exception("Failed to stop job manager during shutdown")
+                logger.exception("Failed to stop the job manager")
 
         if self._gateway_servicer is not None:
             try:
                 await self._gateway_servicer.stop()
             except Exception:
-                logger.exception("Failed to stop gateway servicer")
+                logger.exception("Failed to stop the gateway")
 
         if self.module_servicer is not None:
             try:
                 await self.module_servicer.shutdown()
             except Exception:
-                logger.exception("Failed to shutdown module servicer resources")
+                logger.exception("Failed to release the module's resources")
 
         if self._gateway_redis_client is not None:
             # This server created the gateway's Redis client, so it closes it; the gateway only borrows.
             try:
                 await self._gateway_redis_client.close()
             except Exception:
-                logger.exception("Failed to close gateway Redis client")
+                logger.exception("Failed to close the gateway's Redis client")
 
         self.module_class.clear_shared()
 
@@ -373,8 +366,8 @@ class ModuleServer(BaseServer):
             try:
                 await self.registry.close()
             except Exception:
-                logger.exception("Failed to close registry")
+                logger.exception("Failed to close the registry client")
 
         await GrpcClientWrapper.close_all_cached_channels()
         self.server = None
-        logger.debug("Module server stopped")
+        logger.info("Module server stopped")

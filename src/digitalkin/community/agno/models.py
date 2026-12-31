@@ -83,11 +83,10 @@ class AgUiStreamInput(DataTrigger):
                 )
                 if not payload and not url:
                     logger.warning(
-                        "message %s: binary part dropped, no url or data (id=%s, filename=%s, mime=%s)",
-                        message.get("id"),
+                        "Attachment %s (%s) dropped from message %s: it has neither a url nor data",
                         file_id,
-                        filename,
                         mime,
+                        message.get("id"),
                     )
                     continue
                 metadata = {key: value for key, value in (("fileId", file_id), ("filename", filename)) if value}
@@ -98,15 +97,6 @@ class AgUiStreamInput(DataTrigger):
                     "source": {"type": "data" if payload else "url", "value": payload or url, "mimeType": mime},
                     **({"metadata": metadata} if metadata else {}),
                 })
-                logger.info(
-                    "message %s: binary part upgraded to %s (%s source, id=%s, filename=%s, mime=%s)",
-                    message.get("id"),
-                    parts[-1]["type"],
-                    parts[-1]["source"]["type"],
-                    file_id,
-                    filename,
-                    mime,
-                )
             message["content"] = parts
         return data
 
@@ -219,13 +209,6 @@ class ToolCallMetadata(BaseModel):
         metadata = output.get("metadata")
         if not metadata or not isinstance(metadata, dict):
             return None
-
-        if "api_calls_made" not in metadata:
-            # TODO(validate): TOOL-COST-NO-CALL-COUNT a tool metadata with neither api_calls_made nor
-            # cost_estimate_usd gives cost_tracked false and tool_metadata.api_calls_made 0
-            logger.info(
-                "[VALIDATE TOOL-COST-NO-CALL-COUNT] Tool metadata has no api_calls_made, counted as 0: %s", metadata
-            )
 
         try:
             return ToolOutputMetadata(

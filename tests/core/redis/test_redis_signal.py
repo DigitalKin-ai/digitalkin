@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import time
 from typing import TYPE_CHECKING, Any
 
@@ -241,14 +242,32 @@ class TestDispatchRouting:
             ]
 
         assert verdicts == [False, False, False, False]
-        skipped = [r for r in caplog.records if "dispatch_skipped" in r.getMessage()]
-        assert [(r.levelname, r.getMessage()) for r in skipped] == [
-            ("DEBUG", f"[signal] dispatch_skipped: action=cancel reason=not_local task_id={task_id}")
+        skipped = [r for r in caplog.records if "ignored" in r.getMessage()]
+        assert [(r.levelname, r.getMessage(), r.task_id) for r in skipped] == [  # type: ignore[attr-defined]
+            ("DEBUG", "Signal cancel ignored: the task does not run here", task_id)
             for task_id in ("elsewhere", "elsewhere", "t", "t10")
         ]
         assert rig.listener._last_seen == {}, "foreign task ids must not accumulate in the dedup table"
         assert rig.counters("received", "deduped") == (4, 0)
         assert rig.state() == {"t1": (False, "", 0)}
+
+    async def test_the_latency_is_logged_only_when_the_sender_gave_its_time(
+        self, rig: Rig, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """The SDK's own cancels carry no ``published_at_ns``: no figure is made up for them."""
+        rig.run("own", "gateway")
+        sent = time.time_ns() - 2_000_000_000
+
+        with caplog.at_level(logging.DEBUG, logger="digitalkin"):
+            rig.send("own", {"action": "cancel"})
+            rig.send("gateway", {"action": "cancel", "published_at_ns": sent})
+            rig.send("_global_", {"action": "invalidate_setup", "setup_id": "setups:1"})
+            rig.send("_global_", {"action": "invalidate_setup", "setup_id": "setups:2", "published_at_ns": sent})
+
+        received = [r.getMessage() for r in caplog.records if "received" in r.getMessage()]
+        assert received[0::2] == ["Signal cancel received", "Signal invalidate_setup received"]
+        assert re.fullmatch(r"Signal cancel received 2\d{3}\.\d\d ms after it was sent", received[1])
+        assert re.fullmatch(r"Signal invalidate_setup received 2\d{3}\.\d\d ms after it was sent", received[3])
 
     async def test_an_audit_action_for_an_unknown_task_is_still_accepted(self, rig: Rig) -> None:
         assert rig.send("unknown", {"action": "ping", "task_id": "unknown"}) is True
@@ -269,16 +288,15 @@ class TestFirstCancelOnly:
             {"action": "cancel", "task_id": "t1", "published_at_ns": 3},
         ]
 
-        with caplog.at_level(logging.INFO, logger="digitalkin"):
+        with caplog.at_level(logging.DEBUG, logger="digitalkin"):
             verdicts = [rig.send("t1", first), *(rig.send("t1", data) for data in later)]
 
         assert verdicts == [True, False, False]
         assert rig.state() == {"t1": (True, "cancel", 1), "t2": (False, "", 0)}
         assert rig.tasks["t1"].cancel_requests == 1, "a second task.cancel() would interrupt the module's stop()"
         assert rig.sessions["t1"].cancel_cause() is CancellationReason.SIGNAL_SERVICE_CANCEL
-        assert [r.getMessage() for r in caplog.records if "already_cancelling" in r.getMessage()] == [
-            f"dispatch_skipped: action={data['action']} reason=already_cancelling pending=cancel payload={json.dumps(data)}"
-            for data in later
+        assert [r.getMessage() for r in caplog.records if "ignored" in r.getMessage()] == [
+            f"Signal {data['action']} ignored: the task is already being cancelled" for data in later
         ]
 
     async def test_a_stop_first_is_not_downgraded_by_a_later_cancel(self, rig: Rig) -> None:
@@ -311,12 +329,13 @@ class TestFirstCancelOnly:
         assert task.done()
         assert "t1" in rig.listener._task_refs
 
-        with caplog.at_level(logging.INFO, logger="digitalkin"):
+        with caplog.at_level(logging.DEBUG, logger="digitalkin"):
             verdict = rig.send("t1", {"action": "cancel", "task_id": "t1", "published_at_ns": 6})
 
         assert verdict is False
-        assert [r.getMessage() for r in caplog.records if "dispatch_skipped" in r.getMessage()] == [
-            "[signal] dispatch_skipped: action=cancel reason=task_already_done task_id=t1"
+        skipped = [r for r in caplog.records if "ignored" in r.getMessage()]
+        assert [(r.getMessage(), r.task_id) for r in skipped] == [  # type: ignore[attr-defined]
+            ("Signal cancel ignored: the task already ended", "t1")
         ]
         assert (rig.sessions["t1"].pending_signal_action, rig.sessions["t1"].last_signal_published_ns) == ("", 0)
         assert task.result() == "done"
@@ -829,9 +848,9 @@ class TestAuditLogs:
                 await listener.start()
                 await listener.start()
 
-            boot = [r.getMessage() for r in caplog.records if "signal_psubscribe" in r.getMessage()]
+            boot = [r.getMessage() for r in caplog.records if "subscribed" in r.getMessage()]
             assert len(boot) == 1, "a second start() must not subscribe again"
-            assert boot[0].endswith(f"pattern=signal_ch:* phase=boot origin={SharedRedisListener.PROCESS_ID}")
+            assert boot[0].startswith(f"Signal listener {SharedRedisListener.PROCESS_ID} subscribed to signal_ch:* in ")
         finally:
             await listener.close()
 
@@ -855,14 +874,14 @@ class TestAuditLogs:
                 # The line is due every 60 s: make it overdue.
                 listener._last_counters_log = time.monotonic() - 61
                 assert await RedisHarness.until(
-                    lambda: any("signal_counters" in r.getMessage() for r in caplog.records)
+                    lambda: any("since its start" in r.getMessage() for r in caplog.records)
                 )
                 await asyncio.sleep(0.6)
 
-            lines = [r.getMessage() for r in caplog.records if "signal_counters" in r.getMessage()]
+            lines = [r.getMessage() for r in caplog.records if "since its start" in r.getMessage()]
             expected = (
-                f"[perf] signal_counters: origin={SharedRedisListener.PROCESS_ID} received=2 deduped=1 "
-                "listener_restarts=0 active_subs=1 subscribed_total=2 invalidated=1"
+                f"Signal listener {SharedRedisListener.PROCESS_ID} since its start: 2 signals received "
+                "(1 cache invalidations), 1 duplicates ignored, 2 tasks registered (1 now), 0 restarts"
             )
             assert lines == [expected], "one line per period, not one per loop turn"
         finally:
@@ -889,7 +908,7 @@ class TestAuditLogs:
             with caplog.at_level(logging.DEBUG, logger="digitalkin"):
                 listener._last_counters_log = time.monotonic() - 61
                 assert await RedisHarness.until(
-                    lambda: any("signal_counters" in r.getMessage() for r in caplog.records)
+                    lambda: any("since its start" in r.getMessage() for r in caplog.records)
                 ), "no counters line while no signal arrives"
         finally:
             await listener.close()

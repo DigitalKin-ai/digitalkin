@@ -10,7 +10,10 @@
 The agno model routed through the proxy is ``digitalkin.community.agno.safe_litellm.SafeLiteLLM``.
 """
 
+import litellm
+
 from digitalkin.community.litellm.cost import LLM_COST_CONFIG, CostRegistry, CostTrackingLogger
+from digitalkin.community.litellm.log_filter import LiteLLMQuoteFilter
 from digitalkin.community.litellm.model_specs import (
     CapacityInfo,
     CostInfo,
@@ -22,6 +25,17 @@ from digitalkin.community.litellm.model_specs import (
 )
 from digitalkin.community.litellm.registry import LiteLLMClient, LiteLLMConfig, LiteLLMRegistry, ModelParser
 from digitalkin.community.litellm.settings import LiteLLMSettings, get_litellm_settings
+from digitalkin.logger import LoggerFactory
+
+# LiteLLM installs its handler when it is imported (above); its redaction filters sit on the loggers and stay.
+# ruff: disable[non-empty-init-module]
+LoggerFactory.adopt_library("LiteLLM")
+LoggerFactory.adopt_library("LiteLLM Router")
+LoggerFactory.adopt_library("LiteLLM Proxy")
+LiteLLMQuoteFilter.install()
+# On a failed call LiteLLM prints a "Give Feedback / Get Help" banner on stdout, outside any logger.
+litellm.suppress_debug_info = True
+# ruff: enable[non-empty-init-module]
 
 __all__ = [
     "LLM_COST_CONFIG",

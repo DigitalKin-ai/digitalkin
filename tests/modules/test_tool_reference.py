@@ -5,9 +5,11 @@ rename rule (DEV-975), trimming, failure reasons and the setup walk run on the r
 several triggers and several tools are resolved at once, with the decisive one never first.
 """
 
+import ast
 import asyncio
 import json
 import logging
+import re
 from typing import Any, ClassVar
 
 import pytest
@@ -218,7 +220,7 @@ class TestToolReferenceInputBoundary:
 
         assert [(t.setup_id, t.triggers) for t in ref.selected_tools] == rows
 
-    def test_every_blank_row_is_dropped_and_logged_with_its_content(self) -> None:
+    def test_every_blank_row_is_dropped_and_logged_with_its_type_and_size(self) -> None:
         blank_rows: list[Any] = [
             {"triggers": {"a": True}},
             {"setupId": "", "triggers": {"b": True}},
@@ -233,8 +235,9 @@ class TestToolReferenceInputBoundary:
             ref = self.ADAPTER.validate_python(rows)
 
         assert [t.setup_id for t in ref.selected_tools] == ["setups:kept-1", "setups:kept-2"]
-        assert logs.at(logging.INFO, "dropped incomplete tool selection") == [
-            f"tool_reference_input: dropped incomplete tool selection (empty setup_id): {row!r}" for row in blank_rows
+        assert logs.at(logging.DEBUG, "without a setup id") == [
+            f"Tool selection without a setup id dropped ({type(row).__name__}, {len(str(row))} characters)"
+            for row in blank_rows
         ]
 
     @pytest.mark.parametrize(
@@ -557,8 +560,8 @@ class TestResolve:
         assert [info.setup_id for info in result] == [DOCS, FILES]
         assert logs.problems(LEGACY) == [
             (
-                "Tool resolved with 0 functions, dropped: "
-                f"setup_id={LEGACY} slug=legacy_tool reason=post_filter_empty user_enabled=0 module_available=3"
+                f"Tool {LEGACY} dropped: the selection turns no trigger on "
+                "(module modules:legacy, turned on [], exposed ['alpha', 'beta', 'gamma'])"
             )
         ]
 
@@ -606,7 +609,7 @@ class TestResolveFailureReasons:
 
     async def test_unknown_setup(self, world: World) -> None:
         assert await self.resolve_between_neighbours(world, GHOST, {"search": True}) == [
-            f"Tool resolve failed: setup_id={GHOST} reason=setup_not_found"
+            f"Tool {GHOST} not resolved: its setup does not exist or names no module"
         ]
         assert sorted(world.registry.called("discover_by_id")) == ["modules:files", "modules:rag"]
 
@@ -615,7 +618,7 @@ class TestResolveFailureReasons:
         world.registry.setups[GHOST] = SetupInfo(setup_id=GHOST, name="Draft", module_id=module_id)
 
         assert await self.resolve_between_neighbours(world, GHOST, {"search": True}) == [
-            f"Tool resolve failed: setup_id={GHOST} reason=setup_not_found"
+            f"Tool {GHOST} not resolved: its setup does not exist or names no module"
         ]
 
     @pytest.mark.parametrize(
@@ -629,7 +632,7 @@ class TestResolveFailureReasons:
         world.registry.missing_module_answers_none = answers_none
 
         assert await self.resolve_between_neighbours(world, ORPHAN, {"search": True}) == [
-            f"Tool resolve failed: setup_id={ORPHAN} tool_name=Orphan module_id=modules:gone reason=module_not_discovered"
+            f"Tool {ORPHAN} not resolved: the registry does not know its module modules:gone"
         ]
         assert "modules:gone" not in [call[2] for call in world.communication.calls]
 
@@ -642,7 +645,7 @@ class TestResolveFailureReasons:
         problems = await self.resolve_between_neighbours(world, ORPHAN, {"search": True})
 
         assert len(problems) == 1
-        assert problems[0].startswith(f"Tool resolve failed: setup_id={ORPHAN} ")
+        assert problems[0].startswith(f"Tool {ORPHAN} not resolved: ")
         assert world.registry.called("discover_by_id").count("modules:gone") == 1
         assert "modules:gone" not in [call[2] for call in world.communication.calls]
 
@@ -650,7 +653,7 @@ class TestResolveFailureReasons:
         world.registry.failing_modules["modules:legacy"] = RegistryServiceError("registry unavailable")
 
         assert await self.resolve_between_neighbours(world, LEGACY, {"alpha": True}) == [
-            f"Tool resolve failed: setup_id={LEGACY} reason=resolve_exception"
+            f"Tool {LEGACY} not resolved: unexpected error"
         ]
         assert "modules:legacy" not in [call[2] for call in world.communication.calls]
 
@@ -658,22 +661,21 @@ class TestResolveFailureReasons:
         world.registry.denied.add(LEGACY)
 
         assert await self.resolve_between_neighbours(world, LEGACY, {"alpha": True}) == [
-            f"Tool resolve failed: setup_id={LEGACY} reason=resolve_exception"
+            f"Tool {LEGACY} not resolved: unexpected error"
         ]
 
     async def test_module_not_answering_its_schema(self, world: World) -> None:
         world.communication.failing["modules:legacy"] = ConnectionError("unreachable")
 
         assert await self.resolve_between_neighbours(world, LEGACY, {"alpha": True}) == [
-            f"Tool resolve failed: setup_id={LEGACY} tool_name=Legacy Tool reason=schema_fetch_failed"
+            f"Tool {LEGACY} not resolved: the schemas of its module modules:legacy could not be read"
         ]
 
     async def test_module_exposing_no_trigger(self, world: World) -> None:
         assert await self.resolve_between_neighbours(world, EMPTY, {"search": True}) == [
-            f"Tool '{EMPTY}' enables triggers the module does not expose: ['search'] (available: [])",
             (
-                "Tool resolved with 0 functions, dropped: "
-                f"setup_id={EMPTY} slug=empty_tool reason=module_exposes_no_triggers user_enabled=1 module_available=0"
+                f"Tool {EMPTY} dropped: its module exposes no trigger "
+                "(module modules:empty, turned on ['search'], exposed [])"
             ),
         ]
 
@@ -682,12 +684,8 @@ class TestResolveFailureReasons:
 
         assert await self.resolve_between_neighbours(world, LEGACY, triggers) == [
             (
-                f"Tool '{LEGACY}' enables triggers the module does not expose: ['eta', 'zeta'] "
-                "(available: ['alpha', 'beta', 'gamma'])"
-            ),
-            (
-                "Tool resolved with 0 functions, dropped: "
-                f"setup_id={LEGACY} slug=legacy_tool reason=all_user_triggers_unknown user_enabled=2 module_available=3"
+                f"Tool {LEGACY} dropped: its module exposes none of the triggers the selection turns on "
+                "(module modules:legacy, turned on ['eta', 'zeta'], exposed ['alpha', 'beta', 'gamma'])"
             ),
         ]
 
@@ -708,7 +706,7 @@ class TestResolveDeadline:
             (DOCS, ["search"]),
             (LEGACY, ["beta"]),
         ]
-        assert logs.problems() == [f"Tool resolve failed: setup_id={FILES} reason=resolve_timeout timeout_s=0.2"]
+        assert logs.problems() == [f"Tool {FILES} not resolved: no answer within 0.2 s"]
 
     async def test_selections_are_resolved_concurrently(self, world: World, monkeypatch: pytest.MonkeyPatch) -> None:
         """Every schema fetch waits for the two others to be in flight: a sequential resolver times all three out."""
@@ -758,18 +756,8 @@ class TestResolveAudit:
 
         assert world.names(result) == [["beta"]]
         assert logs.problems() == []
-        assert logs.at(logging.DEBUG, "[perf] tool_resolve") == [
-            (
-                f"[perf] tool_resolve: setup_id={LEGACY} slug=legacy_tool user_triggers_enabled=1 user_triggers_total=5 "
-                "module_available=3 post_filter=1"
-            )
-        ]
-        assert logs.at(logging.DEBUG, "tool_resolve detail") == [
-            (
-                f"tool_resolve detail: setup_id={LEGACY} user_triggers="
-                "{'beta': True, 'alpha': False, 'healthcheck_ping': True, 'healthcheck_services': True, 'healthcheck_status': True}"
-                " available=['alpha', 'beta', 'gamma']"
-            )
+        assert logs.at(logging.DEBUG, "resolved to module") == [
+            f"Tool {LEGACY} resolved to module modules:legacy: triggers on ['beta'], exposed ['alpha', 'beta', 'gamma']"
         ]
 
     async def test_a_renamed_trigger_is_reported_with_the_triggers_it_turns_on(self, world: World) -> None:
@@ -781,19 +769,18 @@ class TestResolveAudit:
         assert world.names(result) == [LEGACY_TRIGGERS]
         assert logs.problems() == [
             (
-                f"Tool '{LEGACY}' enables triggers the module does not expose: ['summary'] "
-                "(available: ['alpha', 'beta', 'gamma'])"
+                f"Tool {LEGACY} turns on triggers its module does not expose: ['summary'] "
+                "(exposed: ['alpha', 'beta', 'gamma'])"
             ),
             (
-                f"[VALIDATE TRIGGER-DEFAULT-ON] Tool '{LEGACY}' selection predates the module's triggers: "
-                "['alpha', 'beta'] turned on (not in the kin's selection, on by default); "
-                "update the kin's selection to choose otherwise"
+                f"Selection of tool {LEGACY} is older than its module's triggers, ['alpha', 'beta'] turned on by "
+                "default: update the selection to choose otherwise"
             ),
         ]
-        assert logs.at(logging.DEBUG, "[perf] tool_resolve") == [
+        assert logs.at(logging.DEBUG, "resolved to module") == [
             (
-                f"[perf] tool_resolve: setup_id={LEGACY} slug=legacy_tool user_triggers_enabled=2 user_triggers_total=4 "
-                "module_available=3 post_filter=3"
+                f"Tool {LEGACY} resolved to module modules:legacy: triggers on ['alpha', 'beta', 'gamma'], "
+                "exposed ['alpha', 'beta', 'gamma']"
             )
         ]
 
@@ -971,7 +958,7 @@ class TestBuildToolCacheWalk:
         assert (cache.declared, cache.dynamic, setup.resolved_tools) == ({}, {}, {})
         assert world.registry.calls == []
 
-    async def test_unresolved_ids_are_named_per_field_and_the_rest_is_cached(self, world: World) -> None:
+    async def test_unresolved_ids_are_named_once_with_their_cause_and_the_rest_is_cached(self, world: World) -> None:
         setup = WalkSetup(
             direct=World.ref((DOCS, {"search": True}), (GHOST, {"search": True}), (ORPHAN, {"x": True})),
             listed=[World.ref((GHOST, {"search": True})), World.ref((FILES, {"edit": True}))],
@@ -982,23 +969,14 @@ class TestBuildToolCacheWalk:
 
         assert sorted(cache.entries) == [DOCS, FILES]
         assert sorted(setup.resolved_tools) == [DOCS, FILES]
-        assert sorted(logs.at(logging.WARNING, "unresolved setup_id(s)")) == [
-            (
-                f"ToolReference 'direct' has 2 unresolved setup_id(s): ['{GHOST}', '{ORPHAN}'] "
-                "(each has an upstream 'Tool resolve failed' log with the reason)"
-            ),
-            (
-                f"ToolReference 'listed' has 1 unresolved setup_id(s): ['{GHOST}'] "
-                "(each has an upstream 'Tool resolve failed' log with the reason)"
-            ),
+        assert sorted(logs.problems()) == [
+            f"Tool {GHOST} not resolved: its setup does not exist or names no module",
+            f"Tool {ORPHAN} not resolved: the registry does not know its module modules:gone",
         ]
-        built = logs.at(logging.INFO, "Tool cache built")
-        assert len(built) == 1
-        assert built[0].startswith("Tool cache built: 2 entries [")
-        assert sorted(built[0].removeprefix("Tool cache built: 2 entries [").removesuffix("]").split()) == [
-            f"{DOCS}=2",
-            f"{FILES}=3",
-        ]
+        (built,) = logs.at(logging.DEBUG, "Tool cache built")
+        prefix = "Tool cache built with 2 tools, functions of each: "
+        assert built.startswith(prefix)
+        assert ast.literal_eval(built.removeprefix(prefix)) == {DOCS: 2, FILES: 3}
 
     async def test_a_resolver_that_cannot_even_start_leaves_an_empty_cache_instead_of_raising(
         self, world: World, monkeypatch: pytest.MonkeyPatch
@@ -1010,13 +988,8 @@ class TestBuildToolCacheWalk:
             cache = await setup.build_tool_cache(world.registry, world.communication)
 
         assert cache.entries == {}
-        assert logs.at(logging.ERROR) == ["Failed to resolve ToolReference 'direct'"]
-        assert logs.at(logging.WARNING, "unresolved") == [
-            (
-                f"ToolReference 'direct' has 1 unresolved setup_id(s): ['{DOCS}'] "
-                "(each has an upstream 'Tool resolve failed' log with the reason)"
-            )
-        ]
+        (problem,) = logs.problems()
+        assert re.fullmatch(r"Tools \['setups:.+'\] of setup field direct could not be resolved", problem)
 
 
 @pytest.mark.regression
@@ -1069,7 +1042,7 @@ class TestSharedSetupIdAcrossAgents:
 
         assert list(cache.entries) == [DOCS]
         assert world.registry.called("get_setup").count(LEGACY) == 1
-        assert len(logs.problems(LEGACY)) == 3  # one failure, one "unresolved" warning per reference sharing it
+        assert len(logs.problems(LEGACY)) == 1
 
     @pytest.mark.parametrize("off_first", [True, False], ids=["off-first", "on-first"])
     async def test_a_selection_turning_everything_off_does_not_take_the_setup_from_another_agent(
@@ -1106,16 +1079,8 @@ class TestWrongSurfaceNeverCached:
         assert list(setup.resolved_tools) == [FILES]
         assert logs.problems(DOCS) == [
             (
-                f"Tool '{DOCS}' enables triggers the module does not expose: ['search', 'text_search'] "
-                "(available: ['agui_stream'])"
-            ),
-            (
-                "Tool resolved with 0 functions, dropped: "
-                f"setup_id={DOCS} slug=doc_search reason=all_user_triggers_unknown user_enabled=2 module_available=1"
-            ),
-            (
-                f"ToolReference 'direct' has 1 unresolved setup_id(s): ['{DOCS}'] "
-                "(each has an upstream 'Tool resolve failed' log with the reason)"
+                f"Tool {DOCS} dropped: its module exposes none of the triggers the selection turns on "
+                "(module modules:rag, turned on ['search', 'text_search'], exposed ['agui_stream'])"
             ),
         ]
 

@@ -627,7 +627,7 @@ class TestStoredSamples:
     def test_malformed_entries_are_ignored(self, stored: Any, expected: list[tuple[int, int]]) -> None:
         assert TokenCalibration.from_stored(stored).samples == expected
 
-    def test_each_dropped_entry_is_logged_with_its_content(
+    def test_dropped_entries_are_counted_in_one_warning(
         self, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.setattr(logging.getLogger("digitalkin"), "propagate", True)
@@ -636,9 +636,8 @@ class TestStoredSamples:
             TokenCalibration.from_stored(5)
             TokenCalibration.from_stored(None)
         assert [record.getMessage() for record in {id(record): record for record in caplog.records}.values()] == [
-            "[VALIDATE CALIBRATION-STORED-MALFORMED] Stored token sample dropped: ['a', 'b']",
-            "[VALIDATE CALIBRATION-STORED-MALFORMED] Stored token sample dropped: [0, 5]",
-            "[VALIDATE CALIBRATION-STORED-MALFORMED] Stored token_samples dropped: 5",
+            "Stored token samples dropped: 2 of 3 are not pairs of counts",
+            "Stored token samples dropped: a list was expected, not int",
         ]
 
     @pytest.mark.parametrize("stored", [[["a", "b"]], [[None, 5], [1_000, 2_000]], 5])

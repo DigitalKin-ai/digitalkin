@@ -1,7 +1,8 @@
-"""StepTimer: named ns-resolution marks rendered as one ``[perf]`` log line.
+"""StepTimer: named ns-resolution marks rendered as one ``Timings of`` log line.
 
 Contract (module and method docstrings): ``mark`` records a step "with its delta from the previous mark";
-``log`` emits one line ``prefix: step1=Xms step2=Yms ... total=Zms task_id=...``; ``total_ms`` is the time
+``log`` emits one debug line ``Timings of <subject>: step1=Xms ... total=Zms``, the task id in ``extra``;
+``total_ms`` is the time
 "across all marks"; ``elapsed_now_ms`` is the time since construction "independent of mark cadence";
 ``format_steps`` renders the marks with "no total, no prefix".
 
@@ -50,7 +51,7 @@ class TestMarks:
         timer.mark("lookup")
         timer.mark("validate")
 
-        assert timer.format_steps() == "validate=1.50ms lookup=0.25ms validate=10.00ms"
+        assert timer.format_steps() == "validate=1.50 ms lookup=0.25 ms validate=10.00 ms"
         assert timer.total_ms() == pytest.approx(11.75, abs=1e-9)
 
     def test_total_stops_at_the_last_mark_while_elapsed_now_reads_the_clock(
@@ -81,7 +82,7 @@ class TestMarks:
         timer.mark("small")
         timer.mark("mid")
 
-        assert timer.format_steps() == "tiny=0.00ms small=0.02ms mid=1.24ms"
+        assert timer.format_steps() == "tiny=0.00 ms small=0.02 ms mid=1.24 ms"
 
 
 @pytest.mark.unit
@@ -99,8 +100,8 @@ class TestLogLine:
         with caplog.at_level(logging.DEBUG, logger="digitalkin"):
             timer.log("dispatch", task_id="task-7")
 
-        lines = [r.getMessage() for r in caplog.records if r.getMessage().startswith("[perf]")]
-        assert lines == ["[perf] dispatch: a=1.50ms b=0.25ms total=1.75ms task_id=task-7"]
+        lines = [(r.getMessage(), r.task_id) for r in caplog.records]  # type: ignore[attr-defined]
+        assert lines == [("Timings of dispatch: a=1.50 ms b=0.25 ms total=1.75 ms", "task-7")]
 
     def test_line_without_a_task_id_has_no_dangling_task_id_field(
         self, clock: Callable[[list[int]], None], caplog: pytest.LogCaptureFixture
@@ -113,8 +114,8 @@ class TestLogLine:
             timer.log("preload")
             timer.log("preload", task_id="")
 
-        lines = [r.getMessage() for r in caplog.records if r.getMessage().startswith("[perf]")]
-        assert lines == ["[perf] preload: a=2.00ms total=2.00ms"] * 2
+        assert [r.getMessage() for r in caplog.records] == ["Timings of preload: a=2.00 ms total=2.00 ms"] * 2
+        assert [r for r in caplog.records if "task_id" in vars(r)] == []
 
     def test_logging_does_not_read_the_clock_or_consume_the_marks(
         self, clock: Callable[[list[int]], None], caplog: pytest.LogCaptureFixture
@@ -128,10 +129,9 @@ class TestLogLine:
             timer.mark("b")
             timer.log("second")
 
-        lines = [r.getMessage() for r in caplog.records if r.getMessage().startswith("[perf]")]
-        assert lines == [
-            "[perf] first: a=1.00ms total=1.00ms",
-            "[perf] second: a=1.00ms b=3.00ms total=4.00ms",
+        assert [r.getMessage() for r in caplog.records] == [
+            "Timings of first: a=1.00 ms total=1.00 ms",
+            "Timings of second: a=1.00 ms b=3.00 ms total=4.00 ms",
         ]
 
 
@@ -157,5 +157,4 @@ class TestMarkArithmetic:
         assert [ns for _, ns in timer._steps] == steps
         assert [name for name, _ in timer._steps] == [f"s{index}" for index in range(len(steps))]
         assert timer.total_ms() == pytest.approx(sum(steps) / 1e6, rel=1e-12, abs=1e-12)
-        rendered = timer.format_steps().split()
-        assert rendered == [f"s{index}={step / 1e6:.2f}ms" for index, step in enumerate(steps)]
+        assert timer.format_steps() == " ".join(f"s{index}={step / 1e6:.2f} ms" for index, step in enumerate(steps))

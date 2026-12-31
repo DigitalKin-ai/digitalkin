@@ -90,14 +90,6 @@ class BindingsMixin(JournalMixin):  # RPCs are added by the mixins
             ids.add(gate.gate_id)
             if EmbeddedGates.runs_at(gate, stage):
                 gates.append(gate)
-            elif not gate.stages:
-                # TODO(validate): GRAPH-GLOBAL-GATE-AUDIT-ONLY a bound GLOBAL gate without stages runs in the audit only
-                logger.info(
-                    "[VALIDATE GRAPH-GLOBAL-GATE-AUDIT-ONLY] bound GLOBAL gate %s (sparql %s) left out at %s",
-                    gate.gate_id,
-                    gate.sparql_sha256,
-                    graph_enums_pb2.GateStage.Name(stage),
-                )
         for gate in call_gates:
             if gate.sparql:
                 FunctionMatrix.check(gate.sparql)
@@ -142,8 +134,6 @@ class BindingsMixin(JournalMixin):  # RPCs are added by the mixins
         """
         if request.WhichOneof("source") != "content":
             msg = "DefaultGraph has no Filesystem: send the ontology as content"
-            # TODO(validate): GRAPH-UNSUPPORTED-TYPED an unsupported local feature raises GraphUnsupportedError
-            logger.info("[VALIDATE GRAPH-UNSUPPORTED-TYPED] %s", msg)
             raise GraphUnsupportedError(msg)
         triples: set[ox.Triple] = set()
         count = 0
@@ -154,8 +144,6 @@ class BindingsMixin(JournalMixin):  # RPCs are added by the mixins
         except (SyntaxError, ValueError) as e:
             raise GraphServiceError.of(graph_enums_pb2.RDF_PARSE, str(e)) from e
         if count > EmbeddedLimits.max_ontology_triples:
-            # TODO(validate): GRAPH-ONTOLOGY-CAP an ontology document over 200 000 statements is PATCH_TOO_LARGE
-            logger.info("[VALIDATE GRAPH-ONTOLOGY-CAP] ontology of %d statements refused", count)
             raise GraphServiceError.of(
                 graph_enums_pb2.PATCH_TOO_LARGE,
                 f"The document holds more than {EmbeddedLimits.max_ontology_triples} triples",
@@ -182,18 +170,13 @@ class BindingsMixin(JournalMixin):  # RPCs are added by the mixins
             if not declared
         )
         if missing:
-            # TODO(validate): GRAPH-ONTOLOGY-CLASS-AND-PROPERTY the strict profile wants a class and a property
-            logger.info("[VALIDATE GRAPH-ONTOLOGY-CLASS-AND-PROPERTY] ontology %s refused: %s", sha, missing)
             raise GraphServiceError.of(graph_enums_pb2.ONTOLOGY_PROFILE_VIOLATION, missing)
         builtins.gates = [EmbeddedGates.describe(g) for g in builtins.gates]
         for gate in builtins.gates:
             gate.builtin = True  # type: ignore[misc]  # protobuf stub: __slots__
-        # TODO(validate): GRAPH-LOCAL-BUILTINS a strict graph refuses locally what the service built-ins refuse
-        logger.info("[VALIDATE GRAPH-LOCAL-BUILTINS] ontology %s gives %d built-in gates", sha, len(builtins.gates))
         self.db.builtins[self.organization_id, sha] = builtins
         name = ox.NamedNode(f"urn:dk:onto:{sha}")
-        # TODO(validate): GRAPH-ONTO-IRI a pinned ontology is the named graph urn:dk:onto:<sha256>
-        logger.info("[VALIDATE GRAPH-ONTO-IRI] ontology pinned as %s", name.value)
+        logger.debug("Ontology %s pinned: %d triples, %d built-in gates", sha, len(triples), len(builtins.gates))
         self.db.store.extend(GraphTerms.quads(triples, name))
         ref = graph_messages_pb2.OntologyRef(
             sha256=sha,
@@ -333,8 +316,6 @@ class BindingsMixin(JournalMixin):  # RPCs are added by the mixins
             sha, mode = rec.gate_set_sha, rec.schema_mode
             with_builtins = with_builtins or mode == graph_enums_pb2.STRICT
             if with_builtins and (b := self.db.builtins.get((rec.organization_id, rec.ontology_sha or ""))):
-                # TODO(validate): GRAPH-LIST-ACYCLIC a graph lists the ACYCLIC:<prop> gates of its ontology
-                logger.info("[VALIDATE GRAPH-LIST-ACYCLIC] graph %s lists its ontology acyclic gates", rec.graph_id)
                 gates.extend(g for g in b.gates if g.gate_id.startswith("ACYCLIC:"))
         wanted = set(request.sparql_sha256s)
         if with_builtins or wanted:
@@ -350,11 +331,6 @@ class BindingsMixin(JournalMixin):  # RPCs are added by the mixins
                 raise GraphServiceError.of(graph_enums_pb2.GATE_DEFINITION_INVALID, "the gate set is not registered")
             gates.extend(self.db.gate_sets[self.organization_id, sha])
         if wanted:
-            # TODO(validate): GRAPH-LIST-GATES-BUILTIN-SHA sparql_sha256s also finds the built-ins of every ontology
-            logger.info(
-                "[VALIDATE GRAPH-LIST-GATES-BUILTIN-SHA] %d sha(s) looked up in the built-ins and the gate sets",
-                len(wanted),
-            )
             gates.extend(
                 g
                 for (org, _), gs in itertools.chain(
@@ -402,12 +378,6 @@ class BindingsMixin(JournalMixin):  # RPCs are added by the mixins
             read = SparqlBinder.read(SparqlBinder.mask(EmbeddedSparql.normalize(query.sparql)))
             for param in query.parameters:
                 if param.name not in read:
-                    # TODO(validate): GRAPH-NAMED-PARAMETER-RULES a parameter is read by a WHERE, projected or not
-                    logger.info(
-                        "[VALIDATE GRAPH-NAMED-PARAMETER-RULES] %s: parameter %s is not read by a WHERE",
-                        query.query_id,
-                        param.name,
-                    )
                     raise GraphServiceError.of(
                         graph_enums_pb2.QUERY_PARAMETER_INVALID,
                         f"{query.query_id}: the parameter {param.name} is not a variable its WHERE reads",

@@ -18,7 +18,6 @@ from digitalkin.community.agno.toolkits.graph.models import (
     Versions,
 )
 from digitalkin.community.agno.toolkits.graph.text import Clip, InvalidInputError
-from digitalkin.logger import logger
 from digitalkin.services.graph.client import GateStatus
 from digitalkin.services.graph.client.codec import GraphCodec
 from digitalkin.services.graph.errors import (
@@ -170,8 +169,6 @@ class Refusal:
                     ["the operator must grant access"],
                 )
             elif error.code == "NOT_FOUND":
-                # TODO(validate): GRAPH-TOOLKIT-TRANSPORT-NOT-FOUND a bare NOT_FOUND status (file relay) is not_found
-                logger.info("[VALIDATE GRAPH-TOOLKIT-TRANSPORT-NOT-FOUND] NOT_FOUND status -> not_found")
                 out = cls.simple(
                     "not_found",
                     error.reason or error.code,
@@ -193,16 +190,12 @@ class Refusal:
                     [f"status: {error.code}"],
                 )
         else:
-            # TODO(validate): GRAPH-TOOLKIT-ERROR-FAMILY a failed call is refused per error family, not as "retry later"
-            logger.info("[VALIDATE GRAPH-TOOLKIT-ERROR-FAMILY] %s -> unavailable", type(error).__name__)
             return cls.simple(
                 "unavailable",
                 "UNAVAILABLE",
                 "The graph service failed; retry later.",
                 [f"error type: {type(error).__name__}"],
             )
-        # TODO(validate): GRAPH-TOOLKIT-ERROR-FAMILY a failed call is refused per error family, not as "retry later"
-        logger.info("[VALIDATE GRAPH-TOOLKIT-ERROR-FAMILY] %s -> %s", type(error).__name__, out.family)
         out.detail = Clip.text(str(error))
         return out
 

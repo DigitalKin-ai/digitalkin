@@ -1253,13 +1253,144 @@ class TestConsumerGoneMidStream:
 
         assert len(consumer.connections) >= 2
         assert runner.cancels == [("t-window", CancellationReason.GRPC_SERVICE_ERROR)]
-        assert [r.getMessage() for r in caplog.records if "DIAL-GIVE-UP-CANCELS-TASK" in r.getMessage()] == [
+        assert [r.getMessage() for r in caplog.records if r.getMessage().startswith("Consumer given up")] == [
             (
-                "[VALIDATE DIAL-GIVE-UP-CANCELS-TASK] dial-back gave up before stream.end "
-                "(reconnect window of 0.4s elapsed); task cancelled=True"
+                "Consumer given up before the end of the stream (reconnect window of 0.4s elapsed): "
+                "the running task is cancelled"
             )
         ]
         assert await redis.exists("idem:t-window") == 1
+
+    @pytest.mark.parametrize("comes_back", [True, False])
+    async def test_an_outage_warns_at_the_cut_not_at_each_failed_redial(
+        self,
+        stack,
+        fast_redial,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+        comes_back: bool,
+    ) -> None:
+        """One warning opens the outage, the failed re-dials stay at debug, one line closes it."""
+        monkeypatch.setenv("DIGITALKIN_GATEWAY_DIAL_BACK_RECONNECT_WINDOW_S", "10" if comes_back else "0.6")
+        redis, build = stack
+        runner = _Producer(redis, (_Producer.now, [1]), (lambda: comes_back and len(consumer.connections) == 5, [2]))
+        gateway = build(runner)
+        rebooting = _ScriptedConsumer.aborting(grpc.StatusCode.UNAVAILABLE, "rebooting")
+        consumer = _ScriptedConsumer(
+            self._refusing_after(2, grpc.StatusCode.UNAVAILABLE),
+            *[rebooting] * 3,
+            _ScriptedConsumer.answering(_reply(seq=2)) if comes_back else rebooting,
+        )
+        with caplog.at_level("DEBUG", logger="digitalkin"):
+            async with _serving(consumer) as address:
+                await _start(gateway, "t-outage", address)
+                await _until(_settled(gateway, "t-outage"))
+
+        assert len(consumer.connections) >= 5
+        told = [
+            (record.levelname, record.getMessage())
+            for record in caplog.records
+            if record.levelname != "DEBUG" and not record.getMessage().startswith("Task accepted")
+        ]
+        cut = ("WARNING", f"Call to consumer {address} ended: [UNAVAILABLE] run already finalized for 10.0.0.7")
+        closing = (
+            ("INFO", f"Consumer {address} resumed after a cut: the stream goes on after seq 2")
+            if comes_back
+            else (
+                "WARNING",
+                "Consumer given up before the end of the stream (reconnect window of 0.6s elapsed): "
+                "the running task is cancelled",
+            )
+        )
+        assert told == [cut, closing]
+        failed = [r for r in caplog.records if r.getMessage().endswith("ended: [UNAVAILABLE] rebooting")]
+        assert len(failed) >= 3, "each failed re-dial is still told at debug"
+
+    async def test_a_consumer_cut_again_after_it_resumed_warns_again(
+        self, stack, fast_redial, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A cut after an answered resume opens another outage."""
+        redis, build = stack
+        runner = _Producer(
+            redis,
+            (_Producer.now, [1]),
+            (lambda: len(consumer.connections) == 2, [2]),
+            (lambda: len(consumer.connections) == 3, [3]),
+        )
+
+        async def _resumed_then_cut(frames: AsyncIterator[Any], context: Any) -> AsyncIterator[Any]:
+            await anext(frames)
+            yield _reply(seq=2)
+            await anext(frames)
+            await context.abort(grpc.StatusCode.UNAVAILABLE, "cut again")
+
+        consumer = _ScriptedConsumer(
+            self._refusing_after(2, grpc.StatusCode.UNAVAILABLE),
+            _resumed_then_cut,
+            _ScriptedConsumer.answering(_reply(seq=3)),
+        )
+        gateway = build(runner)
+        with caplog.at_level("WARNING"):
+            async with _serving(consumer) as address:
+                await _start(gateway, "t-cut-twice", address)
+                await _until(_settled(gateway, "t-cut-twice"))
+
+        assert [r.getMessage() for r in caplog.records if r.getMessage().startswith("Call to consumer")] == [
+            f"Call to consumer {address} ended: [UNAVAILABLE] run already finalized for 10.0.0.7",
+            f"Call to consumer {address} ended: [UNAVAILABLE] cut again",
+        ]
+
+    @pytest.mark.parametrize("at_the_resume", [False, True])
+    async def test_a_consumer_refusing_for_good_is_told_in_one_line(
+        self, stack, fast_redial, caplog: pytest.LogCaptureFixture, at_the_resume: bool
+    ) -> None:
+        redis, build = stack
+        hold = asyncio.Event()
+        runner = _Producer(redis, (_Producer.now, [1]), (hold.is_set, [2]))
+        gateway = build(runner)
+        refusal = grpc.StatusCode.FAILED_PRECONDITION
+        consumer = _ScriptedConsumer(
+            self._refusing_after(2, grpc.StatusCode.UNAVAILABLE if at_the_resume else refusal),
+            _ScriptedConsumer.aborting(refusal, "run already finalized for 10.0.0.7"),
+        )
+        with caplog.at_level("WARNING"):
+            async with _serving(consumer) as address:
+                await _start(gateway, "t-refusal", address)
+                await _until(_settled(gateway, "t-refusal"))
+
+        cut = f"Call to consumer {address} ended: [UNAVAILABLE] run already finalized for 10.0.0.7"
+        assert [r.getMessage() for r in caplog.records if "onsumer" in r.getMessage()] == [
+            *([cut] if at_the_resume else []),
+            (
+                f"Consumer {address} refused the task for good, it is not dialed again: "
+                "[FAILED_PRECONDITION] run already finalized for 10.0.0.7"
+            ),
+            (
+                "Consumer given up before the end of the stream (the last call ended for good): "
+                "the running task is cancelled"
+            ),
+        ]
+
+    @pytest.mark.parametrize("code", [grpc.StatusCode.UNAVAILABLE, grpc.StatusCode.NOT_FOUND], ids=lambda c: c.name)
+    async def test_a_first_dial_that_fails_is_told_once_as_an_error(
+        self, stack, fast_redial, caplog: pytest.LogCaptureFixture, code: grpc.StatusCode
+    ) -> None:
+        """The line that names the consumer and its status is the only one: "Task failed" gives its code at debug."""
+        redis, build = stack
+        gateway = build(_Producer(redis))
+        consumer = _ScriptedConsumer(_ScriptedConsumer.aborting(code, "no such run"))
+        with caplog.at_level("DEBUG", logger="digitalkin"):
+            async with _serving(consumer) as address:
+                await _start(gateway, "t-first", address)
+                await _until(_settled(gateway, "t-first"))
+
+        assert await _stream_errors(redis, "t-first") == [
+            ("DIAL_BACK_RPC_ERROR", f"dial-back BiDi failed: [{code.name}]", True)
+        ]
+        [record] = [r for r in caplog.records if r.levelname in {"WARNING", "ERROR"}]
+        assert record.levelname == "ERROR"
+        assert address in record.getMessage()
+        assert record.getMessage().endswith(f"[{code.name}] no such run")
 
     async def test_a_transient_status_is_re_dialed_and_nothing_is_cancelled(self, stack, fast_redial) -> None:
         redis, build = stack
@@ -1377,10 +1508,10 @@ class TestConsumerGoneMidStream:
         ]
         assert session.readers == 0
         assert runner.cancels == []
-        assert [r.getMessage() for r in caplog.records if "DIAL-GIVE-UP-KEEPS-ATTACHED" in r.getMessage()] == [
+        assert [r.getMessage() for r in caplog.records if r.getMessage().startswith("Consumer given up")] == [
             (
-                "[VALIDATE DIAL-GIVE-UP-KEEPS-ATTACHED] dial-back gave up before stream.end "
-                "(reconnect window of 1s elapsed); 1 attached reader(s) keep the task running"
+                "Consumer given up before the end of the stream (reconnect window of 1s elapsed): "
+                "the task goes on for 1 attached readers"
             )
         ]
 
@@ -1445,6 +1576,31 @@ class TestDialBackClose:
             assert _error_of(frames[3]) == ("SETUP_ACCESS_DENIED", "denied", True)
         assert 0.4 <= waited < 3.0
         assert len(runner.calls) == 1
+
+    @pytest.mark.parametrize(
+        "code", [StreamErrorCode.REDIS_UNAVAILABLE, StreamErrorCode.MODULE_RUNTIME_ERROR, StreamErrorCode.NOT_FOUND]
+    )
+    async def test_a_failure_of_the_runner_is_not_logged_again_by_the_gateway(
+        self, stack, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, code: StreamErrorCode
+    ) -> None:
+        """The runner logged it with its details: the gateway only traces it."""
+        monkeypatch.setenv("DIGITALKIN_GATEWAY_DIAL_BACK_CLOSE_GRACE_S", "0.2")
+        redis, build = stack
+        runner = _Producer(redis, (_Producer.now, [1]), eos=False)
+        gateway = build(runner)
+        consumer = _ScriptedConsumer(_ScriptedConsumer.answering(_reply(_struct(QUERY))))
+        with caplog.at_level("DEBUG", logger="digitalkin"):
+            async with _serving(consumer) as address:
+                await _start(gateway, "t-told", address)
+                await _until(lambda: runner.on_fatal is not None)
+                await runner.on_fatal(code, "told by the runner")
+                await _until(_settled(gateway, "t-told"))
+
+        assert [(r.levelname, r.getMessage()) for r in caplog.records if "Task failed" in r.getMessage()] == [
+            ("DEBUG", f"Task failed: [{code.value}]")
+        ]
+        assert [message for _, message, _ in await _stream_errors(redis, "t-told")] == ["told by the runner"]
+        assert "told by the runner" not in caplog.text
 
     async def test_conforming_consumer_is_released_without_waiting_the_grace(
         self, stack, monkeypatch: pytest.MonkeyPatch

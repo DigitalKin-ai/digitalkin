@@ -1,7 +1,7 @@
 """Zero-alloc step timer for latency audit.
 
 Instrument the dispatch hot path with named ns-resolution marks. One call
-emits one log line: ``prefix: step1=Xms step2=Yms ... total=Zms task_id=...``.
+emits one debug line: ``Timings of <subject>: step1=X ms step2=Y ms ... total=Z ms``.
 
 Usage:
 
@@ -46,14 +46,11 @@ class StepTimer:
         self._last = now
 
     def log(self, prefix: str, task_id: str = "") -> None:
-        """Emit one info line with all step deltas + total."""
-        parts = [f"{name}={ns / 1e6:.2f}ms" for name, ns in self._steps]
+        """Emit one debug line with all step deltas + total."""
+        parts = [f"{name}={ns / 1e6:.2f} ms" for name, ns in self._steps]
         total = (self._last - self._t0) / 1e6
-        parts.append(f"total={total:.2f}ms")
-        if task_id:
-            logger.debug("[perf] %s: %s task_id=%s", prefix, " ".join(parts), task_id)
-        else:
-            logger.debug("[perf] %s: %s", prefix, " ".join(parts))
+        parts.append(f"total={total:.2f} ms")
+        logger.debug("Timings of %s: %s", prefix, " ".join(parts), extra={"task_id": task_id} if task_id else None)
 
     def total_ms(self) -> float:
         """Total elapsed time across all marks in milliseconds.
@@ -72,9 +69,9 @@ class StepTimer:
         return (time.perf_counter_ns() - self._t0) / 1e6
 
     def format_steps(self) -> str:
-        """Render recorded marks as ``name=X.XXms ...`` (no total, no prefix).
+        """Render recorded marks as ``name=X.XX ms ...`` (no total, no prefix).
 
         Returns:
-            str: space-separated ``name=delta_ms`` pairs.
+            str: space-separated ``name=delta ms`` pairs.
         """
-        return " ".join(f"{name}={ns / 1e6:.2f}ms" for name, ns in self._steps)
+        return " ".join(f"{name}={ns / 1e6:.2f} ms" for name, ns in self._steps)

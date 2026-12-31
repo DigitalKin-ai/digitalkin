@@ -19,6 +19,7 @@ from agentic_mesh_protocol.common.v1 import common_enums_pb2
 from agentic_mesh_protocol.graph.v1 import graph_dto_pb2, graph_enums_pb2, graph_messages_pb2, graph_service_pb2_grpc
 from google.protobuf.message import Message
 from google.rpc import error_details_pb2, status_pb2
+from tests.written_log import WrittenLog
 
 from digitalkin.grpc_servers.exceptions import CircuitOpenError, PermissionDeniedError, ServerError
 from digitalkin.grpc_servers.utils import circuit_breaker, grpc_client_wrapper
@@ -46,7 +47,7 @@ from digitalkin.services.graph import (
     VersionConflictError,
 )
 from digitalkin.services.graph.canonical import GraphCanonicalizer
-from digitalkin.services.graph.testing import GraphAttempt, GraphFault, GraphFaults, GraphServicer, ManualClock
+from digitalkin.services.graph.testing import GraphFault, GraphFaults, GraphServicer, ManualClock
 
 pytestmark = [pytest.mark.service_knowledge_graph, pytest.mark.comp_services, pytest.mark.grpc, pytest.mark.timeout(60)]
 
@@ -203,9 +204,6 @@ class LogLines(logging.Handler):
     def emit(self, record: logging.LogRecord) -> None:
         """Keep the message."""
         self.lines.append(record.getMessage())
-
-    def validated(self, tag: str) -> list[str]:
-        return [line for line in self.lines if line.startswith(f"[VALIDATE {tag}]")]
 
 
 class Peer:
@@ -478,20 +476,16 @@ class Shapes:
             await client.import_graph(Kg.header(), [Kg.nt("o1")])
 
     @classmethod
-    def expected(cls, code: grpc.StatusCode, shape: str) -> tuple[type[KnowledgeGraphError], str, str]:
-        """The exception, its text and the ``GRAPH-ERROR-MAP`` line of a status ending a call."""
+    def expected(cls, code: grpc.StatusCode, shape: str) -> tuple[type[KnowledgeGraphError], str]:
+        """The exception of a status ending a call, and its text."""
         if code == grpc.StatusCode.INVALID_ARGUMENT:
-            line = "INVALID_ARGUMENT -> GraphInvalidRequestError"
-            return GraphInvalidRequestError, "injected fault", f"[VALIDATE GRAPH-ERROR-MAP] {line}"
+            return GraphInvalidRequestError, "injected fault"
         if code == grpc.StatusCode.UNIMPLEMENTED:
-            line = "UNIMPLEMENTED -> GraphUnsupportedError"
-            return GraphUnsupportedError, "injected fault", f"[VALIDATE GRAPH-ERROR-MAP] {line}"
+            return GraphUnsupportedError, "injected fault"
         if code == grpc.StatusCode.PERMISSION_DENIED and shape != "upload":
             method = f"/agentic_mesh_protocol.graph.v1.GraphService/{cls.RPC[shape]}"
-            text = f"PERMISSION_DENIED: [{method}] injected fault"
-            return GraphTransportError, text, "[VALIDATE GRAPH-ERROR-MAP] PERMISSION_DENIED -> GraphTransportError"
-        line = f"{code.name} -> GraphTransportError reason='' retryable={code in cls.RETRYABLE}"
-        return GraphTransportError, f"{code.name}: injected fault", f"[VALIDATE GRAPH-ERROR-MAP] {line}"
+            return GraphTransportError, f"PERMISSION_DENIED: [{method}] injected fault"
+        return GraphTransportError, f"{code.name}: injected fault"
 
 
 @pytest.mark.wire
@@ -500,13 +494,11 @@ class TestStatusMapping:
 
     @pytest.mark.parametrize("shape", ["unary", "stream", "upload"])
     @pytest.mark.parametrize("code", [c for c in grpc.StatusCode if c != grpc.StatusCode.OK], ids=lambda c: c.name)
-    async def test_a_status_maps_to_its_exception(
-        self, peer: Peer, logs: LogLines, code: grpc.StatusCode, shape: str
-    ) -> None:
+    async def test_a_status_maps_to_its_exception(self, peer: Peer, code: grpc.StatusCode, shape: str) -> None:
         await Kg.seeded(peer.engine)
         rpc = Shapes.RPC[shape]
         peer.faults.always(rpc, GraphFault(code))
-        exc, text, line = Shapes.expected(code, shape)
+        exc, text = Shapes.expected(code, shape)
         with pytest.raises(KnowledgeGraphError) as info:
             await Shapes.call(peer.client, shape)
         error = info.value
@@ -521,13 +513,10 @@ class TestStatusMapping:
         assert not any(a.handled for a in peer.faults.attempts)
         assert peer.clock.sleeps == ([0.05, 0.1] if retried else [])
         assert peer.failures == (1 if code in Shapes.COUNTED else 0)
-        assert logs.validated("GRAPH-ERROR-MAP") == [line]
 
     @pytest.mark.parametrize("shape", ["unary", "stream", "upload"])
     @pytest.mark.parametrize("reason", ["SHARD_UNAVAILABLE", "GRAPH_SUSPECT"])
-    async def test_a_transport_reason_is_read_from_the_error_info(
-        self, peer: Peer, logs: LogLines, reason: str, shape: str
-    ) -> None:
+    async def test_a_transport_reason_is_read_from_the_error_info(self, peer: Peer, reason: str, shape: str) -> None:
         await Kg.seeded(peer.engine)
         rpc = Shapes.RPC[shape]
         peer.faults.always(rpc, GraphFault.unavailable(reason))
@@ -537,8 +526,6 @@ class TestStatusMapping:
         assert (info.value.code, info.value.reason, info.value.retryable) == ("UNAVAILABLE", reason, True)
         assert len(peer.faults.of(rpc)) == (1 if shape == "upload" else 3)
         assert peer.failures == 1
-        line = f"[VALIDATE GRAPH-ERROR-MAP] UNAVAILABLE -> GraphTransportError reason='{reason}' retryable=True"
-        assert logs.validated("GRAPH-ERROR-MAP") == [line]
 
     async def test_the_error_info_is_found_after_other_details(self, peer: Peer) -> None:
         extra = [error_details_pb2.DebugInfo(detail="shard-3 down"), error_details_pb2.RetryInfo()]
@@ -564,7 +551,7 @@ class TestStatusMapping:
         assert (info.value.code, info.value.reason, info.value.retryable) == ("UNAVAILABLE", "SHARD_UNAVAILABLE", True)
         assert [a.handled for a in peer.faults.attempts] == [False, False, False]
 
-    def test_malformed_status_details_leave_the_reason_empty(self, logs: LogLines) -> None:
+    def test_malformed_status_details_leave_the_reason_empty(self) -> None:
         cause = grpc.aio.AioRpcError(
             grpc.StatusCode.UNAVAILABLE,
             grpc.aio.Metadata(),
@@ -577,19 +564,15 @@ class TestStatusMapping:
         assert type(mapped) is GraphTransportError
         assert str(mapped) == "UNAVAILABLE: boom"
         assert (mapped.code, mapped.reason, mapped.retryable) == ("UNAVAILABLE", "", True)
-        line = "[VALIDATE GRAPH-ERROR-MAP] UNAVAILABLE -> GraphTransportError reason='' retryable=True"
-        assert logs.validated("GRAPH-ERROR-MAP") == [line]
 
-    def test_a_failure_without_a_grpc_status_is_internal(self, logs: LogLines) -> None:
+    def test_a_failure_without_a_grpc_status_is_internal(self) -> None:
         message = "[gRPC-client:GraphService] RPC method 'X' not found on stub"
         mapped = GrpcGraph._transport_error(ServerError(message))
         assert type(mapped) is GraphTransportError
         assert str(mapped) == f"INTERNAL: {message}"
         assert (mapped.code, mapped.reason, mapped.retryable) == ("INTERNAL", "", False)
-        line = "[VALIDATE GRAPH-ERROR-MAP] <class 'NoneType'> without a gRPC status -> GraphTransportError INTERNAL"
-        assert logs.validated("GRAPH-ERROR-MAP") == [line]
 
-    async def test_the_server_validation_is_an_invalid_request(self, stack: Stack, logs: LogLines) -> None:
+    async def test_the_server_validation_is_an_invalid_request(self, stack: Stack) -> None:
         peer = await stack.serve(client_cls=UncheckedGraph)
         request = graph_dto_pb2.CreateGraphRequest(ref=Kg.ref(), idempotency_key="k" * 16)
         with pytest.raises(GraphInvalidRequestError) as info:
@@ -597,19 +580,13 @@ class TestStatusMapping:
         assert str(info.value) == "invalid CreateGraphRequest: schema_mode: value is required"
         assert [(a.rpc, a.handled) for a in peer.faults.attempts] == [("CreateGraph", False)]
         assert peer.failures == 0
-        assert logs.validated("GRAPH-ERROR-MAP") == [
-            "[VALIDATE GRAPH-ERROR-MAP] INVALID_ARGUMENT -> GraphInvalidRequestError"
-        ]
 
-    async def test_an_unsupported_engine_feature_is_unimplemented(self, peer: Peer, logs: LogLines) -> None:
+    async def test_an_unsupported_engine_feature_is_unimplemented(self, peer: Peer) -> None:
         await Kg.seeded(peer.engine)
         with pytest.raises(GraphUnsupportedError) as info:
             await peer.client.snapshot(graph_dto_pb2.SnapshotRequest(ref=Kg.ref(), export_to_filesystem=True))
         assert str(info.value) == "DefaultGraph has no Filesystem"
         assert len(peer.faults.attempts) == 1
-        assert logs.validated("GRAPH-ERROR-MAP") == [
-            "[VALIDATE GRAPH-ERROR-MAP] UNIMPLEMENTED -> GraphUnsupportedError"
-        ]
 
 
 @pytest.mark.wire
@@ -625,11 +602,8 @@ class TestPermissionDenied:
         assert str(info.value) == "[/agentic_mesh_protocol.graph.v1.GraphService/Query] not your graph"
         assert len(peer.faults.attempts) == 1
         assert (peer.breaker.state, peer.failures) == (CBState.CLOSED, 0)
-        assert logs.validated("PERM-STREAM") == [
-            (
-                "[VALIDATE PERM-STREAM] /agentic_mesh_protocol.graph.v1.GraphService/Query stream denied "
-                "-> PermissionDeniedError"
-            )
+        assert logs.lines == [
+            "Permission denied by /agentic_mesh_protocol.graph.v1.GraphService/Query: not your graph",
         ]
 
     async def test_other_stream_statuses_stay_server_errors(self, peer: Peer) -> None:
@@ -652,6 +626,27 @@ class TestCircuitBreaker:
                 await peer.client.list_graphs(graph_dto_pb2.ListGraphsRequest(scopes=[graph_enums_pb2.USERS]))
         peer.faults.always("ListGraphs", None)
         assert peer.breaker.state == CBState.OPEN
+
+    async def test_a_call_kept_back_by_an_open_circuit_is_told_once_with_its_graph(self, peer: Peer) -> None:
+        """Each lost write is visible, and the first lost read of each method; the client's own line is at debug."""
+        await self._open(peer)
+        with WrittenLog() as log:
+            for _ in range(2):
+                with pytest.raises(GraphTransportError):
+                    await peer.client.create_graph(graph_dto_pb2.CreateGraphRequest(ref=Kg.ref(), schema_mode=graph_enums_pb2.OPEN))
+            for _ in range(3):
+                with pytest.raises(GraphTransportError):
+                    await peer.client.get_graph(Kg.get())
+            for _ in range(2):
+                with pytest.raises(GraphTransportError):
+                    await Shapes.call(peer.client, "stream")
+
+        said = [text for _level, text in log.lines if text.startswith("WARNING")]
+        assert len(said) == 4
+        assert all(text.startswith("WARNING CreateGraph of ") for text in said[:2])
+        assert said[2].startswith("WARNING GetGraph of graph ")
+        assert all(" not sent: [UNAVAILABLE CIRCUIT_OPEN]" in text for text in said)
+        assert log.debug.count("gRPC call GraphService.") >= 3
 
     @pytest.mark.parametrize(
         "code", [grpc.StatusCode.RESOURCE_EXHAUSTED, grpc.StatusCode.DEADLINE_EXCEEDED], ids=lambda c: c.name
@@ -679,9 +674,7 @@ class TestCircuitBreaker:
             await peer.client.get_graph(Kg.get())
         assert (peer.breaker.state, peer.failures) == (CBState.CLOSED, 0)
 
-    async def test_fail_max_failures_open_the_circuit_and_every_shape_fails_fast(
-        self, peer: Peer, logs: LogLines
-    ) -> None:
+    async def test_fail_max_failures_open_the_circuit_and_every_shape_fails_fast(self, peer: Peer) -> None:
         await self._open(peer)
         arrived = len(peer.faults.attempts)
         for shape in ("unary", "stream", "upload"):
@@ -690,14 +683,8 @@ class TestCircuitBreaker:
             assert str(info.value) == "UNAVAILABLE [CIRCUIT_OPEN]: Circuit open for GraphService, retry after 30.0s"
             assert (info.value.code, info.value.reason, info.value.retryable) == ("UNAVAILABLE", "CIRCUIT_OPEN", True)
         assert len(peer.faults.attempts) == arrived == 5
-        assert (
-            logs.validated("GRAPH-ERROR-MAP")[-3:]
-            == ["[VALIDATE GRAPH-ERROR-MAP] open circuit -> GraphTransportError UNAVAILABLE/CIRCUIT_OPEN"] * 3
-        )
 
-    async def test_the_circuit_half_opens_after_the_reset_timeout_and_a_probe_closes_it(
-        self, peer: Peer, logs: LogLines
-    ) -> None:
+    async def test_the_circuit_half_opens_after_the_reset_timeout_and_a_probe_closes_it(self, peer: Peer) -> None:
         await Kg.seeded(peer.engine)
         await self._open(peer)
         peer.clock.now += 29.9
@@ -708,9 +695,6 @@ class TestCircuitBreaker:
         assert peer.breaker.state == CBState.HALF_OPEN
         assert (await peer.client.get_graph(Kg.get())).graph.version == 1
         assert (peer.breaker.state, peer.failures) == (CBState.CLOSED, 0)
-        assert logs.validated("CB-PROBE-OWNER") == [
-            "[VALIDATE CB-PROBE-OWNER] GraphService: release by a non-owner (epoch 2 != 3) ignored"
-        ]
 
     async def test_a_call_admitted_before_the_circuit_opened_neither_closes_it_nor_frees_the_probe(
         self, peer: Peer
@@ -802,7 +786,7 @@ class TestBreakerEpochs:
             breaker.check()
         assert str(info.value) == "Circuit half-open for x, probe in progress"
 
-    def test_release_by_another_epoch_is_ignored(self, clock: ManualClock, logs: LogLines) -> None:
+    def test_release_by_another_epoch_is_ignored(self, clock: ManualClock) -> None:
         breaker = CircuitBreaker("x", 1, 10.0)
         old = breaker.epoch
         breaker.record_failure()
@@ -810,9 +794,6 @@ class TestBreakerEpochs:
         assert breaker.check() is True
         assert (old, breaker.epoch) == (0, 2)
         assert breaker.release_probe(old) is False
-        assert logs.validated("CB-PROBE-OWNER") == [
-            "[VALIDATE CB-PROBE-OWNER] x: release by a non-owner (epoch 0 != 2) ignored"
-        ]
         assert breaker.release_probe(breaker.epoch) is True
         assert breaker.check() is True
 
@@ -867,7 +848,7 @@ class TestRetriesAndDeadlines:
         assert len(peer.faults.of(rpc)) == 1
 
     async def test_every_attempt_carries_the_budget_left_and_a_spent_budget_stops_the_retries(
-        self, peer: Peer, logs: LogLines, monkeypatch: pytest.MonkeyPatch
+        self, peer: Peer, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.setenv("CLIENT_BACKOFF_BASE_MS", "5000")
         get_client_settings.cache_clear()
@@ -878,12 +859,9 @@ class TestRetriesAndDeadlines:
         assert str(info.value) == "UNAVAILABLE: injected fault"
         assert [a.deadline for a in peer.faults.attempts] == [pytest.approx(12, abs=0.2), pytest.approx(7, abs=0.2)]
         assert peer.clock.sleeps == [5.0, 10.0]
-        assert logs.validated("SHARED-DEADLINE") == [
-            "[VALIDATE SHARED-DEADLINE] GraphService.GetGraph budget spent before attempt 3"
-        ]
 
     async def test_a_call_out_of_budget_counts_once_in_the_breaker(
-        self, peer: Peer, logs: LogLines, monkeypatch: pytest.MonkeyPatch
+        self, peer: Peer, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.setenv("CLIENT_BACKOFF_BASE_MS", "5000")
         get_client_settings.cache_clear()
@@ -892,15 +870,9 @@ class TestRetriesAndDeadlines:
         with pytest.raises(GraphTransportError):
             await peer.client.get_graph(Kg.get())
         assert peer.failures == 1
-        assert logs.validated("BREAKER-BUDGET-FAILURE") == [
-            (
-                "[VALIDATE BREAKER-BUDGET-FAILURE] GraphService.GetGraph out of budget after UNAVAILABLE, "
-                "counted in the breaker"
-            )
-        ]
 
     async def test_a_stream_out_of_budget_surfaces_its_last_transport_error(
-        self, peer: Peer, logs: LogLines, monkeypatch: pytest.MonkeyPatch
+        self, peer: Peer, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.setenv("CLIENT_BACKOFF_BASE_MS", "5000")
         get_client_settings.cache_clear()
@@ -909,17 +881,8 @@ class TestRetriesAndDeadlines:
         with pytest.raises(GraphTransportError) as info:
             _ = [f async for f in peer.client.query(Kg.query())]
         assert [a.deadline for a in peer.faults.attempts] == [pytest.approx(12, abs=0.2), pytest.approx(7, abs=0.2)]
-        assert logs.validated("SHARED-DEADLINE") == [
-            "[VALIDATE SHARED-DEADLINE] GraphService.Query stream budget spent, no retry"
-        ]
         assert (info.value.code, info.value.reason, info.value.retryable) == ("UNAVAILABLE", "SHARD_UNAVAILABLE", True)
         assert peer.failures == 1
-        assert logs.validated("BREAKER-BUDGET-STREAM") == [
-            (
-                "[VALIDATE BREAKER-BUDGET-STREAM] GraphService.Query out of budget after UNAVAILABLE, "
-                "counted in the breaker"
-            )
-        ]
 
     async def test_the_deadlines_default_to_the_client_setting_and_to_stream_timeout(
         self, peer: Peer, monkeypatch: pytest.MonkeyPatch
@@ -936,7 +899,7 @@ class TestRetriesAndDeadlines:
             ("Import", pytest.approx(300, abs=1)),
         ]
 
-    async def test_a_slow_call_ends_at_its_deadline_once(self, peer: Peer, logs: LogLines) -> None:
+    async def test_a_slow_call_ends_at_its_deadline_once(self, peer: Peer) -> None:
         await Kg.seeded(peer.engine)
         peer.client.timeout = 12.0
         peer.faults.add("GetGraph", GraphFault.slow(12.5))
@@ -961,7 +924,7 @@ class TestRetriesAndDeadlines:
 class TestRequests:
     """A request is checked locally before it is sent; the caller's object is never modified."""
 
-    async def test_an_oversized_request_is_refused_locally(self, peer: Peer, logs: LogLines) -> None:
+    async def test_an_oversized_request_is_refused_locally(self, peer: Peer) -> None:
         big = graph_dto_pb2.PinOntologyRequest(
             expected_sha256="a" * 64, format=graph_enums_pb2.N_TRIPLES, content=b"a" * 3_670_000
         )
@@ -975,9 +938,6 @@ class TestRequests:
         )
         assert info.value.hints == ["split the patch into several writes", "load large documents through import_graph"]
         assert peer.faults.attempts == []
-        assert logs.validated("GRAPH-REQUEST-SIZE") == [
-            f"[VALIDATE GRAPH-REQUEST-SIZE] PinOntologyRequest of {size} bytes refused (limit 3670016)"
-        ]
 
     async def test_a_lower_limit_is_enforced_at_its_boundary(self, stack: Stack) -> None:
         request = graph_dto_pb2.PinOntologyRequest(expected_sha256="a" * 64, format=graph_enums_pb2.N_TRIPLES)
@@ -1091,7 +1051,7 @@ class TestPeerFidelity:
         )
         assert [(a.rpc, a.handled) for a in peer.faults.attempts] == [("CreateGraph", False)]
 
-    async def test_a_message_rule_is_named_by_its_rule_id(self, stack: Stack, peer: Peer, logs: LogLines) -> None:
+    async def test_a_message_rule_is_named_by_its_rule_id(self, stack: Stack, peer: Peer) -> None:
         stub = stack.stub(peer)
         with pytest.raises(grpc.aio.AioRpcError) as info:
             _ = [
@@ -1104,12 +1064,6 @@ class TestPeerFidelity:
             grpc.StatusCode.INVALID_ARGUMENT,
             "invalid DiffVersionsRequest: diff_versions.order: from_version must be lower than to_version",
         )
-        assert logs.validated("VALIDATION-MSG-RULE") == [
-            (
-                "[VALIDATE VALIDATION-MSG-RULE] DiffVersionsRequest refused by message-level rule "
-                "'diff_versions.order': from_version must be lower than to_version"
-            )
-        ]
 
     @pytest.mark.parametrize("frame", ["header", "chunk"])
     async def test_every_import_frame_is_validated(self, stack: Stack, peer: Peer, frame: str) -> None:
@@ -1252,7 +1206,7 @@ class TestStreams:
         ids=["cut-after-frames", "empty"],
     )
     async def test_a_stream_ended_without_its_trailer_is_malformed_and_one_breaker_failure(
-        self, peer: Peer, logs: LogLines, frames: int, partial: bool
+        self, peer: Peer, frames: int, partial: bool
     ) -> None:
         await Kg.seeded(peer.engine, "o1")
         expected = [f async for f in peer.engine.query(Kg.query())]
@@ -1272,9 +1226,6 @@ class TestStreams:
             not partial,
         )
         assert peer.failures == 1
-        assert logs.validated("GRPC-GRAPH-STREAM-CUT-BREAKER") == [
-            "[VALIDATE GRPC-GRAPH-STREAM-CUT-BREAKER] Query counted in the breaker"
-        ]
 
     async def test_closing_the_iterator_cancels_the_call_at_once(self, peer: Peer) -> None:
         await Kg.seeded(peer.engine, "o1")

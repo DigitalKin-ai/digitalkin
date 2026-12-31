@@ -425,10 +425,7 @@ class TestDiscovery:
     def test_a_trigger_file_refused_for_its_name_is_logged_by_name(
         self, tree: PackageTree, caplog: pytest.LogCaptureFixture
     ) -> None:
-        """CLAUDE.md: a dropped item is logged with its content, so a skipped trigger file is never lost silently.
-
-        The handler sits on the module logger itself: the project logger does not propagate to the root.
-        """
+        """CLAUDE.md: a dropped item is logged with its identity, so a skipped trigger file is never lost silently."""
         tree.write(
             "dk_disc_skiplog",
             {
@@ -438,13 +435,8 @@ class TestDiscovery:
                 "test_suite/y_trigger.py": "value = 2\n",
             },
         )
-        module_logger = logging.getLogger("digitalkin.utils.package_discover")
-        module_logger.addHandler(caplog.handler)
-        try:
-            with caplog.at_level(logging.DEBUG, logger=module_logger.name):
-                results = ModuleDiscoverer(packages=["dk_disc_skiplog"]).discover_modules()
-        finally:
-            module_logger.removeHandler(caplog.handler)
+        with caplog.at_level(logging.DEBUG, logger="digitalkin"):
+            results = ModuleDiscoverer(packages=["dk_disc_skiplog"]).discover_modules()
 
         assert results == {"dk_disc_skiplog.test_suite.y_trigger": False, "dk_disc_skiplog.test_x_trigger": False}
         messages = [record.getMessage() for record in caplog.records]

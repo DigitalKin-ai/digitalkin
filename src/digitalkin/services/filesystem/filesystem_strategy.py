@@ -62,11 +62,7 @@ class FileFilter(BaseModel):
             The scopes to filter by.
         """
         if value and Visibility.UNSPECIFIED in value:
-            # TODO(validate): FS-FILTER-UNSPECIFIED-SCOPE an UNSPECIFIED scope in a file filter is dropped, not refused
-            logger.info(
-                "[VALIDATE FS-FILTER-UNSPECIFIED-SCOPE] UNSPECIFIED dropped from the file filter scopes %s",
-                [scope.name for scope in value],
-            )
+            logger.debug("Scope UNSPECIFIED ignored in a file filter on scopes %s", [scope.name for scope in value])
             return [scope for scope in value if scope is not Visibility.UNSPECIFIED]
         return value
 
@@ -96,10 +92,6 @@ class UploadFileData(BaseModel):
         """
         if not isinstance(value, BaseModel):
             return value
-        # TODO(validate): FS-METADATA-SET-KEYS-ONLY a metadata model is sent with only the keys set
-        logger.debug(
-            "[VALIDATE FS-METADATA-SET-KEYS-ONLY] metadata model %s dumped without its unset keys", type(value).__name__
-        )
         return value.model_dump(exclude_unset=True)
 
 
@@ -144,8 +136,11 @@ class FilesystemStrategy(BaseStrategy, ABC):
             FilesystemServiceError: If the service refuses the context for this call.
         """
         if context is Context.ORGANIZATIONS or (context is Context.USERS and not listing):
-            # TODO(validate): FS-CONTEXT-REFUSED ORGANIZATIONS, and USERS outside a listing, raise with no RPC sent
-            logger.warning("[VALIDATE FS-CONTEXT-REFUSED] filesystem context %s refused", context.name)
+            logger.warning(
+                "%s of files refused: the filesystem has no %s context for it",
+                "Listing" if listing else "Read or deletion",
+                context.name,
+            )
             msg = f"The filesystem has no {context.name} context here: use MISSIONS, SETUP or (listing only) USERS"
             raise FilesystemServiceError(msg)
 
@@ -160,10 +155,7 @@ class FilesystemStrategy(BaseStrategy, ABC):
             FilesystemServiceError: If two files of the batch share a name.
         """
         if len({file.name for file in files}) < len(files):
-            # TODO(validate): FS-BATCH-DUPLICATE-NAME a batch naming one file twice is refused whole, nothing stored
-            logger.warning(
-                "[VALIDATE FS-BATCH-DUPLICATE-NAME] refused an upload of %d files naming one file twice", len(files)
-            )
+            logger.warning("Upload of %d files refused, none stored: two of them share a name", len(files))
             msg = "Two files of one upload cannot share a name."
             raise FilesystemServiceError(msg)
 
@@ -313,17 +305,14 @@ class FilesystemStrategy(BaseStrategy, ABC):
                 filters, list_size=page_size, offset=offset, order=order, include_content=include_content
             )
             if page and page[0].id == first_id:
-                # TODO(validate): FS-ITER-REPEATED-PAGE a backend repeating a page ends the listing, no endless loop
                 logger.warning(
-                    "[VALIDATE FS-ITER-REPEATED-PAGE] ListFiles ignored offset %d (page repeated), stopped", offset
+                    "Listing of files stopped after %d of them: the service answers the same page again", offset
                 )
                 return
             for record in page:
                 yield record
             offset += len(page)
             if not page or (offset >= total if total else len(page) < page_size):
-                # TODO(validate): FS-ITER-NO-TOTAL a backend reporting no total is read to its last page
-                logger.debug("[VALIDATE FS-ITER-NO-TOTAL] listing ended at %d files, total reported %d", offset, total)
                 return
             first_id = page[0].id
 

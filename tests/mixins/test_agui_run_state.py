@@ -241,10 +241,9 @@ class TestFail:
         assert wire.since(mark).frames == []
         assert [(event["message"], event["code"]) for event in wire.of("RUN_ERROR")] == [("first", "MODEL_TIMEOUT")]
         assert run.state["run"] == {"status": "failed", "error": "first", "heartbeatAt": None}
-        dropped = [message for message in sdk_log.messages(logging.INFO) if "already closed (failed)" in message]
-        assert dropped == [
-            "AG-UI run already closed (failed); dropping RUN_ERROR code=MODULE_FAILED message=late",
-            "AG-UI run already closed (failed); dropping the cancel (signal_service_cancel)",
+        assert [message for message in sdk_log.messages() if "already closed" in message] == [
+            "RUN_ERROR MODULE_FAILED dropped: AG-UI run r1 is already closed (failed, message of 4 characters)",
+            "Cancel dropped (signal_service_cancel): AG-UI run r1 is already closed (failed)",
         ]
 
     async def test_a_wire_outage_still_leaves_the_run_closed_and_unregistered(
@@ -369,9 +368,9 @@ class TestCancel:
         assert wire.since(mark).frames == []
         assert wire.types.count("TEXT_MESSAGE_END") == wire.types.count("RUN_FINISHED") == 1
         assert ctx.agui_run.state["run"]["status"] == "cancelled"
-        assert [message for message in sdk_log.messages(logging.INFO) if "already closed (cancelled)" in message] == [
-            "AG-UI run already closed (cancelled); dropping the cancel (shutdown)",
-            "AG-UI run already closed (cancelled); dropping RUN_ERROR code=RUN_INTERRUPTED message=late",
+        assert [message for message in sdk_log.messages() if "already closed" in message] == [
+            "Cancel dropped (shutdown): AG-UI run r1 is already closed (cancelled)",
+            "RUN_ERROR RUN_INTERRUPTED dropped: AG-UI run r1 is already closed (cancelled, message of 4 characters)",
         ]
 
     async def test_work_opened_before_the_run_state_existed_is_not_invented(
@@ -467,7 +466,7 @@ class TestRunUsage:
         assert AgUiRunState._closed_at == {}
         assert [usage.total_tokens for usage in new.usage] == [10]
         assert old.usage == []
-        assert [message for message in sdk_log.messages() if "AGUI-USAGE-LATE" in message] == []
+        assert [message for message in sdk_log.messages() if "Usage of model" in message] == []
 
     def test_only_a_call_started_before_the_close_is_reported_late(self, sdk_log: Any) -> None:
         run = AgUiRunState("t1", "r1", "task-late")
@@ -480,9 +479,9 @@ class TestRunUsage:
         AgUiRunState.record_usage("task-late", _Usage.of("summary", 4, 4), closed_at + 5)
         AgUiRunState.record_usage("task-without-run", _Usage.of("tool", 3, 3), started_before)
 
-        late = [message for message in sdk_log.messages(logging.INFO) if "AGUI-USAGE-LATE" in message]
-        assert len(late) == 1
-        assert late[0].startswith("[VALIDATE AGUI-USAGE-LATE] usage of claude (2 tokens) reported ")
+        (late,) = [message for message in sdk_log.messages() if "Usage of model" in message]
+        assert late.startswith("Usage of model claude reported ")
+        assert late.endswith(" 2 tokens missing from the run's usage")
         assert run.usage == []
 
     def test_the_memory_of_closed_runs_is_bounded_and_evicts_the_oldest(self, sdk_log: Any) -> None:
@@ -495,8 +494,8 @@ class TestRunUsage:
         assert list(AgUiRunState._closed_at)[-1] == "task-1024"
         AgUiRunState.record_usage("task-0", _Usage.of("claude", 1, 1), 0.0)
         AgUiRunState.record_usage("task-1", _Usage.of("gemini", 1, 1), 0.0)
-        late = [message for message in sdk_log.messages() if "AGUI-USAGE-LATE" in message]
-        assert [message.split(" (")[0] for message in late] == ["[VALIDATE AGUI-USAGE-LATE] usage of gemini"]
+        late = [message for message in sdk_log.messages() if "Usage of model" in message]
+        assert [message.split(" reported")[0] for message in late] == ["Usage of model gemini"]
 
     def test_closing_twice_reports_the_same_usage_and_stamps_once(self) -> None:
         run = AgUiRunState("t1", "r1", "task-1")

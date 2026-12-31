@@ -3,7 +3,6 @@
 from datetime import UTC, datetime, timezone
 from typing import Any, ClassVar, Literal
 
-from digitalkin.logger import logger
 from digitalkin.mixins import BaseMixin
 from digitalkin.models.module.module_context import ModuleContext
 from digitalkin.models.module.module_types import DataModel
@@ -46,17 +45,6 @@ class HealthcheckPingTrigger(TriggerHandler, BaseMixin):
             context: The module context.
         """
         latency_ms = (datetime.now(tz=UTC) - self._request_time).total_seconds() * 1000
-        # TODO(validate): HEALTHCHECK-PING-UTC-LATENCY latency_ms is the elapsed time, also across a DST change
-        logger.info(
-            "[VALIDATE HEALTHCHECK-PING-UTC-LATENCY] healthcheck_ping latency %.1f ms from UTC instants",
-            latency_ms,
-            extra=context.session.current_ids(),
-        )
-        # TODO(validate): HEALTHCHECK-ROOT-ENVELOPE healthcheck frames reach the caller as {"root": {"protocol": ...}}
-        logger.info(
-            "[VALIDATE HEALTHCHECK-ROOT-ENVELOPE] healthcheck_ping output sent under root",
-            extra=context.session.current_ids(),
-        )
         await context.callbacks.send_message(
             DataModel[HealthcheckPingOutput](root=HealthcheckPingOutput(latency_ms=latency_ms))
         )

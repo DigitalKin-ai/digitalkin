@@ -58,6 +58,7 @@ if TYPE_CHECKING:
     AgnoToolCallCompletedEvent: TypeAlias = _AgentToolCallCompleted | _TeamToolCallCompleted
     AgnoToolCallErrorEvent: TypeAlias = _AgentToolCallError | _TeamToolCallError
 
+from digitalkin.debug_value import DebugValue
 from digitalkin.models.events import (
     AgentRunEvent,
     BaseAgentRunEvent,
@@ -296,12 +297,8 @@ class AgnoStreamAdapter:
         """
         dispatch = self._dispatch if self._dispatch is not None else self._build_dispatch()
 
-        event_type = agno_event.event
-        logger.debug("Converting Agno event: %s", event_type)
-
-        handler = dispatch.get(event_type)
+        handler = dispatch.get(agno_event.event)
         if handler is None:
-            logger.debug("Skipping unhandled Agno event type: %s", event_type)
             return []
 
         is_team = self._team_event is not None and isinstance(agno_event, self._team_event)
@@ -355,34 +352,21 @@ class AgnoStreamAdapter:
         """
         parent_run_id = agno_event.parent_run_id
         run_id = agno_event.run_id
-        if (self._last_metadata or {}).get("source") == "team":
-            # TODO(validate): AGNO-TEAM-SOURCE a Team's events (leader, or a team delegated to) carry source=team
-            # with the team's name and id
-            logger.info("[VALIDATE AGNO-TEAM-SOURCE] team run %s: %s", run_id, self._last_metadata)
-
         if parent_run_id:
             # A nested run is a delegation, not a second AG-UI run: surface it as a
             # named step so the client can show progress, and close the parent's open
             # bubble so the member's content lands in its own labelled message.
             if not run_id:
-                logger.info("[agno-adapter] DROP nested run_started without run_id parent_run_id=%s", parent_run_id)
+                logger.debug("Subagent of agno run %s not announced: its start carries no run id", parent_run_id)
                 return []
 
             return self._open_subagent(run_id, parent_run_id, timestamp)
 
         if run_id and run_id == self._active_run_id:
-            logger.info("[agno-adapter] DROP duplicate run_started run_id=%s", run_id)
+            logger.debug("Second start of agno run %s dropped", run_id)
             return []
 
-        logger.info(
-            "[agno-adapter] EMIT run_started run_id=%s session_id=%s active_was=%s metadata=%s",
-            run_id,
-            agno_event.session_id,
-            self._active_run_id,
-            self._last_metadata,
-        )
-        # TODO(validate): AGNO-EVENT-TIMESTAMP converted events carry agno's created_at as timestamp, never None
-        logger.info("[VALIDATE AGNO-EVENT-TIMESTAMP] run %s started at %s", run_id, timestamp)
+        logger.debug("Agno run %s of session %s started", run_id, agno_event.session_id)
         self._cited_urls.clear()
         self._closed_tool_call_ids.clear()
         self._completed_run_ids.clear()
@@ -420,12 +404,7 @@ class AgnoStreamAdapter:
         name = (self._last_metadata or {}).get("name") or "member"
         self._subagents[run_id] = (name, self._last_metadata)
 
-        logger.info(
-            "[agno-adapter] SUBAGENT_STARTED name=%s subagent_run_id=%s parent_run_id=%s",
-            name,
-            run_id,
-            parent_run_id,
-        )
+        logger.debug("Subagent %s started: run %s of agno run %s", name, run_id, parent_run_id)
         events.append(
             SubagentStartedEvent(
                 event=AgentRunEvent.SUBAGENT_STARTED,
@@ -493,24 +472,12 @@ class AgnoStreamAdapter:
                 self._settle_held_delegations(str(content) if content else "")
                 if not self._subagents:
                     events.extend(self._release_held_delegations(timestamp))
-            logger.info(
-                "[agno-adapter] SUBAGENT_FINISHED name=%s subagent_run_id=%s parent_run_id=%s closed=%d",
-                subagent[0] if subagent else None,
-                run_id,
-                parent_run_id,
-                len(events),
-            )
+                logger.info("Subagent %s finished: run %s of agno run %s", subagent[0], run_id, parent_run_id)
             return events
 
         if run_id and run_id in self._completed_run_ids and run_id != self._active_run_id:
-            logger.info("[agno-adapter] DROP duplicate run_completed run_id=%s", run_id)
+            logger.debug("Second completion of agno run %s dropped", run_id)
             return []
-
-        logger.info(
-            "[agno-adapter] EMIT run_completed run_id=%s active_run_id=%s",
-            run_id,
-            self._active_run_id,
-        )
 
         # AG-UI refuses RUN_FINISHED while any message, reasoning or step is still open, so
         # everything still running when the top-level run ends is force-closed here.
@@ -541,16 +508,15 @@ class AgnoStreamAdapter:
         return events
 
     @staticmethod
-    def _error_code(error_type: str | None, content: str | None, shown: str | None) -> RunErrorCode:  # ruff: ignore[too-many-return-statements] - one return per mapped slug
+    def _error_code(error_type: str | None, content: str | None) -> RunErrorCode:
         """Map agno's ``error_type`` to a :class:`RunErrorCode`.
 
         ``SafeLiteLLM`` already raises with a code; agno's own slugs are translated; anything else
-        (an exception class name) becomes ``UNKNOWN`` and is logged with its text.
+        (an exception class name) becomes ``UNKNOWN``.
 
         Args:
             error_type: agno's error type: a code, an agno slug, a class name, or None.
             content: The raw error text, matched for a provider's cause: a mask cannot hide the cause word.
-            shown: The redacted error text, the only one logged.
 
         Returns:
             The code to emit.
@@ -562,21 +528,21 @@ class AgnoStreamAdapter:
         except ValueError:
             pass
         match error_type:
-            case "input_check_error":
-                return RunErrorCode.INPUT_REJECTED
-            case "output_check_error":
-                return RunErrorCode.OUTPUT_REJECTED
             case "run_cancelled_error":
                 return RunErrorCode.RUN_CANCELLED
-            case "model_authentication_error":
-                return RunErrorCode.MODEL_AUTHENTICATION_FAILED
+            case "input_check_error" | "output_check_error" | "model_authentication_error":
+                return {
+                    "input_check_error": RunErrorCode.INPUT_REJECTED,
+                    "output_check_error": RunErrorCode.OUTPUT_REJECTED,
+                    "model_authentication_error": RunErrorCode.MODEL_AUTHENTICATION_FAILED,
+                }[error_type]
             case "model_provider_error":
                 # agno's event drops the status code (rate limits and overflows included), so the provider's
                 # wording is all that is left; a failure that names no cause gets no retryable hint
                 from agno.exceptions import ModelProviderError
 
                 text = str(content).lower()
-                code = next(
+                return next(
                     (
                         candidate
                         for candidate, patterns in (
@@ -631,19 +597,14 @@ class AgnoStreamAdapter:
                     ),
                     RunErrorCode.UNKNOWN,
                 )
-                # TODO(validate): RUN-ERROR-CODE-AGNO-PROVIDER a native agno model's failure reaches RUN_ERROR with
-                # the code its wording names (Anthropic permission_error / request_too_large, Gemini INVALID_ARGUMENT
-                # / INTERNAL / DEADLINE_EXCEEDED included); one that names no cause is UNKNOWN
-                logger.warning("[VALIDATE RUN-ERROR-CODE-AGNO-PROVIDER] %s: %s", code.value, shown)
-                return code
             case _:
-                # TODO(validate): RUN-ERROR-CODE-UNMAPPED no agno error type reaches the client unmapped;
-                # extend the enum for any that do
-                logger.warning("[VALIDATE RUN-ERROR-CODE-UNMAPPED] %s: %s", error_type, shown)
                 return RunErrorCode.UNKNOWN
 
     def _handle_run_error(self, agno_event: AgnoRunErrorEvent, timestamp: Any) -> list[BaseAgentRunEvent]:
         """Handle RunEvent.run_error.
+
+        The end of the run is logged once, by type and code: a provider's text can quote the request. It is an error
+        when the run is lost, a warning when a member failed and its team goes on, and neither for a cancel.
 
         Returns:
             List containing a RunErrorEvent.
@@ -653,10 +614,8 @@ class AgnoStreamAdapter:
         # A provider's failure text can quote a key, a token or a URL query string: only its redacted form leaves
         # the adapter. The code is still read from the raw text.
         content = ToolError.redact(raw) if raw else None
-        if content is not None and content != raw:
-            # TODO(validate): AGNO-RUN-ERROR-REDACT RUN_ERROR and SUBAGENT_ERROR content and the RUN-ERROR-CODE logs
-            # carry the provider's failure text redacted, and its code is the one the raw text names
-            logger.info("[VALIDATE AGNO-RUN-ERROR-REDACT] run %s failure text masked (%d chars)", run_id, len(content))
+        code = self._error_code(agno_event.error_type, raw)
+        failed_on = agno_event.error_type or "no error type"
 
         if run_id and run_id in self._subagents:
             # One child failing must not end the parent's run: AG-UI treats RUN_ERROR as
@@ -665,13 +624,21 @@ class AgnoStreamAdapter:
             events.extend(self._close_reasoning(run_id, timestamp))
             events.extend(self._close_tool_calls(timestamp, run_id))
             subagent = self._subagents.pop(run_id)
-            logger.info("[agno-adapter] SUBAGENT_ERROR name=%s subagent_run_id=%s", subagent[0], run_id)
+            logger.log(
+                logging.INFO if code is RunErrorCode.RUN_CANCELLED else logging.WARNING,
+                "Subagent %s failed on %s, reported as %s (run %s)",
+                subagent[0],
+                failed_on,
+                code.value,
+                run_id,
+            )
+            logger.debug("Text of the failure of agno run %s: %s", run_id, DebugValue(raw))
             events.append(
                 SubagentErrorEvent(
                     event=AgentRunEvent.SUBAGENT_ERROR,
                     subagent_run_id=run_id,
                     message=content or "subagent run failed",
-                    code=self._error_code(agno_event.error_type, raw, content),
+                    code=code,
                     timestamp=timestamp,
                     metadata=subagent[1],
                 )
@@ -681,6 +648,9 @@ class AgnoStreamAdapter:
                 events.extend(self._release_held_delegations(timestamp))
             return events
 
+        if code is not RunErrorCode.RUN_CANCELLED:
+            logger.error("Agno run %s failed on %s, reported as %s", run_id, failed_on, code.value)
+        logger.debug("Text of the failure of agno run %s: %s", run_id, DebugValue(raw))
         # An error ends the stream: leave nothing half-open, or the client renders as many
         # dangling bubbles as there were runs in flight.
         events = self._close_all_content(timestamp)
@@ -688,8 +658,9 @@ class AgnoStreamAdapter:
         # AG-UI 1.0: after RUN_ERROR a consumer treats every open invocation and tool call as
         # abandoned and expects no close; a synthetic SUBAGENT_FINISHED would read as success.
         if self._subagents or self._open_tool_calls:
-            logger.info(
-                "abandoned on RUN_ERROR: subagents=%s tool_calls=%s",
+            logger.debug(
+                "Agno run %s failed with work still open: subagents %s, tool calls %s",
+                run_id,
                 [(run, name) for run, (name, _) in self._subagents.items()],
                 [(call, tool.tool_name) for call, (_, _, tool) in self._open_tool_calls.items()],
             )
@@ -700,7 +671,7 @@ class AgnoStreamAdapter:
         events.append(
             RunErrorEvent(
                 event=AgentRunEvent.RUN_ERROR,
-                error_type=self._error_code(agno_event.error_type, raw, content),
+                error_type=code,
                 content=content,
                 error_details=None,
                 timestamp=timestamp,
@@ -724,7 +695,6 @@ class AgnoStreamAdapter:
 
         reasoning_id = str(uuid.uuid4())
         self._reasonings[self._run_key] = (reasoning_id, self._last_metadata)
-        logger.debug("Reasoning started, id=%s", reasoning_id)
         events.append(
             ReasoningStartedEvent(
                 event=AgentRunEvent.REASONING_STARTED,
@@ -754,7 +724,6 @@ class AgnoStreamAdapter:
             events.extend(self._close_content(self._run_key, timestamp))
             open_reasoning = (str(uuid.uuid4()), self._last_metadata)
             self._reasonings[self._run_key] = open_reasoning
-            logger.info("reasoning delta opened sequence %s", open_reasoning[0])
             events.append(
                 ReasoningStartedEvent(
                     event=AgentRunEvent.REASONING_STARTED,
@@ -807,15 +776,6 @@ class AgnoStreamAdapter:
         sent = self._reasoning_steps.get(self._run_key, "")
         self._reasoning_steps[self._run_key] = content
         if sent and content.startswith(sent):
-            # TODO(validate): AGNO-REASONING-STEP-DELTA a ReasoningTools step reaches the front once, without
-            # the steps sent before it
-            # Lengths only: the reasoning is conversation content, and logging it whole grows with every step.
-            logger.info(
-                "[VALIDATE AGNO-REASONING-STEP-DELTA] run %s step repeats, cut %d of %d chars",
-                self._run_key,
-                len(sent),
-                len(content),
-            )
             content = content[len(sent) :]
             if not content:
                 return []
@@ -826,13 +786,6 @@ class AgnoStreamAdapter:
         if open_reasoning is None:
             open_reasoning = (str(uuid.uuid4()), self._last_metadata)
             self._reasonings[self._run_key] = open_reasoning
-            # TODO(validate): AGNO-REASONING-STEP-OPENER a reasoning sequence a step opens starts under the
-            # identity it ends with
-            logger.info(
-                "[VALIDATE AGNO-REASONING-STEP-OPENER] reasoning %s opened by a step of %s",
-                open_reasoning[0],
-                self._last_metadata,
-            )
             events.append(
                 ReasoningStartedEvent(
                     event=AgentRunEvent.REASONING_STARTED,
@@ -865,7 +818,6 @@ class AgnoStreamAdapter:
             List containing a ReasoningCompletedEvent if reasoning was active.
         """
         _ = agno_event
-        logger.debug("Reasoning completed")
         return self._close_reasoning(self._run_key, timestamp)
 
     # ── Tool Call Handlers ──────────────────────────────────────────────
@@ -918,6 +870,10 @@ class AgnoStreamAdapter:
         tool_info = None
         if tool:
             tool_info = self._tool_info(tool, tool.tool_args, None)
+            if DebugValue.enabled() and not self._calls_module(tool.tool_name):
+                logger.debug(
+                    "Calling tool %s (call %s) with %s", tool.tool_name, tool.tool_call_id, DebugValue(tool.tool_args)
+                )
             if tool.tool_call_id:
                 self._open_tool_calls[tool.tool_call_id] = (self._run_key, self._last_metadata, tool_info)
         events.append(
@@ -931,6 +887,35 @@ class AgnoStreamAdapter:
             )
         )
         return events
+
+    def _calls_module(self, name: str | None) -> bool:
+        """Whether a tool is another module's: its toolkit tells the call, its result and its failure itself.
+
+        Args:
+            name: Function name of the tool.
+
+        Returns:
+            True for a tool of a ``ModuleToolkit``.
+        """
+        # Here, not at the top: it would load the toolkits package with every import of the adapter.
+        from digitalkin.community.agno.module_toolkit import ModuleToolkit
+
+        return isinstance(self._toolkits.get(name or ""), ModuleToolkit)
+
+    def _tell_tool_failure(self, name: str | None, call_id: str | None, text: Any) -> None:
+        """Log a failed tool call, at debug for a module's tool: its toolkit already warned, with the cause.
+
+        For any other tool agno warned, with the type and the frames: this line gives the call.
+
+        Args:
+            name: Function name of the tool.
+            call_id: Id of the call.
+            text: What the tool raised, shown at debug only.
+        """
+        told = self._calls_module(name)
+        logger.log(logging.DEBUG if told else logging.INFO, "Tool %s failed (call %s)", name, call_id)
+        if not told:
+            logger.debug("Text of the failure of tool %s (call %s): %s", name, call_id, DebugValue(text))
 
     def _handle_tool_call_completed(
         self, agno_event: AgnoToolCallCompletedEvent, timestamp: Any
@@ -950,14 +935,10 @@ class AgnoStreamAdapter:
         if tool is not None and tool.tool_call_error:
             # Agno flags a raised tool on the completed event, then sends a tool_call_error
             # that the closed-id check drops — so the failure is surfaced here. Its text is the str() of an
-            # in-process tool's exception: redacted like a module tool's failure, for the front, the run state
-            # and the log alike.
+            # in-process tool's exception: redacted like a module tool's failure for the front and the run state.
+            # The log shows it at debug only: it can quote the call's arguments.
             error = ToolError.redact(str(tool.result)) if tool.result else None
-            # TODO(validate): AGNO-TOOL-ERROR-REDACT an in-process tool's failure reaches the front, the run state and
-            # the log without a credential
-            logger.info(
-                "[VALIDATE AGNO-TOOL-ERROR-REDACT] tool %s (id=%s) failed: %s", tool.tool_name, tool_call_id, error
-            )
+            self._tell_tool_failure(tool.tool_name, tool_call_id, tool.result)
             return [
                 ToolCallErrorEvent(
                     event=AgentRunEvent.TOOL_CALL_ERROR,
@@ -968,6 +949,8 @@ class AgnoStreamAdapter:
                     metadata=self._last_metadata,
                 )
             ]
+        if DebugValue.enabled() and tool is not None and not self._calls_module(tool.tool_name):
+            logger.debug("Result of tool %s (call %s): %s", tool.tool_name, tool_call_id, DebugValue(tool.result))
         completed = ToolCallCompletedEvent(
             event=AgentRunEvent.TOOL_CALL_COMPLETED,
             tool=self._tool_info(tool, tool.tool_args, tool.result) if tool else None,
@@ -1036,11 +1019,6 @@ class AgnoStreamAdapter:
                     metadata=opened[1],
                 )
             else:
-                logger.debug(
-                    "Synthesizing tool-call events for external_execution tool %s (id=%s)",
-                    tool_info.tool_name,
-                    tool_call_id,
-                )
                 subagent_run_id = self._subagent_of(self._run_key)
                 events.append(
                     ToolCallStartedEvent(
@@ -1079,7 +1057,6 @@ class AgnoStreamAdapter:
         tool_call_id = tool.tool_call_id if tool else None
 
         if tool_call_id and tool_call_id in self._closed_tool_call_ids:
-            logger.debug("Skipping duplicate ToolCallError for tool %s", tool_call_id)
             return []
 
         tool_info = None
@@ -1092,12 +1069,7 @@ class AgnoStreamAdapter:
 
         # agno puts the text in ``error``, the str() of the tool's exception; ``content`` stays None.
         error = ToolError.redact(agno_event.error) if agno_event.error else None
-        # TODO(validate): AGNO-TOOL-ERROR-TEXT a tool_call_error that arrives alone reaches the front with agno's text
-        logger.info(
-            "[VALIDATE AGNO-TOOL-ERROR-TEXT] [VALIDATE AGNO-TOOL-ERROR-REDACT] tool call %s failed alone: %s",
-            tool_call_id,
-            error,
-        )
+        self._tell_tool_failure(tool_info.tool_name if tool_info else None, tool_call_id, agno_event.error)
         return [
             ToolCallErrorEvent(
                 event=AgentRunEvent.TOOL_CALL_ERROR,
@@ -1119,12 +1091,6 @@ class AgnoStreamAdapter:
         Returns:
             List of closing events (empty if nothing is active).
         """
-        if self._messages:
-            logger.debug("Flushing %d active content sequence(s)", len(self._messages))
-        if self._reasonings:
-            logger.debug("Flushing %d active reasoning sequence(s)", len(self._reasonings))
-        if self._subagents:
-            logger.debug("Flushing %d open subagent(s)", len(self._subagents))
         events: list[BaseAgentRunEvent] = self._close_all_content(None)
         events.extend(self._close_all_reasoning(None))
         events.extend(self._close_tool_calls(None, None))
@@ -1135,10 +1101,9 @@ class AgnoStreamAdapter:
             self._held_delegations = []
         events.extend(self._release_held_delegations(None))
         # The stream ends here but each open delegation may continue under the same id on resume.
-        # TODO(validate): AGUI-SUBAGENT-SUSPENDED open subagents close as suspended on a HITL pause
         if self._is_paused and self._subagents:
-            logger.info(
-                "[VALIDATE AGUI-SUBAGENT-SUSPENDED] suspending on pause: %s",
+            logger.debug(
+                "Subagents suspended with their paused run: %s",
                 [(run, name) for run, (name, _) in self._subagents.items()],
             )
         events.extend(self._close_subagents(None, outcome="suspended" if self._is_paused else None))
@@ -1187,13 +1152,6 @@ class AgnoStreamAdapter:
         events: list[BaseAgentRunEvent] = []
         for event in self._held_delegations:
             result = event.tool.result if event.tool is not None else None
-            # TODO(validate): AGNO-HELD-DELEGATION-RESULT a delegation held across an in-process pause closes with
-            # every member's answer, those given before the pause included, and no pause marker
-            logger.info(
-                "[VALIDATE AGNO-HELD-DELEGATION-RESULT] held delegation %s closes with a %d-char result",
-                event.tool.tool_call_id if event.tool is not None else None,
-                len(result or ""),
-            )
             events.append(event.model_copy(update={"content": result, "timestamp": timestamp}))
         self._held_delegations = []
         return events
@@ -1302,7 +1260,7 @@ class AgnoStreamAdapter:
         events: list[BaseAgentRunEvent] = []
         for call in closing:
             key, metadata, tool = self._open_tool_calls.pop(call)
-            logger.info("closing unfinished tool call %s (%s)", call, tool.tool_name)
+            logger.debug("Tool %s closed as failed: call %s had no result when its run stopped", tool.tool_name, call)
             self._closed_tool_call_ids.add(call)
             events.append(
                 ToolCallErrorEvent(
@@ -1369,7 +1327,12 @@ class AgnoStreamAdapter:
         try:
             citation = SourceCitation.model_validate(payload)
         except ValidationError as exc:
-            logger.warning("Dropped source citation %r: %s", payload, exc)
+            logger.warning(
+                "Source citation of agno run %s dropped: %s",
+                self._run_key,
+                DebugValue.refusals(exc),
+            )
+            DebugValue.tell_failure(exc)
             return None
         return SourceCitationEvent(
             event=AgentRunEvent.CUSTOM,
@@ -1394,7 +1357,9 @@ class AgnoStreamAdapter:
         events: list[BaseAgentRunEvent] = []
         for cite in citations.urls:
             if not cite.url:
-                logger.warning("Dropped source citation without url: title=%r", cite.title)
+                if "" not in self._cited_urls:
+                    self._cited_urls.add("")
+                    logger.warning("Source citation without url dropped from agno run %s", self._run_key)
                 continue
             if cite.url in self._cited_urls:
                 continue
@@ -1414,7 +1379,7 @@ class AgnoStreamAdapter:
         data = agno_event.__dict__
         name = data.get("name")
         if not name:
-            logger.debug("Skipping unnamed agno custom event: %r", data)
+            logger.debug("Custom event without a name dropped from agno run %s", self._run_key)
             return []
         if name == "source_citation":
             event = self._source_event(data.get("value"), timestamp)
@@ -1473,9 +1438,6 @@ class AgnoStreamAdapter:
         if content is not None:
             events.extend(self._process_text_content(content, timestamp))
 
-        if reasoning_content is None and content is None:
-            logger.debug("run_content with no content, skipping")
-
         return events
 
     def _process_reasoning_content(self, reasoning_content: str, timestamp: Any) -> list[BaseAgentRunEvent]:
@@ -1492,7 +1454,6 @@ class AgnoStreamAdapter:
         open_reasoning = self._reasonings.get(self._run_key)
         if open_reasoning is None:
             open_reasoning = (str(uuid.uuid4()), self._last_metadata)
-            logger.debug("Reasoning auto-started, id=%s", open_reasoning[0])
             events.append(
                 ReasoningStartedEvent(
                     event=AgentRunEvent.REASONING_STARTED,
@@ -1527,9 +1488,6 @@ class AgnoStreamAdapter:
             return self._close_content(self._run_key, timestamp)
 
         events: list[BaseAgentRunEvent] = self._close_reasoning(self._run_key, timestamp)
-        if events:
-            logger.debug("Reasoning auto-completed (text content arrived)")
-
         open_message = self._messages.get(self._run_key)
         if open_message is None:
             # ``name`` is a display label; ``subagent_run_id`` is what actually attributes the

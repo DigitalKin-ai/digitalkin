@@ -17,15 +17,12 @@ written ``"…"``, followed by ``@lang`` (lowercase) or ``^^<datatype>``; ``xsd:
 """
 
 import hashlib
-import logging
 from collections.abc import Iterable
 from typing import ClassVar
 
 import pyoxigraph as ox
 
 from digitalkin.services.graph.xsd import XsdLexical
-
-logger = logging.getLogger(__name__)
 
 
 class GraphCanonicalizer:
@@ -120,10 +117,7 @@ class GraphCanonicalizer:
         Returns:
             The lowercase hex sha256 of the canonical N-Quads.
         """
-        sha = hashlib.sha256(cls.canonical_nquads(triples).encode()).hexdigest()
-        # TODO(validate): GRAPH-HASH-ALIGN-BACK a digest computed here equals the graph service's content_sha256
-        logger.info("[VALIDATE GRAPH-HASH-ALIGN-BACK] rdfc10-xsd digest %s (decimal 1, rdf-canonize escapes)", sha)
-        return sha
+        return hashlib.sha256(cls.canonical_nquads(triples).encode()).hexdigest()
 
     @classmethod
     def digest_document(cls, document: str | bytes, fmt: ox.RdfFormat = ox.RdfFormat.N_TRIPLES) -> str:

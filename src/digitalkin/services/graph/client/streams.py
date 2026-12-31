@@ -13,7 +13,6 @@ from typing import TYPE_CHECKING, Any, Self
 
 from agentic_mesh_protocol.graph.v1 import graph_enums_pb2
 
-from digitalkin.logger import logger
 from digitalkin.services.graph.client import models as m
 from digitalkin.services.graph.client.codec import GraphCodec
 from digitalkin.services.graph.client.enums import ChangeKind, QueryForm, RdfFormat, TruncationReason
@@ -55,8 +54,6 @@ class FrameStream(ABC):
             frame = await anext(self._frames)  # type: ignore[arg-type]
         except StopAsyncIteration:
             msg = f"{type(self).__name__}: the stream ended without its trailer"
-            # TODO(validate): GRAPH-STREAM-NO-TRAILER a stream cut before its trailer is a GraphTransportError
-            logger.info("[VALIDATE GRAPH-STREAM-NO-TRAILER] %s (frames received before: %s)", msg, self._received)
             error = GraphTransportError("INTERNAL", msg, retryable=not self._received)
             error.partial = self._received
             raise error from None

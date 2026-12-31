@@ -553,6 +553,14 @@ class TestListing:
             "img_dog.jpeg",
         ]
 
+    async def test_sort_keys_past_the_first_are_named_in_a_warning(
+        self, filesystem: FilesystemStrategy, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        with caplog.at_level("WARNING", logger="digitalkin"):
+            await filesystem.get_files(FileFilter(), order="name:desc,created_at")
+
+        assert caplog.messages == ["Files sorted by 'name:desc' only, sort keys ignored: created_at"]
+
     async def test_a_date_filter_excludes_files_outside_its_range(self, filesystem: FilesystemStrategy) -> None:
         await Files.gallery(filesystem)
         now = dt.datetime.now(dt.timezone.utc)

@@ -8,9 +8,9 @@ import pytest
 from agentic_mesh_protocol.graph.v1 import graph_messages_pb2
 from hypothesis import given
 from hypothesis import strategies as st
-from tests.services.graph.client.conftest import Ex, Logs, RecordingGraph
+from tests.services.graph.client.conftest import Ex, RecordingGraph
 
-from digitalkin.services.graph.client import IRI, BlankNode, KnowledgeGraph, Literal, Patch, SchemaMode
+from digitalkin.services.graph.client import IRI, BlankNode, KnowledgeGraph, Literal, Patch
 from digitalkin.services.graph.client.codec import GraphCodec
 from digitalkin.services.graph.client.terms import Terms, WireInt
 from digitalkin.services.graph.errors import GraphInvalidRequestError
@@ -312,12 +312,11 @@ class TestWireInt:
         assert WireInt.check(value, version=True) == value
 
     @pytest.mark.parametrize("value", [-1, 2**53, 2**53 + 1])
-    def test_version_beyond_js_safe_range_is_refused(self, value: int, caplog: pytest.LogCaptureFixture) -> None:
-        with Logs.capture(caplog), pytest.raises(GraphInvalidRequestError) as caught:
+    def test_version_beyond_js_safe_range_is_refused(self, value: int) -> None:
+        with pytest.raises(GraphInvalidRequestError) as caught:
             WireInt.check(value, version=True)
         msg = f"version {value} is outside 0..2**53 - 1 (the graph service holds versions as JS safe integers)"
         assert str(caught.value) == msg
-        assert Logs.validated(caplog, "GRAPH-VERSION-MAX-SAFE") == [f"[VALIDATE GRAPH-VERSION-MAX-SAFE] {msg}"]
 
 
 @pytest.mark.edge_case

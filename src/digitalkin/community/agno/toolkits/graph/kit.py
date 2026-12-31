@@ -27,10 +27,12 @@ from digitalkin.community.agno.toolkits.graph.terms import (
     PropertyDef,
     TripleIn,
 )
-from digitalkin.community.agno.toolkits.graph.text import Clip, InputGuard, InvalidInputError, InvalidReason
+from digitalkin.community.agno.toolkits.graph.text import InputGuard, InvalidInputError, InvalidReason
 from digitalkin.community.agno.toolkits.graph.transfer import Transfer
 from digitalkin.community.agno.toolkits.graph.writing import Writer
+from digitalkin.debug_value import DebugValue
 from digitalkin.logger import logger
+from digitalkin.modules.tool_error import ToolError
 from digitalkin.services.graph.client import KnowledgeGraph
 from digitalkin.services.graph.errors import (
     GraphInvalidRequestError,
@@ -132,18 +134,19 @@ class GraphTools(DkToolkit):
         )
         self._roles = role_policy or RolePolicy()
         self._addr = Addressing(context, per_mission_graphs=per_mission_graphs, mission_key=mission_key)
-        logger.info(
-            "GraphTools ready: base_iri=%s schema_mode=%s ontology=%s gate_set=%s query_set=%s views=%s "
-            "per_mission_graphs=%s iri_policy=%s role_policy=%s",
+        logger.debug(
+            "Graph tools ready: base %s, new graphs %s, ontology %s, gate set %s, query set %s, %d views, "
+            "graphs per mission %s, IRI policy %s, role policy %s",
             base_iri,
             schema_mode,
-            ontology_sha256 or "-",
-            gate_set_sha256 or "-",
-            query_set_sha256 or "-",
-            sorted(settings.views) or "-",
+            ontology_sha256 or "none",
+            gate_set_sha256 or "none",
+            query_set_sha256 or "none",
+            len(settings.views),
             per_mission_graphs,
             iri_policy,
-            role_policy is not None,
+            self._roles.enabled,
+            extra=self._addr.ids(),
         )
         port = GraphPort(graph if isinstance(graph, KnowledgeGraph) else KnowledgeGraph(graph), settings)
         catalog = OntologyCatalog(port, settings, self._addr)
@@ -706,28 +709,39 @@ class GraphTools(DkToolkit):
             if op == "drop":
                 refusal.hints += Hints.drop(error.reason_name)
         except (GraphInvalidRequestError, GraphUnsupportedError, NotImplementedError, GraphTransportError) as error:
-            logger.warning("GraphTools.%s refused: %s", op, error, extra=self._addr.ids())
-            failed = True
             refusal = Refusal.failure(error)
         except Exception as error:
-            logger.exception("GraphTools.%s failed", op, extra=self._addr.ids())
+            logger.error(
+                "Graph tool %s failed on an unexpected error",
+                op,
+                exc_info=ToolError.bare_exception(error),
+                extra=self._addr.ids(),
+            )
             failed = True
             refusal = Refusal.failure(error)
         else:
             summary = self._summary(call)
-            ms = (time.perf_counter() - started) * 1000
-            logger.info("GraphTools.%s ok in %.0f ms: %s", op, ms, summary, extra=self._addr.ids())
+            logger.info(
+                "Graph tool %s done in %.0f ms: graph %s, scope %s, version %s",
+                op,
+                (time.perf_counter() - started) * 1000,
+                call.graph,
+                call.scope,
+                call.version,
+                extra=self._addr.ids(),
+            )
             return self._ok(output, tool=op, summary=summary)
         summary = self._summary(call)
         dumped = refusal.dump()
         if not failed:
             logger.info(
-                "GraphTools.%s refused in %.0f ms: %s; call: %s; args: %s",
+                "Graph tool %s refused in %.0f ms: %s (%s), graph %s, scope %s",
                 op,
                 (time.perf_counter() - started) * 1000,
-                dumped,
-                summary,
-                Clip.text(repr(args), 2000),
+                refusal.family,
+                refusal.reason,
+                call.graph,
+                call.scope,
                 extra=self._addr.ids(),
             )
         return self._fail(refusal.message, tool=op, refusal=dumped, summary=summary)
@@ -757,7 +771,12 @@ class GraphTools(DkToolkit):
         try:
             role = await self._ctx.user_profile.caller_role()
         except (UserProfileServiceError, ValueError) as error:
-            logger.warning("GraphTools role unresolved, counted as member: %s", error, extra=self._addr.ids())
+            logger.warning(
+                "Organization role of the caller not known, counted as a member: %s",
+                type(error).__name__,
+                extra=self._addr.ids(),
+            )
+            DebugValue.tell_failure(error)
             return "member"
         return "admin" if role == common_enums_pb2.ORG_ADMIN else "member"
 

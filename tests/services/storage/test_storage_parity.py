@@ -272,8 +272,8 @@ class TestListing:
             assert [r.record_id for r in await strategy.list("notes", limit=100, offset=100)] == ids[100:]
 
         assert log.messages(logging.WARNING) == [
-            "[VALIDATE STORAGE-LIST-CAP] ListRecords limit 250 on notes capped to 100 (proto maximum)",
-            "[VALIDATE STORAGE-LIST-CAP] ListRecords limit 101 on notes capped to 100 (proto maximum)",
+            "Listing of collection notes limited to 100 records, the largest page, instead of 250",
+            "Listing of collection notes limited to 100 records, the largest page, instead of 101",
         ]
 
     @pytest.mark.parametrize(("count", "limit"), [(130, 50), (100, 50), (7, 0), (0, 100), (205, 250)])

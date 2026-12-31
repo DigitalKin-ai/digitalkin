@@ -2,7 +2,6 @@
 
 from typing import Any, ClassVar, Literal
 
-from digitalkin.logger import logger
 from digitalkin.mixins import BaseMixin
 from digitalkin.models.module.module_context import ModuleContext
 from digitalkin.models.module.module_types import DataModel
@@ -70,18 +69,6 @@ class HealthcheckServicesTrigger(TriggerHandler, BaseMixin):
         else:
             overall_status = "unhealthy"
 
-        # TODO(validate): HEALTHCHECK-SERVICES-ALL identity, communication, secret and graph are listed and graded
-        logger.info(
-            "[VALIDATE HEALTHCHECK-SERVICES-ALL] healthcheck_services graded %s: %s",
-            overall_status,
-            services_status,
-            extra=context.session.current_ids(),
-        )
-        # TODO(validate): HEALTHCHECK-ROOT-ENVELOPE healthcheck frames reach the caller as {"root": {"protocol": ...}}
-        logger.info(
-            "[VALIDATE HEALTHCHECK-ROOT-ENVELOPE] healthcheck_services output sent under root",
-            extra=context.session.current_ids(),
-        )
         await context.callbacks.send_message(
             DataModel[HealthcheckServicesOutput](
                 root=HealthcheckServicesOutput(

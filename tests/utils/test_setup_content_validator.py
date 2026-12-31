@@ -10,7 +10,7 @@ import logging
 import re
 from enum import Enum
 from typing import Any
-from unittest.mock import Mock, call
+from unittest.mock import Mock
 
 import copy
 import datetime as dt
@@ -216,10 +216,9 @@ class TestRejectEscapedText:
         with pytest.raises(ValueError, match=re.escape("the text at 'a[1].b[1]' holds escape sequences")):
             SetupContentValidator.reject_escaped_text(content)
 
-        # The log names the path and the length: the text is the user's content and is not logged.
-        assert recorded.call_args_list == [
-            call("[VALIDATE ESCAPED-TEXT-REFUSED] Escaped text refused at %r (%d chars)", "a[1].b[1]", len(escaped))
-        ]
+        # The log gives the length only: the text and the keys of its path are the user's content.
+        recorded.assert_called_once()
+        assert recorded.call_args.args[1:] == (len(escaped),)
 
     def test_non_text_values_are_returned_unchanged_and_nothing_is_logged(
         self, monkeypatch: pytest.MonkeyPatch
@@ -808,8 +807,8 @@ class TestValidateAcceptsWhatTheSchemaAccepts:
             pytest.param(r"^(a)\1$", "ab", "aa", id="backreference"),
         ],
     )
-    def test_a_pattern_rust_regex_cannot_compile_is_enforced_with_python_re_and_logged_with_its_field(
-        self, caplog: pytest.LogCaptureFixture, pattern: str, value: str, kept: str
+    def test_a_pattern_rust_regex_cannot_compile_is_enforced_with_python_re(
+        self, pattern: str, value: str, kept: str
     ) -> None:
         """Pydantic matches a compiled pattern with Python's re: the field holds the same rule as the module's."""
         schema = SetupSchemas.of(
@@ -822,17 +821,12 @@ class TestValidateAcceptsWhatTheSchemaAccepts:
             },
         )
 
-        with caplog.at_level(logging.INFO, logger="digitalkin"):
-            assert SetupContentValidator.validate({"name": "n", "limits": {"codes": [kept]}}, schema) is None
-            with pytest.raises(ValueError, match=r"limits\.codes\.0: String should match pattern"):
-                SetupContentValidator.validate({"name": "n", "limits": {"codes": [value]}}, schema)
-            # The pattern's neighbours still hold.
-            with pytest.raises(ValueError, match=r"limits\.codes\.0: String should have at most 8 characters"):
-                SetupContentValidator.validate({"limits": {"codes": ["123456789"]}}, schema)
-
-        logged = [record.getMessage() for record in caplog.records if "SETUP-SCHEMA-PY-PATTERN" in record.getMessage()]
-        assert logged
-        assert all(f"pattern {pattern!r} of field limits.codes enforced with Python re" in line for line in logged)
+        assert SetupContentValidator.validate({"name": "n", "limits": {"codes": [kept]}}, schema) is None
+        with pytest.raises(ValueError, match=r"limits\.codes\.0: String should match pattern"):
+            SetupContentValidator.validate({"name": "n", "limits": {"codes": [value]}}, schema)
+        # The pattern's neighbours still hold.
+        with pytest.raises(ValueError, match=r"limits\.codes\.0: String should have at most 8 characters"):
+            SetupContentValidator.validate({"limits": {"codes": ["123456789"]}}, schema)
 
     def test_a_pattern_neither_engine_compiles_is_not_enforced_and_is_logged_with_its_field(
         self, caplog: pytest.LogCaptureFixture
@@ -840,14 +834,12 @@ class TestValidateAcceptsWhatTheSchemaAccepts:
         """The module's own check stays the reference: the pre-check skips the pattern, never the whole update."""
         schema = SetupSchemas.of(name={"type": "string"}, code={"type": "string", "pattern": r"^\p{L}+(?=x)"})
 
-        with caplog.at_level(logging.INFO, logger="digitalkin"):
+        with caplog.at_level(logging.DEBUG, logger="digitalkin"):
             assert SetupContentValidator.validate({"name": "n", "code": "anything"}, schema) is None
 
-        logged = [
-            record.getMessage() for record in caplog.records if "SETUP-SCHEMA-RUST-PATTERN" in record.getMessage()
+        assert [record.getMessage() for record in caplog.records] == [
+            "Pattern of setup field code not checked before the write: neither regex engine compiles it"
         ]
-        assert logged
-        assert all("pattern '^\\\\p{L}+(?=x)' of field code not enforced: " in line for line in logged)
 
     def test_a_pattern_rust_regex_compiles_is_still_enforced(self) -> None:
         schema = SetupSchemas.of(code={"type": "string", "pattern": "^[A-Z]{3}$"})
@@ -1021,15 +1013,16 @@ class TestConditionalFields:
             ],
         }
 
-        with caplog.at_level(logging.INFO, logger="digitalkin"):
+        with caplog.at_level(logging.DEBUG, logger="digitalkin"):
             assert SetupContentValidator.validate({"mode": "a", "y": "s"}, schema) is None  # x not checked
             assert SetupContentValidator.validate({"mode": "b", "x": 1}, schema) is None
         with pytest.raises(ValueError, match="x"):
             SetupContentValidator.validate({"mode": "a", "x": "no"}, schema)
 
-        assert any(
-            "SETUP-SCHEMA-CONDITIONAL-FALLBACK" in r.getMessage() and "else" in r.getMessage() for r in caplog.records
-        )
+        assert {record.getMessage() for record in caplog.records} == {
+            "Conditional clauses of the setup schema (root) not checked before the write: 1, their fields are "
+            "accepted as optional"
+        }
 
 
 class _Step(BaseModel):

@@ -117,8 +117,6 @@ class SearchAction(RegistryAction):
             RegistrySetupStatus.VALIDATING,
             RegistrySetupStatus.ARCHIVED,
         }.intersection(statuses):
-            # TODO(validate): SEARCH-ARCHIVED-REFUSED a search for archived setups is refused before the registry call
-            logger.info("[VALIDATE SEARCH-ARCHIVED-REFUSED] unfilterable statuses refused: %s", statuses)
             msg = (
                 '"unspecified", "validating" and "archived" cannot be used as a search status filter '
                 "(an archived setup is deleted and cannot be read)"
@@ -192,22 +190,16 @@ class SearchAction(RegistryAction):
         # Only service setups carry a map, so tools and kins rows never show one. A service row
         # always does, {} included: a caller iterating rows must not meet a missing key.
         if module_type == RegistryModuleType.SERVICE:
-            if not setup.structure:
-                logger.info(
-                    "service row rendered with an empty structure: setup_id=%s",
-                    setup.setup_id,
-                )
             chars = len(json.dumps(setup.structure, ensure_ascii=False))
             if chars <= get_services_manager_settings().structure_max_chars:
                 row["structure"] = setup.structure
             else:
                 # A text, never an object, so it cannot be mistaken for a map entry (DEV-949).
-                logger.info(
-                    "service row map too large, replaced by a hint: setup_id=%s entries=%d chars=%d structure=%s",
+                logger.debug(
+                    "Structure of setup %s left out of the search results: %d entries, %d characters",
                     setup.setup_id,
                     len(setup.structure),
                     chars,
-                    setup.structure,
                 )
                 row["structure"] = (
                     f"Structure too large to show here ({len(setup.structure)} entries, {chars} characters): "

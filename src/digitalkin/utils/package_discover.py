@@ -2,19 +2,22 @@
 
 import importlib
 import importlib.util
-import logging
 import pkgutil
 import sys
 from fnmatch import fnmatch, fnmatchcase
 from pathlib import Path
 from typing import ClassVar
 
+from pydantic import ValidationError
+from pydantic.errors import PydanticErrorMixin
+
+from digitalkin.debug_value import DebugValue
+from digitalkin.logger import logger
 from digitalkin.models.module.module_context import ModuleContext
 from digitalkin.models.module.module_types import DataTrigger
+from digitalkin.modules.tool_error import ToolError
 from digitalkin.modules.trigger_handler import TriggerHandler
 from digitalkin.utils.exceptions import DiscoveryError, UnsafePackageError
-
-logger = logging.getLogger(__name__)
 
 
 class ModuleDiscoverer:
@@ -56,14 +59,19 @@ class ModuleDiscoverer:
         """
         try:
             pkg = importlib.import_module(package_name)
-        except ImportError:
-            logger.exception("Could not import package %s", package_name)
+        except ImportError as error:
+            logger.error(
+                "Package %s could not be imported, none of its triggers is loaded: %s",
+                package_name,
+                self._cause(error),
+                exc_info=ToolError.bare_exception(error),
+            )
             return {}
 
         # getattr unavoidable: __path__ only exists on packages, not regular modules (Python runtime)
         paths = getattr(pkg, "__path__", None)
         if not paths:
-            logger.warning("Package %s has no __path__", package_name)
+            logger.warning("No trigger searched in %s: it is a module, not a package", package_name)
             return {}
 
         results: dict[str, bool] = {}
@@ -71,6 +79,35 @@ class ModuleDiscoverer:
             base_path = Path(path_str).resolve()
             results.update(self._discover_in_path(package_name, base_path))
         return results
+
+    @staticmethod
+    def _cause(error: BaseException) -> str:
+        """Tell why an import failed, with the words of Python and pydantic only.
+
+        A text the module's own code wrote is left out: it can quote a setting.
+
+        Args:
+            error: What the import raised.
+
+        Returns:
+            The type of the error, followed by what to correct when Python or pydantic says it.
+        """
+        name = type(error).__name__
+        if isinstance(error, ValidationError):
+            fields = (
+                f"{'.'.join(map(str, item['loc']))} {item['type']}".lstrip()
+                for item in error.errors(include_input=False, include_url=False)
+            )
+            return f"{name}: {'; '.join(fields)}"
+        if isinstance(error, PydanticErrorMixin) and error.code:
+            return f"{name}: {error.code}"
+        # Python sets the name and the filename; a module raising its own error sets neither.
+        if (isinstance(error, ImportError) and error.name) or (isinstance(error, SyntaxError) and error.filename):
+            try:
+                return f"{name}: {DebugValue.visible(str(error))}"
+            except Exception:  # its own __str__ failed: the log call must not raise in its place
+                return name
+        return name
 
     def _discover_in_path(self, package_name: str, base_path: Path) -> dict[str, bool]:
         """Walk a filesystem path to locate and process modules.
@@ -84,11 +121,19 @@ class ModuleDiscoverer:
         """
         results: dict[str, bool] = {}
         if not base_path.is_dir():
-            logger.warning("Invalid package path: %s", base_path)
+            logger.warning("No trigger searched in %s of package %s: it is not a directory", base_path, package_name)
             return results
 
         for _, module_name, is_pkg in pkgutil.walk_packages(
-            [str(base_path)], prefix=f"{package_name}.", onerror=lambda e: logger.error("Walk error: %s", e)
+            [str(base_path)],
+            prefix=f"{package_name}.",
+            # Called while the import error of the subpackage is being handled.
+            onerror=lambda name: logger.error(
+                "Package %s could not be imported, none of its triggers is loaded: %s",
+                name,
+                self._cause(error := sys.exception() or ImportError()),
+                exc_info=ToolError.bare_exception(error),
+            ),
         ):
             if is_pkg or module_name in results:
                 continue
@@ -112,17 +157,36 @@ class ModuleDiscoverer:
             if not fnmatch(module_file.name, self.file_pattern):
                 return False
             if not self._is_safe_module_name(module_name):
-                # TODO(validate): DISCOVERY-TEST-NAME-COMPONENT only test_*, *_test, conftest or __pycache__ parts skip
-                logger.info("[VALIDATE DISCOVERY-TEST-NAME-COMPONENT] Skipping unsafe module: %s", module_name)
+                logger.debug("Trigger file %s skipped: it has a test name or an invalid one", module_name)
                 return False
             if not self._safe_import_module(module_name, module_file):
                 return False
 
-        except UnsafePackageError:
-            logger.exception("Security violation %s", module_name)
+        except UnsafePackageError as error:
+            if error.args[0].startswith("Path traversal"):
+                logger.error(
+                    "Trigger file %s refused: it leads to %s, outside its package directory %s",
+                    module_name,
+                    module_file.resolve(),
+                    base_path,
+                )
+            elif error.args[0].startswith("Module file too large"):
+                logger.error(
+                    "Trigger file %s refused: %d bytes, %d at most (max_file_size)",
+                    module_name,
+                    module_file.stat().st_size,
+                    self.max_file_size,
+                )
+            else:
+                logger.error("Trigger file %s refused: %s is not a readable file", module_name, module_file)
             return False
-        except Exception:
-            logger.exception("Error processing %s", module_name)
+        except Exception as error:
+            logger.error(
+                "Trigger file %s skipped on an unexpected error: %s",
+                module_name,
+                self._cause(error),
+                exc_info=ToolError.bare_exception(error),
+            )
             return False
         return True
 
@@ -138,13 +202,7 @@ class ModuleDiscoverer:
         Returns:
             Path to the module's .py file.
         """
-        rel = module_name.removeprefix(f"{package_name}.")
-        if f"{package_name}." in rel:
-            # TODO(validate): DISCOVERY-SUBPACKAGE-PATH triggers of a subpackage ending with the root name are imported
-            logger.info(
-                "[VALIDATE DISCOVERY-SUBPACKAGE-PATH] %s: only the %s. prefix stripped", module_name, package_name
-            )
-        return base_path / f"{rel.replace('.', '/')}.py"
+        return base_path / f"{module_name.removeprefix(f'{package_name}.').replace('.', '/')}.py"
 
     @staticmethod
     def _validate_package_name(package_name: str) -> None:
@@ -197,8 +255,6 @@ class ModuleDiscoverer:
             resolved_module = module_path.resolve()
             resolved_base = base_path.resolve()
             if not resolved_module.is_relative_to(resolved_base):
-                # TODO(validate): DISCOVERY-PATH-CONTAINMENT a file outside the package dir (sibling too) is refused
-                logger.warning("[VALIDATE DISCOVERY-PATH-CONTAINMENT] %s is outside %s", resolved_module, resolved_base)
                 msg = "Path traversal attempt: %s"
                 raise UnsafePackageError(msg, module_path)
             if not resolved_module.exists() or not resolved_module.is_file():
@@ -239,19 +295,24 @@ class ModuleDiscoverer:
             if not self._is_safe_module_name(module_name):
                 return False
             if module_name in sys.modules:
-                logger.debug("Module %s already imported", module_name)
+                logger.debug("Trigger file %s was already imported", module_name)
                 return True
             spec = importlib.util.spec_from_file_location(module_name, module_path)
             if spec is None or spec.loader is None:
-                logger.error("Could not create valid spec for %s", module_name)
+                logger.error("Trigger file %s could not be imported: Python has no loader for it", module_name)
                 return False
             module = importlib.util.module_from_spec(spec)
             sys.modules[module_name] = module
             spec.loader.exec_module(module)
-            logger.debug("Successfully imported %s", module_name)
-        except Exception:
+            logger.debug("Trigger file %s imported", module_name)
+        except Exception as error:
             sys.modules.pop(module_name, None)
-            logger.exception("Failed to import %s", module_name)
+            logger.error(
+                "Trigger file %s could not be imported: %s",
+                module_name,
+                self._cause(error),
+                exc_info=ToolError.bare_exception(error),
+            )
             return False
         return True
 
@@ -366,7 +427,6 @@ class ModuleDiscoverer:
             ValueError: If no handler is registered for the specified protocol,
                         or if no handler matches the type of the input instance.
         """
-        logger.debug("Trigger type invoked: %s", input_instance)
         protocol = input_instance.protocol
 
         if (protocols := handlers.get(protocol)) is None:

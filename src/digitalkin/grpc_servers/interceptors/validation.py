@@ -10,6 +10,7 @@ import grpc
 import grpc.aio
 import protovalidate
 
+from digitalkin.debug_value import DebugValue
 from digitalkin.logger import logger
 from digitalkin.models.settings.server.server import get_server_settings
 
@@ -62,20 +63,14 @@ class ValidationServerInterceptor(grpc.aio.ServerInterceptor):
                 problems = []
                 for v in e.violations[:10]:
                     path = ".".join(el.field_name for el in v.proto.field.elements) if v.proto.field else ""
-                    if not path:
-                        # TODO(validate): VALIDATION-MSG-RULE a message-level rule (no field path) is named by rule id
-                        logger.info(
-                            "[VALIDATE VALIDATION-MSG-RULE] %s refused by message-level rule %r: %s",
-                            request.DESCRIPTOR.name,
-                            v.proto.rule_id,
-                            v.proto.message,
-                        )
                     problems.append(f"{path or v.proto.rule_id or 'rule'}: {v.proto.message}")
                 details = "; ".join(problems)
+                logger.warning("Request %s refused: %s", request.DESCRIPTOR.name, details)
+                logger.debug("Refused request: %s", DebugValue(request))
                 await context.abort(grpc.StatusCode.INVALID_ARGUMENT, f"invalid {request.DESCRIPTOR.name}: {details}")
             except (protovalidate.CompilationError, protovalidate.EvaluationError):
                 # A rule that fails to compile or evaluate is a server defect; keep its text out of the reply.
-                logger.exception("Request validation could not run for %s", request.DESCRIPTOR.full_name)
+                logger.exception("Request %s refused: its validation rules could not run", request.DESCRIPTOR.full_name)
                 await context.abort(grpc.StatusCode.INTERNAL, f"could not validate {request.DESCRIPTOR.name}")
 
         if handler.response_streaming:

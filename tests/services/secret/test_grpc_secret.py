@@ -9,6 +9,7 @@ error mapping all run as in production.
 from __future__ import annotations
 
 import json
+import logging
 from typing import TYPE_CHECKING, Any
 from unittest.mock import patch
 
@@ -17,6 +18,7 @@ import pytest
 from agentic_mesh_protocol.user_profile.v1 import user_profile_dto_pb2, user_profile_messages_pb2
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
+from tests.services.storage.storage_backend import SdkLogTap
 from tests.services.user_profile.user_profile_backend import UserProfileBackend
 
 from digitalkin.grpc_servers.exceptions import PermissionDeniedError, ServerError
@@ -241,44 +243,21 @@ class TestRequestValidation:
 class TestOutcome:
     """``get_secret``: "the secret values, or None if not found"; any other failure raises."""
 
-    @pytest.mark.parametrize(
-        ("in_band", "logged"),
-        [
-            (
-                False,
-                (
-                    "[VALIDATE SECRET-NOT-FOUND-STATUS] secret fetch: setup_id=%s mission_id=%s status=NOT_FOUND %s",
-                    Vault.SETUP,
-                    Vault.MISSION,
-                    f"Setup not found: {Vault.SETUP}",
-                ),
-            ),
-            (
-                True,
-                (
-                    "secret fetch: setup_id=%s mission_id=%s error=%s %s",
-                    Vault.SETUP,
-                    Vault.MISSION,
-                    "NOT_FOUND",
-                    f"no secret for {Vault.SETUP}",
-                ),
-            ),
-        ],
-        ids=["status", "outcome"],
-    )
+    @pytest.mark.parametrize("in_band", [False, True], ids=["status", "outcome"])
     async def test_a_setup_the_service_does_not_find_reads_none_while_its_neighbours_hold_one(
-        self, secret: GrpcSecret, backend: UserProfileBackend, in_band: bool, logged: tuple[str, ...]
+        self, secret: GrpcSecret, backend: UserProfileBackend, in_band: bool
     ) -> None:
         """The services provider answers NOT_FOUND as a status; the protocol also allows it in the result."""
         backend.not_found_in_band = in_band
         backend.store_secret("setups:beta", {"api_key": "someone else"})
 
-        with patch("digitalkin.services.secret.grpc_secret.logger") as log:
+        with SdkLogTap() as log:
             assert await secret.get_secret() is None
 
         assert len(backend.named("GetSetupSecret")) == 1
-        assert [call.args for call in log.info.call_args_list] == [logged]
-        assert log.warning.call_args_list == []
+        assert log.entries
+        assert {level for level, _message in log.entries} == {logging.DEBUG}
+        assert "someone else" not in str(log.entries)
 
     async def test_a_module_declaring_no_key_reads_an_empty_secret_not_none(
         self, secret: GrpcSecret, backend: UserProfileBackend
@@ -301,23 +280,16 @@ class TestOutcome:
         backend.required[Vault.SETUP] = ["api_key", "region", "token"]
         backend.store_secret(Vault.SETUP, {"region": "eu"})
 
-        with (
-            patch("digitalkin.services.secret.grpc_secret.logger") as log,
-            pytest.raises(SecretServiceError) as refusal,
-        ):
+        with SdkLogTap() as log, pytest.raises(SecretServiceError) as refusal:
             await secret.get_secret()
 
         assert str(refusal.value) == (
             "SecretServiceError in GetSetupSecret: Setup setups:alpha declares a required secret key the user of "
             "missions:alpha has not bound: Missing required secret bindings: api_key, token"
         )
-        assert [call.args for call in log.warning.call_args_list] == [
-            (
-                "[VALIDATE SECRET-UNBOUND-KEY] GetSetupSecret setup_id=%s mission_id=%s: %s",
-                Vault.SETUP,
-                Vault.MISSION,
-                "Missing required secret bindings: api_key, token",
-            )
+        assert log.messages(logging.WARNING) == [
+            "gRPC call UserProfileService.GetSetupSecret failed: [FAILED_PRECONDITION] "
+            "Missing required secret bindings: api_key, token"
         ]
         assert len(backend.named("GetSetupSecret")) == 1
 

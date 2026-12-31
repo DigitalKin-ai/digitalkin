@@ -419,6 +419,15 @@ class TestAnswersFromTheRegistry:
         assert (read.status, found.status) == (RegistrySetupStatus[status], RegistrySetupStatus[status])
         assert read.status.value == status.lower()
 
+    async def test_a_search_never_logs_what_was_searched(
+        self, catalog: RegistryWire, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        with caplog.at_level(logging.INFO, logger="digitalkin"):
+            await catalog.client.search(name="private-words")
+            await catalog.client.search_setups(query="private-words")
+
+        assert "private-words" not in caplog.text
+
     async def test_an_archived_setup_is_gone_unless_its_status_is_asked(self, catalog: RegistryWire) -> None:
         """As Horizon: GetSetup answers NOT_FOUND for an archived setup, a search lists it only when asked."""
         catalog.backend.setups["setups:voice-fr"].status = setup_enums_pb2.SetupStatus.ARCHIVED
@@ -581,8 +590,8 @@ class TestAnswersFromTheRegistry:
                 ),
                 ["modules:b", "modules:a"],
                 [
-                    "SearchModules dropped result modules:broken: INTERNAL index unavailable",
-                    "SearchModules dropped result modules:hidden: PERMISSION_DENIED not yours",
+                    "Result modules:broken of SearchModules dropped: [INTERNAL]",
+                    "Result modules:hidden of SearchModules dropped: [PERMISSION_DENIED]",
                 ],
             ),
             (
@@ -605,7 +614,7 @@ class TestAnswersFromTheRegistry:
                     ),
                 ),
                 ["setups:b", "setups:a"],
-                ["SearchSetups dropped result setups:broken: INTERNAL row unreadable"],
+                ["Result #2 of SearchSetups dropped: [INTERNAL]"],
             ),
         ],
     )
@@ -628,7 +637,7 @@ class TestAnswersFromTheRegistry:
             )
 
         assert [item.model_dump()["module_id" if method == "search" else "setup_id"] for item in found] == readable
-        assert [r.getMessage() for r in caplog.records if "dropped result" in r.getMessage()] == logged
+        assert [r.getMessage() for r in caplog.records if r.getMessage().startswith("Result ")] == logged
 
 
 @pytest.mark.lifecycle
@@ -1112,10 +1121,6 @@ class TestReadiness:
 class TestPlainConfig:
     """``SetupDescriptor.config`` becomes plain Python at every depth."""
 
-    @pytest.fixture(autouse=True)
-    def _fresh_log_memory(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setattr(GrpcRegistry, "_nested_config_logged", set())
-
     @staticmethod
     def descriptor(setup_id: str, config: dict[str, Any]) -> registry_messages_pb2.SetupDescriptor:
         """A descriptor as it arrives: serialized, then parsed."""
@@ -1152,23 +1157,6 @@ class TestPlainConfig:
             GrpcRegistry._proto_to_setup_info(self.descriptor("setups:fine", {"a": 1e308, "b": [-0.0, 5e-324]}))
 
         assert [r.getMessage() for r in caplog.records if "non-finite" in r.getMessage()] == []
-
-    def test_the_nested_config_line_is_logged_once_per_setup_and_only_for_nested_values(
-        self, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        """``get_setup`` runs on every tool resolve: the validation line must not repeat per call."""
-        nested = self.descriptor("setups:nested", {"a": {"b": 1}})
-        other = self.descriptor("setups:other", {"items": [1]})
-        flat = self.descriptor("setups:flat", {"a": 1, "b": "text", "c": None})
-
-        with caplog.at_level(logging.INFO, logger="digitalkin"):
-            for descriptor in (flat, nested, nested, other, flat, nested, other):
-                GrpcRegistry._proto_to_setup_info(descriptor)
-
-        assert [r.getMessage() for r in caplog.records if "REGISTRY-PLAIN-CONFIG" in r.getMessage()] == [
-            "[VALIDATE REGISTRY-PLAIN-CONFIG] setup setups:nested config converted with nested values",
-            "[VALIDATE REGISTRY-PLAIN-CONFIG] setup setups:other config converted with nested values",
-        ]
 
     @pytest.mark.property
     @settings(max_examples=75, deadline=None)

@@ -1,7 +1,7 @@
 # Un kin appelle un outil : deux modules, deux tâches, deux flux Redis, une seule conversation.
 #
 # SDK  : ModuleToolkit → GrpcCommunication.call_module (AssociateTask, StartStream chez l'outil, dial-back vers le kin),
-#        logs `[m2m]` ; côté outil, ModuleRunner écrit son propre `task:<id>:stream`.
+#        logs « Call to … » ; côté outil, ModuleRunner écrit son propre `task:<id>:stream`.
 # Back : `messages.sub_task_ids` garde les tâches filles (jamais remplacées, seulement ajoutées).
 id: m2m.tool-call
 title: Un appel d'outil ouvre une tâche fille, rend son résultat et laisse sa trace

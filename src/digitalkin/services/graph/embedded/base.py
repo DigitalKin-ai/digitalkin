@@ -2,11 +2,12 @@
 
 import asyncio
 import datetime as dt
+import threading
 from collections.abc import Callable
 from typing import Any, TypeVar, cast
 
 from agentic_mesh_protocol.common.v1 import common_enums_pb2
-from agentic_mesh_protocol.graph.v1 import graph_enums_pb2, graph_messages_pb2
+from agentic_mesh_protocol.graph.v1 import graph_dto_pb2, graph_enums_pb2, graph_messages_pb2
 from agentic_mesh_protocol.pagination.v1 import pagination_pb2
 from google.protobuf.descriptor import Descriptor
 from google.protobuf.message import Message
@@ -24,6 +25,7 @@ from digitalkin.services.graph.errors import (
 from digitalkin.services.graph.graph_strategy import GraphStrategy
 
 _R = TypeVar("_R")
+_E = TypeVar("_E", bound=KnowledgeGraphError)
 _M = TypeVar("_M", bound=Message)
 
 
@@ -81,7 +83,7 @@ class EmbeddedBase(GraphStrategy):  # RPCs are added by the mixins
                 self.db.setup_by_version.setdefault(setup_version_id, setup)
 
     def prepare(self, request: _M) -> _M:
-        """Validate a copy of a request like the server would (see ``GraphStrategy.prepare``), logging a refusal.
+        """Validate a copy of a request like the server would (see ``GraphStrategy.prepare``).
 
         Args:
             request: The request message.
@@ -92,13 +94,12 @@ class EmbeddedBase(GraphStrategy):  # RPCs are added by the mixins
         Raises:
             GraphInvalidRequestError: The request breaks a proto validation rule.
         """
+        prepared = super().prepare(request)
         try:
-            prepared = super().prepare(request)
-        except GraphInvalidRequestError:
-            # TODO(validate): GRAPH-EMBEDDED-PREPARE every local RPC validates with the proto rules, as the server does
-            logger.info("[VALIDATE GRAPH-EMBEDDED-PREPARE] %s refused by the proto rules", type(request).__name__)
+            self._check_versions(prepared)
+        except GraphInvalidRequestError as e:
+            self._log_failure(request, e, 0 if isinstance(request, graph_dto_pb2.ImportHeader) else None)
             raise
-        self._check_versions(prepared)
         return prepared
 
     def _holds_version(self, desc: Descriptor) -> bool:
@@ -141,8 +142,6 @@ class EmbeddedBase(GraphStrategy):  # RPCs are added by the mixins
                     self._check_versions(item)
             elif field.type == field.TYPE_INT64 and "version" in field.name and value > 2**53 - 1:
                 msg = f"{field.name} {value} is outside 0..2**53 - 1 (JS safe integers)"
-                # TODO(validate): GRAPH-VERSION-MAX-SAFE-RAW a raw version past 2**53 - 1 is INVALID_ARGUMENT locally
-                logger.info("[VALIDATE GRAPH-VERSION-MAX-SAFE-RAW] %s in %s", msg, message.DESCRIPTOR.name)
                 raise GraphInvalidRequestError(msg)
 
     @staticmethod
@@ -182,14 +181,35 @@ class EmbeddedBase(GraphStrategy):  # RPCs are added by the mixins
             total_pages=-(-total // limit),
         )
 
-    def _guarded(self, work: Callable[..., _R], args: tuple[Any, ...], job: EngineSlot | None) -> _R:
+    def _logged(self, request: Message, error: _E, size: int | None = None, *, told: bool = False) -> _E:
+        """Log the failure of a call and hand its error back, to raise it without keeping it in a local.
+
+        A local would tie the error to its own traceback: what the call holds would then wait for the cyclic GC.
+
+        Args:
+            request: The request of the call.
+            error: The error to raise.
+            size: The bytes of the document read so far, for an import.
+            told: The failure of the call is already logged.
+
+        Returns:
+            ``error``.
+        """
+        if not told:
+            self._log_failure(request, error, size)
+        return error
+
+    def _guarded(
+        self, work: Callable[..., _R], args: tuple[Any, ...], job: EngineSlot | None, first: threading.Lock
+    ) -> _R:
         # ruff: ignore[docstring-missing-exception]  # raised through the GraphServiceError factory
         """Run work (under the db lock unless it is an engine job), turning an unexpected failure into a typed one.
 
         Args:
             work: The synchronous body of an RPC.
-            args: Its arguments.
+            args: Its arguments, the request first.
             job: The engine job being run without the lock (``None`` = take the lock).
+            first: Taken by whoever logs the failure of the call, here or in ``_offload``, so it is told once.
 
         Returns:
             What ``work`` returns.
@@ -203,16 +223,32 @@ class EmbeddedBase(GraphStrategy):  # RPCs are added by the mixins
                 job.started = not gone
             if gone:  # the caller left while the job waited for a thread: its slot is already free
                 raise GraphServiceError.of(graph_enums_pb2.QUERY_TIMEOUT, "the caller left before it started")
-        # a graph error is re-raised as is
         try:
             if job is None:
                 with self.db.lock:
                     return work(*args)
             return work(*args)
-        except KnowledgeGraphError:
+        except KnowledgeGraphError as e:
+            if first.acquire(blocking=False):
+                header = isinstance(args[0], graph_dto_pb2.ImportHeader)
+                self._log_failure(args[0], e, sum(map(len, args[1])) if header else None)
             raise
         except Exception as e:
-            logger.exception("[embedded graph] %s failed", work.__name__)
+            # Not at the top: digitalkin.modules imports the services, which import this module.
+            from digitalkin.modules.tool_error import ToolError
+
+            first.acquire(blocking=False)
+            # The text of the error may quote the graph: the trace keeps the frames and names the type only.
+            logger.error(
+                "%s failed: unexpected error in the local graph engine",
+                self._call_of(args[0]),
+                exc_info=ToolError.bare_exception(e),
+                extra={
+                    "mission_id": self.mission_id,
+                    "setup_id": self.setup_id,
+                    "setup_version_id": self.setup_version_id,
+                },
+            )
             msg = "the local graph engine failed"
             msg_0 = "INTERNAL"
             raise GraphTransportError(msg_0, msg) from e
@@ -233,7 +269,7 @@ class EmbeddedBase(GraphStrategy):  # RPCs are added by the mixins
 
         Args:
             work: The synchronous body.
-            *args: Its arguments.
+            *args: Its arguments, the request first.
             within: Seconds after which the caller gets ``QUERY_TIMEOUT`` (the worker finishes on its own).
             engine: Run without the lock on an engine slot.
 
@@ -245,37 +281,51 @@ class EmbeddedBase(GraphStrategy):  # RPCs are added by the mixins
             GraphTransportError: ``UNAVAILABLE`` / ``SHARD_UNAVAILABLE`` (retryable) when running and waiting are full.
         """
         # raised through the GraphServiceError factory
+        first = threading.Lock()
         if not engine:
-            job = asyncio.ensure_future(asyncio.to_thread(self._guarded, work, args, None))
+            job = asyncio.ensure_future(asyncio.to_thread(self._guarded, work, args, None, first))
             # the outcome is read even when nobody awaits it any more (timeout, cancelled caller)
             job.add_done_callback(lambda f: f.cancelled() or f.exception())
             try:
                 return await asyncio.wait_for(asyncio.shield(job), within)
             except TimeoutError:
-                # TODO(validate): GRAPH-QUERY-DEADLINE the awaiting caller gets QUERY_TIMEOUT at timeout_ms
-                logger.info("[VALIDATE GRAPH-QUERY-DEADLINE] %s exceeded its deadline", work.__name__)
-                raise GraphServiceError.of(graph_enums_pb2.QUERY_TIMEOUT, "the query exceeded its deadline") from None
+                raise self._logged(
+                    args[0],
+                    GraphServiceError.of(graph_enums_pb2.QUERY_TIMEOUT, "the query exceeded its deadline"),
+                    told=not first.acquire(blocking=False),
+                ) from None
         loop = asyncio.get_running_loop()
         stop = None if within is None else loop.time() + within
         slot = EngineSlot(org=self.organization_id)
-        if not self.db.admit(slot):
+        try:
+            admitted = self.db.admit(slot)
+        except GraphTransportError as e:
+            self._log_failure(args[0], e)
+            raise
+        if not admitted:
             try:
                 await asyncio.wait_for(cast("asyncio.Future[None]", slot.granted), within)
             except TimeoutError:
                 self.db.abort(slot)
-                raise GraphServiceError.of(
-                    graph_enums_pb2.QUERY_TIMEOUT, "the query exceeded its deadline waiting for an engine slot"
+                raise self._logged(
+                    args[0],
+                    GraphServiceError.of(
+                        graph_enums_pb2.QUERY_TIMEOUT, "the query exceeded its deadline waiting for an engine slot"
+                    ),
                 ) from None
             except asyncio.CancelledError:
                 self.db.abort(slot)
                 raise
-        run = loop.run_in_executor(self.db.engine, self._guarded, work, args, slot)
+        run = loop.run_in_executor(self.db.engine, self._guarded, work, args, slot, first)
         try:
             return await asyncio.wait_for(run, None if stop is None else max(stop - loop.time(), 0))
         except (TimeoutError, asyncio.CancelledError) as e:
             self.db.hold(slot)
+            told = not first.acquire(blocking=False)
             if isinstance(e, asyncio.CancelledError):
                 raise
-            # TODO(validate): GRAPH-QUERY-DEADLINE the awaiting caller gets QUERY_TIMEOUT at timeout_ms
-            logger.info("[VALIDATE GRAPH-QUERY-DEADLINE] %s exceeded its deadline", work.__name__)
-            raise GraphServiceError.of(graph_enums_pb2.QUERY_TIMEOUT, "the query exceeded its deadline") from None
+            raise self._logged(
+                args[0],
+                GraphServiceError.of(graph_enums_pb2.QUERY_TIMEOUT, "the query exceeded its deadline"),
+                told=told,
+            ) from None

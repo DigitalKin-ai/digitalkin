@@ -11,6 +11,7 @@ A real module runs its real ``start_config_setup``; nothing is mocked.
 from __future__ import annotations
 
 import asyncio
+import logging
 import uuid
 from typing import TYPE_CHECKING, Any
 
@@ -327,7 +328,9 @@ class TestConfigAnswerType:
 class TestConfigStartInterrupted:
     """The start itself is cancelled or blows up: the session must not stay tracked."""
 
-    async def test_cancel_during_start_drops_and_cleans_the_session_then_reraises(self, stack: RunnerStack) -> None:
+    async def test_cancel_during_start_drops_and_cleans_the_session_then_reraises(
+        self, stack: RunnerStack, caplog: pytest.LogCaptureFixture
+    ) -> None:
         jm = stack.job_manager
         before = stack.slots()
         entered = asyncio.Event()
@@ -343,8 +346,11 @@ class TestConfigStartInterrupted:
         await entered.wait()
         assert len(jm._config_sessions) == 1
         creating.cancel()
-        with pytest.raises(asyncio.CancelledError):
+        with caplog.at_level(logging.DEBUG, logger="digitalkin"), pytest.raises(asyncio.CancelledError):
             await creating
+
+        cancelled = [r for r in caplog.records if r.getMessage() == f"Config setup of {stack.module_class.name} cancelled"]
+        assert [(r.mission_id, r.setup_id, r.setup_version_id) for r in cancelled] == [("m", "s", "v")]  # type: ignore[attr-defined]
 
         assert jm._config_sessions == {}
         assert stack.events == ["config_setup", "cleanup", "context_cleanup"]

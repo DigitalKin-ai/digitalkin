@@ -17,8 +17,10 @@ import pytest
 from agentic_mesh_protocol.user_profile.v1 import user_profile_dto_pb2, user_profile_messages_pb2
 from google.protobuf import struct_pb2, timestamp_pb2
 from tests.services.user_profile.user_profile_backend import UserProfileBackend
+from tests.written_log import WrittenLog
 
 from digitalkin.grpc_servers.exceptions import PermissionDeniedError, ServerError
+from digitalkin.grpc_servers.utils.circuit_breaker import CBState, CircuitBreaker
 from digitalkin.grpc_servers.utils.grpc_client_wrapper import GrpcClientWrapper
 from digitalkin.models.settings.client.client import get_client_settings
 from digitalkin.services.user_profile.exceptions import UserProfileServiceError
@@ -211,31 +213,9 @@ class TestProfileConversion:
 class TestProfileOutcome:
     """``get_user_profile``: "user profile data, or None if not found"; a failed call raises."""
 
-    @pytest.mark.parametrize(
-        ("in_band", "logged"),
-        [
-            (
-                False,
-                (
-                    "[VALIDATE USER-PROFILE-NOT-FOUND-STATUS] No user profile found for mission_id: %s (status %s)",
-                    People.MISSION,
-                    f"No user profile found for mission ID: {People.MISSION}",
-                ),
-            ),
-            (
-                True,
-                (
-                    "No user profile found for mission_id: %s (%s %s)",
-                    People.MISSION,
-                    "NOT_FOUND",
-                    f"no user profile for {People.MISSION}",
-                ),
-            ),
-        ],
-        ids=["status", "outcome"],
-    )
+    @pytest.mark.parametrize("in_band", [False, True], ids=["status", "outcome"])
     async def test_a_mission_without_profile_reads_none_while_its_neighbours_hold_one(
-        self, profile: GrpcUserProfile, backend: UserProfileBackend, in_band: bool, logged: tuple[str, ...]
+        self, profile: GrpcUserProfile, backend: UserProfileBackend, in_band: bool
     ) -> None:
         """The service answers NOT_FOUND as a status (services provider) or in the result (protocol)."""
         backend.not_found_in_band = in_band
@@ -245,7 +225,9 @@ class TestProfileOutcome:
         with patch("digitalkin.services.user_profile.grpc_user_profile.logger") as log:
             assert await profile.get_user_profile() is None
 
-        assert [call.args for call in log.warning.call_args_list] == [logged]
+        assert [call.args for call in log.warning.call_args_list] == [
+            ("Mission %s has no user profile", People.MISSION)
+        ]
         assert len(backend.named("GetUserProfile")) == 1
         # An absent profile is an answer: the next call still reaches the service and reads a profile.
         backend.profiles[People.MISSION] = People.bob()
@@ -318,6 +300,22 @@ class TestProfileOutcome:
 @pytest.mark.security
 class TestResourceAccess:
     """``check_resource_access`` asks about one resource of one kind; only an explicit grant allows."""
+
+    async def test_a_check_kept_back_by_an_open_circuit_reaches_the_caller_that_logs_it(
+        self, profile: GrpcUserProfile, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The runner and ConfigSetupModule log this error, and only this one: the client's own line is at debug."""
+        monkeypatch.setattr(CircuitBreaker, "_instances", {})
+        profile.caller_logs_failure = True
+        breaker = CircuitBreaker.get_or_create(profile.service_name)
+        while breaker.state is not CBState.OPEN:
+            breaker.record_failure()
+
+        with WrittenLog() as log, pytest.raises(UserProfileServiceError, match="Circuit open"):
+            await profile.check_resource_access("setup_id", People.SETUP)
+
+        assert not log.visible
+        assert "CheckResourceAccess not sent: Circuit open" in log.debug
 
     @pytest.mark.parametrize(
         ("kind", "granted", "near_miss"),

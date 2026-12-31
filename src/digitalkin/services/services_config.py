@@ -135,15 +135,6 @@ class ServicesConfig(BaseModel):
         if name != "communication" or self.mode != ServicesMode.REMOTE or "gateway_backend_config" in config:
             return config
         backend = self._configs["user_profile"].get("client_config") or EnvManager.client_config()
-        # TODO(validate): COMMUNICATION-BACKEND-PER-MODE REMOTE communication dials AssociateTask on this
-        # config's user_profile backend, the module's communication params keep no gateway_backend_config
-        logger.info(
-            "[VALIDATE COMMUNICATION-BACKEND-PER-MODE] REMOTE communication dials AssociateTask on %s:%d; "
-            "module communication params %s left as declared",
-            backend.host,
-            backend.port,
-            sorted(config),
-        )
         return {**config, "gateway_backend_config": backend}
 
     def init_strategy(self, name: str, mission_id: str, setup_id: str, setup_version_id: str) -> Any:
@@ -244,9 +235,15 @@ class ServicesConfig(BaseModel):
         """
         self.mode = mode
         for name, instance in self._singleton_cache.items():
-            logger.info("closing cached %s singleton", name)
             try:
                 await instance.close()
-            except Exception:
-                logger.exception("Error closing cached %s singleton", name)
+            except Exception as error:
+                # Not at the top: digitalkin.modules imports the services.
+                from digitalkin.modules.tool_error import ToolError
+
+                logger.error(
+                    "Failed to close the shared %s service: its channel may stay open",
+                    name,
+                    exc_info=ToolError.redact_exception(error),
+                )
         self._singleton_cache.clear()

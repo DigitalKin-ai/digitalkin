@@ -8,19 +8,26 @@ is the real local ``DefaultCost``, the storage a backend-shaped ``StructStorage`
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, ClassVar
 
 import pytest
 
-from digitalkin.mixins import BaseMixin, CostMixin, LoggerMixin, StorageMixin
+from digitalkin.mixins import AgUiMixin, BaseMixin, CostMixin, FilesystemMixin, LoggerMixin, StorageMixin
+from digitalkin.mixins.agui_mixin import AgUiRunState
+from digitalkin.models.module.loaded_tools import LoadedToolRecord, LoadedToolStore
 from digitalkin.models.services.cost import CostType
+from digitalkin.models.services.filesystem import FileMetadata
 from digitalkin.models.services.storage import DataType, MissionRecord
+from digitalkin.modules.tool_error import ToolError
 from digitalkin.services.cost import DefaultCost
 from digitalkin.services.cost.cost_strategy import CostConfig, CostData
 from digitalkin.services.cost.exceptions import CostServiceError
+from digitalkin.services.filesystem.filesystem_strategy import FileFilter
 from tests.mixins.agui_harness import Contexts
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from digitalkin.models.module.module_context import ModuleContext
 
 pytestmark = [pytest.mark.comp_mixins]
@@ -103,7 +110,9 @@ class TestCostMixin:
         await CostMixin.add_cost(ctx, name, config, 9)
 
         assert [(c.name, c.quantity) for c in costs.db["missions:m1"]] == [("call-1", 3)]
-        assert f"Failed to add cost '{name}' (config={config}), continuing" in sdk_log.messages(logging.ERROR)
+        # Told once, by the strategy: the mixin adds no visible line.
+        (told,) = sdk_log.messages(logging.WARNING)
+        assert told.startswith(f"Cost {name} x9 (config {config}) not recorded: ")
 
     async def test_an_outage_reads_as_no_cost_and_is_logged(
         self, ctx: ModuleContext, costs: _Costs, sdk_log: Any
@@ -114,9 +123,58 @@ class TestCostMixin:
         assert await CostMixin.get_cost(ctx, "call-1") == []
         assert await CostMixin.get_costs(ctx, cost_types=["API_CALL"]) == []
         assert sdk_log.messages(logging.WARNING)[-2:] == [
-            "Failed to get cost 'call-1', returning empty",
-            "Failed to get filtered costs, returning empty",
+            "Cost 'call-1' could not be read, an empty list is returned",
+            "Costs could not be read (names None, types ['API_CALL']), an empty list is returned",
         ]
+
+
+@pytest.mark.security
+class TestServiceAnswers:
+    """What a service answered, or the error behind its failure, stays out of the log of every wrapper."""
+
+    @pytest.mark.parametrize(
+        ("call", "line"),
+        [
+            (lambda ctx: CostMixin.add_cost(ctx, "c", "search", 1), "Cost 'c' (config 'search'"),
+            (lambda ctx: CostMixin.get_cost(ctx, "c"), "Cost 'c' could not be read"),
+            (CostMixin.get_costs, "Costs could not be read"),
+            (lambda ctx: FilesystemMixin.get_files(ctx, FileFilter()), "Files could not be listed"),
+            (lambda ctx: FilesystemMixin.delete_file(ctx, "files:1"), "File files:1 could not be deleted"),
+            (
+                lambda ctx: FilesystemMixin.resolve_files(ctx, [FileMetadata(id="files:1")]),
+                "File files:1 could not be read",
+            ),
+            (lambda ctx: AgUiRunState().title(ctx, AgUiMixin().mission_title), "Titling the mission failed"),
+            (lambda ctx: LoadedToolStore(ctx.storage).save("setups:t"), "could not be saved"),
+            (lambda ctx: LoadedToolStore(ctx.storage).list_setup_ids(), "could not be listed"),
+            (lambda ctx: LoadedToolStore(ctx.storage).forget("setups:t"), "could not be removed"),
+        ],
+        ids=["cost", "cost-read", "costs", "files", "delete", "resolve", "title", "load", "loads", "unload"],
+    )
+    async def test_a_failure(
+        self, ctx: ModuleContext, caplog: pytest.LogCaptureFixture, call: Callable[[ModuleContext], Any], line: str
+    ) -> None:
+        class Down:
+            """A service whose every call fails."""
+
+            config: ClassVar[dict[str, Any]] = {"loaded_tools": LoadedToolRecord}
+
+            async def _fails(self, *_: Any, **__: Any) -> Any:
+                error = ToolError("Server says: pr1vate")
+                msg = "service down"
+                raise RuntimeError(msg) from error
+
+            add = get = get_filtered = get_files = get_file = delete_files = _fails
+            read = upsert = store = update = remove = list_page = _fails
+
+        ctx.cost = ctx.filesystem = ctx.storage = Down()  # type: ignore[assignment]
+
+        with caplog.at_level("INFO", logger="digitalkin"):
+            await call(ctx)
+
+        assert line in caplog.text
+        assert "RuntimeError: service down" in caplog.text
+        assert "pr1vate" not in caplog.text
 
 
 @pytest.mark.contract

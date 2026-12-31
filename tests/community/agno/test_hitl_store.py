@@ -6,7 +6,6 @@ has crossed the same ``Struct`` round trip as with the storage service.
 
 from __future__ import annotations
 
-import logging
 from typing import Any
 
 import pytest
@@ -68,14 +67,11 @@ def storage() -> WireStorage:
 class TestSaveAndLoad:
     """What is stored for a thread, and what comes back from the backend."""
 
-    async def test_the_record_drops_history_and_events_and_the_live_run_keeps_them(
-        self, storage: WireStorage, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        """History is re-read from the session on resume and events are never replayed; the drop is logged."""
+    async def test_the_record_drops_history_and_events_and_the_live_run_keeps_them(self, storage: WireStorage) -> None:
+        """History is re-read from the session on resume and events are never replayed."""
         run = Paused.run()
 
-        with caplog.at_level(logging.INFO, logger="digitalkin.community.agno.hitl"):
-            info = await PausedRunStore(storage).save(run, "thread-1")
+        info = await PausedRunStore(storage).save(run, "thread-1")
 
         assert info == PauseInfo(thread_id="thread-1", run_id="run-1", pending_tool_call_ids=["call-1"])
         stored = storage.stored("paused_runs", "thread-1")
@@ -93,9 +89,6 @@ class TestSaveAndLoad:
             ("assistant", None),
         ]
         assert len(run.events or []) == 1
-        (dropped,) = [record.getMessage() for record in caplog.records if "dropped" in record.getMessage()]
-        history = [(message.id, message.role) for message in (run.messages or [])[:2]]
-        assert dropped == f"thread_id=thread-1 dropped 2 history message(s) {history} and 1 event(s)"
 
     async def test_what_the_backend_returns_rebuilds_the_run_agno_continues(self, storage: WireStorage) -> None:
         """Numbers came back through a double and nulls through ``NullValue``: agno must still accept it."""

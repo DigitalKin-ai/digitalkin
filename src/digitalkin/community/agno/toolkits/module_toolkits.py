@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from digitalkin.logger import logger
+from digitalkin.modules.tool_error import ToolError
 
 if TYPE_CHECKING:
     from collections.abc import Collection, Iterable
@@ -37,11 +38,19 @@ class ModuleToolkits:
         for selection in selections:
             info = context.tool_cache.entries.get(selection.setup_id)
             if info is None:
-                logger.warning("No tool found in cache for setup_id='%s'", selection.setup_id)
+                logger.warning(
+                    "Tool setup %s not attached to the agent: it was not resolved",
+                    selection.setup_id,
+                    extra=context.session.current_ids(),
+                )
                 continue
             allowed = selection.enabled([tool.name for tool in info.tools])
             if not allowed:
-                logger.info("All triggers disabled for setup_id='%s', skipping", selection.setup_id)
+                logger.debug(
+                    "Tool setup %s not attached to the agent: all its triggers are disabled",
+                    selection.setup_id,
+                    extra=context.session.current_ids(),
+                )
                 continue
             toolkit = ModuleToolkits._toolkit(context, info, allowed)
             if toolkit is not None:
@@ -86,17 +95,6 @@ class ModuleToolkits:
         """
         selected = ModuleToolkits.for_selections(context, selections)
         attached = {toolkit.tool_module_info.setup_id for toolkit in selected}
-        for selection in selections:
-            if selection.setup_id not in attached and selection.setup_id in context.tool_cache.dynamic:
-                # TODO(validate): LOADED-TOOL-OUTLIVES-EMPTY-SELECTION a tool loaded on an earlier turn stays
-                # attached whole when the agent's own selection of that setup attaches nothing
-                logger.info(
-                    "[VALIDATE LOADED-TOOL-OUTLIVES-EMPTY-SELECTION] selection of setup '%s' attached nothing "
-                    "(triggers %s); its runtime load is attached whole",
-                    selection.setup_id,
-                    selection.triggers,
-                    extra=context.session.current_ids(),
-                )
         return [*selected, *ModuleToolkits.for_loaded(context, exclude=attached)]
 
     @staticmethod
@@ -117,15 +115,16 @@ class ModuleToolkits:
 
         try:
             toolkit = ModuleToolkit(context=context, tool_module_info=info, allowed_tools=allowed)
-        except Exception:
+        except Exception as error:
             logger.warning(
-                "Failed to create toolkit for module_id='%s' setup_id='%s'",
-                info.module_id,
+                "Tool setup %s (module %s) not attached to the agent: its toolkit could not be built",
                 info.setup_id,
-                exc_info=True,
+                info.module_id,
+                exc_info=ToolError.bare_exception(error),
+                extra=context.session.current_ids(),
             )
             return None
         if not toolkit.tools:
-            logger.warning("Toolkit for setup_id='%s' has no tools, not attached", info.setup_id)
+            # The toolkit told it.
             return None
         return toolkit

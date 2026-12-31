@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING
 
 from digitalkin.logger import logger
 from digitalkin.models.core.task_monitor import CancellationReason
+from digitalkin.modules.tool_error import ToolError
 
 if TYPE_CHECKING:
     from digitalkin.modules._base_module import BaseModule
@@ -79,11 +80,6 @@ class TaskSession:
         self._cleanup_done = False
         self.pending_signal_action = ""
         self.last_signal_published_ns = 0
-
-        logger.debug(
-            "TaskSession initialized",
-            extra={"task_id": task_id, "mission_id": mission_id},
-        )
 
     @property
     def status(self) -> str:
@@ -156,9 +152,9 @@ class TaskSession:
         """
         if self.cancelled:
             logger.debug(
-                "Cancel ignored - already cancelled (existing=%s, new=%s)",
-                self.cancellation_reason.value,
+                "Cancel ignored (%s): the task is already cancelled (%s)",
                 reason.value,
+                self.cancellation_reason.value,
                 extra=self.session_ids,
             )
             return
@@ -169,26 +165,24 @@ class TaskSession:
 
         pub_ns = self.last_signal_published_ns
         self.last_signal_published_ns = 0
-        logger.debug(
-            "[perf] signal_handle: reason=%s e2e_ms=%.2f task_id=%s",
-            reason.value,
-            (time.time_ns() - pub_ns) / 1e6 if pub_ns else 0.0,
-            self.task_id,
-            extra=self.session_ids,
-        )
+        if pub_ns:
+            logger.debug(
+                "Task cancelled %.2f ms after its signal was sent",
+                (time.time_ns() - pub_ns) / 1e6,
+                extra=self.session_ids,
+            )
 
     async def cleanup(self) -> None:
         """Drain queue, stop the module, then release its services. Idempotent once it completes."""
         ids = {"task_id": self.task_id, "mission_id": self.mission_id}
 
         if self._cleanup_done:
-            logger.debug("Cleanup already done", extra=ids)
             return
 
-        logger.debug("Cleanup: draining queue (queue_size=%d)", self.queue.qsize(), extra=ids)
         try:
             while not self.queue.empty():
-                self.queue.get_nowait()
+                answer = self.queue.get_nowait()
+                logger.debug("Unread answer dropped: %s", type(answer).__name__, extra=ids)
                 self.queue.task_done()
         except asyncio.QueueEmpty:
             pass
@@ -196,14 +190,16 @@ class TaskSession:
         if self.module is not None:
             try:
                 await self.module.stop(self.cancellation_reason.value if self.cancelled else None)
-            except Exception:
-                logger.exception("Error stopping module during cleanup", extra=ids)
+            except Exception as error:
+                logger.error(
+                    "Module stop failed during the task cleanup", exc_info=ToolError.redact_exception(error), extra=ids
+                )
 
             if self.module.context is not None:
                 try:
                     await self.module.context.cleanup()
-                except Exception:
-                    logger.exception("Error cleaning up module context", extra=ids)
+                except Exception as error:
+                    logger.error("Module context cleanup failed", exc_info=ToolError.redact_exception(error), extra=ids)
 
         self._cleanup_done = True
         self.module = None  # type: ignore[assignment]

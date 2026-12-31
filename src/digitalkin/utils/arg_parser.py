@@ -1,6 +1,5 @@
 """ArgParser and Action classes to ease command lines arguments settings."""
 
-import logging
 from argparse import (
     ArgumentParser,
     Namespace,
@@ -9,10 +8,6 @@ from argparse import (
 )  # Private argparse API needed for custom help display
 from collections.abc import Sequence
 from typing import Any
-
-from digitalkin.logger import logger
-
-logger.setLevel(logging.INFO)
 
 
 class ArgParser:
@@ -77,8 +72,8 @@ class ArgParser:
                 if isinstance(action, _SubParsersAction)
             ]  # Private argparse API needed for subparser enumeration
             for subparsers_action in subparsers_actions:
-                for choice, subparser in subparsers_action.choices.items():
-                    logger.info("Subparser '%s':\n%s", choice, subparser.format_help())
+                for subparser in subparsers_action.choices.values():
+                    subparser.print_help()
             parser.exit()
 
     """

@@ -18,7 +18,6 @@ from rdflib import Literal, Variable
 from rdflib.plugins.sparql.parser import parseQuery
 from rdflib.plugins.sparql.parserutils import CompValue
 
-from digitalkin.logger import logger
 from digitalkin.services.graph.embedded.limits import EmbeddedLimits
 from digitalkin.services.graph.errors import GraphServiceError, QueryRefusedError
 
@@ -177,8 +176,6 @@ class GraphChecks:
         if refusal is not None:
             problems += [refusal.message, *refusal.hints]
         if problems:
-            # TODO(validate): GRAPH-COST-GUARD-QUERY a query the service refuses for its cost is refused here, same text
-            logger.info("[VALIDATE GRAPH-COST-GUARD-QUERY] query refused: %s", problems[0])
             raise QueryRefusedError(
                 graph_enums_pb2.QUERY_REJECTED, f"The query is refused: {problems[0]}", hints=problems
             )
@@ -205,14 +202,7 @@ class GraphChecks:
         calls: list[CompValue] = []
         depth = cls._calls(tree, calls)
         problems = [p for call in calls if (p := cls._regex_problem(call)) is not None]
-        if problems:
-            # TODO(validate): GRAPH-REGEX-RULES a REGEX/REPLACE breaking a regex rule of the service is refused
-            logger.info(
-                "[VALIDATE GRAPH-REGEX-RULES] %d of %d REGEX/REPLACE call(s) refused", len(problems), len(calls)
-            )
         if depth > EmbeddedLimits.max_rewritten_nesting:
-            # TODO(validate): GRAPH-REWRITTEN-NESTING STR/isIRI/isURI/isBLANK nested past 3 is QUERY_REJECTED
-            logger.info("[VALIDATE GRAPH-REWRITTEN-NESTING] calls nested %d deep refused", depth)
             return problems, QueryRefusedError(
                 graph_enums_pb2.QUERY_REJECTED,
                 f"STR, isIRI, isURI and isBLANK may be nested {EmbeddedLimits.max_rewritten_nesting} deep at most",

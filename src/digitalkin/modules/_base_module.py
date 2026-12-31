@@ -3,10 +3,12 @@
 import asyncio
 import json
 import time
+import traceback
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Coroutine
 from typing import TYPE_CHECKING, Any, ClassVar, Generic
 
+from digitalkin.debug_value import DebugValue
 from digitalkin.grpc_servers.exceptions import PermissionDeniedError
 from digitalkin.grpc_servers.utils.utility_schema_extender import UtilitySchemaExtender
 from digitalkin.logger import logger
@@ -22,6 +24,7 @@ from digitalkin.models.module.module_types import (
     SetupModelT,
 )
 from digitalkin.models.module.select_schema import SelectSchema
+from digitalkin.models.module.setup_types import SetupModel
 from digitalkin.models.module.tool_cache import ToolCache
 from digitalkin.models.module.utility import EndOfStreamOutput, StreamCancelledOutput, UtilityProtocol
 from digitalkin.models.services.registry import RegistryModuleType
@@ -112,7 +115,6 @@ class BaseModule(  # Module SDK base class requires many public methods # ruff: 
             Strategy per service name: communication, cost, filesystem, graph, identity, registry, secret,
             storage, user_profile.
         """
-        logger.debug("Service initialisation: %s", self.services_config_strategies.keys())
         return {
             service_name: self.services_config.init_strategy(
                 service_name,
@@ -277,16 +279,21 @@ class BaseModule(  # Module SDK base class requires many public methods # ruff: 
         Returns:
             Parsed schema per request field name.
         """
-        built = await asyncio.gather(
-            cls.get_input_format(llm_format=True),
-            cls.get_select_input_format(),
-            cls.get_output_format(llm_format=True),
-            cls.get_setup_format(llm_format=True),
-            cls.get_secret_format(llm_format=True),
-            cls.get_config_setup_format(llm_format=True),
-            cls.get_cost_format(llm_format=True),
-            return_exceptions=True,
-        )
+        # The setup and the config-setup schemas come from one model: what it cannot resolve is told once.
+        told = SetupModel.unresolved_told.set(set())
+        try:
+            built = await asyncio.gather(
+                cls.get_input_format(llm_format=True),
+                cls.get_select_input_format(),
+                cls.get_output_format(llm_format=True),
+                cls.get_setup_format(llm_format=True),
+                cls.get_secret_format(llm_format=True),
+                cls.get_config_setup_format(llm_format=True),
+                cls.get_cost_format(llm_format=True),
+                return_exceptions=True,
+            )
+        finally:
+            SetupModel.unresolved_told.reset(told)
         schemas: dict[str, dict[str, Any]] = {}
         for name, schema in zip(
             (
@@ -307,9 +314,9 @@ class BaseModule(  # Module SDK base class requires many public methods # ruff: 
             if not isinstance(schema, Exception):
                 raise schema
             if isinstance(schema, NotImplementedError):
-                logger.info("Registry schema %s sent empty for %s: %s", name, cls.__name__, schema)
+                logger.debug("Registry schema %s of %s sent empty: %s", name, cls.__name__, schema)
             else:
-                logger.error("Registry schema %s sent empty for %s: build failed: %r", name, cls.__name__, schema)
+                logger.error("Registry schema %s of %s could not be built, sent empty: %r", name, cls.__name__, schema)
             schemas[name] = {}
         return schemas
 
@@ -536,8 +543,6 @@ class BaseModule(  # Module SDK base class requires many public methods # ruff: 
         if cls.input_format is not None:
             cls._extended_input_format = UtilitySchemaExtender.create_extended_input_model(cls.input_format)
 
-        logger.debug("discovered: %s", cls.triggers_discoverer)
-
     @classmethod
     def register(cls, handler_cls: type[TriggerHandler]) -> type[TriggerHandler]:
         """Dynamically register the trigger class.
@@ -575,12 +580,6 @@ class BaseModule(  # Module SDK base class requires many public methods # ruff: 
         # The parsed CostLimit models, not their dump: set_limits reads limit.name.
         if (cost_limits := vars(input_instance).get("cost_limits")) is not None and self.context.cost is not None:
             await self.context.cost.set_limits(cost_limits)
-            # TODO(validate): COST-LIMITS-PARSED an input carrying cost_limits runs under them instead of failing
-            logger.info(
-                "[VALIDATE COST-LIMITS-PARSED] cost limits set: %s",
-                [(limit.name, limit.limit_type, limit.max_value) for limit in cost_limits],
-                extra=self.context.session.current_ids(),
-            )
 
         handler_instance = self.triggers_discoverer.get_trigger(
             self.trigger_handlers,
@@ -589,9 +588,11 @@ class BaseModule(  # Module SDK base class requires many public methods # ruff: 
         )
 
         logger.debug(
-            "debug:run dispatching protocol=%s handler=%s",
+            "Trigger %s dispatched to handler %s with input %s",
             input_instance.root.protocol,
             type(handler_instance).__name__,
+            DebugValue(input_instance.root),
+            extra=self.context.session.current_ids(),
         )
         await handler_instance.handle(
             input_instance.root,
@@ -624,6 +625,25 @@ class BaseModule(  # Module SDK base class requires many public methods # ruff: 
         """
         return config_setup_data
 
+    @staticmethod
+    def _raised_at(error: ToolError) -> str:
+        """Tell a caught ToolError without its message, which may quote a server's answer or a user's text.
+
+        Args:
+            error: The error, caught by the caller.
+
+        Returns:
+            ``<Type> raised at <file>:<line> in <function> (retryable <hint>)``, with ``, caused by <Type>`` after the
+            hint when the error has a cause.
+        """
+        *_, (frame, line) = traceback.walk_tb(error.__traceback__)
+        code = frame.f_code
+        cause = "" if error.__cause__ is None else f", caused by {type(error.__cause__).__name__}"
+        return (
+            f"{type(error).__name__} raised at {code.co_filename}:{line} in {code.co_qualname} "
+            f"(retryable {error.retryable}{cause})"
+        )
+
     async def _run_lifecycle(
         self,
         input_data: InputModelT,
@@ -635,16 +655,18 @@ class BaseModule(  # Module SDK base class requires many public methods # ruff: 
             asyncio.CancelledError: If the module is cancelled
         """
         try:
-            logger.info("Starting module %s", self.name, extra=self.context.session.current_ids())
             await self.run(input_data, setup_data)
-            logger.info("Module %s finished", self.name, extra=self.context.session.current_ids())
         except asyncio.CancelledError:
             self._status = ModuleStatus.CANCELLED
-            logger.info("Module %s cancelled", self.name, extra=self.context.session.current_ids())
             raise
         except PermissionDeniedError as e:
             self._status = ModuleStatus.FAILED
-            logger.warning("Permission denied in module %s: %s", self.name, e, extra=self.context.session.current_ids())
+            logger.warning(
+                "Module %s was denied access: %s",
+                self.name,
+                ToolError.redact_exception(e),
+                extra=self.context.session.current_ids(),
+            )
             await self._notify_permission_denied(self.context.callbacks.send_message, e)
             if self.context.agui_run is not None:
                 await self.context.agui_run.fail(self.context, str(e), RunErrorCode.PERMISSION_DENIED)
@@ -652,28 +674,26 @@ class BaseModule(  # Module SDK base class requires many public methods # ruff: 
             self._status = ModuleStatus.FAILED
             if isinstance(e, ToolError):
                 message, retryable = ToolError.redact(e.message), e.retryable
-                logger.warning("Module %s failed: %s", self.name, message, extra=self.context.session.current_ids())
+                logger.warning(
+                    "Module %s failed: %s",
+                    self.name,
+                    self._raised_at(e),
+                    extra=self.context.session.current_ids(),
+                )
+                DebugValue.tell_failure(e)
             else:
                 # The traceback keeps the frames of every link of the cause chain, each with its redacted text.
                 traced = ToolError.redact_exception(e)
-                message, retryable = str(traced), None
-                # TODO(validate): MODULE-ERROR-LOG-REDACT an unexpected failure is logged with its frames and the
-                # redacted text only, in the run, init and config-setup paths
-                # TODO(validate): MODULE-ERROR-LOG-CHAIN the logged traceback shows every cause and context of the
-                # failure (type, redacted text, frames), and no TaskSession or module outlives a failed run
+                # The agent reads the whole text, a log only the code of a refusal.
+                message, retryable = ToolError.redact(f"{type(e).__name__}: {e}" if str(e) else type(e).__name__), None
                 logger.error(
-                    "[VALIDATE MODULE-ERROR-LOG-REDACT] [VALIDATE MODULE-ERROR-LOG-CHAIN] Error inside module %s",
+                    "Module %s failed on an unexpected error",
                     self.name,
                     exc_info=traced,
                     extra=self.context.session.current_ids(),
                 )
                 # The copy's traceback holds this frame: unbound, no cycle keeps the task's objects past the log call.
                 del traced
-            logger.info(
-                "module %s failed; stop() still writes stream.end",
-                self.name,
-                extra=self.context.session.current_ids(),
-            )
             try:
                 await self.context.callbacks.send_message(
                     ModuleCodeModel(
@@ -684,16 +704,16 @@ class BaseModule(  # Module SDK base class requires many public methods # ruff: 
                     )
                 )
                 if self.context.agui_run is not None:
-                    logger.info(
-                        "RUN_ERROR sent without %s detail",
-                        type(e).__name__,
-                        extra=self.context.session.current_ids(),
-                    )
                     await self.context.agui_run.fail(
                         self.context, "module execution failed", RunErrorCode.MODULE_FAILED
                     )
-            except Exception:
-                logger.exception("Failed to send error callback", extra=self.context.session.current_ids())
+            except Exception as error:
+                logger.error(
+                    "Failure of module %s could not be sent to the client",
+                    self.name,
+                    exc_info=ToolError.redact_exception(error),
+                    extra=self.context.session.current_ids(),
+                )
         else:
             self._status = ModuleStatus.STOPPING
 
@@ -716,8 +736,13 @@ class BaseModule(  # Module SDK base class requires many public methods # ruff: 
                     message=str(e),
                 )
             )
-        except Exception:
-            logger.exception("Failed to send permission-denied callback", extra=self.context.session.current_ids())
+        except Exception as error:
+            logger.error(
+                "Access denial of module %s could not be sent to the client",
+                self.name,
+                exc_info=ToolError.redact_exception(error),
+                extra=self.context.session.current_ids(),
+            )
 
     async def prepare(
         self,
@@ -769,7 +794,7 @@ class BaseModule(  # Module SDK base class requires many public methods # ruff: 
         timer.mark("init_handlers")
 
         self._prepared = True
-        timer.log("module.prepare", task_id=self.context.session.current_ids().get("job_id", ""))
+        timer.log("module preparation", task_id=self.context.session.current_ids().get("job_id", ""))
 
     async def start(
         self,
@@ -791,7 +816,12 @@ class BaseModule(  # Module SDK base class requires many public methods # ruff: 
             timer.mark("prepare")
         except PermissionDeniedError as e:
             self._status = ModuleStatus.FAILED
-            logger.warning("Permission denied initializing module: %s", e, extra=self.context.session.current_ids())
+            logger.warning(
+                "Module %s was denied access during its initialization: %s",
+                self.name,
+                ToolError.redact_exception(e),
+                extra=self.context.session.current_ids(),
+            )
             await self._notify_permission_denied(callback, e)
             if done_callback is not None:
                 await done_callback(None)
@@ -801,24 +831,24 @@ class BaseModule(  # Module SDK base class requires many public methods # ruff: 
             self._status = ModuleStatus.FAILED
             if isinstance(e, ToolError):
                 message, retryable = ToolError.redact(e.message), e.retryable
-                logger.warning("Error initializing module: %s", message, extra=self.context.session.current_ids())
+                logger.warning(
+                    "Initialization of module %s failed: %s",
+                    self.name,
+                    self._raised_at(e),
+                    extra=self.context.session.current_ids(),
+                )
+                DebugValue.tell_failure(e)
             else:
                 traced = ToolError.redact_exception(e)
-                message, retryable = str(traced), None
+                # The agent reads the whole text, a log only the code of a refusal.
+                message, retryable = ToolError.redact(f"{type(e).__name__}: {e}" if str(e) else type(e).__name__), None
                 logger.error(
-                    "[VALIDATE MODULE-ERROR-LOG-REDACT] [VALIDATE MODULE-ERROR-LOG-CHAIN] Error initializing module: "
-                    "%s",
-                    message,
+                    "Initialization of module %s failed on an unexpected error",
+                    self.name,
                     exc_info=traced,
                     extra=self.context.session.current_ids(),
                 )
                 del traced
-            # TODO(validate): MODULE-INIT-FAILED-REDACT init failure message is redacted and a ToolError keeps retryable
-            logger.info(
-                "[VALIDATE MODULE-INIT-FAILED-REDACT] MODULE_INIT_FAILED sent redacted, retryable=%s",
-                retryable,
-                extra=self.context.session.current_ids(),
-            )
             await callback(
                 ModuleCodeModel(
                     code=RunErrorCode.MODULE_INIT_FAILED,
@@ -835,11 +865,17 @@ class BaseModule(  # Module SDK base class requires many public methods # ruff: 
         try:
             await self._run_lifecycle(input_data, setup_data)
             timer.mark("run_lifecycle")
-        except Exception:
+        except Exception as error:
             self._status = ModuleStatus.FAILED
-            logger.exception("Error during module lifecycle", extra=self.context.session.current_ids())
+            # The lifecycle logs the module's own failure: only telling the client about it can raise.
+            logger.error(
+                "Failure of module %s could not be sent on its AG-UI run",
+                self.name,
+                exc_info=ToolError.redact_exception(error),
+                extra=self.context.session.current_ids(),
+            )
         finally:
-            timer.log("module.start", task_id=self.context.session.current_ids().get("job_id", ""))
+            timer.log("module run", task_id=self.context.session.current_ids().get("job_id", ""))
             await self.stop()
 
     async def stop(self, cancel_reason: str | None = None) -> None:  # ruff: ignore[complex-structure, too-many-branches, too-many-statements]
@@ -874,14 +910,11 @@ class BaseModule(  # Module SDK base class requires many public methods # ruff: 
             except asyncio.CancelledError as e:
                 # A retried stop() is a no-op, so this call still ends the stream, then re-raises the cancel.
                 cut = e
-            except Exception:
-                logger.exception("Error stopping module", extra=self.context.session.current_ids())
-                # TODO(validate): STOP-ERROR-KEEPS-OUTCOME a cleanup error after a successful run ends completed
-                # TODO(validate): STOP-ERROR-KEEPS-EOS a cleanup error still ends the stream on stream.end
-                logger.info(
-                    "[VALIDATE STOP-ERROR-KEEPS-OUTCOME] [VALIDATE STOP-ERROR-KEEPS-EOS] cleanup() raised; the run's "
-                    "outcome stays %s and the stream still ends",
-                    ModuleStatus.FAILED.name if failed else ModuleStatus.STOPPED.name,
+            except Exception as error:
+                logger.error(
+                    "Cleanup of module %s failed, the run's outcome is unchanged",
+                    self.name,
+                    exc_info=ToolError.redact_exception(error),
                     extra=self.context.session.current_ids(),
                 )
             t1 = time.perf_counter_ns()
@@ -890,10 +923,9 @@ class BaseModule(  # Module SDK base class requires many public methods # ruff: 
                 # A blocking cleanup hook freezes the loop and the damage lands elsewhere — in-flight
                 # gateway streams fail with a bogus REDIS_UNAVAILABLE. Name the culprit here.
                 logger.warning(
-                    "%s.cleanup() took %.0fms; if it blocks rather than awaits it stalls the event "
-                    "loop and unrelated in-flight operations will fail with spurious timeouts — "
-                    "move blocking calls to asyncio.to_thread",
-                    type(self).__name__,
+                    "Cleanup of module %s took %.0f ms: if it blocks instead of awaiting, every task of the process "
+                    "stalls and unrelated operations time out (move blocking calls to asyncio.to_thread)",
+                    self.name,
                     cleanup_ms,
                     extra=self.context.session.current_ids(),
                 )
@@ -901,16 +933,24 @@ class BaseModule(  # Module SDK base class requires many public methods # ruff: 
                 for handlers in self.trigger_handlers.values():
                     for handler in handlers:
                         await handler.flush_file_history(self.context)
-            except Exception:
-                logger.warning("Failed to flush handler history during stop", exc_info=True)
+            except Exception as error:
+                logger.warning(
+                    "File history of module %s could not be flushed at the end of the run",
+                    self.name,
+                    exc_info=ToolError.redact_exception(error),
+                    extra=self.context.session.current_ids(),
+                )
             try:
                 # Before stream.end: once the backend closes the run it refuses every cost of its task.
                 await self.context.cost.flush()
             except asyncio.CancelledError as e:
                 cut = cut or e
-            except Exception:
+            except Exception as error:
                 logger.warning(
-                    "Failed to flush parked costs during stop", exc_info=True, extra=self.context.session.current_ids()
+                    "Pending costs of module %s could not be sent at the end of the run",
+                    self.name,
+                    exc_info=ToolError.redact_exception(error),
+                    extra=self.context.session.current_ids(),
                 )
             if cancel_reason is None and (cancelled or cut is not None):
                 cause = (
@@ -918,9 +958,9 @@ class BaseModule(  # Module SDK base class requires many public methods # ruff: 
                 )
                 cancel_reason = cause.value
             if cut is not None:
-                # TODO(validate): STOP-CANCEL-KEEPS-EOS a cancel in cleanup() still ends on stream.cancelled + end
-                logger.info(
-                    "[VALIDATE STOP-CANCEL-KEEPS-EOS] cancel landed in cleanup(); ending the stream as cancelled (%s)",
+                logger.debug(
+                    "Cancel received while module %s was stopping, its stream ends as cancelled (%s)",
+                    self.name,
                     cancel_reason,
                     extra=self.context.session.current_ids(),
                 )
@@ -939,11 +979,6 @@ class BaseModule(  # Module SDK base class requires many public methods # ruff: 
                             f"run interrupted ({cancel_reason})",
                             RunErrorCode.RUN_INTERRUPTED,
                         )
-                    logger.info(
-                        "emitting stream.cancelled reason=%s before stream.end",
-                        cancel_reason,
-                        extra=self.context.session.current_ids(),
-                    )
                     await self.context.callbacks.send_message(
                         DataModel[StreamCancelledOutput](
                             root=StreamCancelledOutput(reason=cancel_reason),
@@ -956,18 +991,16 @@ class BaseModule(  # Module SDK base class requires many public methods # ruff: 
                         annotations={"role": BaseRole.SYSTEM},
                     )
                 )
-            else:
-                logger.debug("send_message not registered; skipping end-of-stream (config-setup path)")
             self._status = ModuleStatus.FAILED if failed else ModuleStatus.STOPPED
-        except Exception:
+        except Exception as error:
             # The status tells the run's outcome, which the task reads: a run that delivered its output stays a
             # success when ending its stream raises afterwards.
             self._status = ModuleStatus.FAILED if failed else ModuleStatus.STOPPED
-            logger.exception("Error stopping module", extra=self.context.session.current_ids())
-            # TODO(validate): STOP-ERROR-KEEPS-OUTCOME a stream.end write error after a successful run ends completed
-            logger.info(
-                "[VALIDATE STOP-ERROR-KEEPS-OUTCOME] stop() raised; the run's outcome stays %s",
+            logger.error(
+                "Stream of module %s could not be ended, the run's outcome stays %s",
+                self.name,
                 self._status.name,
+                exc_info=ToolError.redact_exception(error),
                 extra=self.context.session.current_ids(),
             )
         if cut is not None:
@@ -981,18 +1014,12 @@ class BaseModule(  # Module SDK base class requires many public methods # ruff: 
         """
         if not self._builds_tool_cache:
             return
-        logger.debug("Starting tool resolution", extra=self.context.session.current_ids())
         # New setup version: discard any inherited resolved_tools so the live
         # tool-module schemas are re-fetched. Mission runs reuse the persisted
         # resolved_tools (via build_tool_cache in start()) and never reach here.
         config_setup_data.resolved_tools = {}
-        tool_cache = await config_setup_data.build_tool_cache(self.context.registry, self.context.communication)
-        self.context.tool_cache = tool_cache
-        logger.debug(
-            "Tool cache built with %d entries: %s",
-            len(tool_cache.entries),
-            list(tool_cache.entries.keys()),
-            extra=self.context.session.current_ids(),
+        self.context.tool_cache = await config_setup_data.build_tool_cache(
+            self.context.registry, self.context.communication
         )
 
     async def start_config_setup(
@@ -1007,7 +1034,6 @@ class BaseModule(  # Module SDK base class requires many public methods # ruff: 
             callback: Callback to send the configured setup model.
         """
         try:  # ruff: ignore[too-many-statements-in-try-clause]
-            logger.debug("Run Config Setup lifecycle", extra=self.context.session.current_ids())
             self._status = ModuleStatus.RUNNING
             self.context.callbacks.set_config_setup = callback
 
@@ -1022,16 +1048,10 @@ class BaseModule(  # Module SDK base class requires many public methods # ruff: 
             self._status = ModuleStatus.FAILED
             message = ToolError.redact(f"config setup failed: {e}")
             logger.error(
-                "[VALIDATE MODULE-ERROR-LOG-REDACT] [VALIDATE MODULE-ERROR-LOG-CHAIN] Error during config setup "
-                "lifecycle",
+                "Configuration of a setup by module %s failed",
+                self.name,
                 exc_info=ToolError.redact_exception(e),
                 extra=self.context.session.current_ids(),
             )
             # Without a reply the servicer waits out the whole config-setup timeout.
             await callback(ModuleCodeModel(code="INTERNAL", message=message))
-            # TODO(validate): CONFIG-SETUP-FAILED-REDACT the config setup failure reaches the caller redacted
-            logger.info(
-                "[VALIDATE CONFIG-SETUP-FAILED-REDACT] config setup failure reported to the caller: %s",
-                message,
-                extra=self.context.session.current_ids(),
-            )

@@ -166,10 +166,10 @@ class TestDroppedItemLog:
                 ),
             )
 
-        with caplog.at_level(logging.DEBUG, logger="digitalkin"):
+        with caplog.at_level(logging.INFO, logger="digitalkin"):
             await operator.methodcaller(listing, {"setup_id": "setups:bad"})(wire.client)
 
-        dropped = [r.getMessage() for r in caplog.records if "SETUP-LIST-SKIP-UNREADABLE" in r.getMessage()]
+        dropped = [r.getMessage() for r in caplog.records if "dropped from the listing" in r.getMessage()]
         assert len(dropped) == 1
         assert (
             f"{'setups:bad' if listing == 'list_setups' else 'setup_versions:bad'} ({item.ByteSize()} bytes)"

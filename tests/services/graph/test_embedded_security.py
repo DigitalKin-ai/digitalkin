@@ -134,19 +134,6 @@ class Req:
             for r in f.solutions.rows
         ]
 
-    @staticmethod
-    def lines(caplog: pytest.LogCaptureFixture, ident: str) -> list[str]:
-        """The ``[VALIDATE <ident>]`` messages of the ``digitalkin`` logger, in order.
-
-        Args:
-            caplog: The capture fixture.
-            ident: The validation id.
-
-        Returns:
-            The messages.
-        """
-        return [r.getMessage() for r in caplog.records if r.getMessage().startswith(f"[VALIDATE {ident}]")]
-
 
 class BrokenRows(DefaultGraph):
     """The real local engine whose result fails after its first row, as a corrupt store would."""
@@ -310,16 +297,13 @@ class TestClosedDataset:
         ],
     )
     async def test_a_query_reaching_outside_or_writing_is_refused_before_it_runs(
-        self, db, alice, logs: pytest.LogCaptureFixture, sparql: str, keyword: str
+        self, db, alice, sparql: str, keyword: str
     ) -> None:
         await Req.seed(alice)
         before = len(db.store)
-        with logs.at_level(logging.INFO, logger="digitalkin"), pytest.raises(QueryRefusedError) as info:
+        with pytest.raises(QueryRefusedError) as info:
             await Req.frames(alice, sparql=sparql, graphs=Build.named("a"))
         assert (info.value.reason, info.value.message) == (graph_enums_pb2.QUERY_REJECTED, Req.CLOSED.format(keyword))
-        assert Req.lines(logs, "GRAPH-SPARQL-GUARD") == (
-            [f"[VALIDATE GRAPH-SPARQL-GUARD] query refused: {keyword}"] if keyword in {"SERVICE", "LOAD"} else []
-        )
         assert len(db.store) == before
 
     async def test_a_graph_of_another_organization_is_indistinguishable_from_none(self, db) -> None:
@@ -386,24 +370,16 @@ class TestSsrfComment:
             list(ox.Store().query(f"SELECT * WHERE {{ # x\rSERVICE <{probe.url}> {{ ?s ?p ?o }} }}"))
         assert probe.hits == ["/"]
 
-    @pytest.mark.parametrize(("eol", "normalized"), [("\r", True), ("\r\n", True), ("\n", False)])
+    @pytest.mark.parametrize("eol", ["\r", "\r\n", "\n"])
     @pytest.mark.parametrize("check_only", [False, True])
     async def test_a_service_after_a_comment_is_refused_and_never_called(
-        self, alice, probe: ProbeServer, logs: pytest.LogCaptureFixture, eol: str, normalized: bool, check_only: bool
+        self, alice, probe: ProbeServer, eol: str, check_only: bool
     ) -> None:
         await Req.seed(alice)
         sparql = f"SELECT * WHERE {{ ?s ?p ?o # x{eol}SERVICE <{probe.url}> {{ ?s ?p ?o }} }}"
-        with logs.at_level(logging.INFO, logger="digitalkin"), pytest.raises(QueryRefusedError) as info:
+        with pytest.raises(QueryRefusedError) as info:
             await Req.frames(alice, sparql=sparql, graphs=Build.named("a"), check_only=check_only)
         assert (info.value.reason, info.value.message) == (graph_enums_pb2.QUERY_REJECTED, Req.CLOSED.format("SERVICE"))
-        assert Req.lines(logs, "GRAPH-SPARQL-GUARD") == [
-            *(
-                ["[VALIDATE GRAPH-SPARQL-GUARD] query line terminators normalized before the guard"]
-                if normalized
-                else []
-            ),
-            "[VALIDATE GRAPH-SPARQL-GUARD] query refused: SERVICE",
-        ]
         assert probe.hits == []
 
     async def test_keywords_inside_a_comment_are_still_ignored(self, alice) -> None:
@@ -529,20 +505,17 @@ class TestPageTokens:
         """
         return base64.urlsafe_b64encode(raw).decode().rstrip("=")
 
-    async def test_a_forged_unsigned_token_is_refused(self, db, alice, mallory, logs: pytest.LogCaptureFixture) -> None:
+    async def test_a_forged_unsigned_token_is_refused(self, db, alice, mallory) -> None:
         await Req.seed(alice, "kb", Req.SETUPS)
         db.setups["setups:s1"].public = True
         uid = next(iter(db.graphs.values())).uid
         body = {"g": [[uid, 1]], "o": 0, "h": hashlib.sha256(Req.ALL.encode()).hexdigest()}
         forged = base64.urlsafe_b64encode(json.dumps(body).encode()).decode()
-        with logs.at_level(logging.INFO, logger="digitalkin"), pytest.raises(QueryRefusedError) as info:
+        with pytest.raises(QueryRefusedError) as info:
             await Req.frames(
                 mallory, sparql=Req.ALL, graphs=Build.named("kb", scope=Req.SETUPS), max_rows=1, page_token=forged
             )
         assert (info.value.reason, info.value.message) == self.REFUSED
-        assert Req.lines(logs, "GRAPH-PAGE-TOKEN-HMAC") == [
-            "[VALIDATE GRAPH-PAGE-TOKEN-HMAC] page token refused (not signed for this caller and query)"
-        ]
 
     @pytest.mark.parametrize(
         "mutate",
@@ -620,8 +593,7 @@ class TestPageTokens:
         db.setups["setups:s1"].public = True
         token = await self.first_page(mallory, "kb", Req.SETUPS)
         await alice.apply_patch(Build.patch("kb", Req.SETUPS, ("late", "p", "1")))
-        uid = next(iter(db.graphs.values())).uid
-        with logs.at_level(logging.INFO, logger="digitalkin"), pytest.raises(GraphNotFoundError) as info:
+        with logs.at_level(logging.DEBUG, logger="digitalkin"), pytest.raises(GraphNotFoundError) as info:
             await Req.frames(
                 mallory, sparql=Req.ALL, graphs=Build.named("kb", scope=Req.SETUPS), max_rows=1, page_token=token
             )
@@ -629,8 +601,8 @@ class TestPageTokens:
             graph_enums_pb2.GRAPH_NOT_FOUND,
             "a graph of the paged query is gone",
         )
-        assert Req.lines(logs, "GRAPH-PAGE-TOKEN-HMAC") == [
-            f"[VALIDATE GRAPH-PAGE-TOKEN-HMAC] past version of {uid} refused: no VIEW"
+        assert Build.starting(logs, "Page token") == [
+            "Page token refused: it reads version 1 of graph kb, a past one its caller may not view"
         ]
 
     async def test_the_owner_still_reads_the_frozen_version(self, alice) -> None:
@@ -710,15 +682,13 @@ class TestImportBombs:
             **kw,
         )
 
-    async def test_a_gzip_bomb_is_stopped_at_the_limit_without_inflating_the_rest(
-        self, logs: pytest.LogCaptureFixture
-    ) -> None:
+    async def test_a_gzip_bomb_is_stopped_at_the_limit_without_inflating_the_rest(self) -> None:
         bomb = gzip.compress(f"<{EX}a> <{EX}p> <{EX}b> .\n".encode() + b" " * 50_000_000)
         assert len(bomb) < 100_000
         g = self.small(max_import_bytes=1_000_000)
         tracemalloc.start()
         try:
-            with logs.at_level(logging.INFO, logger="digitalkin"), pytest.raises(QuotaExceededError) as info:
+            with pytest.raises(QuotaExceededError) as info:
                 await g.import_graph(self.header(compression=graph_enums_pb2.GZIP), [bomb])
             peak = tracemalloc.get_traced_memory()[1]
         finally:
@@ -728,9 +698,6 @@ class TestImportBombs:
             "An import holds at most 1000000 bytes",
             [],
         )
-        assert Req.lines(logs, "GRAPH-IMPORT-INFLATE-CAP") == [
-            "[VALIDATE GRAPH-IMPORT-INFLATE-CAP] gzip import refused past 1000000 inflated bytes"
-        ]
         assert peak < 20_000_000
         assert g.db.graphs == {}
 
@@ -873,18 +840,20 @@ class TestEngineErrors:
     async def test_an_unexpected_failure_is_internal_and_logged(
         self, db, alice, logs: pytest.LogCaptureFixture
     ) -> None:
-        def boom() -> None:
+        def boom(_: graph_dto_pb2.GetGraphRequest) -> None:
             raise ZeroDivisionError
 
         with pytest.raises(GraphTransportError) as info:
-            await alice._offload(boom)
+            await alice._offload(boom, graph_dto_pb2.GetGraphRequest(ref=Build.ref()))
         assert (info.value.code, info.value.retryable, str(info.value)) == (
             "INTERNAL",
             False,
             "INTERNAL: the local graph engine failed",
         )
         assert type(info.value.__cause__) is ZeroDivisionError
-        assert [r.getMessage() for r in logs.records if r.levelno == logging.ERROR] == ["[embedded graph] boom failed"]
+        assert [r.getMessage() for r in logs.records if r.levelno == logging.ERROR] == [
+            "GetGraph of graph g failed: unexpected error in the local graph engine"
+        ]
         assert db.lock.acquire(blocking=False)
         db.lock.release()
 
@@ -911,8 +880,10 @@ class TestEngineErrors:
         assert [(v.status, list(v.hints), v.over_budget) for v in report.verdicts] == [
             (graph_enums_pb2.GATE_ERROR, [hint], False)
         ]
-        assert [r.getMessage() for r in logs.records if "GRAPH-GATE-ERROR-CAUSE" in r.getMessage()] == [
-            f"[VALIDATE GRAPH-GATE-ERROR-CAUSE] {hint}"
+        cause = error.reason_name if isinstance(error, GraphServiceError) else type(error).__name__
+        assert logs.messages == [
+            f"Gate with sparql_sha256 {report.verdicts[0].sparql_sha256} failed closed on graph g at STAGE_AUDIT: "
+            f"it could not be evaluated, {cause}"
         ]
 
     def test_the_engine_error_text_stays_out_of_the_gate_hints(self) -> None:
@@ -927,21 +898,16 @@ class TestEngineErrors:
         ]
         assert report.passed is False
 
-    async def test_the_deadline_reads_the_injected_clock_and_no_frame_leaves_first(
-        self, logs: pytest.LogCaptureFixture
-    ) -> None:
+    async def test_the_deadline_reads_the_injected_clock_and_no_frame_leaves_first(self) -> None:
         ticks = iter(range(0, 10_000, 100))
         g = make(EmbeddedGraphDb(clock=lambda: float(next(ticks))))
         await Req.seed(g)
         yielded: list[Any] = []
-        with logs.at_level(logging.INFO, logger="digitalkin"), pytest.raises(QueryRefusedError) as info:
+        with pytest.raises(QueryRefusedError) as info:
             yielded.extend([
                 f async for f in g.query(graph_dto_pb2.QueryRequest(sparql=Req.ALL, graphs=Build.named("a")))
             ])
         assert (info.value.reason, yielded) == (graph_enums_pb2.QUERY_TIMEOUT, [])
-        assert Req.lines(logs, "GRAPH-QUERY-DEADLINE") == [
-            "[VALIDATE GRAPH-QUERY-DEADLINE] query stopped at its deadline after 0 rows"
-        ]
 
 
 @pytest.mark.regression
@@ -964,13 +930,12 @@ class TestUnsupportedIsTyped:
         ],
     )
     async def test_an_import_the_local_engine_cannot_do_is_typed(
-        self, alice, logs: pytest.LogCaptureFixture, header: dict[str, Any], message: str
+        self, alice, header: dict[str, Any], message: str
     ) -> None:
         await Req.seed(alice)
-        with logs.at_level(logging.INFO, logger="digitalkin"), pytest.raises(GraphUnsupportedError) as info:
+        with pytest.raises(GraphUnsupportedError) as info:
             await alice.import_graph(graph_dto_pb2.ImportHeader(ref=Build.ref("a"), **header), [b""])
         assert (isinstance(info.value, NotImplementedError), str(info.value)) == (True, message)
-        assert Req.lines(logs, "GRAPH-UNSUPPORTED-TYPED") == [f"[VALIDATE GRAPH-UNSUPPORTED-TYPED] {message}"]
 
     @pytest.mark.parametrize(
         ("request_fields", "message"),

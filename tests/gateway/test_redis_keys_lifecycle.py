@@ -153,8 +153,8 @@ class TestFailedDialBeforeTheModuleStarts:
             await next(t for t in asyncio.all_tasks() if t.get_name() == "dial_consumer_dial-norelease")
 
         assert response.accepted is True
-        assert [r.getMessage() for r in caplog.records if "idem release" in r.getMessage()] == [
-            "idem release after failed dial failed"
+        assert [r.getMessage() for r in caplog.records if "release the claim" in r.getMessage()] == [
+            "Failed to release the claim of the task: it cannot be started again until the claim expires"
         ]
         assert servicer._registry.get("dial-norelease") is None
         assert session is not None
@@ -394,11 +394,8 @@ class TestFatalEnd:
         assert entries[-1] == {"eos": True}
         assert await redis._client.ttl("task:fatal-2:stream") == 77
         assert 3500 < await redis._client.ttl("idem:fatal-2") <= 3600
-        assert [r.getMessage() for r in caplog.records if "stream.error not written" in r.getMessage()] == [
-            (
-                "[VALIDATE FATAL-ONE-TERMINATOR] stream already ended; stream.error not written: "
-                "code=DIAL_BACK_IDLE_TIMEOUT message=no module output in 300s"
-            )
+        assert [r.getMessage() for r in caplog.records if "already ended" in r.getMessage()] == [
+            "Error not sent, the stream already ended: [DIAL_BACK_IDLE_TIMEOUT] no module output in 300s"
         ]
 
     async def test_a_fatal_on_a_stream_with_no_entry_takes_seq_1(

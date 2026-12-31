@@ -1,7 +1,6 @@
 """Many callers on one ``EmbeddedGraphDb``: one commit wins a race, a retry replays, the event loop keeps running."""
 
 import asyncio
-import logging
 import threading
 from typing import Any
 
@@ -67,19 +66,6 @@ class Look:
             if f.WhichOneof("frame") == "solutions"
             for r in f.solutions.rows
         ])
-
-    @staticmethod
-    def lines(caplog: pytest.LogCaptureFixture, ident: str) -> list[str]:
-        """The ``[VALIDATE <ident>]`` messages of the ``digitalkin`` logger, in order.
-
-        Args:
-            caplog: The capture fixture.
-            ident: The validation id.
-
-        Returns:
-            The messages.
-        """
-        return [r.getMessage() for r in caplog.records if r.getMessage().startswith(f"[VALIDATE {ident}]")]
 
 
 class Parked:
@@ -222,21 +208,14 @@ class TestRaces:
 
 @pytest.mark.idempotency
 class TestRetriesInParallel:
-    async def test_parallel_retries_with_one_key_commit_once_and_replay(
-        self, alice, logs: pytest.LogCaptureFixture
-    ) -> None:
+    async def test_parallel_retries_with_one_key_commit_once_and_replay(self, alice) -> None:
         await alice.apply_patch(Build.patch("g", Look.USERS, ("a", "p", "0"), create_if_missing=True))
         request = Build.patch("g", Look.USERS, ("b", "p", "1"), idempotency_key="k" * 20)
-        with logs.at_level(logging.INFO, logger="digitalkin"):
-            results = await asyncio.gather(*[alice.apply_patch(request) for _ in range(25)])
+        results = await asyncio.gather(*[alice.apply_patch(request) for _ in range(25)])
         assert sorted(r.idempotent_replay for r in results) == [False] + [True] * 24
         assert {(r.version.version, r.version.patch_id, r.triples_added) for r in results} == {
             (2, results[0].version.patch_id, 1)
         }
-        assert (
-            Look.lines(logs, "GRAPH-IDEMPOTENCY-ORG")
-            == ["[VALIDATE GRAPH-IDEMPOTENCY-ORG] ApplyPatch replay served under its organization"] * 24
-        )
         assert (await Look.head(alice)).version == 2
 
     async def test_the_same_key_for_another_request_is_refused_even_in_parallel(self, alice) -> None:

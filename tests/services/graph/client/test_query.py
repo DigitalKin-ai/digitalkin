@@ -10,7 +10,7 @@ from typing import Any
 
 import pytest
 from agentic_mesh_protocol.graph.v1 import graph_dto_pb2, graph_enums_pb2, graph_messages_pb2
-from tests.services.graph.client.conftest import ClientHarness, Ex, Logs, RecordingGraph
+from tests.services.graph.client.conftest import ClientHarness, Ex, RecordingGraph
 
 from digitalkin.services.graph import (
     DatasetTooLargeError,
@@ -285,12 +285,9 @@ class TestDatasets:
         assert await T.collect(kg_bob.query(sparql, over=every_scope)) == [{"o": Literal("hello")}]
         assert await T.collect(kg_mallory.query(sparql, over=every_scope)) == []
 
-    def test_a_selection_needs_a_scope(self, caplog: pytest.LogCaptureFixture) -> None:
-        with Logs.capture(caplog), pytest.raises(GraphInvalidRequestError, match="a graph selection needs at least"):
+    def test_a_selection_needs_a_scope(self) -> None:
+        with pytest.raises(GraphInvalidRequestError, match="a graph selection needs at least"):
             GraphSelection(scopes=())
-        assert Logs.validated(caplog, "GRAPH-MODEL-INVALID-REQUEST") == [
-            "[VALIDATE GRAPH-MODEL-INVALID-REQUEST] GraphSelection refused: a graph selection needs at least one scope"
-        ]
 
     async def test_a_dataset_over_the_cap_is_refused(self, harness: ClientHarness) -> None:
         kg = await harness.client("carol", limits=graph_messages_pb2.GraphLimits(max_dataset_graphs=2))

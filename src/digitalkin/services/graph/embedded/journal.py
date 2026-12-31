@@ -8,7 +8,6 @@ from collections.abc import AsyncIterator, Iterator
 import pyoxigraph as ox
 from agentic_mesh_protocol.graph.v1 import graph_dto_pb2, graph_enums_pb2, graph_messages_pb2
 
-from digitalkin.logger import logger
 from digitalkin.services.graph.canonical import GraphCanonicalizer
 from digitalkin.services.graph.embedded.acl import AclMixin
 from digitalkin.services.graph.embedded.db import GraphRecord
@@ -48,15 +47,10 @@ class JournalMixin(AclMixin):  # RPCs are added by the mixins
             ceiling: Hash only graphs of at most this many triples.
         """
         if not info.HasField("content_sha256") and rec.triple_count <= ceiling:
-            # TODO(validate): GRAPH-CONTENT-SHA-LAZY content_sha256 only on small writes, ListVersions, Snapshot
-            logger.info(
-                "[VALIDATE GRAPH-CONTENT-SHA-LAZY] content_sha256 computed for %d triples (ceiling %d)",
-                rec.triple_count,
-                ceiling,
-            )
             info.content_sha256 = GraphCanonicalizer.digest(self._content(rec))  # type: ignore[misc]  # protobuf stub: __slots__
 
-    def _check_version(self, rec: GraphRecord, version: int) -> None:
+    @staticmethod
+    def _check_version(rec: GraphRecord, version: int) -> None:
         # ruff: ignore[docstring-missing-exception]  # raised through the GraphServiceError factory
         """Check a version can be rebuilt: every version from 0 to the head is kept.
 
@@ -69,8 +63,6 @@ class JournalMixin(AclMixin):  # RPCs are added by the mixins
         """
         last = rec.version - 1 if rec.status == graph_enums_pb2.PURGING else rec.version
         if version > last:
-            # TODO(validate): GRAPH-VERSION-AHEAD-CONFLICT a version the graph has not reached is a VERSION_CONFLICT
-            logger.info("[VALIDATE GRAPH-VERSION-AHEAD-CONFLICT] version %d asked, head is %d", version, rec.version)
             raise GraphServiceError.of(
                 graph_enums_pb2.VERSION_CONFLICT,
                 f"the graph has no version {version} yet",
@@ -79,21 +71,12 @@ class JournalMixin(AclMixin):  # RPCs are added by the mixins
             )
         if version < 0:
             raise GraphServiceError.of(graph_enums_pb2.VERSION_NOT_RESTORABLE, f"version {version} is not available")
-        if 0 < version <= last - self.limits.versions_retained:
-            # TODO(validate): GRAPH-VERSIONS-KEPT a version older than versions_retained is still read (a floor)
-            logger.info(
-                "[VALIDATE GRAPH-VERSIONS-KEPT] version %d read, %d versions behind the head of %s",
-                version,
-                last - version,
-                rec.uid,
-            )
 
-    def _overdue(self, rec: GraphRecord, started: float) -> None:
+    def _overdue(self, started: float) -> None:
         # ruff: ignore[docstring-missing-exception]  # raised through the GraphServiceError factory
         """Stop a rebuild that has run past its deadline.
 
         Args:
-            rec: The graph being rebuilt.
             started: ``db.clock`` time the rebuild began.
 
         Raises:
@@ -101,8 +84,6 @@ class JournalMixin(AclMixin):  # RPCs are added by the mixins
         """
         limit = EmbeddedLimits.at_version_rebuild_ms / 1000
         if self.db.clock() - started > limit:
-            # TODO(validate): GRAPH-AT-VERSION-DEADLINE rebuilding a past version past 10 s is AT_VERSION_TOO_LARGE
-            logger.info("[VALIDATE GRAPH-AT-VERSION-DEADLINE] rebuild of %s stopped after %.1f s", rec.uid, limit)
             raise GraphServiceError.of(
                 graph_enums_pb2.AT_VERSION_TOO_LARGE, "rebuilding that version exceeds the time cap"
             )
@@ -144,7 +125,7 @@ class JournalMixin(AclMixin):  # RPCs are added by the mixins
         added: set[ox.Triple] = set()
         removed: set[ox.Triple] = set()
         for entry in rec.journal[start:end]:
-            self._overdue(rec, started)
+            self._overdue(started)
             for t in entry.removed:
                 if t in added:
                     added.discard(t)
@@ -220,8 +201,6 @@ class JournalMixin(AclMixin):  # RPCs are added by the mixins
             return replay
         if request.export_to_filesystem:
             msg = "DefaultGraph has no Filesystem"
-            # TODO(validate): GRAPH-UNSUPPORTED-TYPED an unsupported local feature raises GraphUnsupportedError
-            logger.info("[VALIDATE GRAPH-UNSUPPORTED-TYPED] %s", msg)
             raise GraphUnsupportedError(msg)
         info = rec.journal[-1].info
         self._stamp(rec, info, 250_000)

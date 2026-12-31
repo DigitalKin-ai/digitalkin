@@ -11,7 +11,6 @@ from digitalkin.community.agno.toolkits.graph.ontology import OntologyIndex
 from digitalkin.community.agno.toolkits.graph.refusal import Refusal
 from digitalkin.community.agno.toolkits.graph.terms import TermMaker
 from digitalkin.community.agno.toolkits.graph.text import Clip, InvalidInputError
-from digitalkin.logger import logger
 from digitalkin.services.graph.client import IRI, Literal, SchemaMode
 from digitalkin.services.graph.errors import GraphServiceError
 
@@ -135,13 +134,6 @@ class Inspector:
         if predicates:
             values = " ".join(str(ox.NamedNode(i)) for i in predicates)
             sparql += f' UNION {{ VALUES ?q {{ {values} }} ?s ?q ?o BIND(?q AS ?t) BIND("predicate" AS ?role) }}'
-        # TODO(validate): GRAPH-TOOLKIT-INSPECT-ROLES inspect probes only declared properties in predicate position
-        logger.info(
-            "[VALIDATE GRAPH-TOOLKIT-INSPECT-ROLES] %d terms, %d probed as predicates",
-            len(resolved),
-            len(predicates),
-            extra=self.addr.ids(),
-        )
         found = await self.port.query(sparql + " }", over=[self.port.handle(ref)], max_rows=3 * len(resolved))
         for row in found.rows:
             term, role = row["t"], row["role"]

@@ -218,9 +218,8 @@ class EmbeddedGraphDb:
                 return True
             held = self.places.get(slot.org, 0) + sum(1 for w in self.waiters if w.org == slot.org)
             if len(self.waiters) >= self.engine_queue or held >= self.org_places:
-                # TODO(validate): GRAPH-QUERY-SLOTS-ORG every slot taken: an organization holding 3 places is refused
-                logger.warning(
-                    "[VALIDATE GRAPH-QUERY-SLOTS-ORG] query of %s refused: %d running, %d waiting, %d held by it",
+                logger.debug(
+                    "Local graph engine full for organization %s: %d queries running, %d waiting, %d of them its own",
                     slot.org,
                     self.running,
                     len(self.waiters),
@@ -261,8 +260,10 @@ class EmbeddedGraphDb:
                 slot.abandoned = True
                 self._free(slot)
                 return
-            # TODO(validate): GRAPH-QUERY-SLOTS a query past its deadline keeps its slot until it returns or 5 min
-            logger.info("[VALIDATE GRAPH-QUERY-SLOTS] slot held past the deadline for %.0f s", self.overdue_hold_s)
+            logger.debug(
+                "Query still running after its caller left: its engine slot is freed when it ends, or in %g s",
+                self.overdue_hold_s,
+            )
             slot.hold_until = self.clock() + self.overdue_hold_s
             self.held.append(slot)
             if slot.loop is None:

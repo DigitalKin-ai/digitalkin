@@ -48,6 +48,7 @@ from digitalkin.community.agno.db import StorageDb
 from digitalkin.community.agno.models import AgUiRunInput, PauseInfo
 from digitalkin.community.agno.toolkits.connection import ConnectionCatalog
 from digitalkin.models.settings.agui import get_agui_settings
+from digitalkin.modules.tool_error import ToolError
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Coroutine
@@ -123,17 +124,9 @@ class PausedRunStore:
         payload = run_output.to_dict()
         # History messages are re-fetched from the session by continue_run; events are not replayed.
         messages = payload.get("messages") or []
-        history = [m for m in messages if m.get("from_history")]
-        if history:
+        if any(m.get("from_history") for m in messages):
             payload["messages"] = [m for m in messages if not m.get("from_history")]
-        events = payload.pop("events", None) or []
-        logger.info(
-            "thread_id=%s dropped %d history message(s) %s and %d event(s)",
-            thread_id,
-            len(history),
-            [(m.get("id"), m.get("role")) for m in history],
-            len(events),
-        )
+        payload.pop("events", None)
         record = PausedRunRecord(
             thread_id=thread_id,
             run_id=run_output.run_id or "",
@@ -146,10 +139,7 @@ class PausedRunStore:
             data=record.model_dump(),
         )
         logger.info(
-            "PausedRunStore: saved thread_id=%s run_id=%s pending=%s",
-            thread_id,
-            record.run_id,
-            pending,
+            "Run %s of thread %s paused, waiting for the results of tool calls %s", record.run_id, thread_id, pending
         )
         return PauseInfo(
             thread_id=thread_id,
@@ -201,11 +191,11 @@ class HitlEvents:
                     if isinstance(part, dict) and part.get("type") == "text":
                         texts.append(part.get("text") or "")
                     else:
-                        logger.info(
-                            "agno message %s (%s): non-text part not converted: %.500r",
-                            msg.id,
+                        logger.debug(
+                            "Part of type %s left out of the front's copy of %s message %s",
+                            part.get("type") if isinstance(part, dict) else type(part).__name__,
                             msg.role,
-                            part,
+                            msg.id,
                         )
                 content = " ".join(texts)
 
@@ -217,7 +207,11 @@ class HitlEvents:
                     tc_id = tc.get("id")
                     func = tc.get("function")
                     if not tc_id or not isinstance(func, dict) or not func.get("name"):
-                        logger.info("Dropped agno tool call without id or function name on %s: %.500r", msg.id, tc)
+                        logger.debug(
+                            "Tool call %s left out of the front's copy of message %s: it lacks an id or a tool name",
+                            tc_id,
+                            msg.id,
+                        )
                         continue
                     func_args = func.get("arguments")
                     if not isinstance(func_args, str):
@@ -230,7 +224,11 @@ class HitlEvents:
                 )
             elif msg.role == "tool":
                 if not msg.tool_call_id:
-                    logger.info("Dropped agno tool message %s without tool_call_id: %.500r", msg.id, content)
+                    logger.debug(
+                        "Tool result message %s (%d characters) left out of the front's copy: it names no tool call",
+                        msg.id,
+                        len(str(content or "")),
+                    )
                     continue
                 result.append(ToolMessage(id=msg.id, tool_call_id=msg.tool_call_id, content=content or ""))
         return result
@@ -268,7 +266,6 @@ class HitlEvents:
             )
         )
         await context.callbacks.send_message(output)
-        logger.info("emit_messages_snapshot: sent %d message(s)", len(messages))
 
     @staticmethod
     async def emit_awaiting_tool_result(
@@ -337,11 +334,6 @@ class HitlEvents:
             )
         )
         await context.callbacks.send_message(output)
-        logger.info(
-            "emit_awaiting_tool_result: thread_id=%s pending=%s",
-            thread_id,
-            pending_tool_call_ids,
-        )
 
 
 class AgnoHitlRunner:
@@ -468,10 +460,11 @@ class AgnoHitlRunner:
             # Labels are cosmetic: a custom factory that needs a real run context must not fail the run.
             try:
                 tools = tools(None)
-            except Exception:
-                logger.warning(
-                    "AgnoHitlRunner: tools factory failed without a run context, tool labels fall back",
-                    exc_info=True,
+            except Exception as error:
+                # Without its text: a custom factory's error can quote the conversation.
+                logger.debug(
+                    "Tool calls keep their function names: the agent's tools factory failed without a run context",
+                    exc_info=ToolError.bare_exception(error),
                 )
                 return {}
         if not isinstance(tools, list):
@@ -504,8 +497,6 @@ class AgnoHitlRunner:
         Returns:
             ``None`` on completion; a :class:`PauseInfo` if paused.
         """
-        logger.info("AgnoHitlRunner.run: starting (thread_id=%s, msg_len=%d)", thread_id, len(message))
-
         run_id = str(uuid4())
         stream = self._agent.arun(
             message,
@@ -607,16 +598,13 @@ class AgnoHitlRunner:
         """
         record = await self._store.load(thread_id)
         if record is None:
-            logger.warning("continue_paused_run: no paused record for thread_id=%s", thread_id)
+            logger.warning(
+                "Thread %s not resumed: it has no paused run, %d tool results ignored", thread_id, len(tool_results)
+            )
             return None
 
         run_output = self._run_output_cls.from_dict(record.payload)
-        logger.info(
-            "continue_paused_run: resuming thread_id=%s run_id=%s with %d result(s)",
-            thread_id,
-            record.run_id,
-            len(tool_results),
-        )
+        logger.info("Run %s of thread %s resumed with %d tool results", record.run_id, thread_id, len(tool_results))
 
         # AG-UI requires RUN_STARTED first; Agno emits RunContinued on resume.
         from digitalkin.models.events import AgentRunEvent, RunStartedEvent
@@ -657,7 +645,6 @@ class AgnoHitlRunner:
 
         if pause_info is None:
             await self._store.delete(thread_id)
-            logger.info("continue_paused_run: thread_id=%s completed, record cleared", thread_id)
         return pause_info
 
     async def try_resume(
@@ -699,11 +686,12 @@ class AgnoHitlRunner:
         if not tool_results:
             last = messages[-1] if messages else None
             if isinstance(last, UserMessage):
-                logger.info(
-                    "try_resume: dropping stale paused record for thread_id=%s (new user message)",
+                await self._store.delete(thread_id)
+                logger.debug(
+                    "Paused run %s of thread %s dropped: a new user message came without its tool results",
+                    record.run_id,
                     thread_id,
                 )
-                await self._store.delete(thread_id)
             return False, None
 
         # All tool calls must resolve in one shot; otherwise emit RUN_ERROR
@@ -714,7 +702,8 @@ class AgnoHitlRunner:
 
             input_run_id = input_data.run_id
             logger.warning(
-                "try_resume: partial tool results for thread_id=%s — resolved %d/%d, missing=%s",
+                "Run %s of thread %s stays paused: %d of %d tool results received, missing %s",
+                record.run_id,
                 thread_id,
                 len(tool_results),
                 len(pending),
@@ -748,11 +737,6 @@ class AgnoHitlRunner:
             )
             return True, None
 
-        logger.info(
-            "try_resume: resuming thread_id=%s with %d tool result(s)",
-            thread_id,
-            len(tool_results),
-        )
         pause_info = await self.continue_paused_run(
             thread_id=thread_id,
             tool_results=tool_results,
@@ -807,7 +791,9 @@ class AgnoHitlRunner:
         if message is None:
             user_messages = [m for m in input_data.messages if isinstance(m, UserMessage)]
             if not user_messages:
-                logger.warning("handle_agui_input: no user message in input, nothing to do")
+                logger.warning(
+                    "Input %s of thread %s ignored: it has no user message", input_data.run_id, input_data.thread_id
+                )
                 return None
             images = images or []
             message = self._content_text(user_messages[-1].id, user_messages[-1].content, images)
@@ -852,6 +838,7 @@ class AgnoHitlRunner:
                 texts.append(part.text)
                 continue
             source = part.source
+            invalid = ""
             if (
                 images is not None
                 and isinstance(part, ImagePart)
@@ -863,16 +850,17 @@ class AgnoHitlRunner:
                         Image(content=base64.b64decode(source.value, validate=True), mime_type=source.mime_type)
                     )
                     continue
-                except binascii.Error as exc:
-                    logger.info("Inline image %s of message %s is not valid base64: %s", part.id, message_id, exc)
-            logger.info(
-                "message %s: %s part %s (%s source, %s, %d chars) not passed to the model",
+                except binascii.Error:
+                    invalid = ", not valid base64"
+            logger.warning(
+                "Attachment %s of message %s not passed to the model: %s part (%s source, %s, %d characters%s)",
+                part.id,
                 message_id,
                 part.type,
-                part.id,
                 source.type,
                 source.mime_type,
                 len(source.value),
+                invalid,
             )
         return " ".join(texts)
 
@@ -957,7 +945,9 @@ class AgnoHitlRunner:
                 pause_info.new_messages = HitlEvents.agno_messages_to_agui(paused_run.messages or [])
                 return pause_info
 
-            logger.warning("AgnoHitlRunner: auto-continue limit reached for thread_id=%s", thread_id)
+            logger.error(
+                "Run of thread %s stopped after %d in-process tool loads in a row", thread_id, self.MAX_AUTO_CONTINUES
+            )
             from digitalkin.models.events import AgentRunEvent, RunErrorCode, RunErrorEvent
 
             await send(
@@ -1083,7 +1073,7 @@ class AgnoHitlRunner:
             member = members.get(requirement.member_agent_id) if requirement.member_agent_id else None
             loader = self._find_loader(member.tools) if member is not None else None
             if loader is not None and await loader.resolve_requirement(requirement):
-                logger.info("AgnoHitlRunner: resolved load_manager for member %s", requirement.member_agent_id)
+                logger.debug("Tool load of team member %s resolved in-process", requirement.member_agent_id)
                 handled = True
         return handled
 

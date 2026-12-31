@@ -182,22 +182,22 @@ class TestLimitEnforcement:
         await cost.set_limits([limit])
         await cost.add("first", "api", 6.0)
 
-        with caplog.at_level(logging.WARNING, logger="digitalkin"):
+        with caplog.at_level(logging.DEBUG, logger="digitalkin"):
             await cost.add("second", "api", 6.0)
+            await cost.add("third", "api", 1.0)
         await cost.add("unrelated", "llm", 1e9)
 
         assert [(found.name, found.quantity) for found in await cost.get_filtered()] == [
             ("first", 6.0),
             ("second", 6.0),
+            ("third", 1.0),
             ("unrelated", 1e9),
         ]
-        passed = [
-            record.getMessage() for record in caplog.records if "[VALIDATE COST-LIMIT-PASSED]" in record.getMessage()
-        ]
+        # Told by the cost that passes the limit, not by every cost after it.
+        passed = [record for record in caplog.records if "recorded past the" in record.getMessage()]
         assert len(passed) == 1
-        assert passed[0].startswith(
-            f"[VALIDATE COST-LIMIT-PASSED] cost second recorded past the {limit.limit_type} limit of api"
-        )
+        assert passed[0].levelno == logging.WARNING
+        assert passed[0].getMessage().startswith(f"Cost second recorded past the {limit.limit_type} limit of api: ")
         assert await cost.check_limit("api", 0.0) is False
         assert await cost.check_limit("llm", 1.0) is True
 

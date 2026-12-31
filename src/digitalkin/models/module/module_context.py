@@ -180,8 +180,6 @@ class ModuleContext:
         self.communication = communication
         self.cost = cost
         self.filesystem = filesystem
-        # TODO(validate): GRAPH-CONTEXT-TYPED context.graph is a KnowledgeGraph; the raw strategy is at .port
-        logger.info("[VALIDATE GRAPH-CONTEXT-TYPED] context.graph wraps %s in a KnowledgeGraph", type(graph).__name__)
         self.graph = KnowledgeGraph(graph)
         self.identity = identity
         self.knowledge = knowledge
@@ -222,12 +220,11 @@ class ModuleContext:
         module_info = await self.registry.discover_by_id(module_id)
 
         logger.debug(
-            "Getting module schemas by ID",
-            extra={
-                "module_id": module_id,
-                "address": module_info.address,
-                "port": module_info.port,
-            },
+            "Reading the schemas of module %s at %s:%d",
+            module_id,
+            module_info.address,
+            module_info.port,
+            extra=self.session.current_ids(),
         )
 
         return await self.communication.get_module_schemas(
@@ -407,7 +404,9 @@ class ModuleContext:
         setup = await self.registry.get_setup(setup_id)
         if setup is None or not setup.module_id:
             logger.warning(
-                "resolve_tool: setup '%s' not found or has no module", setup_id, extra=self.session.current_ids()
+                "Tool %s not resolved: its setup does not exist or names no module",
+                setup_id,
+                extra=self.session.current_ids(),
             )
             return None
         cached = self.tool_cache.get(setup_id)
@@ -416,33 +415,27 @@ class ModuleContext:
                 # A hit in the shared ``declared`` layer (another agent of the setup selects it) is
                 # still a load for this mission: only the ``dynamic`` layer is re-attached next turn.
                 self.tool_cache.add_dynamic(cached)
-                # TODO(validate): LOADED-DECLARED-TOOL a loaded tool the setup declares for another agent
-                # is attached again on the mission's next turn
-                logger.info(
-                    "[VALIDATE LOADED-DECLARED-TOOL] resolve_tool: setup '%s' found in the shared declared layer; "
-                    "added to the mission's dynamic layer",
-                    setup_id,
-                    extra=self.session.current_ids(),
-                )
             logger.debug(
-                "resolve_tool: cache hit for setup '%s' (authz re-checked)", setup_id, extra=self.session.current_ids()
+                "Tool %s taken from the tool cache, its access was checked again",
+                setup_id,
+                extra=self.session.current_ids(),
             )
             return cached
         try:
             info = await self.registry.discover_by_id(setup.module_id)
         except RegistryModuleNotFoundError:
             logger.warning(
-                "resolve_tool: module '%s' for setup '%s' not found in registry",
-                setup.module_id,
+                "Tool %s not resolved: the registry does not know its module %s",
                 setup_id,
+                setup.module_id,
                 extra=self.session.current_ids(),
             )
             return None
         if info is None:
             logger.warning(
-                "resolve_tool: module '%s' for setup '%s' not found in registry",
-                setup.module_id,
+                "Tool %s not resolved: the registry does not know its module %s",
                 setup_id,
+                setup.module_id,
                 extra=self.session.current_ids(),
             )
             return None
@@ -451,8 +444,8 @@ class ModuleContext:
         # servicer shares with every other mission of this setup, so writing a runtime
         # load there makes it reappear in unrelated conversations.
         self.tool_cache.add_dynamic(tool_info)
-        logger.info(
-            "resolve_tool: resolved setup '%s' -> module '%s' (%d tools), cached",
+        logger.debug(
+            "Tool %s resolved to module %s with %d functions",
             setup_id,
             setup.module_id,
             len(tool_info.tools),
@@ -536,22 +529,26 @@ class ModuleContext:
         for setup_id, result in zip(setup_ids, results, strict=True):
             if isinstance(result, PermissionDeniedError):
                 logger.warning(
-                    "rehydrate_loaded_tools: access to '%s' was revoked; dropping it from the mission",
+                    "Access to tool %s, loaded earlier in the mission, was revoked: removing it from the mission",
                     setup_id,
                     extra=self.session.current_ids(),
                 )
                 await store.forget(setup_id)
             elif isinstance(result, BaseException):
+                # Not at the top: digitalkin.modules imports the models.
+                from digitalkin.modules.tool_error import ToolError
+
                 # Transient (registry hiccup): keep the id so a later turn can retry.
                 logger.warning(
-                    "rehydrate_loaded_tools: could not restore '%s': %s",
+                    "Tool %s, loaded earlier in the mission, could not be restored for this turn: %s",
                     setup_id,
-                    result,
+                    ToolError.redact_exception(result),
                     extra=self.session.current_ids(),
                 )
             elif result is None:
-                logger.warning(
-                    "rehydrate_loaded_tools: '%s' no longer exists; dropping it from the mission",
+                # resolve_tool warned, with the cause.
+                logger.debug(
+                    "Tool %s, loaded earlier in the mission, lost its setup or module: removing it from the mission",
                     setup_id,
                     extra=self.session.current_ids(),
                 )
@@ -559,8 +556,8 @@ class ModuleContext:
             else:
                 restored += 1
 
-        logger.info(
-            "rehydrate_loaded_tools: restored %d/%d loaded tool(s)",
+        logger.debug(
+            "Restored %d of the %d tools loaded earlier in the mission",
             restored,
             len(setup_ids),
             extra=self.session.current_ids(),
@@ -613,10 +610,10 @@ class ModuleContext:
                     if isinstance(kind, StreamErrorOutput) and kind.fatal:
                         raise ToolCallError(kind.failure_text())
                     if isinstance(kind, StreamCancelledOutput):
-                        logger.info(
-                            "tool '%s' was cancelled: %s",
-                            tool_function.__name__,
-                            kind.reason,
+                        logger.debug(
+                            "Call of trigger %s of tool %s cancelled by its module",
+                            protocol,
+                            tool_module_info.setup_id,
                             extra=session.current_ids(),
                         )
                         raise ToolCallError(kind.failure_text())
@@ -625,13 +622,6 @@ class ModuleContext:
                 # Closed here, not by the GC: call_module's finally releases the M2M slot and
                 # unregisters the dial-back, which must not wait for the error to be released.
                 await outputs.aclose()
-                # TODO(validate): TOOL-STREAM-CLOSED an aborted (ToolCallError) or abandoned tool call
-                # releases its M2M slot and dial-back before the error reaches the caller
-                logger.debug(
-                    "[VALIDATE TOOL-STREAM-CLOSED] tool '%s' closed its module stream",
-                    tool_function.__name__,
-                    extra=session.current_ids(),
-                )
 
         tool_function.__name__ = tool_module_info.slug + "__" + tool_def.name
         tool_function.__doc__ = tool_def.description
@@ -645,7 +635,11 @@ class ModuleContext:
         closed at server shutdown, not per-request. An AG-UI run left open stops counting usage.
         """
         if self.agui_run is not None and self.agui_run.open:
-            logger.warning("AG-UI run still open at cleanup; closing it without a terminal event")
+            logger.warning(
+                "AG-UI run %s still open at the end of the task, closed without a terminal event",
+                self.agui_run.run_id,
+                extra=self.session.current_ids(),
+            )
             self.agui_run.close()
         owned = (
             ("task_manager", self.task_manager),
@@ -664,5 +658,14 @@ class ModuleContext:
             if service is not None and name not in self._borrowed:
                 try:
                     await service.close()
-                except Exception:
-                    logger.exception("Error closing %s", type(service).__name__)
+                except Exception as error:
+                    # Not at the top: digitalkin.modules imports the models.
+                    from digitalkin.modules.tool_error import ToolError
+
+                    logger.error(
+                        "Failed to close service %s (%s)",
+                        name,
+                        type(service).__name__,
+                        exc_info=ToolError.redact_exception(error),
+                        extra=self.session.current_ids(),
+                    )

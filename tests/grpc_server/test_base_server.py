@@ -298,12 +298,15 @@ class TestRegisterServicer:
 class TestServing:
     @pytest.mark.parametrize("mode", ["async", "sync"])
     async def test_started_server_reports_every_registered_service_healthy_and_no_other(
-        self, listen: Callable[..., _Listen], mode: str
+        self, listen: Callable[..., _Listen], mode: str, caplog: pytest.LogCaptureFixture
     ) -> None:
         endpoint = listen(mode)
         server = _Server()
 
-        await server.start_async()
+        with caplog.at_level("INFO", logger="digitalkin"):
+            await server.start_async()
+        address = get_server_settings().channel.address
+        assert [m for m in caplog.messages if "started" in m] == [f"Server started on {address}"]
         statuses = {name: await endpoint.health(name) for name in ("", MODULE_SERVICE, HEALTH, "unknown.Service")}
         await server.stop_async()
 

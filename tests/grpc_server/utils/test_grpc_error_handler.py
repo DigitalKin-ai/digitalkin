@@ -16,8 +16,11 @@ from agentic_mesh_protocol.pagination.v1 import bulk_pb2
 from agentic_mesh_protocol.setup.v1 import setup_messages_pb2
 from agentic_mesh_protocol.storage.v1 import storage_messages_pb2
 
+from pydantic import BaseModel, ValidationError
+
 from digitalkin.grpc_servers.exceptions import (
     ConfigurationError,
+    OperationRefusedError,
     PermissionDeniedError,
     ServerError,
     TransientServerError,
@@ -146,6 +149,63 @@ class TestHandleGrpcErrors:
 
 
 @pytest.mark.security
+class TestLogs:
+    """One line per failure ``GrpcClientWrapper`` did not log, and nothing the user wrote in it."""
+
+    class _Title(BaseModel):
+        title: int
+
+    @classmethod
+    def _invalid(cls) -> ValidationError:
+        with pytest.raises(ValidationError) as error:
+            # The traceback quotes this line: the value is built, not written.
+            cls._Title.model_validate({"title": "pr1" + "vate"})
+        return error.value
+
+    async def test_an_error_the_service_raises_is_logged_once(self, caplog: pytest.LogCaptureFixture) -> None:
+        with caplog.at_level(logging.INFO, logger="digitalkin"), pytest.raises(_ServerServiceError):
+            await _Handler().raise_inside(_ServerServiceError("no file answered"), _ServerServiceError)
+
+        assert [(r.levelno, r.getMessage()) for r in caplog.records] == [
+            (logging.WARNING, "ReadRecord failed: no file answered")
+        ]
+
+    async def test_a_failed_call_turned_into_a_service_error_is_not_logged_again(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        converted = _ServerServiceError("cannot read")
+        converted.__cause__ = ServerError("[UNAVAILABLE] down")
+
+        with caplog.at_level(logging.DEBUG, logger="digitalkin"), pytest.raises(_ServerServiceError):
+            await _Handler().raise_inside(converted, _ServerServiceError)
+
+        assert caplog.messages == []
+
+    async def test_a_service_error_caused_by_invalid_data_names_the_fields_not_the_values(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        cause = self._invalid()
+        converted = _ServerServiceError(f"Invalid metadata for file 'pr1vate.pdf': {cause}")
+        converted.__cause__ = cause
+
+        with caplog.at_level(logging.INFO, logger="digitalkin"), pytest.raises(_ServerServiceError):
+            await _Handler().raise_inside(converted, _ServerServiceError)
+
+        (message,) = caplog.messages
+        assert message.startswith("ReadRecord failed on invalid data: ")
+        assert "title: " in message
+        assert "pr1vate" not in caplog.text
+
+    async def test_the_traceback_of_an_unexpected_error_hides_the_input(self, caplog: pytest.LogCaptureFixture) -> None:
+        with caplog.at_level(logging.WARNING, logger="digitalkin"), pytest.raises(_PlainServiceError):
+            await _Handler().raise_inside(self._invalid(), _PlainServiceError)
+
+        assert caplog.messages == ["ReadRecord failed on an unexpected error"]
+        assert "ValidationError" in caplog.text
+        assert "pr1vate" not in caplog.text
+
+
+@pytest.mark.security
 class TestPermissionDeniedIsNeverMasked:
     """``PermissionDeniedError`` is a ``ServerError``: it must still leave untouched, whatever the service class."""
 
@@ -184,6 +244,8 @@ class TestResultOutcomes:
             _Handler.raise_on_error(self._failed("setups:abc", "NOT_FOUND", "no such setup"), _PlainServiceError)
 
         assert str(error.value) == "setups:abc: NOT_FOUND no such setup"
+        assert isinstance(error.value.__cause__, OperationRefusedError)
+        assert error.value.__cause__.code == "NOT_FOUND"
 
     def test_error_outcome_of_another_domain_is_read_the_same_way(self) -> None:
         result = storage_messages_pb2.StorageResult(
@@ -217,11 +279,11 @@ class TestResultOutcomes:
 
         assert [r.identifier for r in kept] == ["setups:b", "setups:d", "setups:e"]
         assert kept[1] is empty_item
-        dropped = list(dict.fromkeys(r.getMessage() for r in caplog.records if "dropped result" in r.getMessage()))
+        dropped = list(dict.fromkeys(r.getMessage() for r in caplog.records if r.getMessage().startswith("Result ")))
         assert dropped == [
-            "ListSetups dropped result setups:a: PERMISSION_DENIED not yours",
-            "ListSetups dropped result setups:c: NOT_FOUND gone",
-            "ListSetups dropped result setups:f: INTERNAL decode failed",
+            "Result #1 of ListSetups dropped: [PERMISSION_DENIED]",
+            "Result #3 of ListSetups dropped: [NOT_FOUND]",
+            "Result #6 of ListSetups dropped: [INTERNAL]",
         ]
 
     @pytest.mark.parametrize("count", [0, 1, 3])

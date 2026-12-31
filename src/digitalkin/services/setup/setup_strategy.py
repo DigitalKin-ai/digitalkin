@@ -73,8 +73,6 @@ class SetupVersionData(BaseModel):
                     node[key] = int(value)  # type: ignore[index]
                 elif isinstance(value, dict | list):
                     stack.append(value)
-        # TODO(validate): SETUP-INT-ROUNDTRIP whole numbers of a setup's content read back as int, not float
-        logger.debug("[VALIDATE SETUP-INT-ROUNDTRIP] setup content read with whole numbers as int")
         return content
 
     @model_validator(mode="after")
@@ -88,12 +86,6 @@ class SetupVersionData(BaseModel):
             ValueError: ``draft`` is False and ``version`` is empty.
         """
         if not self.draft and not self.version:
-            # TODO(validate): SETUP-VERSION-LABEL-REQUIRED no published version is ever read without its label
-            logger.warning(
-                "[VALIDATE SETUP-VERSION-LABEL-REQUIRED] version %s of %s refused: published without a label",
-                self.id,
-                self.setup_id,
-            )
             msg = "a published version carries a label; only a draft has none"
             raise ValueError(msg)
         return self
@@ -153,11 +145,12 @@ class SetupData(BaseModel):
         try:
             return handler(value)
         except ValidationError:
-            # TODO(validate): SETUP-VISIBILITY-UNMIRRORED a setup with an unmirrored visibility loads as UNSPECIFIED
+            setup_id = info.data.get("id")
             logger.warning(
-                "[VALIDATE SETUP-VISIBILITY-UNMIRRORED] unmirrored visibility %r read as UNSPECIFIED",
+                "Visibility %r of setup %s read as UNSPECIFIED: this SDK version does not know it",
                 value,
-                extra={"setup_id": info.data.get("id")},
+                setup_id,
+                extra={"setup_id": setup_id},
             )
             return Visibility.UNSPECIFIED
 
@@ -212,12 +205,10 @@ class SetupStrategy(ABC):
         """
         size = int(limit or 20)
         if size < 0:
-            # TODO(validate): SETUP-PAGE-LIMIT no caller lists with a negative limit, both backends refuse it
-            logger.info("[VALIDATE SETUP-PAGE-LIMIT] negative limit %d refused", size)
             msg = f"limit is {size}; a page holds 1 to 100 items, 0 asks for the default 20"
             raise ValueError(msg)
         if size > 100:  # The backend's maximum page # ruff: ignore[magic-value-comparison]
-            logger.info("[VALIDATE SETUP-PAGE-LIMIT] limit %d lowered to the maximum page of 100", size)
+            logger.debug("Listing limit of %d setups or versions lowered to 100, the largest page", size)
             return 100
         return size
 

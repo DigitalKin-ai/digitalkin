@@ -3,7 +3,6 @@
 The oracle is pyoxigraph's own ``Store.update`` on a private copy built by the test (the engine may not copy).
 """
 
-import logging
 from typing import Any, ClassVar
 
 import pyoxigraph as ox
@@ -156,19 +155,6 @@ class Oracle:
             ref=Build.ref(), patch=graph_messages_pb2.PatchBody(sparql_update=update)
         )
 
-    @staticmethod
-    def lines(caplog: pytest.LogCaptureFixture, ident: str) -> list[str]:
-        """The ``[VALIDATE <ident>]`` messages of the ``digitalkin`` logger, in order.
-
-        Args:
-            caplog: The capture fixture.
-            ident: The validation id.
-
-        Returns:
-            The messages.
-        """
-        return [r.getMessage() for r in caplog.records if r.getMessage().startswith(f"[VALIDATE {ident}]")]
-
 
 @pytest.mark.contract
 class TestEquivalentToTheEngineUpdate:
@@ -185,16 +171,13 @@ class TestEquivalentToTheEngineUpdate:
         assert result.unchanged is not changed
         assert (result.HasField("version"), result.graph.version) == (changed, 2 if changed else 1)
 
-    async def test_the_receipt_counts_the_net_delta(self, db, logs: pytest.LogCaptureFixture) -> None:
+    async def test_the_receipt_counts_the_net_delta(self, db) -> None:
         graph = await Oracle.seeded(db)
         update = Oracle.P + "INSERT DATA { ex:x ex:p 9 } ; DELETE DATA { ex:x ex:p 9 } ; DELETE DATA { ex:a ex:p 1 }"
-        with logs.at_level(logging.INFO, logger="digitalkin"):
-            result = await graph.apply_patch(Oracle.request(update))
+        result = await graph.apply_patch(Oracle.request(update))
         assert (result.triples_added, result.triples_removed, result.version.version) == (0, 1, 2)
         assert (result.version.triples_added, result.version.triples_removed) == (0, 1)
-        assert Oracle.lines(logs, "GRAPH-UPDATE-DELTA") == [
-            "[VALIDATE GRAPH-UPDATE-DELTA] update applied as 3 template delta step(s)"
-        ]
+        assert len(EmbeddedSparql.update_steps(update)) == 3
 
     async def test_the_update_creates_a_graph(self, db) -> None:
         graph = make(db)
@@ -246,34 +229,27 @@ class TestForbiddenKeywords:
         ],
     )
     async def test_graph_management_and_foreign_graphs_are_rejected_with_the_keyword(
-        self, db, logs: pytest.LogCaptureFixture, update: str, keyword: str
+        self, db, update: str, keyword: str
     ) -> None:
         graph = await Oracle.seeded(db)
         before = Oracle.triples(db)
-        with logs.at_level(logging.INFO, logger="digitalkin"), pytest.raises(QueryRefusedError) as info:
+        with pytest.raises(QueryRefusedError) as info:
             await graph.apply_patch(Oracle.request(update))
         assert (info.value.reason, info.value.message) == (
             graph_enums_pb2.QUERY_REJECTED,
             f"{keyword} is not allowed in a patch update",
         )
-        assert Oracle.lines(logs, "GRAPH-UPDATE-DELTA") == [f"[VALIDATE GRAPH-UPDATE-DELTA] update refused: {keyword}"]
         assert Oracle.triples(db) == before
 
-    async def test_a_lone_carriage_return_cannot_hide_a_keyword_behind_a_comment(
-        self, db, logs: pytest.LogCaptureFixture
-    ) -> None:
+    async def test_a_lone_carriage_return_cannot_hide_a_keyword_behind_a_comment(self, db) -> None:
         graph = await Oracle.seeded(db)
         before = Oracle.triples(db)
-        with logs.at_level(logging.INFO, logger="digitalkin"), pytest.raises(QueryRefusedError) as info:
+        with pytest.raises(QueryRefusedError) as info:
             await graph.apply_patch(Oracle.request("# x\rLOAD <http://x.example/>"))
         assert (info.value.reason, info.value.message) == (
             graph_enums_pb2.QUERY_REJECTED,
             "LOAD is not allowed in a patch update",
         )
-        assert Oracle.lines(logs, "GRAPH-SPARQL-GUARD") == [
-            "[VALIDATE GRAPH-SPARQL-GUARD] update line terminators normalized before the guard"
-        ]
-        assert Oracle.lines(logs, "GRAPH-UPDATE-DELTA") == ["[VALIDATE GRAPH-UPDATE-DELTA] update refused: LOAD"]
         assert Oracle.triples(db) == before
 
     @pytest.mark.parametrize(
@@ -352,12 +328,10 @@ class TestMalformedUpdates:
         ],
         ids=["after data", "after a where"],
     )
-    async def test_a_where_operation_after_another_one_is_refused(
-        self, db, update: str, logs: pytest.LogCaptureFixture
-    ) -> None:
+    async def test_a_where_operation_after_another_one_is_refused(self, db, update: str) -> None:
         graph = await Oracle.seeded(db)
         before = Oracle.triples(db)
-        with logs.at_level(logging.INFO, logger="digitalkin"), pytest.raises(QueryRefusedError) as info:
+        with pytest.raises(QueryRefusedError) as info:
             await graph.apply_patch(Oracle.request(update))
         assert (info.value.reason, info.value.message, list(info.value.hints)) == (
             graph_enums_pb2.QUERY_REJECTED,
@@ -365,9 +339,6 @@ class TestMalformedUpdates:
             ["Send it as a patch of its own."],
         )
         assert Oracle.triples(db) == before
-        assert Oracle.lines(logs, "GRAPH-UPDATE-WHERE-FIRST") == [
-            "[VALIDATE GRAPH-UPDATE-WHERE-FIRST] update refused: a WHERE operation after another one"
-        ]
 
 
 @pytest.mark.unit

@@ -225,7 +225,7 @@ class TestReachesAgno:
         with caplog.at_level(logging.WARNING):
             await _stream_run_error(llm.RateLimitError(message="quota hit", **_kw()))
 
-        assert "[VALIDATE RUN-ERROR-CODE-MODEL] RateLimitError -> MODEL_RATE_LIMITED" in caplog.text
+        assert "failed on RateLimitError (status 429): MODEL_RATE_LIMITED" in caplog.text
 
     @pytest.mark.edge_case
     async def test_early_close_is_not_classified(self, caplog: pytest.LogCaptureFixture) -> None:
@@ -239,6 +239,6 @@ class TestReachesAgno:
             await stream.aclose()
 
         assert first.content == "Hel"
-        assert "[VALIDATE RUN-ERROR-CODE-MODEL]" not in caplog.text
+        assert "Request to model" not in caplog.text
         with pytest.raises(StopAsyncIteration):
             await anext(stream)

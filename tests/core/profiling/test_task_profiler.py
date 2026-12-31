@@ -173,7 +173,7 @@ class TestBackends:
         profiler.start()
         # Yappi is process-wide: clearing at start would wipe the stats of a task already running.
         assert backends.names() == ["yappi.start"]
-        with caplog.at_level(logging.INFO, logger="digitalkin"):
+        with caplog.at_level(logging.DEBUG, logger="digitalkin"):
             profiler.stop()
 
         files = list(tmp_path.iterdir())
@@ -187,7 +187,8 @@ class TestBackends:
             ("yappi.print_all", {0: ("name", 60), 1: ("ncall", 10), 2: ("ttot", 8), 3: ("tsub", 8)}),
             ("yappi.clear_stats",),
         ]
-        assert _messages(caplog) == [
+        assert _messages(caplog) == [f"Yappi profile saved: {files[0]}"]
+        assert _messages(caplog, logging.DEBUG) == [
             f"Yappi profile saved: {files[0]}",
             "Yappi top functions:\nname ncall ttot tsub\nhandle 10 0.5 0.3\nsend 5 0.2 0.1",
         ]
@@ -199,10 +200,10 @@ class TestBackends:
         profiler = TaskProfiler("task-yap", ProfilerMode.YAPPI, str(tmp_path))
         profiler.start()
 
-        with caplog.at_level(logging.INFO, logger="digitalkin"):
+        with caplog.at_level(logging.DEBUG, logger="digitalkin"):
             profiler.stop()
 
-        assert len(_messages(caplog)) == 1
+        assert len(_messages(caplog, logging.DEBUG)) == 1
         assert _messages(caplog)[0].startswith("Yappi profile saved: ")
         assert backends.names()[-1] == "yappi.clear_stats"
 
@@ -213,7 +214,7 @@ class TestBackends:
 
         profiler.start()
         assert backends.calls == [("pyinstrument.init", {"async_mode": "enabled"}), ("pyinstrument.start",)]
-        with caplog.at_level(logging.INFO, logger="digitalkin"):
+        with caplog.at_level(logging.DEBUG, logger="digitalkin"):
             profiler.stop()
 
         files = list(tmp_path.iterdir())
@@ -221,7 +222,8 @@ class TestBackends:
         assert re.fullmatch(rf"task-pi_{_STAMP}\.html", files[0].name)
         assert files[0].read_bytes() == "<html>profil é ✓</html>".encode()
         assert backends.names()[2] == "pyinstrument.stop"
-        assert _messages(caplog) == [
+        assert _messages(caplog) == [f"Pyinstrument profile saved: {files[0]}"]
+        assert _messages(caplog, logging.DEBUG) == [
             f"Pyinstrument profile saved: {files[0]}",
             "Pyinstrument summary:\n  0.5s handle\n",
         ]
@@ -296,9 +298,7 @@ class TestFailureIsolation:
             profiler.start()
             profiler.stop()
 
-        assert _messages(caplog, logging.WARNING) == [
-            f"Profiler {mode.value} requested but package not installed, skipping"
-        ]
+        assert _messages(caplog, logging.WARNING) == [f"Task not profiled: {mode.value} is not installed"]
         assert list((tmp_path / "p").iterdir()) == []
 
     @pytest.mark.parametrize(
@@ -344,7 +344,8 @@ class TestFailureIsolation:
         calls = list(backends.calls)
         profiler.stop()
 
-        assert _messages(caplog, logging.ERROR) == [f"Failed to stop/save profiler {mode.value} for task task-bad-stop"]
+        assert _messages(caplog, logging.ERROR) == [f"{mode.value} profiling ended with an error"]
+        assert caplog.records[-1].task_id == "task-bad-stop"  # type: ignore[attr-defined]
         assert backends.calls == calls, "a failed stop is final: the next stop() does not drive the backend again"
 
     def test_output_dir_that_cannot_be_created_disables_the_profiler_quietly(

@@ -1,7 +1,6 @@
 """Tool reference types for module configuration."""
 
 import asyncio
-import logging
 from collections.abc import Collection
 from typing import Annotated
 
@@ -97,9 +96,6 @@ class ToolReference(BaseModel):
                 sid = e.get("setup_id") or e.get("setupId") or ""
                 if isinstance(sid, str):
                     sid = sid.strip()
-                else:
-                    # TODO(validate): SETUP-ID-NOT-STRING a non-string setupId is refused with a ValidationError
-                    logger.info("[VALIDATE SETUP-ID-NOT-STRING] tool_reference_input: setupId is not a string: %r", e)
                 if sid:
                     # No default: ``{}`` turns the whole tool on, a row without triggers is refused.
                     kept.append({"setup_id": sid, "triggers": e.get("triggers")})
@@ -110,14 +106,13 @@ class ToolReference(BaseModel):
                     continue
             elif isinstance(e, str):
                 if sid := e.strip():
-                    # TODO(validate): TOOL-SELECTION-BARE-ID a kin stored as bare setup ids runs with the whole tools
-                    logger.info("[VALIDATE TOOL-SELECTION-BARE-ID] tool %s stored as a bare setup id: whole tool", sid)
+                    logger.debug("Tool %s is stored as a bare setup id, the whole tool is selected", sid)
                     kept.append({"setup_id": sid, "triggers": {}})
                     continue
             else:
                 kept.append(e)
                 continue
-            logger.info("tool_reference_input: dropped incomplete tool selection (empty setup_id): %r", e)
+            logger.debug("Tool selection without a setup id dropped (%s, %d characters)", type(e).__name__, len(str(e)))
         return {"selected_tools": kept}
 
     async def resolve(
@@ -130,8 +125,8 @@ class ToolReference(BaseModel):
         """Resolve selected tools using the registry.
 
         Each tool resolution is bounded by ``DIGITALKIN_MODULE_TOOL_RESOLVE_TIMEOUT``
-        (default 10s). Inputs that fail to resolve are logged as WARNING with the
-        ``setup_id`` and a ``reason=...`` field; the returned list contains only
+        (default 10s). Inputs that fail to resolve are logged with the ``setup_id``
+        and the reason, as WARNING or, on an unexpected error, ERROR; the returned list contains only
         successful ``ToolModuleInfo``s. The caller can correlate against
         ``self.selected_tools`` by ``setup_id``.
 
@@ -157,15 +152,17 @@ class ToolReference(BaseModel):
                 )
             except TimeoutError:
                 logger.warning(
-                    "Tool resolve failed: setup_id=%s reason=resolve_timeout timeout_s=%.1f",
+                    "Tool %s not resolved: no answer within %g s",
                     entry.setup_id,
                     timeout,
                 )
                 return None
-            except Exception:
-                logger.exception(
-                    "Tool resolve failed: setup_id=%s reason=resolve_exception",
-                    entry.setup_id,
+            except Exception as error:
+                # Not at the top: digitalkin.modules imports the models.
+                from digitalkin.modules.tool_error import ToolError
+
+                logger.error(
+                    "Tool %s not resolved: unexpected error", entry.setup_id, exc_info=ToolError.redact_exception(error)
                 )
                 return None
             if tool_info is None or not trim:
@@ -179,22 +176,18 @@ class ToolReference(BaseModel):
         return [r for r in results if r is not None]
 
     @staticmethod
-    async def _resolve_single(  # ruff: ignore[complex-structure]
+    async def _resolve_single(
         entry: "ToolSelection",
         registry: RegistryStrategy,
         communication: CommunicationStrategy,
     ) -> ToolModuleInfo | None:
-        """Resolve a single tool selection; emit one structured audit line per call.
+        """Resolve a single tool selection.
 
-        Every failure path logs a ``WARNING`` with a ``reason=...`` field
-        (``setup_not_found``, ``module_not_discovered``, ``schema_fetch_failed``)
-        so callers don't need to re-derive the cause. Successful resolutions
-        emit ``[perf] tool_resolve`` at DEBUG with input/output counts.
-        Post-filter results of zero functions emit a second ``WARNING`` naming
-        the structural cause (``module_exposes_no_triggers``,
-        ``all_user_triggers_unknown``, or ``post_filter_empty``) and the
-        selection is dropped — a module whose advertised triggers share nothing
-        with the setup's enabled triggers must never reach the tool cache.
+        Every failure path logs its cause once with the setup id, so callers don't need to
+        re-derive it: setup not found, module not in the registry, schemas not read, or no
+        usable function. In the last case the selection is dropped: a module whose advertised
+        triggers share nothing with the setup's enabled triggers must never reach the tool cache.
+        A successful resolution logs its triggers at DEBUG.
 
         Args:
             entry: Tool selection to resolve.
@@ -207,24 +200,16 @@ class ToolReference(BaseModel):
         """
         setup = await registry.get_setup(entry.setup_id)
         if not setup or not setup.module_id:
-            logger.warning(
-                "Tool resolve failed: setup_id=%s reason=setup_not_found",
-                entry.setup_id,
-            )
+            logger.warning("Tool %s not resolved: its setup does not exist or names no module", entry.setup_id)
             return None
         try:
             info = await registry.discover_by_id(setup.module_id)
         except RegistryModuleNotFoundError:
-            # TODO(validate): TOOL-MODULE-GONE a registry not-found reads as module_not_discovered, without a trace
-            logger.debug(
-                "[VALIDATE TOOL-MODULE-GONE] setup_id=%s module_id=%s not found", entry.setup_id, setup.module_id
-            )
             info = None
         if not info:
             logger.warning(
-                "Tool resolve failed: setup_id=%s tool_name=%s module_id=%s reason=module_not_discovered",
+                "Tool %s not resolved: the registry does not know its module %s",
                 entry.setup_id,
-                setup.name,
                 setup.module_id,
             )
             return None
@@ -236,11 +221,15 @@ class ToolReference(BaseModel):
                 setup.name,
                 communication,
             )
-        except Exception:
-            logger.exception(
-                "Tool resolve failed: setup_id=%s tool_name=%s reason=schema_fetch_failed",
+        except Exception as error:
+            # Not at the top: digitalkin.modules imports the models.
+            from digitalkin.modules.tool_error import ToolError
+
+            logger.error(
+                "Tool %s not resolved: the schemas of its module %s could not be read",
                 entry.setup_id,
-                setup.name,
+                setup.module_id,
+                exc_info=ToolError.redact_exception(error),
             )
             return None
 
@@ -248,74 +237,45 @@ class ToolReference(BaseModel):
         # A kin's selection may enable the SDK's own healthcheck_* protocols: never a model function, never unknown.
         utility = UtilityProtocol.protocols()
         enabled_triggers = {name for name, enabled in entry.triggers.items() if enabled and name not in utility}
-
-        if enabled_triggers and (unknown := enabled_triggers - available):
+        on = entry.enabled(available)
+        if not on:
+            if not available:
+                reason = "its module exposes no trigger"
+            elif enabled_triggers and not (enabled_triggers & available):
+                reason = "its module exposes none of the triggers the selection turns on"
+            else:
+                reason = "the selection turns no trigger on"
             logger.warning(
-                "Tool '%s' enables triggers the module does not expose: %s (available: %s)",
+                "Tool %s dropped: %s (module %s, turned on %s, exposed %s)",
+                entry.setup_id,
+                reason,
+                setup.module_id,
+                sorted(enabled_triggers),
+                sorted(available),
+            )
+            return None
+
+        if unknown := enabled_triggers - available:
+            logger.warning(
+                "Tool %s turns on triggers its module does not expose: %s (exposed: %s)",
                 entry.setup_id,
                 sorted(unknown),
                 sorted(available),
             )
-        if not entry.triggers:
-            # TODO(validate): TRIGGER-EMPTY-WHOLE-TOOL a selection saved with triggers {} gets the whole tool
-            logger.info(
-                "[VALIDATE TRIGGER-EMPTY-WHOLE-TOOL] Tool '%s' selection records no trigger: all %d turned on",
-                entry.setup_id,
-                len(available),
-            )
-        elif entry.predates(available) and (added := sorted(available - set(entry.triggers))):
-            # TODO(validate): TRIGGER-DEFAULT-ON a kin saved before its tool renamed triggers gets the new ones on
+        if entry.triggers and entry.predates(available) and (added := sorted(available - set(entry.triggers))):
             logger.warning(
-                "[VALIDATE TRIGGER-DEFAULT-ON] Tool '%s' selection predates the module's triggers: %s turned on "
-                "(not in the kin's selection, on by default); update the kin's selection to choose otherwise",
+                "Selection of tool %s is older than its module's triggers, %s turned on by default: update the "
+                "selection to choose otherwise",
                 entry.setup_id,
                 added,
             )
-
-        on = entry.enabled(available)
         logger.debug(
-            "[perf] tool_resolve: setup_id=%s slug=%s "
-            "user_triggers_enabled=%d user_triggers_total=%d "
-            "module_available=%d post_filter=%d",
+            "Tool %s resolved to module %s: triggers on %s, exposed %s",
             entry.setup_id,
-            tool_info.slug,
-            len(enabled_triggers),
-            len(entry.triggers),
-            len(available),
-            len(on),
+            setup.module_id,
+            sorted(on),
+            sorted(available),
         )
-        if logger.isEnabledFor(logging.DEBUG):
-            logger.debug(
-                "tool_resolve detail: setup_id=%s user_triggers=%s available=%s",
-                entry.setup_id,
-                dict(entry.triggers),
-                sorted(available),
-            )
-
-        if not on:
-            if not available:
-                reason = "module_exposes_no_triggers"
-            elif enabled_triggers and not (enabled_triggers & available):
-                reason = "all_user_triggers_unknown"
-            else:
-                reason = "post_filter_empty"
-                # TODO(validate): TRIGGER-FALSE-OFF a selection turning no trigger on is dropped, not the whole module
-                logger.info(
-                    "[VALIDATE TRIGGER-FALSE-OFF] Tool '%s' selection turns no trigger on, dropped: %s",
-                    entry.setup_id,
-                    dict(entry.triggers),
-                )
-            logger.warning(
-                "Tool resolved with 0 functions, dropped: "
-                "setup_id=%s slug=%s reason=%s user_enabled=%d module_available=%d",
-                entry.setup_id,
-                tool_info.slug,
-                reason,
-                len(enabled_triggers),
-                len(available),
-            )
-            return None
-
         return tool_info
 
 

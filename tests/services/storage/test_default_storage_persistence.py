@@ -320,8 +320,8 @@ class TestFilesFromElsewhere:
         # Named by collection and id with its size: the entry's data never reaches the log.
         assert log.messages(logging.WARNING) == [
             (
-                "[VALIDATE LOCAL-STORAGE-ENTRY-KEPT] Entry ('visits', 'v1') of missions:m1_local_storage.json not loaded "
-                f"(KeyError), kept as read: {len(json.dumps(entry))} bytes"
+                f"Record visits:v1 ({len(json.dumps(entry))} characters) of missions:m1_local_storage.json not loaded, "
+                "kept in the file as it is: KeyError"
             )
         ]
         third = Disk.open()
@@ -330,12 +330,19 @@ class TestFilesFromElsewhere:
         assert await third.list("notes") == []
 
     @pytest.mark.parametrize(
-        "damaged",
-        ['{"missions:m1|notes:r1": {"context": ', "", "5", '"a list of records"', "null", "\udcff"],
+        ("damaged", "found"),
+        [
+            ('{"missions:m1|notes:r1": {"context": ', "JSONDecodeError"),
+            ("", "JSONDecodeError"),
+            ("5", "int found"),
+            ('"a list of records"', "str found"),
+            ("null", "NoneType found"),
+            ("\udcff", "UnicodeDecodeError"),
+        ],
         ids=["truncated", "empty", "a-number", "a-string", "null", "not-utf-8"],
     )
     async def test_a_damaged_file_is_moved_aside_whole_and_the_storage_starts_empty(
-        self, workdir: Path, damaged: str
+        self, workdir: Path, damaged: str, found: str
     ) -> None:
         content = damaged.encode("utf-8", "surrogateescape")
         (workdir / "missions:m1_local_storage.json").write_bytes(content)
@@ -347,11 +354,9 @@ class TestFilesFromElsewhere:
         (backup,) = [name for name in Disk.names(workdir) if name.endswith(".bak")]
         assert re.fullmatch(r"missions:m1_local_storage\.json\.\d{8}T\d{12}Z\.bak", backup)
         assert (workdir / backup).read_bytes() == content
-        assert log.messages(logging.ERROR, "[VALIDATE LOCAL-STORAGE-DAMAGED-FILE]") == [
-            (
-                "[VALIDATE LOCAL-STORAGE-DAMAGED-FILE] missions:m1_local_storage.json holds no list of records, "
-                f"moved to {backup}"
-            )
+        assert log.messages(logging.ERROR) == [
+            f"Storage file missions:m1_local_storage.json holds no readable list of records ({found}), "
+            f"moved to {backup}"
         ]
         assert (await storage.store("notes", "r1", {"title": "fresh"})).data == Note(title="fresh")
         assert [r.data.title for r in await Disk.open().list("notes")] == ["fresh"]

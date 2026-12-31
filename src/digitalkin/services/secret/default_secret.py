@@ -41,7 +41,7 @@ class DefaultSecret(SecretStrategy):
             Secret values, or None if not found.
         """
         if self.setup_id not in self.db:
-            logger.warning("No secret found for setup_id: %s", self.setup_id)
+            logger.debug("Setup %s has no secret", self.setup_id, extra={"setup_id": self.setup_id})
             return None
         return self.db[self.setup_id]
 
@@ -68,8 +68,6 @@ class DefaultSecret(SecretStrategy):
             else type(secret_data).__name__
         )
         if refused:
-            # TODO(validate): LOCAL-SECRET-STRINGS add_secret refuses what the service never answers: non-string values
-            logger.warning("[VALIDATE LOCAL-SECRET-STRINGS] secret of %s refused: %s", self.setup_id, refused)
             msg = f"A secret is a flat dict of strings, as the secret service answers it; refused: {refused}"
             raise ValueError(msg)
         self.db[self.setup_id] = secret_data

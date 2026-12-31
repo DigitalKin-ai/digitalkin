@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING, Any, ClassVar
 
 from digitalkin.community.agno.toolkits.base import DkToolkit
 from digitalkin.logger import logger
+from digitalkin.modules.tool_error import ToolError
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -145,15 +146,6 @@ class ChatHistoryTools(DkToolkit):
         start = max(total - offset - page, 0) if tail else offset
         end = max(total - offset, 0) if tail else offset + page
         rows = [self._index_row(start + i, m) for i, m in enumerate(messages[start:end])]
-        if tail and rows and rows[0]["role"] == "tool":
-            # TODO(validate): CHAT-HISTORY-LAST-TOOL a 'last' page that starts on a tool message lists it, and
-            # role='tool' with 'last' lists the most recent tool messages (agno's limit window dropped them)
-            logger.info(
-                "[VALIDATE CHAT-HISTORY-LAST-TOOL] session %s: 'last' page starts on tool message %s (%s)",
-                self._session_id,
-                rows[0]["id"],
-                rows[0]["name"],
-            )
         output: dict[str, Any] = {
             "total": None if tail else total,
             "returned": len(rows),
@@ -164,8 +156,6 @@ class ChatHistoryTools(DkToolkit):
             output["note"] = f"'{'first' if first is not None else 'last'}' was capped at {page}; page with offset."
         elif requested is None and total > end:
             output["note"] = f"showing {page} of {total} messages; pass first/last/offset to page."
-        if "note" in output:
-            logger.info("outline_chat_history: %s", output["note"])
         return self._ok(output, tool="outline_chat_history")
 
     async def read_chat_messages(
@@ -196,15 +186,12 @@ class ChatHistoryTools(DkToolkit):
         notes: list[str] = []
         cap = self._MAX_READ_IDS
         if len(ids) > cap:
-            logger.info("read_chat_messages dropped ids beyond %d: %s", cap, ids[cap:])
+            logger.debug(
+                "Read of conversation %s limited to its first %d ids, not read: %s", self._session_id, cap, ids[cap:]
+            )
             notes.append(f"only the first {cap} of {len(ids)} ids were read; request the rest separately.")
             ids = ids[:cap]
         if max_content_chars > self._MAX_CONTENT_CHARS:
-            logger.info(
-                "max_content_chars %d capped at %d",
-                max_content_chars,
-                self._MAX_CONTENT_CHARS,
-            )
             notes.append(f"max_content_chars was capped at {self._MAX_CONTENT_CHARS} (asked {max_content_chars}).")
             max_content_chars = self._MAX_CONTENT_CHARS
 
@@ -237,7 +224,9 @@ class ChatHistoryTools(DkToolkit):
             The deduplicated session messages, or None if no host is bound or the call fails.
         """
         if self.host is None:
-            logger.warning("ChatHistoryTools called before host was bound")
+            logger.warning(
+                "Chat history of conversation %s not read: no agent is bound to its toolkit", self._session_id
+            )
             return None
         try:
             return await self.host.aget_session_messages(
@@ -251,9 +240,17 @@ class ChatHistoryTools(DkToolkit):
             try:
                 if await self.host.aget_session(session_id=self._session_id) is None:
                     return []
-            except Exception:
-                logger.warning("ChatHistoryTools: failed to read session %s", self._session_id, exc_info=True)
-            logger.warning("ChatHistoryTools: failed to load session messages: %s", error)
+            except Exception as session_error:
+                logger.debug(
+                    "Session of conversation %s not read either",
+                    self._session_id,
+                    exc_info=ToolError.bare_exception(session_error),
+                )
+            logger.warning(
+                "Chat history of conversation %s could not be read",
+                self._session_id,
+                exc_info=ToolError.bare_exception(error),
+            )
             return None
 
     def _index_row(self, ordinal: int, message: Message) -> dict[str, Any]:

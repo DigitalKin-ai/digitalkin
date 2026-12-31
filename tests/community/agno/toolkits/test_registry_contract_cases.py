@@ -534,7 +534,9 @@ class TestBackendFailureEnvelope:
         world = RegistryWorld()
         world.setup.delete_setup = AsyncMock(side_effect=error)  # type: ignore[method-assign]
         invalidate = Mock()
-        context = SimpleNamespace(callbacks=SimpleNamespace(invalidate_setup=invalidate))
+        context = SimpleNamespace(
+            callbacks=SimpleNamespace(invalidate_setup=invalidate), session=SimpleNamespace(current_ids=dict)
+        )
 
         env, _ = await _call(world, "kin", context, action="delete", setup_id="setups:kin-b")
 
@@ -566,7 +568,9 @@ class TestSetupCacheInvalidation:
     @staticmethod
     def _context(invalidate: Any) -> SimpleNamespace:
         return SimpleNamespace(
-            callbacks=SimpleNamespace(invalidate_setup=invalidate), get_module_config_schema=AsyncMock(return_value={})
+            callbacks=SimpleNamespace(invalidate_setup=invalidate),
+            get_module_config_schema=AsyncMock(return_value={}),
+            session=SimpleNamespace(current_ids=dict),
         )
 
     @pytest.mark.parametrize(
@@ -893,7 +897,9 @@ class TestContentSchemaGate:
         """Best effort: the module's own config setup stays the backstop when its schema cannot be read."""
         world = RegistryWorld()
         context = SimpleNamespace(
-            callbacks=SimpleNamespace(), get_module_config_schema=AsyncMock(side_effect=ConnectionError("no route"))
+            callbacks=SimpleNamespace(),
+            get_module_config_schema=AsyncMock(side_effect=ConnectionError("no route")),
+            session=SimpleNamespace(current_ids=dict),
         )
 
         with caplog.at_level("WARNING"):
@@ -902,7 +908,7 @@ class TestContentSchemaGate:
             )
 
         assert env["output"]["current_setup_version"]["content"] == {"model": 42}
-        assert "content validation skipped (schema fetch failed for modules:kin-b): no route" in caplog.text
+        assert "the schema of module modules:kin-b could not be read: ConnectionError" in caplog.text
 
     @pytest.mark.parametrize("action", ["update", "patch", "append"])
     async def test_a_service_write_never_asks_its_module_for_a_schema(self, action: str) -> None:

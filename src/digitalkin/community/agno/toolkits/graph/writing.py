@@ -21,7 +21,6 @@ from digitalkin.community.agno.toolkits.graph.rule_check import RulesCheck
 from digitalkin.community.agno.toolkits.graph.schema import SchemaWriter
 from digitalkin.community.agno.toolkits.graph.terms import Change, TermMaker
 from digitalkin.community.agno.toolkits.graph.text import InvalidInputError, InvalidReason, Problems
-from digitalkin.logger import logger
 from digitalkin.services.graph.client import (
     IRI,
     AddTriple,
@@ -105,12 +104,6 @@ class Writer:
         if result.dry_run:
             out.passes = result.gate_report is None or result.gate_report.passed
             if not out.passes:
-                # TODO(validate): GRAPH-TOOLKIT-DRY-RUN-VERDICT a dry run whose gates fail answers passes false
-                logger.info(
-                    "[VALIDATE GRAPH-TOOLKIT-DRY-RUN-VERDICT] dry run of %s fails its gates",
-                    call.op,
-                    extra=self.addr.ids(),
-                )
                 out.findings = self.findings(call, result.gate_report, [])
         return out.dump()
 
@@ -158,8 +151,6 @@ class Writer:
             subject, predicate = row["s"], row["p"]
             if subject != row["n"] and isinstance(subject, IRI | BlankNode) and isinstance(predicate, IRI):
                 out.append(RemoveTriple(triple=Triple(subject=subject, predicate=predicate, object=row["n"])))
-        # TODO(validate): GRAPH-TOOLKIT-REMOVE-REFS remove_entities removes the incoming triples (<= 900) explicitly
-        logger.info("[VALIDATE GRAPH-TOOLKIT-REMOVE-REFS] %d incoming triples removed explicitly", len(out))
         return out
 
     async def operations(  # ruff: ignore[complex-structure, too-many-branches, too-many-statements] - one problem per operation kind
@@ -298,12 +289,6 @@ class Writer:
             and (info is None or info.triple_count == 0)
             and not any(isinstance(op, AddTriple) and op.triple.predicate.value == rdf_type for op in patch.operations)
         ):
-            # TODO(validate): GRAPH-TOOLKIT-UNTYPED-FIRST-WRITE an empty strict graph refuses an untyped edit locally
-            logger.info(
-                "[VALIDATE GRAPH-TOOLKIT-UNTYPED-FIRST-WRITE] untyped edit of an empty strict graph refused before the "
-                "write",
-                extra=self.addr.ids(),
-            )
             raise InvalidInputError(
                 InvalidReason.NO_TYPED_ENTITY,
                 "add_entities",
@@ -387,11 +372,6 @@ class Writer:
         written = await self.port.apply_patch(ref, patch, 0, dry_run=True)
         call.timing = written.timing
         passes = written.gate_report is None or written.gate_report.passed
-        if not passes:
-            # TODO(validate): GRAPH-TOOLKIT-DRY-RUN-VERDICT a dry run whose gates fail answers passes false
-            logger.info(
-                "[VALIDATE GRAPH-TOOLKIT-DRY-RUN-VERDICT] dry run of %s fails its gates", call.op, extra=self.addr.ids()
-            )
         return self.verdict(
             call,
             "WOULD_PASS" if passes else "WOULD_FAIL",
@@ -490,12 +470,6 @@ class Writer:
             refusal = Hints.schema_locked()
             refused = GraphServiceError.of(graph_enums_pb2.SCHEMA_LOCKED, refusal.message, hints=refusal.hints)
             raise refused
-        # TODO(validate): GRAPH-TOOLKIT-SCHEMA-SLASH schema names follow the IRI policy (reject_slash refuses Bad/Slash)
-        logger.info(
-            "[VALIDATE GRAPH-TOOLKIT-SCHEMA-SLASH] schema names checked with reject_slash=%s",
-            self.settings.reject_slash,
-            extra=self.addr.ids(),
-        )
         patch = SchemaWriter.operations(
             TermMaker(self.settings.base, reject_slash=self.settings.reject_slash), classes, properties, constraints
         )

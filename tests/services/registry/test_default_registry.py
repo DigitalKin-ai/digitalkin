@@ -164,7 +164,7 @@ class TestRegistration:
         """The module "must already exist in the registry database": None, as ``GrpcRegistry`` answers."""
         before = [module.model_dump() for module in await catalog.search()]
 
-        with caplog.at_level(logging.WARNING, logger="digitalkin"):
+        with caplog.at_level(logging.DEBUG, logger="digitalkin"):
             registered = await catalog.register(
                 "m:never", "10.0.0.2", 50051, "1.2.0", RegistryModuleType.TOOL_MODULE, "", RegistryWire.SCHEMAS
             )
@@ -172,10 +172,10 @@ class TestRegistration:
         assert registered is None
         assert "m:never" not in catalog._modules
         assert [module.model_dump() for module in await catalog.search()] == before
-        assert "[VALIDATE REGISTRY-LOCAL-STRICT] registration of m:never refused: not in the catalog" in caplog.text
+        assert "Registration of module m:never refused: it is not in the catalog" in caplog.text
 
     @pytest.mark.parametrize(
-        ("arguments", "logged"),
+        ("arguments", "reason"),
         [
             pytest.param(
                 {"module_type": RegistryModuleType.UNSPECIFIED},
@@ -196,7 +196,7 @@ class TestRegistration:
         ],
     )
     async def test_a_registration_the_registry_rules_refuse_is_an_error_and_changes_nothing(
-        self, catalog: DefaultRegistry, caplog: pytest.LogCaptureFixture, arguments: dict[str, Any], logged: str
+        self, catalog: DefaultRegistry, arguments: dict[str, Any], reason: str
     ) -> None:
         """The registry requires a declared type and the seven schemas, even for a module it holds."""
         held = (await catalog.discover_by_id("m:alpha")).model_dump()
@@ -210,11 +210,10 @@ class TestRegistration:
             **arguments,
         }
 
-        with caplog.at_level(logging.WARNING, logger="digitalkin"), pytest.raises(RegistryServiceError) as refused:
+        with pytest.raises(RegistryServiceError) as refused:
             await catalog.register(**call)
 
-        assert "Registration of 'm:alpha' refused" in str(refused.value)
-        assert f"[VALIDATE REGISTRY-LOCAL-STRICT] registration of m:alpha refused: {logged}" in caplog.text
+        assert str(refused.value) == f"Registration of 'm:alpha' refused: {reason}"
         assert (await catalog.discover_by_id("m:alpha")).model_dump() == held
 
     @pytest.mark.parametrize(
@@ -540,10 +539,10 @@ class TestLegacyModuleTypeVocabulary:
     """Setup contents written by older releases carry ``tool`` / ``kin``; they still validate."""
 
     @pytest.mark.parametrize(
-        ("stored", "expected", "warned"),
+        ("stored", "expected", "logged"),
         [
-            ("tool", RegistryModuleType.TOOL_MODULE, ["legacy module_type 'tool' normalized to 'tool_module'"]),
-            ("kin", RegistryModuleType.ARCHETYPE, ["legacy module_type 'kin' normalized to 'archetype'"]),
+            ("tool", RegistryModuleType.TOOL_MODULE, ["Legacy module type 'tool' read as 'tool_module'"]),
+            ("kin", RegistryModuleType.ARCHETYPE, ["Legacy module type 'kin' read as 'archetype'"]),
             ("tool_module", RegistryModuleType.TOOL_MODULE, []),
             ("archetype", RegistryModuleType.ARCHETYPE, []),
             ("service", RegistryModuleType.SERVICE, []),
@@ -555,15 +554,15 @@ class TestLegacyModuleTypeVocabulary:
         caplog: pytest.LogCaptureFixture,
         stored: object,
         expected: RegistryModuleType,
-        warned: list[str],
+        logged: list[str],
     ) -> None:
         """Read the way a persisted ``resolved_tools`` entry is: a dict through ``model_validate``."""
-        with caplog.at_level(logging.WARNING, logger="digitalkin"):
+        with caplog.at_level(logging.DEBUG, logger="digitalkin"):
             entry = ModuleInfo.model_validate({"module_id": "m:old", "address": "h", "port": 1, "module_type": stored})
 
         assert entry.module_type is expected
         assert entry.model_dump(mode="json")["module_type"] == expected.value
-        assert [r.getMessage() for r in caplog.records if "legacy module_type" in r.getMessage()] == warned
+        assert [r.getMessage() for r in caplog.records if "Legacy module type" in r.getMessage()] == logged
 
     @pytest.mark.parametrize("stored", ["Tool", "KIN", "tools", "module", "", 2])
     def test_only_the_two_exact_legacy_words_are_tolerated(self, stored: object) -> None:

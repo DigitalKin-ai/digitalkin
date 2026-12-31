@@ -30,10 +30,8 @@ def log_unhandled(task: asyncio.Task[Any]) -> None:
         return
     exc = task.exception()
     if exc is not None:
-        logger.error(
-            "Background task '%s' failed with %s: %s",
-            task.get_name(),
-            type(exc).__name__,
-            exc,
-            exc_info=exc,
-        )
+        # Not at the top: digitalkin.modules imports this module, through the models and the Redis listener.
+        from digitalkin.modules.tool_error import ToolError
+
+        traced = ToolError.redact_exception(exc)
+        logger.error("Background task '%s' failed with %s", task.get_name(), traced, exc_info=traced)

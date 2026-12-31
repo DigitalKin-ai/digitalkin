@@ -1,6 +1,5 @@
 """The dataset of a gate: the data and, on a STRICT graph, the pinned ontology; {{ontology}} names it."""
 
-import logging
 from typing import Any
 
 import pytest
@@ -64,18 +63,14 @@ class Onto:
 class TestGateOntologyDataset:
     """STRICT: ``{{ontology}}`` is ``urn:dk:onto:<sha256>``, data and ontology are merged in the default graph."""
 
-    async def test_a_gate_reads_the_ontology_graph(self, alice, caplog) -> None:
-        caplog.set_level(logging.INFO, logger="digitalkin")
-        sha = await Onto.strict(alice)
+    async def test_a_gate_reads_the_ontology_graph(self, alice) -> None:
+        await Onto.strict(alice)
         verdict = await Onto.audit(alice, Onto.NAMED)
         assert (verdict.status, verdict.row_count, Onto.rows(verdict)) == (
             graph_enums_pb2.FAIL,
             1,
             [{"c": f"<{EX}Thing>"}],
         )
-        assert Build.logged(caplog, "GRAPH-GATE-ONTOLOGY-DATASET") == [
-            f"[VALIDATE GRAPH-GATE-ONTOLOGY-DATASET] gate ONTO reads {{{{ontology}}}} as urn:dk:onto:{sha}"
-        ]
 
     async def test_a_pattern_outside_any_graph_clause_sees_the_data_and_the_ontology(self, alice) -> None:
         await Onto.strict(alice)
@@ -135,13 +130,8 @@ class TestGateOntologyDataset:
 class TestGateOntologyOpen:
     """OPEN: no ontology, ``{{ontology}}`` designates the data graph itself."""
 
-    async def test_the_ontology_placeholder_is_the_data_graph(self, alice, caplog) -> None:
-        caplog.set_level(logging.INFO, logger="digitalkin")
+    async def test_the_ontology_placeholder_is_the_data_graph(self, alice) -> None:
         await Build.create(alice)
         await alice.apply_patch(Build.patch("g", graph_enums_pb2.USERS, ("a", "bad", "x")))
-        info = await Build.get(alice)
         verdict = await Onto.audit(alice, f"SELECT ?s WHERE {{ GRAPH {{{{ontology}}}} {{ ?s <{EX}bad> ?o }} }}")
         assert (verdict.status, Onto.rows(verdict)) == (graph_enums_pb2.FAIL, [{"s": f"<{EX}a>"}])
-        assert Build.logged(caplog, "GRAPH-GATE-ONTOLOGY-DATASET") == [
-            f"[VALIDATE GRAPH-GATE-ONTOLOGY-DATASET] gate ONTO reads {{{{ontology}}}} as {info.graph.graph_iri}"
-        ]

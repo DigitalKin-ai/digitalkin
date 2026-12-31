@@ -23,6 +23,7 @@ from google.protobuf import json_format
 from grpc_health.v1 import health_pb2, health_pb2_grpc
 from grpc_health.v1.health import HealthServicer
 
+from digitalkin.__version__ import __version__
 from digitalkin.core.exceptions import RedisUnreachableError
 from digitalkin.core.job_manager.single_job_manager import SingleJobManager
 from digitalkin.core.task_manager.redis import RedisClient
@@ -365,16 +366,20 @@ class TestStartup:
         assert m2m is server._gateway_servicer.m2m
 
     async def test_unreachable_redis_fails_the_start_before_the_module_is_registered(
-        self, registry: _Registry, boot: _Boot
+        self, registry: _Registry, boot: _Boot, caplog: pytest.LogCaptureFixture
     ) -> None:
-        """The gateway cannot persist a stream without Redis: the server must not announce itself."""
+        """The gateway cannot persist a stream without Redis: the server must not announce itself.
+
+        The versions are told first: a start that fails must still say what was starting.
+        """
         server = _Env.server(_Env.module_class(), registry)
 
-        with pytest.raises(RedisUnreachableError):
+        with caplog.at_level("INFO", logger="digitalkin"), pytest.raises(RedisUnreachableError):
             await server.start_async()
         await server.stop_async()
 
         assert registry.requests == []
+        assert caplog.messages[0] == f"Module RegisteredProbeModule 1.2.3 starting with digitalkin {__version__}"
 
     async def test_cache_invalidation_broadcast_by_another_process_reaches_the_servicer_caches(
         self, registry: _Registry, boot: _Boot

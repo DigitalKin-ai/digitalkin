@@ -292,6 +292,8 @@ class TestServicerShutdown:
 
         assert states == (grpc.ChannelConnectivity.SHUTDOWN, grpc.ChannelConnectivity.SHUTDOWN)
         assert channels[0] is not channels[1]
+        # The runner and ConfigSetupModule tell a failed access check: the client keeps its own line at debug.
+        assert servicer.user_profile.caller_logs_failure is True
 
 
 class _Caches:
@@ -393,7 +395,7 @@ class TestInvalidationScopes:
             await caches.server._handle_cache_invalidation(scope, "")
 
         assert [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING] == [
-            f"{scope} invalidation received without setup_id — skipping (scoped-only policy)"
+            f"Cache invalidation ignored: scope {scope} needs a setup id and none was given"
         ]
         assert await caches.surviving() == self.EVERYTHING
 

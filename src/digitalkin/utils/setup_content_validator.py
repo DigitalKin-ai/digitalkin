@@ -106,8 +106,6 @@ class SetupContentValidator:
             ``int(value)`` for a whole float, else the value unchanged.
         """
         if isinstance(value, float) and value.is_integer():
-            # TODO(validate): SETUP-CONTENT-WHOLE-FLOAT an update writing 5.0 in an integer field is accepted
-            logger.debug("[VALIDATE SETUP-CONTENT-WHOLE-FLOAT] %r read as an integer", value)
             return int(value)
         return value
 
@@ -138,8 +136,10 @@ class SetupContentValidator:
                     where = f"{path}.{key}" if path else key
                     # Tab, LF and CR are refused too: the value rule's exemption does not hold for a key.
                     if any(ord(ch) > cls._LAST_BMP or ord(ch) < cls._FIRST_PRINTABLE for ch in key):
-                        # TODO(validate): UNSAFE-KEY-REFUSED a key holding a tab, LF or CR is refused, not stored
-                        logger.warning("[VALIDATE UNSAFE-KEY-REFUSED] Unsafe content key refused: %r", where)
+                        logger.warning(
+                            "Setup content refused: a key of %d characters holds a control or non-BMP character",
+                            len(key),
+                        )
                         msg = (
                             f"content key {where!r} must not contain control or non-BMP characters "
                             "(e.g. emoji): they are silently dropped on write"
@@ -182,8 +182,11 @@ class SetupContentValidator:
                 and "\n" not in node
                 and (re.search(r"\\u[0-9a-fA-F]{4}", node) or node.count("\\n") > 1)
             ):
-                # TODO(validate): ESCAPED-TEXT-REFUSED a model that escaped a text twice resends it as plain text
-                logger.warning("[VALIDATE ESCAPED-TEXT-REFUSED] Escaped text refused at %r (%d chars)", path, len(node))
+                logger.warning(
+                    "Setup text refused: its line breaks or accents are written out as escape sequences "
+                    "(%d characters)",
+                    len(node),
+                )
                 msg = (
                     f"the text at {path!r} holds escape sequences written out as characters (\\n, \\u00e9) "
                     "instead of real line breaks and accents: send the text itself, not an escaped copy of it; if the "
@@ -221,8 +224,7 @@ class SetupContentValidator:
             elif isinstance(node, (list, tuple)):
                 stack.extend((f"{path}[{index}]", item) for index, item in enumerate(node))
             elif isinstance(node, float) and not math.isfinite(node):
-                # TODO(validate): SETUP-NON-FINITE-REFUSED a NaN/infinite content number is refused before the write
-                logger.warning("[VALIDATE SETUP-NON-FINITE-REFUSED] Non-finite number refused at %r: %s", path, node)
+                logger.warning("Setup content refused: it holds a NaN or infinite number")
                 msg = f"content value {path!r} is {node}: JSON has no NaN or infinite number"
                 raise ValueError(msg)
         return content
@@ -281,7 +283,9 @@ class SetupContentValidator:
             ValueError: It is over 300 characters.
         """
         if len(documentation) > cls._DOCUMENTATION_MAX:
-            logger.info("oversized documentation refused: %d characters", len(documentation))
+            logger.debug(
+                "Setup documentation refused: %d characters, %d at most", len(documentation), cls._DOCUMENTATION_MAX
+            )
             msg = f"documentation is {len(documentation)} characters; the protocol caps it at {cls._DOCUMENTATION_MAX}"
             raise ValueError(msg)
 
@@ -340,7 +344,7 @@ class SetupContentValidator:
         # Conditional fields live under allOf[].then (ConditionalSchemaMixin): declared as optional typed fields, the
         # first definition winning, like the back does. An SDK-shaped clause also checks its ``then.required``.
         checks: list[tuple[str, list[Any], list[str]]] = []
-        unchecked: list[Any] = []
+        unchecked = 0
         shown: dict[str, Any] = {}
         for clause in obj_schema.get("allOf") or ():
             if not isinstance(clause, dict) or not {"if", "then", "else"} & clause.keys():
@@ -349,22 +353,18 @@ class SetupContentValidator:
             if sdk is not None:
                 checks.append((sdk[0], sdk[1], sdk[2].get("required", [])))
             else:
-                unchecked.append(clause)
+                unchecked += 1
             for branch in (clause.get("then"), clause.get("else")) if sdk is None else (clause["then"],):
                 branch_props = branch.get("properties") if isinstance(branch, dict) else None
                 if isinstance(branch_props, dict):
                     shown |= {n: p for n, p in branch_props.items() if n not in properties and n not in shown}
         if unchecked:
-            # TODO(validate): SETUP-SCHEMA-CONDITIONAL-FALLBACK a hand-written if/then/else: fields optional
-            logger.info(
-                "[VALIDATE SETUP-SCHEMA-CONDITIONAL-FALLBACK] %s: conditional clause not checked, its fields accepted "
-                "as optional: %s",
+            logger.debug(
+                "Conditional clauses of the setup schema (%s) not checked before the write: %d, their fields are "
+                "accepted as optional",
                 field or "root",
                 unchecked,
             )
-        if checks:
-            # TODO(validate): SETUP-SCHEMA-CONDITIONAL-EXACT a then.required field is refused when missing
-            logger.debug("[VALIDATE SETUP-SCHEMA-CONDITIONAL-EXACT] %s: conditions %s", field or "root", checks)
         properties = {**properties, **shown}
         fields: dict[str, Any] = {
             f"f{index}": (
@@ -373,13 +373,9 @@ class SetupContentValidator:
             )
             for index, (name, prop) in enumerate(properties.items())
         }
-        # TODO(validate): SETUP-SCHEMA-UNION-KEYS a declared key of any spelling (api-key, model_config) is accepted
-        logger.debug("[VALIDATE SETUP-SCHEMA-UNION-KEYS] object compiled with keys %s", list(properties))
         additional = obj_schema.get("additionalProperties")
         mapping = cls._mapping_type(obj_schema, defs, seen, field)
         if mapping is not dict:
-            # TODO(validate): SETUP-SCHEMA-TYPED-EXTRAS an undeclared key its additionalProperties types is accepted
-            logger.debug("[VALIDATE SETUP-SCHEMA-TYPED-EXTRAS] undeclared keys typed by %s", additional)
             fields["__pydantic_extra__"] = (mapping, Field(init=False))
         extra: Literal["allow", "ignore", "forbid"] = (
             "allow"
@@ -489,8 +485,6 @@ class SetupContentValidator:
             return cls._py_type(target, defs, seen | {name}, field) if isinstance(target, dict) else Any
         all_of = prop.get("allOf")
         if isinstance(all_of, list) and len(all_of) == 1 and isinstance(all_of[0], dict):
-            # TODO(validate): SETUP-SCHEMA-ALLOF-REF a property written allOf: [{$ref}] is held to the referenced one
-            logger.debug("[VALIDATE SETUP-SCHEMA-ALLOF-REF] allOf member %s compiled", all_of[0])
             return cls._py_type({**prop, "allOf": None, **all_of[0]}, defs, seen, field)
         literal = cls._literal_type(prop)  # enum/const → closed choice.
         if literal is not None:
@@ -503,8 +497,6 @@ class SetupContentValidator:
                     for branch in branches
                     if isinstance(branch, dict)
                 )
-                # TODO(validate): SETUP-SCHEMA-UNION-KEYS a value of a later anyOf/oneOf branch or type is accepted
-                logger.debug("[VALIDATE SETUP-SCHEMA-UNION-KEYS] %s of %d branches compiled", combinator, len(members))
                 tag = prop["discriminator"].get("propertyName") if isinstance(prop.get("discriminator"), dict) else None
                 models = tuple(member for member in members if member is not type(None))
                 # A branch is tagged when its field read by ``tag`` is a one-string Literal (fields are keyed f<n>).
@@ -523,8 +515,6 @@ class SetupContentValidator:
                     if isinstance(tag, str) and isinstance(model, type) and issubclass(model, BaseModel)
                 ]
                 if len(models) > 1 and len(tags) == len(models) and None not in tags:
-                    # TODO(validate): SETUP-CONTENT-UNION a tagged union is held to the branch its tag names
-                    logger.debug("[VALIDATE SETUP-CONTENT-UNION] %s %s validated by its %r tag", combinator, field, tag)
                     tagged: Any = Annotated[
                         Union[  # ruff: ignore[non-pep604-annotation-union]
                             tuple(
@@ -599,8 +589,6 @@ class SetupContentValidator:
         if not values or not all(v is None or isinstance(v, (str, int, float)) for v in values):  # all hashable.
             return None
         usable = tuple(int(v) if isinstance(v, float) and v.is_integer() else v for v in values)
-        # TODO(validate): SETUP-SCHEMA-NUMBER-ENUM a numeric enum stays closed past a Struct, fractional members kept
-        logger.debug("[VALIDATE SETUP-SCHEMA-NUMBER-ENUM] closed choice %r compiled", usable)
         return Annotated[Literal[usable], BeforeValidator(partial(cls._same_json_type, usable))]
 
     @classmethod
@@ -622,8 +610,6 @@ class SetupContentValidator:
             and value in members
             and not any(member == value and isinstance(member, bool) is isinstance(value, bool) for member in members)
         ):
-            # TODO(validate): SETUP-ENUM-BOOL-NUMBER a closed choice refuses true for 1 and 1 for true
-            logger.info("[VALIDATE SETUP-ENUM-BOOL-NUMBER] %r refused for the choice %r", value, members)
             msg = f"Input should be one of {list(members)!r}, not {value!r}"
             raise ValueError(msg)
         return value
@@ -667,37 +653,21 @@ class SetupContentValidator:
                     continue
                 try:
                     SchemaValidator(core_schema.str_schema(pattern=value))
-                except SchemaError as error:
+                except SchemaError:
                     try:
                         # A compiled pattern makes pydantic match with Python's re (search, as JSON Schema).
                         value = re.compile(value)
                     except re.error:
-                        # TODO(validate): SETUP-SCHEMA-RUST-PATTERN a pattern Rust regex refuses no longer fails updates
-                        logger.info(
-                            "[VALIDATE SETUP-SCHEMA-RUST-PATTERN] pattern %r of field %s not enforced: %s",
-                            value,
-                            field,
-                            str(error).splitlines()[-1].strip(),
+                        logger.debug(
+                            "Pattern of setup field %s not checked before the write: neither regex engine compiles it",
+                            field or "root",
                         )
                         continue
-                    # TODO(validate): SETUP-SCHEMA-PY-PATTERN a lookahead or backreference pattern is enforced
-                    logger.info(
-                        "[VALIDATE SETUP-SCHEMA-PY-PATTERN] pattern %r of field %s enforced with Python re",
-                        value.pattern,
-                        field,
-                    )
                 constraints[field_key] = value
             elif not isinstance(value, (int, float)) or isinstance(value, bool):
                 continue
             elif not field_key.endswith("_length") or isinstance(value, int):
                 constraints[field_key] = value
             elif value.is_integer():
-                # TODO(validate): SETUP-SCHEMA-STRUCT-BOUNDS a length/item bound carried by a Struct (8.0) is enforced
-                logger.debug("[VALIDATE SETUP-SCHEMA-STRUCT-BOUNDS] %s %s enforced as %d", schema_key, value, value)
                 constraints[field_key] = int(value)
-        if constraints:
-            # TODO(validate): SETUP-SCHEMA-NESTED-CONSTRAINTS a bound in anyOf/items/$ref/additionalProperties holds
-            logger.debug(
-                "[VALIDATE SETUP-SCHEMA-NESTED-CONSTRAINTS] %s constraints %s enforced", json_type, constraints
-            )
         return constraints

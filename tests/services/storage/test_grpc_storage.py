@@ -627,7 +627,7 @@ class TestServiceFailures:
 
         assert backend.rpcs() == ["CreateRecord", *[Call.rpc[operation]] * attempts]
         assert list(backend.records) == [("missions:m1", "notes", "r1")]
-        assert len(log.messages(logging.WARNING, f"gRPC {Call.rpc[operation]} failed for notes")) == 1
+        assert len(log.messages(logging.WARNING, "not deleted: ")) == 1
         # A record that was not deleted keeps its lock entry.
         assert ("missions:m1", "notes", "r1") in storage._record_locks
 
@@ -661,9 +661,13 @@ class TestServiceFailures:
     ) -> None:
         backend.answer_next(Call.rpc[operation], answer(result=backend.error("r1", "INTERNAL", "index is rebuilding")))
 
-        with pytest.raises(StorageServiceError, match=r"r1: INTERNAL index is rebuilding"):
+        with SdkLogTap() as log, pytest.raises(StorageServiceError, match=r"r1: INTERNAL index is rebuilding"):
             await Call.run(storage, operation)
 
+        # The call itself succeeded: no other layer tells this refusal.
+        assert log.messages(logging.WARNING) == [
+            f"Record notes:r1 refused by {Call.rpc[operation]}: [INTERNAL]"
+        ]
         assert backend.rpcs() == [Call.rpc[operation]]
 
     async def test_an_error_outcome_on_delete_answers_false(
@@ -675,7 +679,11 @@ class TestServiceFailures:
             storage_dto_pb2.DeleteRecordResponse(result=backend.error("r1", "INTERNAL", "index is rebuilding")),
         )
 
-        assert await storage.remove("notes", "r1") is False
+        with SdkLogTap() as log:
+            assert await storage.remove("notes", "r1") is False
+        assert log.messages(logging.WARNING) == [
+            "Record notes:r1 refused by DeleteRecord: [INTERNAL]"
+        ]
         assert ("missions:m1", "notes", "r1") in storage._record_locks
         assert await storage.remove("notes", "r1") is True
         assert ("missions:m1", "notes", "r1") not in storage._record_locks
@@ -692,9 +700,7 @@ class TestServiceFailures:
         with SdkLogTap() as log:
             assert await storage.remove_collection("notes") is False
 
-        assert log.messages(logging.WARNING, "DeleteCollection") == [
-            "gRPC DeleteCollection for notes: 2 of 5 records failed"
-        ]
+        assert log.messages(logging.WARNING) == ["2 of the 5 records of collection notes not deleted"]
         assert ("missions:m1", "notes", "r1") in storage._record_locks
 
     @pytest.mark.parametrize("limit", [-5, -1])
@@ -837,10 +843,16 @@ class TestCircuitBreaker:
             assert await fragile.remove("notes", "r1") is False
             assert await fragile.remove_collection("notes") is False
 
-        # Nothing was sent while open, and the rejections are not logged as failures.
+        # Nothing was sent while open; read and update share GetRecord, told once.
         assert backend.rpcs() == ["GetRecord", "GetRecord"]
-        assert log.messages(logging.WARNING) == []
-        assert len(log.messages(logging.DEBUG, "(circuit open)")) == 7
+        kept_back = log.messages(logging.WARNING, containing="StorageService")
+        assert len(kept_back) == 6
+        assert all(" not sent: Circuit open for StorageService, retry after " in line for line in kept_back)
+        # The two that answer False instead of raising say what was not deleted.
+        assert log.messages(logging.WARNING, containing="not deleted") == [
+            "Record notes:r1 not deleted: the circuit of the storage service is open",
+            "Collection notes not deleted: the circuit of the storage service is open",
+        ]
         assert backend.records["missions:m1", "notes", "r1"].data["title"] == "kept"
 
     async def test_an_open_circuit_lets_one_call_through_after_its_timeout_and_closes_on_success(
@@ -954,18 +966,18 @@ class TestAnswersFromAPeer:
         # conversation).
         skipped = log.messages(logging.WARNING)[2:]
         assert log.messages(logging.WARNING)[:2] == [
-            "ListRecords dropped result broken: INTERNAL decode failed",
-            "ListRecords dropped result denied: PERMISSION_DENIED owner mismatch",
+            "Result broken of ListRecords dropped: [INTERNAL]",
+            "Result denied of ListRecords dropped: [PERMISSION_DENIED]",
         ]
         assert [line.split(" (")[0] for line in skipped] == [
-            f"Skipping invalid record notes:{result.record.record_id} in ListRecords"
+            f"Record notes:{result.record.record_id}"
             for result in (results[2], results[3], results[4], results[5])
         ]
         assert [f"({result.record.ByteSize()} bytes)" in line for result, line in zip(results[2:6], skipped)] == [
             True
         ] * 4
-        assert log.messages(logging.WARNING, "Skipping invalid record notes:no-title")[0].endswith(
-            "ValueError: Validation failed for 'notes': title: Field required"
+        assert log.messages(logging.WARNING, "Record notes:no-title")[0].endswith(
+            "cannot be read: Validation failed for 'notes': title: Field required"
         )
         assert not [line for line in skipped if "_value" in line]
 
@@ -1084,7 +1096,7 @@ class TestListingAgainstTheService:
 
         assert (len(exact), len(over)) == (100, 100)
         assert log.messages(logging.WARNING) == [
-            "[VALIDATE STORAGE-LIST-CAP] ListRecords limit 101 on notes capped to 100 (proto maximum)"
+            "Listing of collection notes limited to 100 records, the largest page, instead of 101"
         ]
 
     async def test_a_scope_filter_is_applied_before_the_page_is_cut(
@@ -1133,13 +1145,13 @@ class TestListingAgainstTheService:
         assert pages == [(100, 100), (0, 200), (50, None)]
         assert listed == [f"n{index:03d}" for index in (*range(100), *range(200, 250))]
         assert backend.rpcs() == ["ListRecords"] * 3
-        skipped = log.messages(logging.WARNING, "Skipping invalid record")
-        assert [line.split(" in ListRecords")[0] for line in skipped] == [
-            f"Skipping invalid record notes:n{index:03d}" for index in range(100, 200)
+        skipped = log.messages(logging.WARNING, "left out of the listing")
+        assert [line.split(" (")[0] for line in skipped] == [
+            f"Record notes:n{index:03d}" for index in range(100, 200)
         ]
         assert all(line.endswith("title: Field required") and "_value" not in line for line in skipped)
-        assert log.messages(logging.DEBUG, "[VALIDATE STORAGE-LIST-PAGE-END]")[1] == (
-            "[VALIDATE STORAGE-LIST-PAGE-END] ListRecords notes: 0 of 100 result(s) read at offset 100, 250 in total"
+        assert log.messages(containing="results of collection notes")[1] == (
+            "0 of the 100 results of collection notes read at offset 100, the service counts 250 records"
         )
 
     @pytest.mark.parametrize(

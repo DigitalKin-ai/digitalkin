@@ -601,15 +601,9 @@ class TestBuildToolCacheWithoutRegistry:
         assert cache.dynamic == {}
         assert setup.resolved_tools == {"setups:unselected": unselected, DOCS: docs}
         assert (registry.calls, communication.calls) == ([], [])
-        assert sorted(logs.problems("unresolved setup_id(s)")) == [
-            (
-                f"ToolReference 'primary' has 1 unresolved setup_id(s): ['{GHOST}'] "
-                "(each has an upstream 'Tool resolve failed' log with the reason)"
-            ),
-            (
-                f"ToolReference 'secondary' has 1 unresolved setup_id(s): ['{FILES}'] "
-                "(each has an upstream 'Tool resolve failed' log with the reason)"
-            ),
+        assert sorted(logs.problems()) == [
+            f"Tools ['{FILES}'] of setup field secondary not resolved: no registry or communication service",
+            f"Tools ['{GHOST}'] of setup field primary not resolved: no registry or communication service",
         ]
 
 

@@ -254,7 +254,7 @@ class TestRotationOnSave:
         profiler = TaskProfiler(task_id="task-rot", mode=ProfilerMode.YAPPI, output_dir=str(tmp_path))
 
         profiler.start()
-        with caplog.at_level(logging.INFO, logger="digitalkin"):
+        with caplog.at_level(logging.DEBUG, logger="digitalkin"):
             profiler.stop()
 
         names = _names(tmp_path)
@@ -262,7 +262,7 @@ class TestRotationOnSave:
         assert len(new) == 1
         assert new[0].endswith(".pstats")
         assert [n for n in names if n.startswith("old-")] == ["old-5.pstats"]
-        deleted = sorted(Path(r.args[0]).name for r in caplog.records if "rotation deleted" in r.getMessage())
+        deleted = sorted(Path(r.args[0]).name for r in caplog.records if "Old profile deleted" in r.getMessage())
         assert deleted == ["old-1.pstats", "old-2.pstats", "old-3.pstats", "old-4.pstats"], (
             "each deleted file is logged"
         )

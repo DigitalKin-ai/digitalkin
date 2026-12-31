@@ -119,9 +119,6 @@ class ConditionalSchemaMixin(BaseModel):
             if published is None:
                 logger.debug("Conditional field %s is not in the schema: no clause for it", field_name)
                 continue
-            if published != field_name:
-                # TODO(validate): CONDITIONAL-ALIAS an aliased Conditional field moves under allOf, out of properties
-                logger.info("[VALIDATE CONDITIONAL-ALIAS] Conditional field %s published as %s", field_name, published)
 
             show_key = tuple(cond.show_when) if isinstance(cond.show_when, list) else cond.show_when
             key = (cond.trigger, show_key)
@@ -192,11 +189,6 @@ class ConditionalSchemaMixin(BaseModel):
 
         # A copy: the author's allOf list belongs to model_config, and every generation would stack the clauses on it.
         all_of = schema["allOf"] = [*schema.get("allOf", ())]
-        if all_of:
-            # TODO(validate): CONDITIONAL-ALLOF-COPY a model declaring its own allOf publishes it once per generation
-            logger.info(
-                "[VALIDATE CONDITIONAL-ALLOF-COPY] %s keeps its %d own allOf clauses", cls.__name__, len(all_of)
-            )
 
         for (trigger, show_when), field_list in conditions.items():
             then_props: dict[str, Any] = {}
@@ -218,12 +210,6 @@ class ConditionalSchemaMixin(BaseModel):
         if schema.get("additionalProperties") is False:
             del schema["additionalProperties"]
             schema["propertyNames"] = {"enum": list(props)}
-            # TODO(validate): CONDITIONAL-FORBID-NAMES an extra='forbid' form accepts a shown field, not unknown keys
-            logger.info(
-                "[VALIDATE CONDITIONAL-FORBID-NAMES] %s schema: additionalProperties false now propertyNames %s",
-                cls.__name__,
-                schema["propertyNames"]["enum"],
-            )
 
         for field_name in fields_to_remove:
             del props[field_name]

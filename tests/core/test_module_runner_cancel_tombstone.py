@@ -59,13 +59,20 @@ def _without_created_at(frame: dict[str, Any]) -> dict[str, Any]:
 class TestTombstoneBeforePreload:
     """Cancel sent before the task exists: nothing is built, the stream is closed as cancelled."""
 
-    async def test_no_instance_is_built_and_stream_ends_cancelled_then_eos(self, stack: RunnerStack) -> None:
+    async def test_no_instance_is_built_and_stream_ends_cancelled_then_eos(
+        self, stack: RunnerStack, caplog: pytest.LogCaptureFixture
+    ) -> None:
         setup = await stack.create_setup("s", {})
         await stack.seed_claim("t-pre")
         await _tombstone(stack, "t-pre")()
 
-        await stack.run("t-pre", setup.id)
+        with caplog.at_level("INFO"):
+            await stack.run("t-pre", setup.id)
 
+        # No task ever exists: the runner writes the run's end line itself.
+        assert [m for m in caplog.messages if m.startswith("Task done")] == [
+            "Task done: cancelled before it started (signal_service_cancel)"
+        ]
         entries = await stack.redis.entries("t-pre")
         assert len(entries) == 2
         assert entries[0]["seq"] == 1
@@ -105,7 +112,9 @@ class TestTombstoneBeforePreload:
 class TestTombstoneAfterPreload:
     """Cancel landing while ``initialize()`` runs: the prepared instance is stopped, never started."""
 
-    async def test_prepared_instance_is_stopped_as_cancelled_and_released(self, stack: RunnerStack) -> None:
+    async def test_prepared_instance_is_stopped_as_cancelled_and_released(
+        self, stack: RunnerStack, caplog: pytest.LogCaptureFixture
+    ) -> None:
         setup = await stack.create_setup("s", {})
         await stack.seed_claim("t-mid")
 
@@ -114,8 +123,12 @@ class TestTombstoneAfterPreload:
             await _tombstone(stack, "t-mid")()
 
         stack.on_initialize = on_initialize  # type: ignore[method-assign]
-        await stack.run("t-mid", setup.id)
+        with caplog.at_level("INFO"):
+            await stack.run("t-mid", setup.id)
 
+        assert [m for m in caplog.messages if m.startswith("Task done")] == [
+            "Task done: cancelled before it started (signal_service_cancel)"
+        ]
         entries = await stack.redis.entries("t-mid")
         assert [e.get("seq") for e in entries] == [1, 2, None]
         assert entries[0]["frame"]["root"]["value"] == "built a toolkit"
@@ -347,7 +360,7 @@ class TestLocalCancel:
             await stack.wait_task("t-ended")
 
         assert await stack.redis.protocols("t-ended") == ["script_out", "stream.error", "<eos>"]
-        assert any(r.getMessage().startswith("[VALIDATE OUTPUT-AFTER-EOS-DROPPED]") for r in caplog.records)
+        assert any(r.getMessage().startswith("Output dropped, the stream already ended: ") for r in caplog.records)
         assert stack.runner._ended_streams == set()
         assert stack.slots() == (500, 5500, 0)
 
@@ -410,10 +423,33 @@ class TestTombstoneCheckFailure:
             await stack.run("t-late-fatal", setup.id)
             await stack.wait_task("t-late-fatal")
 
-        dropped = [r.getMessage() for r in caplog.records if "[VALIDATE RUNNER-ONE-TERMINATOR]" in r.getMessage()]
+        dropped = [r.getMessage() for r in caplog.records if r.getMessage().startswith("Stream error not sent")]
         assert len(dropped) == 1
-        assert "api_key=<redacted>" in dropped[0]
-        assert "sk-live-4242424242" not in dropped[0]
+        assert dropped[0].startswith("Stream error not sent, the running task ends the stream: ")
+        assert dropped[0].endswith(": MODULE_RUNTIME_ERROR")
+        assert "Unexpected error in the runner" in caplog.messages, "the run itself goes on"
+        assert "api_key=<redacted>" in caplog.text
+        assert "sk-live-4242424242" not in caplog.text
+        assert stack.fatals == []
+
+    async def test_a_failure_after_the_stream_ended_without_a_task_names_no_task(
+        self, stack: RunnerStack, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Cancelled before preload: Redis fails once the stream.end is written, and no task exists."""
+        setup = await stack.create_setup("s", {})
+        await _tombstone(stack, "t-ended-early")()
+        stack.redis.failures["expire"] = RedisConnectionError("reset by peer")
+
+        with caplog.at_level("WARNING"):
+            await stack.run("t-ended-early", setup.id)
+
+        assert [(r.levelname, r.getMessage()) for r in caplog.records] == [
+            ("ERROR", "Redis error in the runner: ConnectionError: reset by peer"),
+            (
+                "WARNING",
+                "Stream error not sent, the stream already ended: REDIS_UNAVAILABLE",
+            ),
+        ]
         assert stack.fatals == []
 
     async def test_redis_failing_after_the_task_started_does_not_leave_two_terminators(

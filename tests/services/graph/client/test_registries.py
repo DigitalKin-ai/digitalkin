@@ -3,7 +3,6 @@
 What a call sent is read from the ``RecordingGraph`` behind the caller.
 """
 
-import logging
 import re
 
 import pytest
@@ -85,10 +84,7 @@ class T:
 
 @pytest.mark.contract
 class TestOntologies:
-    async def test_pin_then_get(
-        self, kg: KnowledgeGraph, engine: RecordingGraph, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        caplog.set_level(logging.INFO, logger="digitalkin")
+    async def test_pin_then_get(self, kg: KnowledgeGraph, engine: RecordingGraph) -> None:
         sha = Ex.sha(Ex.ONTOLOGY)
         pinned = await kg.ontologies.pin(Ex.ONTOLOGY, format=RdfFormat.N_TRIPLES, expected_sha256=sha)
         assert pinned.model_dump(exclude={"ontology": {"pinned_at"}}) == {
@@ -101,9 +97,6 @@ class TestOntologies:
             "already_pinned": False,
         }
         assert pinned.ontology.pinned_at is not None
-        assert [m for m in caplog.messages if m.startswith("[VALIDATE GRAPH-ONTO-IRI]")] == [
-            f"[VALIDATE GRAPH-ONTO-IRI] ontology pinned as urn:dk:onto:{sha}"
-        ]
         assert engine.sent("pin_ontology") == [
             graph_dto_pb2.PinOntologyRequest(expected_sha256=sha, format=graph_enums_pb2.N_TRIPLES, content=Ex.ONTOLOGY)
         ]
@@ -285,17 +278,11 @@ class TestGates:
         assert sha is not None
         assert [g.gate_id async for g in kg.gates.list(builtins=False, sparql_sha256s=["e" * 64, sha])] == ["G2"]
 
-    async def test_a_built_in_gate_is_fetched_by_its_query_hash(
-        self, kg: KnowledgeGraph, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        caplog.set_level(logging.INFO, logger="digitalkin")
+    async def test_a_built_in_gate_is_fetched_by_its_query_hash(self, kg: KnowledgeGraph) -> None:
         builtin = [g async for g in kg.gates.list()][2]
         assert builtin.sparql_sha256 is not None
         assert [g.gate_id async for g in kg.gates.list(builtins=False, sparql_sha256s=[builtin.sparql_sha256])] == [
             builtin.gate_id
-        ]
-        assert [m for m in caplog.messages if m.startswith("[VALIDATE GRAPH-LIST-GATES-BUILTIN-SHA]")] == [
-            "[VALIDATE GRAPH-LIST-GATES-BUILTIN-SHA] 1 sha(s) looked up in the built-ins and the gate sets"
         ]
 
 

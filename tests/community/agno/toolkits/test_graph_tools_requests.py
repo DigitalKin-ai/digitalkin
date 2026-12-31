@@ -5,6 +5,7 @@ import json
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any, ClassVar
+from unittest.mock import Mock
 
 import protovalidate
 import pytest
@@ -12,6 +13,7 @@ from agentic_mesh_protocol.graph.v1 import graph_dto_pb2, graph_enums_pb2, graph
 
 from digitalkin.community.agno.toolkits.graph import ClassDef, EntityIn, GraphTools, TripleIn
 from digitalkin.community.agno.toolkits.graph.catalog import OntologyCatalog
+from digitalkin.services.graph.rules.examples import ExampleBuilder
 from tests.community.agno.toolkits.graph_support import (
     Broken,
     KitLog,
@@ -272,19 +274,21 @@ class TestExamplesAreSharedPerProcess:
             second = Out.ok(await kit.describe("step", graph_id="main"))
         assert (first["examples"], second["examples"]) == ({}, {})
         assert first["templates"] == second["templates"]
-        line = f"GraphTools: no examples for ontology {Telos.sha(ontology)}"
+        line = f"No example built from ontology {Telos.sha(ontology)}: the agent is shown none"
         failures = [r for r in caplog.records if r.getMessage() == line]
-        assert [(r.levelname, r.exc_info is not None and str(r.exc_info[1])) for r in failures] == [
-            ("WARNING", "<kin://kg/Odd> requires an instance of itself"),
+        assert [(r.levelname, r.exc_info is not None and "kg/Odd" in str(r.exc_info[1])) for r in failures] == [
+            ("WARNING", False),
         ]
         assert [vars(r)["mission_id"] for r in failures] == ["missions:m1"]
 
     async def test_concurrent_toolkits_build_once_without_blocking_the_loop(
-        self, caplog: pytest.LogCaptureFixture
+        self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         kits = [await Setup.strict(Setup.graph(), ontology=Telos.ONTOLOGY) for _ in range(3)]
         Out.ok(await kits[0].edit("main", add_entities=Telos.steps(), expected_version=0))
         ticks = 0
+        build = Mock(side_effect=ExampleBuilder.build)
+        monkeypatch.setattr(ExampleBuilder, "build", build)
 
         async def tick() -> None:
             nonlocal ticks
@@ -293,12 +297,11 @@ class TestExamplesAreSharedPerProcess:
                 await asyncio.sleep(0)
 
         ticker = asyncio.create_task(tick())
-        with KitLog.captured(caplog):
-            out = await asyncio.gather(*(kit.describe("step", graph_id="main") for kit in kits))
+        out = await asyncio.gather(*(kit.describe("step", graph_id="main") for kit in kits))
         ticker.cancel()
         assert len({json.dumps(Out.ok(o)["examples"], sort_keys=True) for o in out}) == 1
         assert Out.ok(out[0])["examples"]
-        assert len(KitLog.lines(caplog, "[VALIDATE GRAPH-TOOLKIT-EXAMPLES-SHARED]")) == 1
+        assert build.call_count == 1
         assert ticks > 10
 
 
@@ -362,7 +365,7 @@ class TestScopeAlias:
         kit = GraphTools(Setup.graph(engine=Broken, error=RuntimeError("boom")), context)
         with KitLog.captured(caplog):
             Out.refused(await kit.describe(graph_id="g"))
-        (record,) = [r for r in caplog.records if r.getMessage() == "GraphTools.describe failed"]
+        (record,) = [r for r in caplog.records if r.getMessage().startswith("Graph tool describe failed")]
         assert {k: vars(record)[k] for k in ("job_id", "mission_id", "setup_id", "setup_version_id")} == {
             "job_id": "jobs:j1",
             "mission_id": "missions:42",

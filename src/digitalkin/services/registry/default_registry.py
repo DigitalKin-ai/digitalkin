@@ -80,8 +80,6 @@ class DefaultRegistry(RegistryStrategy):
             RegistryServiceError: If the page is out of range, as ``GrpcRegistry`` raises on ``INVALID_ARGUMENT``.
         """
         if not 1 <= limit <= 100 or offset < 0:  # ruff: ignore[magic-value-comparison]
-            # TODO(validate): REGISTRY-LOCAL-SEARCH-REFUSED a local search outside the registry's page rules is refused
-            logger.warning("[VALIDATE REGISTRY-LOCAL-SEARCH-REFUSED] page refused: limit=%d offset=%d", limit, offset)
             msg = f"Search page out of range: limit {limit} (1-100), offset {offset} (>= 0)"
             raise RegistryServiceError(msg)
 
@@ -121,8 +119,6 @@ class DefaultRegistry(RegistryStrategy):
         self._check_page(limit, offset)
         wanted_type = RegistryModuleType[module_type.upper()] if module_type else None
         if wanted_type is RegistryModuleType.UNSPECIFIED:
-            # TODO(validate): REGISTRY-LOCAL-SEARCH-REFUSED a local search by an UNSPECIFIED type is refused
-            logger.warning("[VALIDATE REGISTRY-LOCAL-SEARCH-REFUSED] search refused: module_type %s", module_type)
             msg = f"module_type {module_type!r} cannot be used as a search filter"
             raise ValueError(msg)
 
@@ -146,20 +142,13 @@ class DefaultRegistry(RegistryStrategy):
             if module.module_id not in self._unlisted:
                 listed.append(module)
                 continue
-            # TODO(validate): REGISTRY-LOCAL-PUBLIC-ONLY a local module search lists PUBLIC modules only
-            logger.debug(
-                "[VALIDATE REGISTRY-LOCAL-PUBLIC-ONLY] search withholds the non-PUBLIC module %s", module.module_id
-            )
+            logger.debug("Module %s left out of the search: it is not PUBLIC", module.module_id)
         results = listed
 
         if sort_by is RegistrySortBy.NAME:
             results.sort(key=lambda m: m.module_name.lower(), reverse=descending)
 
-        page = results[offset : offset + limit]
-        if withheld := {m.module_id: f"{m.address}:{m.port}" for m in page if m.address or m.port}:
-            # TODO(validate): REGISTRY-LOCAL-SEARCH-NO-ENDPOINT a local search row carries no address/port
-            logger.info("[VALIDATE REGISTRY-LOCAL-SEARCH-NO-ENDPOINT] search withholds the endpoints %s", withheld)
-        return [m.model_copy(update={"address": "", "port": 0}) for m in page]
+        return [m.model_copy(update={"address": "", "port": 0}) for m in results[offset : offset + limit]]
 
     async def register(
         self,
@@ -196,15 +185,6 @@ class DefaultRegistry(RegistryStrategy):
                 left unchanged.
         """
         if not address or not version or not 0 < port < 65536:  # TCP port range # ruff: ignore[magic-value-comparison]
-            # TODO(validate): REGISTRY-LOCAL-ENDPOINT-REFUSED a local registration without a usable endpoint is refused
-            logger.warning(
-                "[VALIDATE REGISTRY-LOCAL-ENDPOINT-REFUSED] registration refused: module_id=%s address=%r port=%d "
-                "version=%r",
-                module_id,
-                address,
-                port,
-                version,
-            )
             msg = f"Registration of '{module_id}' refused: address and version are required, port must be 1-65535"
             raise RegistryServiceError(msg)
         missing = sorted(
@@ -216,22 +196,15 @@ class DefaultRegistry(RegistryStrategy):
             - (schemas or {}).keys()
         )
         if module_type is RegistryModuleType.UNSPECIFIED or missing:
-            # TODO(validate): REGISTRY-LOCAL-STRICT a local registration refuses what the registry refuses
-            logger.warning(
-                "[VALIDATE REGISTRY-LOCAL-STRICT] registration of %s refused: module_type %s, missing schemas %s",
-                module_id,
-                module_type.name,
-                missing,
-            )
             msg = f"Registration of '{module_id}' refused: module_type {module_type.name}, missing schemas {missing}"
             raise RegistryServiceError(msg)
         existing = self._modules.get(module_id)
         if existing is None:
-            logger.warning("[VALIDATE REGISTRY-LOCAL-STRICT] registration of %s refused: not in the catalog", module_id)
+            logger.debug("Registration of module %s refused: it is not in the catalog", module_id)
             return None
         if module_type is not existing.module_type:
-            logger.info(
-                "[VALIDATE REGISTRY-LOCAL-STRICT] module %s declared %s, the row keeps %s",
+            logger.debug(
+                "Type of module %s declared %s but kept %s, as the catalog holds it",
                 module_id,
                 module_type.name,
                 existing.module_type.name,
@@ -243,15 +216,6 @@ class DefaultRegistry(RegistryStrategy):
                 "version": version,
                 "documentation": documentation or existing.documentation,
             }
-        )
-        # TODO(validate): REGISTRY-LOCAL-KEEPS-TAGS a local re-registration keeps the tags of the row
-        logger.info(
-            "[VALIDATE REGISTRY-LOCAL-KEEPS-TAGS] module %s registered at %s:%d, tags kept: %s, status kept: %s",
-            module_id,
-            address,
-            port,
-            existing.tags,
-            existing.status,
         )
         return self._modules[module_id]
 
@@ -269,10 +233,7 @@ class DefaultRegistry(RegistryStrategy):
         """
         if module_id not in self._modules:
             raise RegistryModuleNotFoundError(module_id)
-        status = self._modules[module_id].status or RegistryModuleStatus.UNSPECIFIED
-        # TODO(validate): REGISTRY-LOCAL-KEEPS-STATUS a local registration or heartbeat leaves the status as it is
-        logger.debug("[VALIDATE REGISTRY-LOCAL-KEEPS-STATUS] heartbeat of %s: status kept %s", module_id, status.name)
-        return status
+        return self._modules[module_id].status or RegistryModuleStatus.UNSPECIFIED
 
     async def deregister(self, module_id: str) -> bool:
         """Deregister a module from the registry.
@@ -300,8 +261,7 @@ class DefaultRegistry(RegistryStrategy):
         """
         setup = self._setups.get(setup_id)
         if setup is not None and setup.status is RegistrySetupStatus.ARCHIVED:
-            # TODO(validate): REGISTRY-LOCAL-ARCHIVED-GONE a local read or search of an archived setup finds nothing
-            logger.info("[VALIDATE REGISTRY-LOCAL-ARCHIVED-GONE] archived setup %s read as not found", setup_id)
+            logger.debug("Setup %s read as not found: it is archived", setup_id)
             return None
         return setup
 
@@ -326,7 +286,7 @@ class DefaultRegistry(RegistryStrategy):
         """
         self._setups[setup.setup_id] = setup
 
-    async def search_setups(  # Filter surface mirrors SearchSetupsRequest 1:1 # ruff: ignore[too-many-arguments, complex-structure]
+    async def search_setups(  # Filter surface mirrors SearchSetupsRequest 1:1 # ruff: ignore[too-many-arguments]
         self,
         query: str | None = None,
         setup_ids: list[str] | None = None,
@@ -370,14 +330,6 @@ class DefaultRegistry(RegistryStrategy):
             or RegistrySetupStatus.UNSPECIFIED in (statuses or ())
             or RegistryVisibility.UNSPECIFIED in (visibilities or ())
         ):
-            # TODO(validate): REGISTRY-LOCAL-SEARCH-REFUSED a local setup search by an UNSPECIFIED filter is refused
-            logger.warning(
-                "[VALIDATE REGISTRY-LOCAL-SEARCH-REFUSED] search_setups refused: module_types=%s statuses=%s "
-                "visibilities=%s",
-                module_types,
-                statuses,
-                visibilities,
-            )
             msg = "UNSPECIFIED cannot be used as a module type, status or visibility search filter"
             raise ValueError(msg)
         results = list(self._setups.values())
@@ -390,12 +342,6 @@ class DefaultRegistry(RegistryStrategy):
         if statuses:
             results = [s for s in results if s.status in statuses]
         else:
-            for setup in results:
-                if setup.status is RegistrySetupStatus.ARCHIVED:
-                    logger.debug(
-                        "[VALIDATE REGISTRY-LOCAL-ARCHIVED-GONE] search_setups withholds the archived setup %s",
-                        setup.setup_id,
-                    )
             results = [s for s in results if s.status is not RegistrySetupStatus.ARCHIVED]
         if visibilities:
             results = [s for s in results if s.visibility in visibilities]

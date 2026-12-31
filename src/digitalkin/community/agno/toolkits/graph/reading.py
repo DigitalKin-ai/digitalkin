@@ -79,12 +79,6 @@ class Reader:
             InvalidInputError: ``OUT_OF_RANGE`` for ``budget_tokens`` below 1.
         """
         if budget_tokens is not None and budget_tokens < 1:
-            # TODO(validate): GRAPH-TOOLKIT-DESCRIBE-BUDGET-MIN describe refuses budget_tokens below 1
-            logger.info(
-                "[VALIDATE GRAPH-TOOLKIT-DESCRIBE-BUDGET-MIN] budget_tokens %d refused",
-                budget_tokens,
-                extra=self.addr.ids(),
-            )
             raise InvalidInputError(
                 InvalidReason.OUT_OF_RANGE,
                 "budget_tokens",
@@ -151,12 +145,12 @@ class Reader:
             cut={}, marker="…(items cut to fit budget_tokens; narrow `task` or raise `budget_tokens`)"
         ).dump()
         if cut := Budget.fit(sections, budget, ("examples", "templates", "gates", "properties", "classes"), truncated):
-            # TODO(validate): GRAPH-TOOLKIT-DESCRIBE-BUDGET a cut describe answer, truncated entry included, fits
-            logger.info(
-                "[VALIDATE GRAPH-TOOLKIT-DESCRIBE-BUDGET] describe cut %s: %d tokens for a budget of %d",
-                cut,
+            logger.debug(
+                "Description of graph %s cut to %d tokens for a budget of %d, items left out by section: %s",
+                graph_id,
                 Budget.tokens(sections),
                 budget,
+                cut,
                 extra=self.addr.ids(),
             )
         return sections
@@ -494,8 +488,7 @@ class Reader:
             out.row_count = got.trailer.row_count
             out.truncated = got.trailer.truncated
             if got.trailer.truncated:
-                # TODO(validate): GRAPH-TOOLKIT-BOUNDED search / construct answers stop at the row and byte caps
-                logger.info("[VALIDATE GRAPH-TOOLKIT-BOUNDED] query answer truncated at %d rows", got.trailer.row_count)
+                logger.debug("Answer of a graph query cut at %d rows", got.trailer.row_count, extra=self.addr.ids())
             out.next_page_token = got.trailer.next_page_token or None
         return out.dump()
 

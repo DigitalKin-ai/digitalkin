@@ -40,7 +40,7 @@ cases:
           - { path: '$.response.success', equals: true }
       - kind: logs
         services: ['repo:archetype-ada']
-        match: 'Cache invalidated: SETUP setup_id={{ saved.kin }}'
+        match: 'Cache invalidated: SETUP of setup {{ saved.kin }}'
         since: case
       - kind: kin_chat
         as: member

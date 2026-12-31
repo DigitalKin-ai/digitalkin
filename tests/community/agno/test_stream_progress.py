@@ -28,9 +28,8 @@ class TestTiming:
         progress = StreamProgress()
         clock[0] = 220.4
 
-        assert progress.elapsed() == pytest.approx(120.4)
         assert progress.summary() == (
-            "120.4s, first chunk never, longest silence 120.4s, 0 chunks, text 0 chars, reasoning 0 chars, "
+            "120.40 s, first chunk never, longest silence 120.40 s, 0 chunks, text 0 chars, reasoning 0 chars, "
             "tool calls none"
         )
 
@@ -43,7 +42,7 @@ class TestTiming:
         clock[0] = 159.0
 
         assert progress.summary() == (
-            "59.0s, first chunk at 2.0s, longest silence 47.0s, 3 chunks, text 3 chars, reasoning 0 chars, "
+            "59.00 s, first chunk at 2.00 s, longest silence 47.00 s, 3 chunks, text 3 chars, reasoning 0 chars, "
             "tool calls none"
         )
 
@@ -55,7 +54,7 @@ class TestTiming:
         clock[0] = 221.0
 
         assert progress.summary() == (
-            "121.0s, first chunk at 1.0s, longest silence 120.0s, 1 chunks, text 1 chars, reasoning 0 chars, "
+            "121.00 s, first chunk at 1.00 s, longest silence 120.00 s, 1 chunks, text 1 chars, reasoning 0 chars, "
             "tool calls none"
         )
         assert progress.silence == pytest.approx(1.0)
@@ -63,7 +62,7 @@ class TestTiming:
         progress.see(ModelResponse(content="y"))
         clock[0] = 223.0
         assert progress.summary() == (
-            "123.0s, first chunk at 1.0s, longest silence 121.0s, 2 chunks, text 2 chars, reasoning 0 chars, "
+            "123.00 s, first chunk at 1.00 s, longest silence 121.00 s, 2 chunks, text 2 chars, reasoning 0 chars, "
             "tool calls none"
         )
 
@@ -87,7 +86,7 @@ class TestWhatArrived:
         clock[0] = 160.0
 
         assert progress.summary() == (
-            "60.0s, first chunk at 2.0s, longest silence 47.0s, 4 chunks, text 5 chars, reasoning 5 chars, "
+            "60.00 s, first chunk at 2.00 s, longest silence 47.00 s, 4 chunks, text 5 chars, reasoning 5 chars, "
             "tool calls services_manager (13 chars of arguments)"
         )
 
@@ -139,7 +138,7 @@ class TestWhatArrived:
 
         assert clock == [100.0]
         assert progress.summary() == (
-            f"0.0s, first chunk at 0.0s, longest silence 0.0s, {len(chunks)} chunks, text 0 chars, "
+            f"0.00 s, first chunk at 0.00 s, longest silence 0.00 s, {len(chunks)} chunks, text 0 chars, "
             f"reasoning 0 chars, tool calls {calls}"
         )
 
@@ -153,6 +152,6 @@ class TestWhatArrived:
         clock[0] = 152.0
 
         assert progress.summary() == (
-            "52.0s, first chunk at 50.0s, longest silence 50.0s, 2 chunks, text 0 chars, reasoning 0 chars, "
+            "52.00 s, first chunk at 50.00 s, longest silence 50.00 s, 2 chunks, text 0 chars, reasoning 0 chars, "
             "tool calls none"
         )

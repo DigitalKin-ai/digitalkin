@@ -19,9 +19,11 @@ from ag_ui.core.events import CustomEvent as AgUiCustomEvent
 from agno.tools import Toolkit
 from pydantic import ValidationError
 
+from digitalkin.debug_value import DebugValue
 from digitalkin.logger import logger
 from digitalkin.models.events import SourceCitation, ToolInfo
 from digitalkin.models.module.ag_ui import AgUiActivitySnapshotOutput, AgUiCustomEventOutput, AgUiOutput
+from digitalkin.modules.tool_error import ToolError
 
 if TYPE_CHECKING:
     from digitalkin.models.module import ModuleContext
@@ -202,8 +204,13 @@ class DkToolkit(Toolkit):
             return
         try:
             await send_message(AgUiOutput(root=AgUiCustomEventOutput(event=AgUiCustomEvent(name=name, value=value))))
-        except Exception:
-            logger.exception("Failed to emit custom event '%s' to the agent stream", name)
+        except Exception as error:
+            logger.error(
+                "Custom event %s not sent to the front",
+                name,
+                exc_info=ToolError.bare_exception(error),
+                extra=self._ctx.session.current_ids(),
+            )
 
     async def _cite(self, url: str, title: str | None = None, description: str | None = None) -> None:
         """Add one source the agent used to the run's ``sources`` activity (best-effort).
@@ -223,8 +230,11 @@ class DkToolkit(Toolkit):
             citation = SourceCitation.model_validate({"url": url, "title": title, "description": description})
         except ValidationError as exc:
             logger.warning(
-                "Dropped source citation url=%r title=%.300r description=%.300r: %s", url, title, description, exc
+                "Source citation dropped, it does not validate: %s",
+                DebugValue.refusals(exc),
+                extra=self._ctx.session.current_ids(),
             )
+            DebugValue.tell_failure(exc)
             return
         try:  # ruff: ignore[too-many-statements-in-try-clause]
             if self._ctx.agui_run is not None:
@@ -232,7 +242,11 @@ class DkToolkit(Toolkit):
                 return
             send_message = vars(self._ctx.callbacks).get("send_message")
             if send_message is None:
-                logger.warning("Dropped source citation %s: no send_message on the context", citation.url)
+                logger.debug(
+                    "Source citation from %s dropped: this run cannot send to the front",
+                    citation.url.host,
+                    extra=self._ctx.session.current_ids(),
+                )
                 return
             await send_message(
                 AgUiOutput(
@@ -246,5 +260,10 @@ class DkToolkit(Toolkit):
                     )
                 )
             )
-        except Exception:
-            logger.exception("Failed to emit source citation %s", citation.url)
+        except Exception as error:
+            logger.error(
+                "Source citation from %s not sent to the front",
+                citation.url.host,
+                exc_info=ToolError.bare_exception(error),
+                extra=self._ctx.session.current_ids(),
+            )

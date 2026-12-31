@@ -329,7 +329,7 @@ class TestScopeDispatch:
             await process.server._handle_cache_invalidation(scope)
 
         warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
-        assert warnings == [f"{scope} invalidation received without setup_id — skipping (scoped-only policy)"]
+        assert warnings == [f"Cache invalidation ignored: scope {scope} needs a setup id and none was given"]
 
     @pytest.mark.parametrize("scope", ["ALL", "SETUP", "TOOLS"])
     async def test_server_without_a_servicer_yet_still_handles_the_scope(self, process: _Process, scope: str) -> None:

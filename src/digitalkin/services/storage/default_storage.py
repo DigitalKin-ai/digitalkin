@@ -10,6 +10,7 @@ from typing import Any
 from pydantic import BaseModel
 from typing_extensions import deprecated
 
+from digitalkin.debug_value import DebugValue
 from digitalkin.grpc_servers.exceptions import PermissionDeniedError
 from digitalkin.logger import logger
 from digitalkin.models.services.services import Context
@@ -67,12 +68,8 @@ class DefaultStorage(StorageStrategy):
             data.model_dump_json(by_alias=True), parse_int=self._struct_number, parse_float=self._struct_number
         )
         if not payload:
-            # TODO(validate): LOCAL-STORAGE-EMPTY-PAYLOAD an empty payload is refused locally as by the service
-            logger.warning("[VALIDATE LOCAL-STORAGE-EMPTY-PAYLOAD] %s payload refused: empty", collection)
             msg = f"{collection}: [INVALID_ARGUMENT] Data cannot be empty"
             raise StorageServiceError(msg)
-        # TODO(validate): LOCAL-STORAGE-PAYLOAD an enum, datetime or aliased payload saves and reloads; numbers as gRPC
-        logger.debug("[VALIDATE LOCAL-STORAGE-PAYLOAD] %s payload round-tripped through JSON", collection)
         return self._validate_data(collection, payload)
 
     def _reload(self, context: str) -> None:
@@ -90,14 +87,12 @@ class DefaultStorage(StorageStrategy):
             del self.storage[key]
         self.unloaded[self.setup_storage_file] = []
         self._load_from_file(self.setup_storage_file)
-        # TODO(validate): LOCAL-STORAGE-SETUP-MERGE two missions of one setup version keep each other's setup records
-        logger.debug("[VALIDATE LOCAL-STORAGE-SETUP-MERGE] %s read again", self.setup_storage_file)
 
     def _load_from_file(self, path: Path) -> None:
         """Load the records of one storage file.
 
         An entry that does not load (unregistered collection, payload the current schema refuses)
-        is logged with its content and kept as read, to be written back with the file; the rest
+        is logged by id and size and kept as read, to be written back with the file; the rest
         of the file loads. A file that holds no list of records is moved aside to a `.bak` file.
 
         Args:
@@ -107,15 +102,15 @@ class DefaultStorage(StorageStrategy):
             return
         try:
             raw = json.loads(path.read_text(encoding="utf-8"))
-        except Exception:
-            logger.exception("Failed to load default storage file %s", path)
-            raw = None
+        except Exception as error:
+            raw, found = None, type(error).__name__
+        else:
+            found = f"{type(raw).__name__} found"
         rows = list(raw.values()) if isinstance(raw, dict) else raw
         if not isinstance(rows, list):
             backup = path.with_name(f"{path.name}.{dt.datetime.now(dt.UTC):%Y%m%dT%H%M%S%fZ}.bak")
             path.replace(backup)
-            # TODO(validate): LOCAL-STORAGE-DAMAGED-FILE a damaged storage file is moved to .bak, never overwritten
-            logger.error("[VALIDATE LOCAL-STORAGE-DAMAGED-FILE] %s holds no list of records, moved to %s", path, backup)
+            logger.error("Storage file %s holds no readable list of records (%s), moved to %s", path, found, backup)
             return
         for rd in rows:
             try:
@@ -131,14 +126,15 @@ class DefaultStorage(StorageStrategy):
                     storage_id=rd.get("storage_id", ""),
                 )
             except Exception as exc:
-                # TODO(validate): LOCAL-STORAGE-ENTRY-KEPT an entry this instance cannot load survives its next save
                 logger.warning(
-                    "[VALIDATE LOCAL-STORAGE-ENTRY-KEPT] Entry %s of %s not loaded (%s), kept as read: %d bytes",
-                    (rd.get("collection"), rd.get("record_id")) if isinstance(rd, dict) else type(rd).__name__,
+                    "Record %s:%s (%d characters) of %s not loaded, kept in the file as it is: %s",
+                    rd.get("collection") if isinstance(rd, dict) else None,
+                    rd.get("record_id") if isinstance(rd, dict) else None,
+                    len(json.dumps(rd, default=str)),
                     path,
                     type(exc).__name__,
-                    len(json.dumps(rd, default=str)),
                 )
+                DebugValue.tell_failure(exc)
                 self.unloaded[path].append(rd)
                 continue
             self.storage[record.context, record.collection, record.record_id] = record
@@ -187,11 +183,16 @@ class DefaultStorage(StorageStrategy):
                 )
                 temp.flush()
                 Path(temp.name).replace(path)
-            except Exception:
-                logger.exception("Unexpected error saving storage")
+            except Exception as error:
+                # Not at the top: digitalkin.modules imports the services.
+                from digitalkin.modules.tool_error import ToolError
+
+                logger.error(
+                    "Storage file %s not written: its last change is only in memory",
+                    path,
+                    exc_info=ToolError.redact_exception(error),
+                )
                 Path(temp.name).unlink(missing_ok=True)
-        # TODO(validate): LOCAL-STORAGE-FILES setup-version records sit in their own file and keep storage_id on reload
-        logger.debug("[VALIDATE LOCAL-STORAGE-FILES] %s written", path)
 
     async def _store(self, record: StorageRecord) -> StorageRecord:
         """Create a record, or replace the one stored under its key, and persist to file.
@@ -210,23 +211,12 @@ class DefaultStorage(StorageStrategy):
             StorageServiceError: If the payload is empty.
         """
         if record.context == f"{Context.USERS.value}:":
-            # TODO(validate): LOCAL-STORAGE-READ-ONLY-SCOPE a write under USERS is refused, lists nothing
-            logger.warning(
-                "[VALIDATE LOCAL-STORAGE-READ-ONLY-SCOPE] %s:%s refused under read-only %s",
-                record.collection,
-                record.record_id,
-                record.context,
-            )
             msg = f"{record.context} is a read-only cross-owner scope: {record.collection}:{record.record_id}"
             raise PermissionDeniedError(msg)
         self._reload(record.context)
         key = (record.context, record.collection, record.record_id)
         record.data = self._as_stored(record.collection, record.data)
         if record.visibility is Visibility.UNSPECIFIED:
-            # TODO(validate): LOCAL-STORAGE-DEFAULT-SCOPE a record stored without a scope is PRIVATE
-            logger.debug(
-                "[VALIDATE LOCAL-STORAGE-DEFAULT-SCOPE] %s:%s stored PRIVATE", record.collection, record.record_id
-            )
             record.visibility = Visibility.PRIVATE
         now = dt.datetime.now(dt.UTC)
         replaced = self.storage.get(key)
@@ -234,14 +224,14 @@ class DefaultStorage(StorageStrategy):
             record.creation_date = now
             record.storage_id = f"storage:{uuid.uuid4()}"
         else:
-            # TODO(validate): LOCAL-STORAGE-UPSERT a store of an existing key replaces the record, as on the service
-            logger.info("[VALIDATE LOCAL-STORAGE-UPSERT] %s replaced by a store", key)
             record.creation_date = replaced.creation_date
             record.storage_id = replaced.storage_id
         record.update_date = now
         self.storage[key] = record
         self._save_to_file(record.context)
-        logger.debug("Stored %s", key)
+        logger.debug(
+            "Record %s:%s %s", record.collection, record.record_id, "stored" if replaced is None else "replaced"
+        )
         return record.model_copy(deep=True)
 
     async def _read(self, collection: str, record_id: str, context: str, storage_id: str = "") -> StorageRecord | None:
@@ -260,8 +250,6 @@ class DefaultStorage(StorageStrategy):
         record = self.storage.get((context, collection, record_id))
         if record is None or (storage_id and record.storage_id != storage_id):
             return None
-        # TODO(validate): LOCAL-STORAGE-COPY changing a returned record leaves the stored one as it was
-        logger.debug("[VALIDATE LOCAL-STORAGE-COPY] %s:%s read as a copy", collection, record_id)
         return record.model_copy(deep=True)
 
     async def _update(
@@ -297,7 +285,7 @@ class DefaultStorage(StorageStrategy):
             record.visibility = visibility
         record.update_date = dt.datetime.now(dt.UTC)
         self._save_to_file(context)
-        logger.debug("Modified %s", key)
+        logger.debug("Record %s:%s updated", collection, record_id)
         return record.model_copy(deep=True)
 
     async def _remove(self, collection: str, record_id: str, context: str) -> bool:
@@ -312,11 +300,10 @@ class DefaultStorage(StorageStrategy):
             bool: True if the record was removed, False otherwise
         """
         self._reload(context)
-        key = (context, collection, record_id)
-        if self.storage.pop(key, None) is None:
+        if self.storage.pop((context, collection, record_id), None) is None:
             return False
         self._save_to_file(context)
-        logger.debug("Removed %s", key)
+        logger.debug("Record %s:%s removed", collection, record_id)
         return True
 
     async def _list(
@@ -346,10 +333,6 @@ class DefaultStorage(StorageStrategy):
             ValueError: If limit or offset is negative, a page the service refuses.
         """
         if limit < 0 or offset < 0:
-            # TODO(validate): LOCAL-STORAGE-PAGE a negative limit or offset is refused instead of cutting from the end
-            logger.warning(
-                "[VALIDATE LOCAL-STORAGE-PAGE] %s page refused: limit=%d offset=%d", collection, limit, offset
-            )
             msg = f"Invalid page for {collection}: limit={limit} offset={offset} (neither may be negative)"
             raise ValueError(msg)
         self._reload(context)
@@ -378,8 +361,7 @@ class DefaultStorage(StorageStrategy):
         for key in to_delete:
             del self.storage[key]
         self._save_to_file(context)
-        # TODO(validate): LOCAL-STORAGE-FILES a collection whose name extends another one is left out of its removal
-        logger.debug("[VALIDATE LOCAL-STORAGE-FILES] Removed collection %s: %s", collection, to_delete)
+        logger.debug("Collection %s removed with its %d records", collection, len(to_delete))
         return True
 
     def __init__(

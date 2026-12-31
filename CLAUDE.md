@@ -43,8 +43,8 @@ Tests need the docker compose stack (Redis). `uv run pytest` alone will skip or 
 - Ask before editing outside the agreed scope, including in auto mode.
 - Never edit version strings. `task bump-version` is the user's call alone; `__version__.py` and `.bumpversion.toml` are deny-listed.
 - Commit or push only when the user asks.
-- A behavior-changing bug fix emits a `[VALIDATE <id>]` log plus a `# TODO(validate)` comment. Sweep them with `rg "TODO\(validate\)"` after production validation.
-- When dropping or filtering data, log every dropped item by identity (id, type, seq) and size, never its content or secret values, and never as an aggregate count.
+- A pull request that changes a risky behavior (billing, data loss, access, protocol) lists what to check in production ([Pull requests](#pull-requests)). Nothing is marked in the code.
+- When dropping or filtering data, log every dropped item by identity (id, type, seq) and size, never as an aggregate count. Its content goes in a `debug` line only, through `DebugValue`; a secret goes nowhere.
 
 ## Review tooling
 
@@ -176,7 +176,7 @@ Most operations are async/await. Use `async def` for handlers and module methods
 Comprehensive type hints are used throughout. Always add type annotations to new code.
 
 ### Structured Logging
-The `extra` parameter is **only for global context IDs** that help correlate logs across the system (e.g., `task_id`, `setup_id`, `mission_id`). These IDs are typically available via `self.session_ids` or `context.session.current_ids()`.
+The `extra` parameter is **only for global context IDs** that help correlate logs across the system (`task_id`, `setup_id`, `setup_version_id`, `mission_id`; the `job_id` of `current_ids()` is printed as `task_id`). These IDs are typically available via `self.session_ids` or `context.session.current_ids()`.
 
 **Local-scope variables go in the log message, not in `extra`:**
 ```python
@@ -190,11 +190,33 @@ logger.info("Task started", extra={"attempt": attempt, "error": error_msg})
 
 If no global context is available, omit `extra` entirely and put everything in the message.
 
+#### Log levels
+
+| Level | Use |
+|---|---|
+| `error` / `exception` | The SDK failed at something it had to do. `exception` only for an unexpected error, where the trace helps |
+| `warning` | Degraded but continuing, or data dropped unexpectedly |
+| `info` | Server started, registered, stopped; run accepted and finished (status, duration); run paused, resumed, cancelled; tool call finished (duration, outcome); model cost; history compacted; circuit breaker state change |
+| `debug` | Everything else: handshake steps, cache content, settings, expected drops, timings |
+
+#### Log messages
+- One event, one log. Start/finish pairs merge into the finish line with its duration, unless the start helps find a hang.
+- A complete sentence with the identity of what it is about. No function name, bracketed prefix, arrow or symbol: `location` says where it comes from.
+- `%s` arguments, no f-string.
+- At `info` and above, no prompt, message content, tool argument or result, setup content or provider text: an item is logged by id, type and size. At `debug`, content is shown when it helps to understand a run, always through `DebugValue` (bounded, secrets masked, read only when printed). A secret is never logged, at any level.
+- A text the SDK did not write (an exception, a gRPC detail) is printed through `DebugValue.visible(error)`, a traceback through `ToolError.redact_exception(error)`: credentials masked, length bounded. `ToolError.redact` shapes what agents and clients receive: do not use it for a log, nor widen it for one. The guard is `tests/utils/test_log_calls.py`.
+- Every failure a user, a module or an operator would feel has a `warning` or an `error`. Its whole text goes to `debug` with `DebugValue.tell_failure(error)`. `tests/core/test_failures_visible.py` and `tests/community/agno/test_model_failures_visible.py` hold the table: add a new failure there.
+- A pydantic `ValidationError` is logged with `DebugValue.refusals(error)`: the fields and the reasons, never the values.
+- `MaskedFormatter` masks every traceback when it is printed. `redact_exception` or `bare_exception` is still needed at `info` and above: the text of an exception can be content.
+- An error is logged once, where it is handled.
+
+`tests/utils/test_log_calls.py` checks the form of every log call of the package.
+
 ### Error Handling
 Exceptions are properly caught and converted to gRPC status codes. Use appropriate error types from `grpc.StatusCode`.
 
-### Validation Markers
-Every behavior-changing fix logs `"[VALIDATE <UPPER-KEBAB-ID>] ..."` next to a `# TODO(validate): <ID> <what to check>` comment. Keep `docs/validation_checklist.md` in sync; remove validated markers with `rg -n "TODO\(validate\)|\[VALIDATE" src`.
+### Pull requests
+A pull request that changes a risky behavior (billing, data loss, access, protocol) has a `To check in production` section in its description: what to look at after the deployment (log message, metric or behavior) and what would show a problem.
 
 ### Resource Cleanup
 All managers implement proper cleanup. Always close DB connections, stop tasks, and clean up resources in finally blocks or context managers.

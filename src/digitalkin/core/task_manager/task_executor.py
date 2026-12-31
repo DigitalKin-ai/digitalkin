@@ -19,6 +19,7 @@ from digitalkin.core.task_manager.task_session import TaskSession
 from digitalkin.logger import logger
 from digitalkin.models.core.task_monitor import CancellationReason
 from digitalkin.models.module.module import ModuleStatus
+from digitalkin.modules.tool_error import ToolError
 
 
 class TaskExecutor:
@@ -65,10 +66,6 @@ class TaskExecutor:
         async def _cancelled() -> None:
             reason = session.cancel_cause()
             session.pending_signal_action = ""
-            if reason == CancellationReason.UNKNOWN:
-                # Recorded as the stream.cancelled the module emitted says, not as a user cancel.
-                # TODO(validate): CANCEL-CAUSE-UNKNOWN-KEPT a cancel nobody explained is unknown on session and stream
-                logger.info("[VALIDATE CANCEL-CAUSE-UNKNOWN-KEPT] task cancelled with no recorded cause", extra=ids)
             await session._handle_cancel(reason)  # ruff: ignore[private-member-access]
 
         async def _finalize() -> None:
@@ -76,8 +73,10 @@ class TaskExecutor:
                 return
             try:
                 await on_finalize()
-            except Exception:
-                logger.exception("on_finalize raised — task may leak resources", extra=ids)
+            except Exception as error:
+                logger.error(
+                    "Task cleanup failed; its resources may leak", exc_info=ToolError.redact_exception(error), extra=ids
+                )
 
         async def _run() -> None:
             nonlocal started
@@ -89,49 +88,45 @@ class TaskExecutor:
 
                 if session.module.status == ModuleStatus.FAILED:
                     # The module reported its own failure (MODULE_FAILED) instead of raising: the task failed.
-                    # TODO(validate): TASK-STATUS-MODULE-FAILED a module that failed ends its task as failed
                     await session.set_status("failed")
-                    logger.info("[VALIDATE TASK-STATUS-MODULE-FAILED] Task failed: the module failed", extra=ids)
                 else:
                     await session.set_status("completed")
                     session.cancellation_reason = CancellationReason.COMPLETED
-                    logger.info("Task completed", extra=ids)
 
             except asyncio.CancelledError:
                 await _cancelled()
-                logger.info("Task cancelled (%s)", session.cancellation_reason.value, extra=ids)
             except Exception as e:
                 await session.set_status("failed")
                 session.record_exception(e)
-                logger.exception("Task failed: '%s'", task_id, extra=ids)
+                logger.error("Task failed", exc_info=ToolError.redact_exception(e), extra=ids)
             finally:
                 coro.close()
                 session.completed_at = dt.datetime.now(dt.UTC)
-
-                duration = (
-                    (session.completed_at - session.started_at).total_seconds()
-                    if session.started_at and session.completed_at
-                    else None
-                )
-                logger.info(
-                    "Task done: '%s' status=%s duration=%.2fs",
-                    task_id,
-                    session.status,
-                    duration or 0,
-                    extra=ids,
-                )
+                duration = (session.completed_at - session.started_at).total_seconds()
+                if session.cancelled:
+                    logger.info(
+                        "Task done: %s in %.2f s (%s)",
+                        session.status,
+                        duration,
+                        session.cancellation_reason.value,
+                        extra=ids,
+                    )
+                else:
+                    logger.info("Task done: %s in %.2f s", session.status, duration, extra=ids)
                 await _finalize()
 
         async def _early_cancel() -> None:
             session.completed_at = dt.datetime.now(dt.UTC)
             await _cancelled()
+            logger.info(
+                "Task done: %s before it started (%s)", session.status, session.cancellation_reason.value, extra=ids
+            )
             await _finalize()
 
         def _backstop(_: asyncio.Task[None]) -> None:
             if started:
                 return
             coro.close()
-            logger.warning("task cancelled before its first step; finalizing", extra=ids)
             fin = asyncio.create_task(_early_cancel(), name=f"{task_id}_backstop")
             self._backstops.add(fin)
             fin.add_done_callback(self._backstops.discard)
@@ -143,20 +138,13 @@ class TaskExecutor:
         if session.signal_service is not None:
             listener = SharedRedisListener.singleton_or_none()
             if listener is None:
-                logger.warning(
-                    "No SharedRedisListener instance — signals disabled for task_id=%s",
-                    task_id,
-                    extra=ids,
-                )
+                logger.warning("Task runs without cancel signals: no signal listener is running", extra=ids)
             else:
                 try:
                     listener.register(task_id, session, task)
                 except Exception:
                     logger.warning(
-                        "Signal registration failed — signals disabled for task_id=%s",
-                        task_id,
-                        extra=ids,
-                        exc_info=True,
+                        "Task runs without cancel signals: its registration failed", extra=ids, exc_info=True
                     )
 
         return task

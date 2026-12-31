@@ -5,6 +5,7 @@ import asyncio
 import os
 import sys
 
+from digitalkin.debug_value import DebugValue
 from digitalkin.models.settings.profiling import get_profiling_settings
 
 if get_profiling_settings().uvloop:
@@ -96,13 +97,13 @@ class BaseServer(abc.ABC):
             for name in service_names:
                 if name not in self._service_names:
                     self._service_names.append(name)
-                    logger.debug("Registered explicit service name for reflection: %s", name)
+                    logger.debug("gRPC service registered: %s", name)
 
         if service_descriptor is not None:
             for service in service_descriptor.services_by_name.values():
                 if service.full_name not in self._service_names:
                     self._service_names.append(service.full_name)
-                    logger.debug("Registered service name from descriptor: %s", service.full_name)
+                    logger.debug("gRPC service registered: %s", service.full_name)
 
     @abc.abstractmethod
     def _register_servicers(self) -> None:
@@ -148,12 +149,12 @@ class BaseServer(abc.ABC):
             handler = grpc.method_handlers_generic_handler(v1_service_name, method_handlers)
             self.server.add_generic_rpc_handlers((handler,))
 
-            logger.debug("Added gRPC reflection v1 + v1alpha: %s", service_names)
+            logger.debug("gRPC reflection enabled for %s", ", ".join(service_names))
         except ImportError:
-            logger.warning("Could not enable reflection: grpcio-reflection package not installed")
+            logger.warning("gRPC reflection not enabled: the grpcio-reflection package is not installed")
         except Exception as e:
+            logger.warning("gRPC reflection could not be enabled, the server does not start: %s", DebugValue.visible(e))
             error_msg = f"Failed to enable reflection: {e}"
-            logger.warning(error_msg)
             raise ReflectionError(error_msg) from e
 
     def _add_health_service(self) -> None:
@@ -173,18 +174,17 @@ class BaseServer(abc.ABC):
                 if service_name not in self._service_names:
                     self._service_names.append(service_name)
 
-            logger.debug("Added gRPC health checking service")
-
             for service_name in self._service_names:
                 health_servicer.set(service_name, health_pb2.HealthCheckResponse.SERVING)
             health_servicer.set("", health_pb2.HealthCheckResponse.SERVING)
 
             self._health_servicer = health_servicer
+            logger.debug("gRPC health checks enabled")
 
         except ImportError:
-            logger.warning("Could not enable health service: grpcio-health-checking package not installed")
+            logger.warning("gRPC health checks not enabled: the grpcio-health-checking package is not installed")
         except Exception as e:
-            logger.warning("Failed to enable health service: %s", e)
+            logger.warning("gRPC health checks could not be enabled: %s", DebugValue.visible(e))
 
     def _create_server(self) -> GrpcServer:
         """Create a gRPC server from current settings.
@@ -207,20 +207,17 @@ class BaseServer(abc.ABC):
             if sys.platform == "linux":
                 try:
                     cpu_count = len(os.sched_getaffinity(0))
-                    logger.info("vCPU count: %d", cpu_count)
                 except OSError:
                     cpu_count = os.cpu_count() or 1
-                    logger.info("CPU count: %d", cpu_count)
             else:
                 cpu_count = os.cpu_count() or 1
-                logger.info("CPU count: %d", cpu_count)
 
-            logger.info(
-                "gRPC server settings.server: cpus=%d, max_concurrent_rpcs=%d, thread_pool_workers=%d, mode=%s",
-                cpu_count,
+            logger.debug(
+                "gRPC server settings: %s mode, max_concurrent_rpcs %d, thread_pool_workers %d, %d CPUs usable",
+                get_server_settings().channel.communication_mode.value,
                 get_server_settings().max_concurrent_rpcs,
                 get_server_settings().thread_pool_workers,
-                get_server_settings().channel.communication_mode.value,
+                cpu_count,
             )
 
             if get_server_settings().channel.communication_mode == ControlFlow.ASYNC:
@@ -253,9 +250,7 @@ class BaseServer(abc.ABC):
             else:
                 self._add_insecure_port(server)
 
-        except SecurityError as e:
-            # TODO(validate): SECURE-START-SECURITY-ERROR a secure server without its files fails with SecurityError
-            logger.info("[VALIDATE SECURE-START-SECURITY-ERROR] secure server refused to start: %s", e)
+        except SecurityError:
             raise
         except Exception as e:
             msg = f"Failed to create server: {e}"
@@ -306,7 +301,7 @@ class BaseServer(abc.ABC):
                 sync_server = cast("grpc.Server", server)
                 sync_server.add_secure_port(get_server_settings().channel.address, server_credentials)
 
-            logger.debug("Added secure port %s", get_server_settings().channel.address)
+            logger.debug("Secure port added: %s", get_server_settings().channel.address)
         except Exception as e:
             # A ConfigurationError, as for the insecure port: only missing credentials are a SecurityError.
             msg = f"Failed to configure with actual settings secure port: {e}"
@@ -329,7 +324,7 @@ class BaseServer(abc.ABC):
                 sync_server = cast("grpc.Server", server)
                 sync_server.add_insecure_port(get_server_settings().channel.address)
 
-            logger.debug("Added insecure port %s", get_server_settings().channel.address)
+            logger.debug("Insecure port added: %s", get_server_settings().channel.address)
         except Exception as e:
             msg = f"Failed to add insecure port: {e}"
             raise ConfigurationError(msg) from e
@@ -345,20 +340,16 @@ class BaseServer(abc.ABC):
         self._add_health_service()
         self._add_reflection()
 
-        logger.debug("Starting gRPC server on %s", get_server_settings().channel.address)
         try:  # ruff: ignore[too-many-statements-in-try-clause]
             if get_server_settings().channel.communication_mode == ControlFlow.ASYNC:
                 # _create_server set the loop the server is bound to as current.
-                loop = asyncio.get_event_loop()
-                # TODO(validate): START-ASYNC-ONE-LOOP blocking start() runs the async server on its build loop
-                logger.info("[VALIDATE START-ASYNC-ONE-LOOP] blocking start of the async server on %r", loop)
-                loop.run_until_complete(self._start_async())
+                asyncio.get_event_loop().run_until_complete(self._start_async())
             else:
                 sync_server = cast("grpc.Server", self.server)
                 sync_server.start()
-            logger.debug("✅ gRPC server started on %s", get_server_settings().channel.address)
+            logger.info("Server started on %s", get_server_settings().channel.address)
         except Exception as e:
-            logger.exception("❎ Error starting server")
+            logger.exception("gRPC server failed to start on %s", get_server_settings().channel.address)
             msg = f"Failed to start server: {e}"
             raise ServerStateError(msg) from e
 
@@ -386,16 +377,15 @@ class BaseServer(abc.ABC):
         self._add_health_service()
         self._add_reflection()
 
-        logger.debug("Starting gRPC server on %s", get_server_settings().channel.address)
         try:  # ruff: ignore[too-many-statements-in-try-clause]
             if get_server_settings().channel.communication_mode == ControlFlow.ASYNC:
                 await self._start_async()
             else:
                 sync_server = cast("grpc.Server", self.server)
                 sync_server.start()
-            logger.debug("✅ gRPC server started on %s", get_server_settings().channel.address)
+            logger.info("Server started on %s", get_server_settings().channel.address)
         except Exception as e:
-            logger.exception("❎ Error starting server")
+            logger.exception("gRPC server failed to start on %s", get_server_settings().channel.address)
             msg = f"Failed to start server: {e}"
             raise ServerStateError(msg) from e
 
@@ -406,27 +396,26 @@ class BaseServer(abc.ABC):
             grace: Optional grace period in seconds.
         """
         if self.server is None:
-            logger.warning("Attempted to stop server, but no server is running")
+            logger.warning("Server stop ignored: no server is running")
             return
 
-        logger.debug("Stopping gRPC server...")
+        logger.debug("gRPC server stopping")
         try:  # ruff: ignore[too-many-statements-in-try-clause]
             loop = asyncio.get_event_loop()
 
             if loop.is_running():
                 logger.warning(
-                    "Called stop() from a running event loop: cached channels stay open. "
-                    "Use await stop_async() in async contexts instead."
+                    "stop() called from a running event loop: cached channels stay open and an async server "
+                    "is not stopped, await stop_async() instead"
                 )
                 if get_server_settings().channel.communication_mode == ControlFlow.SYNC:
                     cast("grpc.Server", self.server).stop(grace=grace)
                 self.server = None
-                logger.debug("✅ gRPC server marked as stopped")
                 return
             loop.run_until_complete(self._stop_async(grace))
             loop.run_until_complete(GrpcClientWrapper.close_all_cached_channels())
-        except RuntimeError:
-            logger.debug("Creating new event loop for shutdown")
+        except RuntimeError as e:
+            logger.debug("gRPC server stop moved to a new event loop: %s", e)
             try:
                 new_loop = asyncio.new_event_loop()
                 asyncio.set_event_loop(new_loop)
@@ -435,7 +424,7 @@ class BaseServer(abc.ABC):
             finally:
                 new_loop.close()
 
-        logger.debug("✅ gRPC server stopped")
+        logger.info("gRPC server stopped")
         self.server = None
 
     async def _stop_async(self, grace: float | None = None) -> None:
@@ -450,8 +439,6 @@ class BaseServer(abc.ABC):
         if get_server_settings().channel.communication_mode == ControlFlow.ASYNC:
             await cast("grpc_aio.Server", self.server).stop(grace=grace)
             return
-        # TODO(validate): SYNC-SERVER-STOP a sync server's stop() and stop_async() run the whole shutdown
-        logger.info("[VALIDATE SYNC-SERVER-STOP] sync server stopping (grace %s); shutdown continues", grace)
         cast("grpc.Server", self.server).stop(grace=grace)
 
     async def stop_async(self, grace: float | None = None) -> None:
@@ -461,39 +448,35 @@ class BaseServer(abc.ABC):
             grace: Optional grace period in seconds.
         """
         if self.server is None:
-            logger.warning("Attempted to stop server, but no server is running")
+            logger.warning("Server stop ignored: no server is running")
             return
 
-        logger.debug("Stopping gRPC server asynchronously...")
+        logger.debug("gRPC server stopping")
         await self._stop_async(grace)
         await GrpcClientWrapper.close_all_cached_channels()
-        logger.debug("✅ gRPC server stopped")
+        logger.info("gRPC server stopped")
         self.server = None
 
     def wait_for_termination(self) -> None:
         """Block until the sync server terminates; warn on async mode."""
         if self.server is None:
-            logger.warning("Attempted to wait for termination, but no server is running")
+            logger.warning("Wait for the server's end ignored: no server is running")
             return
 
         if get_server_settings().channel.communication_mode == ControlFlow.SYNC:
             sync_server = cast("grpc.Server", self.server)
             sync_server.wait_for_termination()
         else:
-            logger.warning(
-                "Called wait_for_termination on async server. Use await_termination instead for async servers.",
-            )
+            logger.warning("Wait for the server's end ignored: the server is async, use await_termination()")
 
     async def await_termination(self) -> None:
         """Await termination of the async server; warn on sync mode."""
         if get_server_settings().channel.communication_mode == ControlFlow.SYNC:
-            logger.warning(
-                "Called await_termination on sync server. Use wait_for_termination instead for sync servers.",
-            )
+            logger.warning("Wait for the server's end ignored: the server is sync, use wait_for_termination()")
             return
 
         if self.server is None:
-            logger.warning("Attempted to await termination, but no server is running")
+            logger.warning("Wait for the server's end ignored: no server is running")
             return
 
         async_server = cast("grpc_aio.Server", self.server)

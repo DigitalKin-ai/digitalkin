@@ -71,10 +71,9 @@ class GateBench:
             )
             verdict = report.verdicts[0]
             if verdict.over_budget:
-                # TODO(validate): GRAPH-GATE-BENCH a gate over its budget on 100 000 triples is refused at registration
-                logger.info(
-                    "[VALIDATE GRAPH-GATE-BENCH] gate %s took %.0f ms on the benchmark graph",
-                    gate.gate_id,
+                logger.debug(
+                    "Gate with sparql_sha256 %s refused: it took %.0f ms on the benchmark graph, over its budget",
+                    verdict.sparql_sha256,
                     verdict.elapsed_ms,
                 )
                 msg = f"gate {gate.gate_id} took {verdict.elapsed_ms:.0f} ms on a 100000-triple graph, over its budget"

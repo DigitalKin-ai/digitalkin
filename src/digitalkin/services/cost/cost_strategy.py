@@ -82,7 +82,20 @@ class CostStrategy(BaseStrategy, ABC):
         cost_config_name: str,
         quantity: float,
     ) -> None:
-        """Register a new cost, once: a strategy backed by a service may park a cost no answer confirmed."""
+        """Register a new cost, once: a strategy backed by a service may park a cost no answer confirmed.
+
+        An implementation logs, at error level, the name, quantity and config of a cost it does not record, before
+        raising ``CostServiceError`` or ``ServerError``: ``CostMixin`` tells those two errors at debug level only.
+
+        Args:
+            name: Name of the cost.
+            cost_config_name: Name of the cost config it is billed under.
+            quantity: Quantity to add.
+
+        Raises:
+            CostServiceError: The cost is refused.
+            ServerError: The service answered a final error status.
+        """
 
     async def flush(self) -> None:
         """Send the costs parked for a later resend; called before the run's ``stream.end``.

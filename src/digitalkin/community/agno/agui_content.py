@@ -11,6 +11,7 @@ from agno.media import Image
 
 from digitalkin.logger import logger
 from digitalkin.models.settings.agui import get_agui_settings
+from digitalkin.modules.tool_error import ToolError
 
 if TYPE_CHECKING:
     from ag_ui.core.types import ContentPart
@@ -70,7 +71,8 @@ class AgUiContent:
                 )
             else:
                 logger.warning(
-                    "%s part with neither a file id nor a url (%s source, %s, %d chars)",
+                    "Attachment dropped from a user message: %s part with neither a file id nor a url"
+                    " (%s source, %s, %d characters)",
                     part.type,
                     source.type,
                     source.mime_type,
@@ -99,18 +101,20 @@ class AgUiContent:
         if isinstance(source, UrlSource):
             return Image(url=source.value, id=file_id)
         if isinstance(source, DataSource):
+            reason = "over the size limit"
             if len(source.value) <= get_agui_settings().max_inline_b64_chars:
                 try:
                     return Image(
                         content=base64.b64decode(source.value, validate=True), mime_type=source.mime_type, id=file_id
                     )
-                except binascii.Error as error:
-                    logger.info("Inline image %s is not valid base64: %s", file_id, error)
+                except binascii.Error:
+                    reason = "not valid base64"
             logger.warning(
-                "inline image %s (%s, %d chars) not passed to the model",
+                "Inline image %s (%s, %d characters) not passed to the model: %s",
                 file_id,
                 source.mime_type,
                 len(source.value),
+                reason,
             )
             return None
         if not file_id:
@@ -118,6 +122,10 @@ class AgUiContent:
         try:
             record = await context.filesystem.get_file(file_id)
         except Exception as error:
-            logger.warning("Could not resolve image %s: %s", file_id, error)
+            logger.warning(
+                "Image %s not passed to the model, its file could not be read: %s",
+                file_id,
+                ToolError.redact_exception(error),
+            )
             return None
         return Image(url=record.file_url, id=file_id) if record.file_url else None

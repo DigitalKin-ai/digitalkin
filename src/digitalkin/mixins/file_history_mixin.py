@@ -87,10 +87,6 @@ class FileHistoryMixin(StorageMixin, LoggerMixin):
         if history_key not in self._fh_cache:
             async with self._fh_locks.setdefault(history_key, asyncio.Lock()):
                 if history_key in self._fh_cache:
-                    # TODO(validate): FILE-HISTORY-ONE-LOAD parallel first appends of a mission share one history
-                    self.log_debug(
-                        context, "[VALIDATE FILE-HISTORY-ONE-LOAD] %s loaded by a concurrent call", history_key
-                    )
                     return self._fh_cache[history_key]
                 record = await self.read_storage(context, self.FILE_HISTORY_COLLECTION, history_key)
                 files = [] if record is None else FileHistory.model_validate(record.data).files
@@ -112,12 +108,14 @@ class FileHistoryMixin(StorageMixin, LoggerMixin):
         history_key = self._get_fh_history_key(context)
         try:
             return await self._load_fh_key(context, history_key)
-        except Exception:
-            # TODO(validate): FILE-HISTORY-LOAD-FAILED an unreadable history answers empty and is read again next call
+        except Exception as error:
+            # Not at the top: digitalkin.modules imports the mixins.
+            from digitalkin.modules.tool_error import ToolError
+
             logger.warning(
-                "[VALIDATE FILE-HISTORY-LOAD-FAILED] File history %s unreadable, answered empty and not cached",
+                "File history %s could not be read, an empty one is returned and the next call reads again",
                 history_key,
-                exc_info=True,
+                exc_info=ToolError.redact_exception(error),
                 extra=context.session.current_ids(),
             )
             return FileHistory(files=[])
@@ -151,16 +149,7 @@ class FileHistoryMixin(StorageMixin, LoggerMixin):
         pending = self._fh_dirty.get(history_key, 0) + len(files)
         self._fh_dirty[history_key] = pending
 
-        threshold = get_module_settings().file_history_flush_threshold
-        if pending >= threshold:
-            # TODO(validate): FILE-HISTORY-ENTRY-THRESHOLD the threshold counts pending files, not append calls
-            self.log_debug(
-                context,
-                "[VALIDATE FILE-HISTORY-ENTRY-THRESHOLD] %s: %d pending files reach the threshold %d",
-                history_key,
-                pending,
-                threshold,
-            )
+        if pending >= get_module_settings().file_history_flush_threshold:
             await self._flush_fh_key(context, history_key)
 
     async def flush_file_history(self, context: ModuleContext) -> None:
@@ -189,10 +178,6 @@ class FileHistoryMixin(StorageMixin, LoggerMixin):
             if history_key not in self._fh_dirty:
                 return
 
-            # TODO(validate): FILE-HISTORY-UPSERT a flush whose update finds no record creates it again
-            self.log_debug(
-                context, "[VALIDATE FILE-HISTORY-UPSERT] Flushing file history %s through upsert", history_key
-            )
             flushed = self._fh_dirty[history_key]
             view = self._fh_cache[history_key].files
             own = self._fh_own[history_key]
@@ -206,17 +191,14 @@ class FileHistoryMixin(StorageMixin, LoggerMixin):
                     del self._fh_dirty[history_key]
                     return
                 if missing and not flushed:
-                    # TODO(validate): FILE-HISTORY-REWRITTEN entries another task's write dropped are written again
                     logger.warning(
-                        "[VALIDATE FILE-HISTORY-REWRITTEN] %s: own entries %s missing from the stored record,"
-                        " written again",
+                        "File history %s no longer holds files %s of this task, writing them again",
                         history_key,
                         missing,
                         extra=context.session.current_ids(),
                     )
-                # TODO(validate): FILE-HISTORY-MISSION-RECORD one record per mission, read again before each write
-                logger.info(
-                    "[VALIDATE FILE-HISTORY-MISSION-RECORD] %s: %d stored and %d own entries written as %d",
+                logger.debug(
+                    "Writing file history %s: %d stored and %d own entries merged into %d",
                     history_key,
                     len(others),
                     len(own),
@@ -226,20 +208,28 @@ class FileHistoryMixin(StorageMixin, LoggerMixin):
                 await self.upsert_storage(
                     context, self.FILE_HISTORY_COLLECTION, history_key, FileHistory(files=view).model_dump()
                 )
-            except Exception:
-                logger.warning("Failed to flush file history for %s, continuing", history_key, exc_info=True)
+            except Exception as error:
+                # Not at the top: digitalkin.modules imports the mixins.
+                from digitalkin.modules.tool_error import ToolError
+
+                logger.warning(
+                    "Flush of file history %s failed with %d files pending",
+                    history_key,
+                    self._fh_dirty.get(history_key, 0),  # the mission may have been cleared during the flush
+                    exc_info=ToolError.redact_exception(error),
+                    extra=context.session.current_ids(),
+                )
                 return  # leave dirty for retry on next flush
 
             # Pending even with no file left: the next flush checks the write was not dropped by another one.
             pending = self._fh_dirty[history_key] - flushed
             self._fh_dirty[history_key] = pending
             if pending > 0:
-                # TODO(validate): FILE-HISTORY-LATE-APPEND files appended during a flush are written by the next one
-                self.log_debug(
-                    context,
-                    "[VALIDATE FILE-HISTORY-LATE-APPEND] %s: %d files appended during the flush stay pending",
+                logger.debug(
+                    "File history %s keeps %d files appended during its flush for the next one",
                     history_key,
                     pending,
+                    extra=context.session.current_ids(),
                 )
 
     def clear_fh_mission_cache(self, context: ModuleContext) -> None:

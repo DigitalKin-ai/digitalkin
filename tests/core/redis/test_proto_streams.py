@@ -243,19 +243,17 @@ class TestPeerEntries:
     async def test_malformed_seq_is_dropped_with_its_content_and_neighbours_survive(
         self, client: RedisClient, caplog: pytest.LogCaptureFixture
     ) -> None:
-        await StreamSeed.entries(client, "t1", [1, "1e3", 2, "", 3])
+        ids = await StreamSeed.entries(client, "t1", [1, "1e3", 2, "", 3])
         reader = ProtoStreamReader("t1", client)
 
         with caplog.at_level(logging.WARNING, logger="digitalkin"):
             assert await StreamSeed.drain(reader) == [0, 2, 4]
 
-        assert [r.getMessage() for r in caplog.records if "Malformed seq" in r.getMessage()] == [
-            "Malformed seq='1e3', skipping: task_id=t1",
-            "Malformed seq='', skipping: task_id=t1",
+        # No gap line either: a dropped malformed entry must not move the gap reference.
+        assert [(r.getMessage(), r.task_id) for r in caplog.records] == [  # type: ignore[attr-defined]
+            (f"Stream entry {ids[1].decode()} dropped: malformed seq '1e3'", "t1"),
+            (f"Stream entry {ids[3].decode()} dropped: malformed seq ''", "t1"),
         ]
-        assert not [r for r in caplog.records if "Gap in proto stream" in r.getMessage()], (
-            "a dropped malformed entry must not move the gap reference"
-        )
 
     async def test_non_utf8_seq_is_dropped_like_any_malformed_seq(
         self, client: RedisClient, caplog: pytest.LogCaptureFixture
@@ -269,7 +267,7 @@ class TestPeerEntries:
         with caplog.at_level(logging.WARNING, logger="digitalkin"):
             assert await StreamSeed.drain(ProtoStreamReader("t1", client)) == [0, 2]
 
-        assert [r.getMessage() for r in caplog.records if "Malformed seq" in r.getMessage()] != []
+        assert [r.getMessage() for r in caplog.records if "malformed seq" in r.getMessage()] != []
 
     async def test_entries_without_a_payload_are_skipped_but_still_tracked(self, client: RedisClient) -> None:
         key = "task:t1:stream"
@@ -321,12 +319,13 @@ class TestPeerEntries:
         with caplog.at_level(logging.DEBUG, logger="digitalkin"):
             assert await StreamSeed.drain(ProtoStreamReader("t1", client)) == [0]
 
-        dropped = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+        warned = [r for r in caplog.records if r.levelno >= logging.WARNING]
+        dropped = [r.getMessage() for r in warned]
         assert len(dropped) == 1
-        assert "t1" in dropped[0]
+        assert warned[0].task_id == "t1"  # type: ignore[attr-defined]
         assert poison_id.decode() in dropped[0]
         # Identity and size only: the payload is module output.
-        assert f"pb_bytes={len(poison.get('pb', b''))}" in dropped[0]
+        assert f" {len(poison.get('pb', b''))} bytes" in dropped[0]
         assert "chunk" not in dropped[0]
         assert "\\x" not in dropped[0]
 
@@ -349,9 +348,9 @@ class TestPeerEntries:
         [
             pytest.param([1, 2, 3], [], id="contiguous"),
             pytest.param([7, 8, 9], [], id="resumed-stream-starts-anywhere"),
-            pytest.param([1, 2, 5, 6], ["expected=3 got=5"], id="trim-gap"),
-            pytest.param([1, 2, 2, 3], ["expected=3 got=2"], id="duplicate"),
-            pytest.param([1, 3, 2], ["expected=2 got=3", "expected=4 got=2"], id="reordered"),
+            pytest.param([1, 2, 5, 6], ["seq 3 expected, 5 read"], id="trim-gap"),
+            pytest.param([1, 2, 2, 3], ["seq 3 expected, 2 read"], id="duplicate"),
+            pytest.param([1, 3, 2], ["seq 2 expected, 3 read", "seq 4 expected, 2 read"], id="reordered"),
         ],
     )
     async def test_gap_detection_reports_each_break_of_the_sequence(
@@ -362,8 +361,8 @@ class TestPeerEntries:
         with caplog.at_level(logging.WARNING, logger="digitalkin"):
             assert await StreamSeed.drain(ProtoStreamReader("t1", client)) == list(range(len(stored)))
 
-        assert [r.getMessage() for r in caplog.records if "Gap in proto stream" in r.getMessage()] == [
-            f"Gap in proto stream: task_id=t1 {w}" for w in warnings
+        assert [(r.getMessage(), r.task_id) for r in caplog.records] == [  # type: ignore[attr-defined]
+            (f"Gap in the stream: {w}", "t1") for w in warnings
         ]
 
 

@@ -7,18 +7,32 @@ streaming method is an async generator of frames: a ``GraphError`` frame raises,
 is the last frame yielded.
 """
 
+import logging
+import re
 import uuid
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator, Iterable
 from typing import Any, ClassVar, TypeVar
 
+import grpc
 import protovalidate
 from agentic_mesh_protocol.graph.v1 import graph_dto_pb2, graph_enums_pb2, graph_messages_pb2
 from google.protobuf.message import Message
 
+from digitalkin.debug_value import DebugValue
+from digitalkin.exceptions import DigitalKinError
+from digitalkin.grpc_servers.exceptions import CircuitOpenError, PermissionDeniedError
 from digitalkin.logger import logger
 from digitalkin.services.base_strategy import BaseStrategy
-from digitalkin.services.graph.errors import GraphInvalidRequestError, QuotaExceededError
+from digitalkin.services.graph.errors import (
+    GraphInvalidRequestError,
+    GraphNotFoundError,
+    GraphServiceError,
+    GraphTransportError,
+    GraphUnsupportedError,
+    KnowledgeGraphError,
+    QuotaExceededError,
+)
 
 _M = TypeVar("_M", bound=Message)
 
@@ -71,8 +85,153 @@ class GraphStrategy(BaseStrategy, ABC):  # ruff: ignore[too-many-public-methods]
 
         Returns:
             The prepared copy.
+
+        Raises:
+            KnowledgeGraphError: The request is malformed or too large (see ``validate_request``).
         """
-        return self.validate_request(request, max_request_bytes=self.max_request_bytes)
+        try:
+            return self.validate_request(request, max_request_bytes=self.max_request_bytes)
+        except KnowledgeGraphError as e:
+            self._log_failure(request, e, 0 if isinstance(request, graph_dto_pb2.ImportHeader) else None)
+            raise
+
+    @staticmethod
+    def _call_of(request: Any) -> str:  # ruff: ignore[complex-structure]
+        """Name a call for a log line, by its operation and the ids or the count of what it is about.
+
+        Args:
+            request: The request of the call (an ``ImportHeader`` for an import).
+
+        Returns:
+            For instance ``ApplyPatch of graph main``.
+        """
+        operation = request.DESCRIPTOR.name.removesuffix("Request").removesuffix("Header")
+        refs = []
+        kind = sha = ""
+        match request:
+            case graph_dto_pb2.ApplyBatchRequest():
+                refs = [item.ref for item in request.items]
+            case graph_dto_pb2.QueryRequest():
+                refs = [graph.ref for graph in request.graphs.graphs]
+            case graph_dto_pb2.RunNamedQueryRequest():
+                refs = [graph.ref for graph in request.graphs.graphs]
+                kind, sha = "query set", request.query_set_sha256
+            case graph_dto_pb2.GetQuerySetRequest():
+                kind, sha = "query set", request.query_set_sha256
+            case graph_dto_pb2.PinOntologyRequest():
+                kind, sha = "ontology", request.expected_sha256
+            case graph_dto_pb2.GetOntologyRequest():
+                kind, sha = "ontology", request.sha256
+            case graph_dto_pb2.ListGatesRequest():
+                refs = [request.graph]
+            case graph_dto_pb2.RegisterGatesRequest():
+                return f"{operation} of {len(request.gates)} gates"
+            case graph_dto_pb2.RegisterQueriesRequest():
+                return f"{operation} of {len(request.queries)} queries"
+            case _ if "ref" in request.DESCRIPTOR.fields_by_name:
+                refs = [request.ref]
+        # An id or a digest that breaks the proto rule is any text: it is left out.
+        about = [f"{kind} {sha}"] if re.fullmatch(r"[0-9a-f]{64}", sha) else []
+        ids = [ref.graph_id for ref in refs if re.fullmatch(r"[^\x00-\x1F/]{1,255}", ref.graph_id)]
+        if ids:
+            more = f" and {len(ids) - 10} more" if len(ids) > 10 else ""  # ruff: ignore[magic-value-comparison]
+            about.append(f"graph {', '.join(ids[:10])}{more}")
+        return f"{operation} of {' on '.join(about)}" if about else operation
+
+    def _log_failure(  # ruff: ignore[complex-structure, too-many-branches]
+        self, request: Any, error: Exception, size: int | None = None, *, from_source: bool = False
+    ) -> None:
+        """Log, once, a call that did not succeed: its graphs, the code of the error and the size of the request.
+
+        A graph holds what users and models wrote, and the text of an error may quote it: the line gives only the code
+        of the error, and the type and position of a syntax error. The text itself is told at debug.
+
+        The outcome is what is known of the call: ``not sent`` (open circuit), ``refused``, ``not completed`` (a read
+        without an answer, a query past its deadline, an import whose source failed) or ``not confirmed`` (a write that
+        may have been applied).
+
+        A write that failed is always a warning, one kept back by an open circuit included. A read is a warning too,
+        except when something visible already says why: it is told at debug when the gRPC client logged the status, when
+        an open circuit already kept back a call of the same method in this run, and when nothing was found.
+
+        Args:
+            request: The request of the call (an ``ImportHeader`` for an import).
+            error: What the call raises, its cause set.
+            size: Bytes of the document handed over so far, for an import.
+            from_source: The source of the document raised, not the import: the error says nothing of the target graph,
+                and the import was never committed.
+        """
+        fields = request.DESCRIPTOR.fields_by_name
+        write = (
+            "idempotency_key" in fields
+            or isinstance(
+                request,
+                graph_dto_pb2.PinOntologyRequest
+                | graph_dto_pb2.RegisterGatesRequest
+                | graph_dto_pb2.RegisterQueriesRequest,
+            )
+        ) and not ("dry_run" in fields and request.dry_run)
+        cause = error.__cause__
+        status = None if cause is None else cause.__cause__
+        outcome, unknown = "refused", "not confirmed" if write else "not completed"
+        match error:
+            case GraphServiceError():
+                code = error.reason_name
+                if error.reason == graph_enums_pb2.QUERY_TIMEOUT:
+                    outcome = "not completed"
+                if error.batch_item_index is not None:
+                    code += f" at item {error.batch_item_index}"
+                if isinstance(cause, SyntaxError):
+                    code += ", SyntaxError"
+                    # SPARQL tells its position in its text only; an update is parsed in rewritten pieces.
+                    at = re.match(r"error at (\d+):(\d+)", str(cause)) if "sparql" in fields else None
+                    line, column = at.groups() if at else (cause.lineno, cause.offset)
+                    if line is not None:
+                        code += f" at line {line}, column {column}"
+                elif cause is not None and not isinstance(cause, DigitalKinError):
+                    code += f", {type(cause).__name__}"
+            case GraphInvalidRequestError():
+                code = "INVALID_ARGUMENT"
+            case GraphUnsupportedError():
+                code = "UNIMPLEMENTED"
+            case GraphTransportError():
+                code = f"{error.code} {error.reason}".rstrip()
+                if isinstance(status, CircuitOpenError):
+                    outcome = "not sent"
+                elif error.code in {
+                    "UNAVAILABLE",
+                    "INTERNAL",
+                    "DEADLINE_EXCEEDED",
+                    "UNKNOWN",
+                    "CANCELLED",
+                    "DATA_LOSS",
+                    "RESOURCE_EXHAUSTED",  # also given for an answer over the receive limit, once the write is applied
+                }:
+                    outcome = unknown
+            case _:
+                code, outcome = type(error).__name__, unknown
+        if from_source:
+            code, outcome = f"source failed: {code}", "not completed"
+        told = not from_source and (
+            isinstance(error, GraphNotFoundError)
+            or isinstance(cause, PermissionDeniedError)
+            or isinstance(status, grpc.RpcError)
+            or (isinstance(status, CircuitOpenError) and status.repeated)
+        )
+        logger.log(
+            logging.DEBUG if told and not write else logging.WARNING,
+            "%s %s: [%s] (%d bytes)",
+            self._call_of(request),
+            outcome,
+            code,
+            request.ByteSize() if size is None else size,
+            extra={
+                "mission_id": self.mission_id,
+                "setup_id": self.setup_id,
+                "setup_version_id": self.setup_version_id,
+            },
+        )
+        DebugValue.tell_failure(error)
 
     @classmethod
     def validate_request(cls, request: _M, *, max_request_bytes: int = MAX_REQUEST_BYTES) -> _M:
@@ -135,13 +294,6 @@ class GraphStrategy(BaseStrategy, ABC):  # ruff: ignore[too-many-public-methods]
         """
         size = request.ByteSize()
         if size > max_request_bytes:
-            # TODO(validate): GRAPH-REQUEST-SIZE a request over max_request_bytes is refused REQUEST_TOO_LARGE
-            logger.info(
-                "[VALIDATE GRAPH-REQUEST-SIZE] %s of %d bytes refused (limit %d)",
-                request.DESCRIPTOR.name,
-                size,
-                max_request_bytes,
-            )
             msg = (
                 f"{request.DESCRIPTOR.name} is {size} bytes, over the {max_request_bytes} byte limit; "
                 "split the write or send bulk data through import_graph"

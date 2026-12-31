@@ -151,7 +151,7 @@ class TestLoadSummaryModel:
         with caplog.at_level(logging.WARNING, logger="digitalkin"):
             assert await HistoryCompactor.load_summary_model() is None
         assert len(catalogue.requests) == 1
-        assert any("Summary model claude-haiku-5.5 unavailable" in r.getMessage() for r in caplog.records)
+        assert any("Summary model claude-haiku-5.5 could not be loaded" in r.getMessage() for r in caplog.records)
 
     async def test_empty_name_uses_the_agents_model_without_asking_the_proxy(
         self, monkeypatch: pytest.MonkeyPatch

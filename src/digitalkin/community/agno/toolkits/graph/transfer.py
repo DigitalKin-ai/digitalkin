@@ -89,10 +89,6 @@ class Transfer:
             "trig": RdfFormat.TRIG,
         }
         if format not in formats:
-            # TODO(validate): GRAPH-TOOLKIT-IMPORT-FORMATS import offers only what the service reads (no jsonld, rdfxml)
-            logger.info(
-                "[VALIDATE GRAPH-TOOLKIT-IMPORT-FORMATS] import format %s refused", format, extra=self.addr.ids()
-            )
             raise InvalidInputError(
                 InvalidReason.OUT_OF_RANGE,
                 "format",
@@ -140,10 +136,6 @@ class Transfer:
             InvalidInputError: ``OUT_OF_RANGE`` for ``max_triples`` below 1.
         """
         if max_triples < 1:
-            # TODO(validate): GRAPH-TOOLKIT-EXPORT-BOUND an inline export refuses max_triples below 1
-            logger.info(
-                "[VALIDATE GRAPH-TOOLKIT-EXPORT-BOUND] max_triples %d refused", max_triples, extra=self.addr.ids()
-            )
             raise InvalidInputError(
                 InvalidReason.OUT_OF_RANGE,
                 "max_triples",
@@ -155,13 +147,6 @@ class Transfer:
             self.addr.ref(scope, graph_id), to_file=destination != "inline", version=version, file_name=file_name
         ) as chunks:
             if chunks.header is not None:
-                # TODO(validate): GRAPH-TOOLKIT-EXPORT-VERSION the summary names the exported version, not the head
-                logger.info(
-                    "[VALIDATE GRAPH-TOOLKIT-EXPORT-VERSION] exported version %d (head %d)",
-                    chunks.header.version,
-                    chunks.header.graph.version,
-                    extra=self.addr.ids(),
-                )
                 call.version = chunks.header.version
                 out.triple_count = chunks.header.graph.triple_count
             if destination == "inline":
@@ -227,7 +212,6 @@ class Transfer:
         out.text = (text or b"").decode()
         out.truncated = stopped or seen > len(keep)
         if out.truncated:
-            # TODO(validate): GRAPH-TOOLKIT-BOUNDED an inline export is cut at inline_bytes / max_triples
-            logger.info("[VALIDATE GRAPH-TOOLKIT-BOUNDED] inline export truncated (%d triples seen)", seen)
+            logger.debug("Inline graph export cut: %d triples shown, %d read", len(keep), seen, extra=self.addr.ids())
             more = "more" if stopped else str(seen - len(keep))
             out.marker = f"…(+{more} triples; export as a file for the whole graph)"

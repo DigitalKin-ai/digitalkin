@@ -380,9 +380,8 @@ class TestOwnerAndRefusals:
         assert mission.stored() == {"R1": ("COMPLETED", [("user", "ORNITHORYNQUE-47"), ("assistant", "Voici.")], "ada")}
         # A record caught by two handlers counts once.
         (failure,) = {
-            id(record): record for record in caplog.records if "keeping the request" in record.getMessage()
+            id(record): record for record in caplog.records if "not kept in session" in record.getMessage()
         }.values()
-        assert failure.getMessage().startswith("Session missions:m1: keeping the request ")
-        assert failure.getMessage().endswith(":request failed")
+        assert ":request not kept in session missions:m1" in failure.getMessage()
         assert failure.exc_info is not None
-        assert str(failure.exc_info[1]) == "storage service unavailable"
+        assert str(failure.exc_info[1]) == "RuntimeError"

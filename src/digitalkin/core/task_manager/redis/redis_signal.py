@@ -105,11 +105,10 @@ class SharedRedisListener:
             psub_t0 = time.perf_counter_ns()
             self._pubsub = self._redis_client.pubsub()
             await self._pubsub.psubscribe("signal_ch:*")
-            psub_ms = (time.perf_counter_ns() - psub_t0) / 1e6
             logger.debug(
-                "[perf] signal_psubscribe: psubscribe_ms=%.2f pattern=signal_ch:* phase=boot origin=%s",
-                psub_ms,
+                "Signal listener %s subscribed to signal_ch:* in %.0f ms",
                 SharedRedisListener.PROCESS_ID,
+                (time.perf_counter_ns() - psub_t0) / 1e6,
             )
             self._stop_event = asyncio.Event()
             self._listen_task = asyncio.create_task(self._listen_loop(), name="shared_redis_listener")
@@ -135,7 +134,6 @@ class SharedRedisListener:
             msg = f"SharedRedisListener: max tasks ({sig.max_tasks}) exceeded"
             raise RuntimeError(msg)
 
-        reg_t0 = time.perf_counter_ns()
         self._task_sessions[task_id] = session
         self._task_refs[task_id] = task
         # Dedup memory belongs to the registration it replaces: a predecessor's cancel must not mute this run's.
@@ -143,13 +141,6 @@ class SharedRedisListener:
         task.add_done_callback(lambda done: self.unregister(task_id, done))
 
         self._counters["subscribed"] += 1
-        logger.debug(
-            "[perf] signal_subscribe: register_ms=%.2f active_subs=%d task_id=%s origin=%s",
-            (time.perf_counter_ns() - reg_t0) / 1e6,
-            len(self._task_refs),
-            task_id,
-            SharedRedisListener.PROCESS_ID,
-        )
 
     def unregister(self, task_id: str, task: asyncio.Task[None] | None = None) -> None:
         """Drop the task_id. Loop lifetime is process-wide; ``close()`` is the only stop site.
@@ -159,12 +150,8 @@ class SharedRedisListener:
             task: When given, drop only while ``task`` is the one registered under ``task_id``.
         """
         if task is not None and self._task_refs.get(task_id, task) is not task:
-            # TODO(validate): SIGNAL-SUCCESSOR-STAYS-REGISTERED a run that ends after a newer run of the same id
-            # registered leaves it registered; a cancel for the id reaches the newer run
-            logger.info(
-                "[VALIDATE SIGNAL-SUCCESSOR-STAYS-REGISTERED] finished run leaves its successor registered: task_id=%s",
-                task_id,
-                extra={"task_id": task_id},
+            logger.debug(
+                "Finished run not unregistered: a newer run of the same task took its place", extra={"task_id": task_id}
             )
             return
         self._task_refs.pop(task_id, None)
@@ -177,7 +164,6 @@ class SharedRedisListener:
         Returns:
             ``True`` if dispatched, ``False`` on dedup or already-done task.
         """
-        dispatch_t0 = time.perf_counter_ns()
         if raw_json == self._last_seen.get(task_id):
             self._counters["deduped"] += 1
             return False
@@ -186,7 +172,6 @@ class SharedRedisListener:
 
         action = data.get("action", "")
         pub_ns = data.get("published_at_ns") or 0
-        e2e_ms = (time.time_ns() - pub_ns) / 1e6 if pub_ns else 0.0
         self._counters["received"] += 1
 
         if action.startswith("invalidate_"):
@@ -195,12 +180,7 @@ class SharedRedisListener:
                 return True
             setup_id = data.get("setup_id", "")
             self._counters["invalidated"] += 1
-            logger.debug(
-                "[perf] signal_invalidate: e2e_ms=%.2f action=%s setup_id=%s",
-                e2e_ms,
-                action,
-                setup_id,
-            )
+            self._log_received(action, pub_ns, {"setup_id": setup_id})
             if self._cache_invalidator is not None:
                 inv_task: asyncio.Task[None] = asyncio.create_task(
                     self._cache_invalidator(action.removeprefix("invalidate_").upper(), setup_id),
@@ -209,13 +189,7 @@ class SharedRedisListener:
                 inv_task.add_done_callback(log_unhandled)
             return True
 
-        logger.debug(
-            "[perf] signal_dispatch: e2e_ms=%.2f dispatch_ms=%.2f action=%s task_id=%s",
-            e2e_ms,
-            (time.perf_counter_ns() - dispatch_t0) / 1e6,
-            action,
-            task_id,
-        )
+        self._log_received(action, pub_ns, {"task_id": task_id})
 
         if action not in {"cancel", "stop"}:
             return True
@@ -223,29 +197,35 @@ class SharedRedisListener:
         task = self._task_refs.get(task_id)
         session = self._task_sessions.get(task_id)
         if task is None or session is None:
-            logger.debug("[signal] dispatch_skipped: action=%s reason=not_local task_id=%s", action, task_id)
+            logger.debug("Signal %s ignored: the task does not run here", action, extra={"task_id": task_id})
             return False
         if task.done():
-            logger.info(
-                "[signal] dispatch_skipped: action=%s reason=task_already_done task_id=%s",
-                action,
-                task_id,
-            )
+            logger.debug("Signal %s ignored: the task already ended", action, extra={"task_id": task_id})
             return False
         if session.pending_signal_action or session.cancelled:
-            logger.info(
-                "dispatch_skipped: action=%s reason=already_cancelling pending=%s payload=%s",
-                action,
-                session.pending_signal_action,
-                raw_json,
-                extra={"task_id": task_id},
-            )
+            logger.debug("Signal %s ignored: the task is already being cancelled", action, extra={"task_id": task_id})
             return False
 
         session.pending_signal_action = action
         session.last_signal_published_ns = pub_ns
         task.cancel()
         return True
+
+    @staticmethod
+    def _log_received(action: str, pub_ns: int, ids: dict[str, str]) -> None:
+        """Log a received signal, with its latency when the sender gave the time it was sent.
+
+        Args:
+            action: The signal's action.
+            pub_ns: Time it was sent, 0 when the payload has none.
+            ids: Context ids of the log.
+        """
+        if pub_ns:
+            logger.debug(
+                "Signal %s received %.2f ms after it was sent", action, (time.time_ns() - pub_ns) / 1e6, extra=ids
+            )
+        else:
+            logger.debug("Signal %s received", action, extra=ids)
 
     @staticmethod
     def _parse_message(msg: dict[str, Any]) -> tuple[str, dict[str, Any], str] | None:
@@ -271,12 +251,10 @@ class SharedRedisListener:
             if isinstance(data.get("action", ""), str) and isinstance(pub_ns, int) and pub_ns.bit_length() <= 64:  # ruff: ignore[magic-value-comparison]
                 return task_id, data, raw_json
         # A raise here would cost the listener its subscription and the signals published during the backoff.
-        # TODO(validate): SIGNAL-UNUSABLE-PAYLOAD-DROPPED a peer payload that is not a UTF-8 JSON object with a string
-        # action and an integer published_at_ns is dropped; listener_restarts stays 0 and the next cancel lands
         logger.warning(
-            "[VALIDATE SIGNAL-UNUSABLE-PAYLOAD-DROPPED] unusable signal dropped: task_id=%s, payload size %d",
-            task_id,
+            "Signal dropped: unusable payload of %d bytes",
             len(msg["data"]) if isinstance(msg["data"], (bytes, str)) else 0,
+            extra={"task_id": task_id},
         )
         return None
 
@@ -289,24 +267,16 @@ class SharedRedisListener:
                     self._pubsub = self._redis_client.pubsub()
                     psub_t0 = time.perf_counter_ns()
                     await self._pubsub.psubscribe("signal_ch:*")
-                    psub_ms = (time.perf_counter_ns() - psub_t0) / 1e6
                     logger.debug(
-                        "[perf] signal_psubscribe: psubscribe_ms=%.2f pattern=signal_ch:* phase=loop",
-                        psub_ms,
+                        "Signal listener %s subscribed again to signal_ch:* in %.0f ms",
+                        SharedRedisListener.PROCESS_ID,
+                        (time.perf_counter_ns() - psub_t0) / 1e6,
                     )
                 msg = await self._pubsub.get_message(ignore_subscribe_messages=True, timeout=0.5)
                 if msg is not None:
                     parsed = self._parse_message(msg)
                     if parsed is not None:
                         route_task_id, data, raw_json = parsed
-                        pub_ns = data.get("published_at_ns") or 0
-                        e2e_ms = (time.time_ns() - pub_ns) / 1e6 if pub_ns else 0.0
-                        logger.debug(
-                            "[perf] signal_route: e2e_ms=%.2f action=%s task_id=%s",
-                            e2e_ms,
-                            data.get("action", ""),
-                            route_task_id,
-                        )
                         self.dispatch_signal(route_task_id, data, raw_json)
                 backoff = 0.1
             except asyncio.CancelledError:
@@ -317,7 +287,7 @@ class SharedRedisListener:
                     with contextlib.suppress(Exception):
                         await self._pubsub.aclose()
                 self._pubsub = None
-                logger.exception("SharedRedisListener iteration error, retrying in %.1fs", backoff)
+                logger.exception("Signal listener failed; it subscribes again in %.2f s", backoff)
                 await asyncio.sleep(backoff)
                 backoff = min(backoff * 2, 10.0)
 
@@ -325,16 +295,15 @@ class SharedRedisListener:
             if now - self._last_counters_log >= 60.0:  # ruff: ignore[magic-value-comparison]
                 c = self._counters
                 logger.debug(
-                    "[perf] signal_counters: origin=%s received=%d deduped=%d "
-                    "listener_restarts=%d active_subs=%d subscribed_total=%d "
-                    "invalidated=%d",
+                    "Signal listener %s since its start: %d signals received (%d cache invalidations), "
+                    "%d duplicates ignored, %d tasks registered (%d now), %d restarts",
                     SharedRedisListener.PROCESS_ID,
                     c["received"],
-                    c["deduped"],
-                    c["restarts"],
-                    len(self._task_refs),
-                    c["subscribed"],
                     c["invalidated"],
+                    c["deduped"],
+                    c["subscribed"],
+                    len(self._task_refs),
+                    c["restarts"],
                 )
                 self._last_counters_log = now
         self._listen_task = None

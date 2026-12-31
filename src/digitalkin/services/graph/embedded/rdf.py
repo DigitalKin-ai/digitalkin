@@ -8,7 +8,6 @@ from typing import ClassVar, cast
 import pyoxigraph as ox
 from agentic_mesh_protocol.graph.v1 import graph_enums_pb2, graph_messages_pb2
 
-from digitalkin.logger import logger
 from digitalkin.services.graph.checks import GraphChecks
 from digitalkin.services.graph.embedded.limits import EmbeddedLimits
 from digitalkin.services.graph.errors import (
@@ -183,14 +182,10 @@ class GraphTerms:
                 continue
             if len(obj.value) > 65536:  # ruff: ignore[magic-value-comparison]
                 msg = "A literal is limited to 65536 characters"
-                # TODO(validate): GRAPH-LITERAL-TOO-LONG a literal over 65536 characters in RDF text is refused locally
-                logger.info("[VALIDATE GRAPH-LITERAL-TOO-LONG] %s", msg)
                 raise GateViolationError(graph_enums_pb2.LITERAL_FORMAT, msg)
             if not obj.language:
                 msg = XsdLexical.problem(obj.value, obj.datatype.value)
                 if msg:
-                    # TODO(validate): GRAPH-LITERAL-FORMAT an ill-typed or out-of-range literal is refused locally
-                    logger.info("[VALIDATE GRAPH-LITERAL-FORMAT] %s", msg)
                     raise GateViolationError(graph_enums_pb2.LITERAL_FORMAT, msg)
 
     @classmethod
@@ -401,29 +396,11 @@ class EmbeddedSparql:
         prefix = next((p for q in sparqls if q and (p := cls.unknown_prefix(q)) is not None), None)
         if prefix is None:
             return None
-        # TODO(validate): GRAPH-UNKNOWN-PREFIX UNKNOWN_PREFIX with the service's message and hint at every SPARQL entry
-        logger.info("[VALIDATE GRAPH-UNKNOWN-PREFIX] undeclared prefix '%s:'", prefix)
         return GraphServiceError.of(
             graph_enums_pb2.UNKNOWN_PREFIX,
             f"The prefix '{prefix}:' is not defined",
             hints=[f"Use {', '.join(f'{p}:' for p in cls.PREDECLARED)} or declare it with PREFIX."],
         )
-
-    @classmethod
-    def predeclared(cls, sparql: str) -> None:
-        """Log the predeclared prefixes a text uses without declaring them.
-
-        Args:
-            sparql: A query or update text.
-        """
-        masked = cls.stripped(sparql)
-        declared = {m.group(1) for m in cls.PREFIX_DECLARED.finditer(masked)}
-        used = sorted(
-            {m.group(1) for m in cls.PREFIX_USED.finditer(masked) if m.group(1) in cls.PREDECLARED} - declared
-        )
-        if used:
-            # TODO(validate): GRAPH-PREDECLARED-PREFIXES kg, rdf, rdfs, owl, xsd hold without PREFIX; a PREFIX overrides
-            logger.info("[VALIDATE GRAPH-PREDECLARED-PREFIXES] %s used without PREFIX", ", ".join(used))
 
     @classmethod
     def nesting(cls, mask: str) -> None:
@@ -442,8 +419,6 @@ class EmbeddedSparql:
                 continue
             depth += 1
             if depth > EmbeddedLimits.max_sparql_nesting:
-                # TODO(validate): GRAPH-SPARQL-NESTING SPARQL nested past 64 brackets is QUERY_REJECTED before parsing
-                logger.info("[VALIDATE GRAPH-SPARQL-NESTING] SPARQL nested past %d refused", depth - 1)
                 raise QueryRefusedError(
                     graph_enums_pb2.QUERY_REJECTED,
                     f"SPARQL nested more than {EmbeddedLimits.max_sparql_nesting} deep",
@@ -464,15 +439,10 @@ class EmbeddedSparql:
             QueryRefusedError: ``QUERY_REJECTED``.
         """
         text = cls.normalize(sparql)
-        # TODO(validate): GRAPH-SPARQL-GUARD the guarded, line-normalized text runs; SERVICE / LOAD are refused
-        if text != sparql:
-            logger.info("[VALIDATE GRAPH-SPARQL-GUARD] query line terminators normalized before the guard")
         mask = cls.LEXEMES.sub(" ", text)
         cls.nesting(mask)
         found = cls.QUERY_FORBIDDEN.search(mask)
         if found:
-            if found.group(1).upper() in {"SERVICE", "LOAD"}:
-                logger.info("[VALIDATE GRAPH-SPARQL-GUARD] query refused: %s", found.group(1).upper())
             msg = f"{found.group(1).upper()} is not allowed: the dataset is closed and queries are read-only"
             raise QueryRefusedError(graph_enums_pb2.QUERY_REJECTED, msg)
         return text
@@ -491,15 +461,10 @@ class EmbeddedSparql:
             QueryRefusedError: ``QUERY_REJECTED``.
         """
         text = cls.normalize(sparql)
-        # TODO(validate): GRAPH-SPARQL-GUARD the guarded, line-normalized text runs; SERVICE / LOAD are refused
-        if text != sparql:
-            logger.info("[VALIDATE GRAPH-SPARQL-GUARD] update line terminators normalized before the guard")
         mask = cls.LEXEMES.sub(" ", text)
         cls.nesting(mask)
         found = cls.UPDATE_FORBIDDEN.search(mask)
         if found:
-            # TODO(validate): GRAPH-UPDATE-DELTA GRAPH/WITH/USING/CLEAR/CREATE/DROP/ADD/MOVE/COPY refused
-            logger.info("[VALIDATE GRAPH-UPDATE-DELTA] update refused: %s", found.group(1).upper())
             msg = f"{found.group(1).upper()} is not allowed in a patch update"
             raise QueryRefusedError(graph_enums_pb2.QUERY_REJECTED, msg)
         return text
@@ -529,7 +494,6 @@ class EmbeddedSparql:
                 the supported operations.
         """
         text = cls.checked_update(sparql)
-        cls.predeclared(text)
         mask = cls.LEXEMES.sub(lambda m: (" " if m.group()[0] == "#" else "\x00") * len(m.group()), text)
         steps: list[tuple[str | None, str | None, str | None]] = []
         carried = ""
@@ -599,12 +563,7 @@ class EmbeddedSparql:
         """
         select = f"{prologue}SELECT * WHERE {{{where}}}"
         cls.form(select)
-        try:
-            GraphChecks.cost_guard(select)
-        except QueryRefusedError as e:
-            # TODO(validate): GRAPH-COST-GUARD-UPDATE an update WHERE the service refuses as costly is refused
-            logger.info("[VALIDATE GRAPH-COST-GUARD-UPDATE] update refused: %s", e.message)
-            raise
+        GraphChecks.cost_guard(select)
         return select
 
     @classmethod
@@ -643,8 +602,6 @@ class EmbeddedSparql:
         else:
             verb, kind = "", "WHERE"
         if kind == "WHERE" and not first:
-            # TODO(validate): GRAPH-UPDATE-WHERE-FIRST an update operation with a WHERE after another one is refused
-            logger.info("[VALIDATE GRAPH-UPDATE-WHERE-FIRST] update refused: a WHERE operation after another one")
             raise QueryRefusedError(
                 graph_enums_pb2.QUERY_REJECTED,
                 "A WHERE operation must come first in its update",
@@ -728,7 +685,6 @@ class EmbeddedSparql:
             DefinitionInvalidError: ``QUERY_FUNCTION_UNSUPPORTED`` when it calls a function the engine does not know.
         """
         text = cls.checked_query(sparql)
-        cls.predeclared(text)
         try:
             result = ox.Store().query(text, prefixes=cls.PREDECLARED)
         except SyntaxError as e:
@@ -741,8 +697,6 @@ class EmbeddedSparql:
             if "function" not in str(e):
                 raise QueryRefusedError(graph_enums_pb2.QUERY_SYNTAX, str(e)) from e
             called = re.search(r"<[^>]*>", str(e))
-            # TODO(validate): GRAPH-QUERY-FUNCTION-CLASS an unknown function is a DefinitionInvalidError, as remotely
-            logger.info("[VALIDATE GRAPH-QUERY-FUNCTION-CLASS] %s", e)
             raise GraphServiceError.of(
                 graph_enums_pb2.QUERY_FUNCTION_UNSUPPORTED,
                 f"The function {called.group()} is not supported" if called else str(e),
@@ -797,16 +751,12 @@ class EmbeddedSparql:
         try:
             GraphChecks.cost_guard(expanded)
         except QueryRefusedError as e:
-            # TODO(validate): GRAPH-COST-GUARD-GATE a gate the service refuses as too costly is refused at definition
-            logger.info("[VALIDATE GRAPH-COST-GUARD-GATE] gate %s refused: %s", gate.gate_id, e.message)
             msg = f"{gate.gate_id}: the query is too costly to run on every write: {e.message}"
             raise DefinitionInvalidError(graph_enums_pb2.GATE_DEFINITION_INVALID, msg) from e
         if gate.scope_class in {graph_enums_pb2.LOCAL, graph_enums_pb2.PATH} and not re.search(
             r"[?$]focus\b", cls.stripped(gate.sparql)
         ):
             scope = graph_enums_pb2.GateScopeClass.Name(gate.scope_class)
-            # TODO(validate): GRAPH-GATE-FOCUS-REQUIRED a declared LOCAL / PATH gate with no $focus is refused
-            logger.info("[VALIDATE GRAPH-GATE-FOCUS-REQUIRED] %s gate %s refused: no $focus", scope, gate.gate_id)
             msg = f"{gate.gate_id}: a {scope} gate binds $focus to the node it checks"
             raise DefinitionInvalidError(graph_enums_pb2.GATE_DEFINITION_INVALID, msg)
         if (
@@ -817,9 +767,5 @@ class EmbeddedSparql:
                 or (not gate.scope_class and re.search(r"[?$]focus\b", cls.stripped(gate.sparql)))
             )
         ):
-            # TODO(validate): GRAPH-GATE-FOCUS-REQUIRED a LOCAL SELECT gate that does not project ?focus is refused
-            logger.info(
-                "[VALIDATE GRAPH-GATE-FOCUS-REQUIRED] LOCAL gate %s refused: ?focus not projected", gate.gate_id
-            )
             msg = f"{gate.gate_id}: a LOCAL gate projects ?focus"
             raise DefinitionInvalidError(graph_enums_pb2.GATE_DEFINITION_INVALID, msg)

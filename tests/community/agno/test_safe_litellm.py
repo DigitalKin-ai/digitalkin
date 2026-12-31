@@ -78,7 +78,7 @@ class TestSafeLiteLLMFormatMessages:
             Message(role="user", content=""),
         ]
 
-        with caplog.at_level(logging.INFO, logger="digitalkin"):
+        with caplog.at_level(logging.DEBUG, logger="digitalkin"):
             formatted = _safe_model()._format_messages(messages)
 
         assert formatted == [
@@ -88,11 +88,8 @@ class TestSafeLiteLLMFormatMessages:
             {"role": "assistant", "content": "It is sunny in Paris."},
         ]
         assert _logged(caplog, "Empty ") == [
-            (
-                "Empty assistant message dropped from the request (model=claude-sonnet-4-6): "
-                "{'role': 'assistant', 'content': '   '}"
-            ),
-            "Empty user message dropped from the request (model=claude-sonnet-4-6): {'role': 'user', 'content': ''}",
+            "Empty assistant message left out of a request to model claude-sonnet-4-6",
+            "Empty user message left out of a request to model claude-sonnet-4-6",
         ]
 
     def test_tool_messages_left_intact_even_when_empty(self) -> None:
@@ -529,8 +526,7 @@ class TestContextWindowTrim:
             formatted = _safe_model()._format_messages(messages)
 
         assert formatted == full
-        assert _logged(caplog, "Message dropped") == []
-        assert _logged(caplog, "[VALIDATE TRIM-WHOLE-TURNS]") == []
+        assert _logged(caplog, "Request over the context window") == []
 
     def test_each_dropped_message_is_logged_by_identity_never_by_content(
         self, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
@@ -557,16 +553,10 @@ class TestContextWindowTrim:
             ("assistant", "a" * 20),
             ("user", "u" * 10),
         ]
-        assert _logged(caplog, "Message dropped") == [
-            "Message dropped to fit the context window (model=claude-sonnet-4-6): user call_ids=[] chars=30",
-            "Message dropped to fit the context window (model=claude-sonnet-4-6): assistant "
-            "call_ids=['call_1', 'call_2'] chars=0",
-            "Message dropped to fit the context window (model=claude-sonnet-4-6): tool call_ids=call_1 chars=40",
-            "Message dropped to fit the context window (model=claude-sonnet-4-6): tool call_ids=call_2 chars=30",
-        ]
-        assert _logged(caplog, "[VALIDATE TRIM-WHOLE-TURNS]") == [
-            "[VALIDATE TRIM-WHOLE-TURNS] Context window trim applied: 7 -> 4 messages, 2 oldest turns dropped, "
-            f"about {3 + len(self.NOTE['content']) + 30} of 95 tokens (model=claude-sonnet-4-6)"
+        assert _logged(caplog, "Request over the context window") == [
+            "Request over the context window of model claude-sonnet-4-6: its 2 oldest turns are left out, "
+            f"about {3 + len(self.NOTE['content']) + 30} of 95 tokens remain (role, calls, characters): "
+            "[('user', [], 30), ('assistant', ['call_1', 'call_2'], 0), ('tool', 'call_1', 40), ('tool', 'call_2', 30)]"
         ]
         assert "SECRET" not in caplog.text
 
@@ -720,10 +710,9 @@ class TestContextWindowTrim:
 
         assert [m["role"] for m in formatted] == ["system", "user", "assistant", "user"]
         assert formatted[1]["content"].startswith("[Earlier messages of this conversation were omitted")
-        assert _logged(caplog, "[VALIDATE HISTORY-ORPHAN-RESULT]") == [
-            "[VALIDATE HISTORY-ORPHAN-RESULT] History tool result dropped, its call is not in the request: "
-            f"tool_call_id={call_id} chars={chars} (model=claude-sonnet-4-6)"
-            for call_id, chars in (("call_1", 13), ("call_2", 7))
+        assert _logged(caplog, "Tool results left out") == [
+            "Tool results left out of the requests to model claude-sonnet-4-6, their calls are no longer in the "
+            "history (call, characters): [('call_1', 13), ('call_2', 7)]"
         ]
         assert "SECRET" not in caplog.text
 
@@ -794,8 +783,8 @@ class TestContextWindowTrim:
         kept = [int(m["content"].split()[1]) for m in formatted[1:] if m != self.NOTE]
         assert 0 < len(kept) < 20
         assert kept == list(range(20 - len(kept), 20)), "the newest turns are kept, in order, with no gap"
-        assert len(_logged(caplog, "Message dropped")) == 20 - len(kept)
-        assert len(_logged(caplog, "[VALIDATE TRIM-WHOLE-TURNS]")) == 1
+        (trimmed,) = _logged(caplog, "Request over the context window")
+        assert f"its {20 - len(kept)} oldest turns are left out" in trimmed
 
     def test_one_note_opens_a_trimmed_history_that_started_mid_exchange(self, monkeypatch: pytest.MonkeyPatch) -> None:
         self._window(monkeypatch, 400)
@@ -1909,7 +1898,7 @@ class TestStreamDropRetry:
         assert "".join(c.content or "" for c in chunks) == "Recovered"
         assert len(client.requests) == 2
         assert client.requests[0] == client.requests[1]
-        assert "[VALIDATE STREAM-DROP-RETRY]" in caplog.text
+        assert "Stream of model gpt-5 dropped before any output: resending the request" in caplog.text
 
     @pytest.mark.edge_case
     async def test_a_second_drop_is_raised(self) -> None:
@@ -1998,7 +1987,7 @@ class TestNoBlindResend:
                 [Message(role="user", content="hi")], Message(role="assistant")
             )
         assert len(client.requests) == 1
-        assert "[VALIDATE NO-TIMEOUT-RESEND]" in caplog.text
+        assert "Request to model gpt-5 failed on Timeout: MODEL_TIMEOUT" in caplog.text
 
     @pytest.mark.regression
     async def test_a_streamed_request_cut_by_the_timeout_is_not_resent(self) -> None:
@@ -2188,7 +2177,7 @@ class TestErrorFrameAfterPing:
             ):
                 pass
         assert len(proxy.requests) == 1
-        assert f"[VALIDATE STREAM-ERROR-FRAME] Error frame {code}" in caplog.text
+        assert f"Stream of model gpt-5 failed on MidStreamFallbackError (status {code})" in caplog.text
 
     @pytest.mark.regression
     async def test_a_rejection_frame_is_not_resent(self) -> None:
@@ -2215,7 +2204,7 @@ class TestErrorFrameAfterPing:
         monkeypatch.setattr(asyncio, "sleep", recorded_sleep)
         proxy = _SseProxy(self._error_frame(code), self._reply("Recovered"))
 
-        with caplog.at_level(logging.INFO):
+        with caplog.at_level(logging.WARNING):
             chunks = [
                 c
                 async for c in _model_with(proxy, delay_between_retries=7).ainvoke_stream(  # type: ignore[arg-type]
@@ -2227,7 +2216,7 @@ class TestErrorFrameAfterPing:
         assert len(proxy.requests) == 2
         assert proxy.requests[0] == proxy.requests[1]
         assert delays.count(7) == 1
-        assert f"[VALIDATE STREAM-FRAME-BACKOFF] Error frame {code}" in caplog.text
+        assert f"ended on an error {code} before any output: resending the request in 7 s" in caplog.text
 
     async def test_a_drop_without_a_code_is_resent_at_once(self, monkeypatch: pytest.MonkeyPatch) -> None:
         sleep, delays = asyncio.sleep, []
@@ -2373,7 +2362,7 @@ class TestStreamDiagnostics:
             ):
                 pass
 
-        record = next(r for r in caplog.records if r.getMessage().startswith("Model stream failed"))
+        record = next(r for r in caplog.records if r.getMessage().startswith("Stream of model gpt-5 failed"))
         assert "1 messages, 5 characters sent" in record.getMessage()
         assert "first chunk never" in record.getMessage()
 
@@ -2389,22 +2378,22 @@ class TestStreamDiagnostics:
             ):
                 pass
 
-        failed = [r.getMessage() for r in caplog.records if r.getMessage().startswith("Model stream failed")]
+        failed = [r.getMessage() for r in caplog.records if r.getMessage().startswith("Stream of model gpt-5 failed")]
         assert len(failed) == 1
         assert "1 chunks, text 7 chars" in failed[0]
 
     async def test_a_fast_stream_logs_nothing(self, caplog: pytest.LogCaptureFixture) -> None:
         client = _FakeClient(_chunks("Done"))
 
-        with caplog.at_level(logging.INFO):
+        with caplog.at_level(logging.DEBUG, logger="digitalkin"):
             async for _ in _model_with(client).ainvoke_stream(
                 [Message(role="user", content="hi")], Message(role="assistant")
             ):
                 pass
 
-        assert not [r for r in caplog.records if "Model stream" in r.getMessage()]
+        assert not [r for r in caplog.records if "tream of model" in r.getMessage()]
 
-    async def test_a_slow_stream_logs_its_progress(
+    async def test_what_a_stream_received_is_told_once_with_its_timings(
         self, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         readings = [0.0, 61.0]
@@ -2414,12 +2403,13 @@ class TestStreamDiagnostics:
         )
         client = _FakeClient(_chunks("Done"))
 
-        with caplog.at_level(logging.INFO):
+        with caplog.at_level(logging.DEBUG, logger="digitalkin"):
             async for _ in _model_with(client).ainvoke_stream(
                 [Message(role="user", content="hi")], Message(role="assistant")
             ):
                 pass
 
-        slow = [r.getMessage() for r in caplog.records if r.getMessage().startswith("Slow model stream")]
-        assert len(slow) == 1
-        assert "first chunk at 61.0s" in slow[0]
+        received = [r.getMessage() for r in caplog.records if r.getMessage().startswith("Received from model")]
+        assert len(received) == 1
+        assert "Done" in received[0]
+        assert "first chunk at 61.00 s" in received[0]

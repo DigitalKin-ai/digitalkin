@@ -38,6 +38,7 @@ from pydantic import (
 )
 
 from digitalkin.community.agno.toolkits.base import DkToolkit
+from digitalkin.debug_value import DebugValue
 from digitalkin.grpc_servers.exceptions import PermissionDeniedError, ServerError
 from digitalkin.logger import logger
 from digitalkin.models.services.registry import RegistryModuleType
@@ -164,8 +165,7 @@ class RegistryActionCtx(BaseActionCtx):
         if lock is None:
             lock = cls.locks[setup_id] = asyncio.Lock()
         elif lock.locked():
-            # TODO(validate): SERVICE-WRITE-LOCK two parallel edits of one service both land
-            logger.info("[VALIDATE SERVICE-WRITE-LOCK] Write on %s waits for another", setup_id)
+            logger.debug("Write of setup %s waits for another one to finish", setup_id)
         return lock
 
     def mission_id(self) -> str:
@@ -254,25 +254,19 @@ class RegistryActionCtx(BaseActionCtx):
         """
         if not setup.draft_setup_version_id:
             return setup.current_setup_version, DraftTarget(target="published")
-        ids = None if self.context is None else self.context.session.current_ids()
         owned = self.owns_draft(setup)
         if owned and not published:
             version = await self.read_draft(setup.id, setup.draft_setup_version_id)
             target = DraftTarget(target="draft", draft_id=version.id, draft_expires_at=setup.draft_expires_at)
         else:
-            if owned:
-                # TODO(validate): DRAFT-READ-PUBLISHED get/load published=true read the published version, draft open
-                logger.info("[VALIDATE DRAFT-READ-PUBLISHED] %s: published version read, own draft open", setup.id)
             version = setup.current_setup_version
             target = self.published_target(setup)
-        # TODO(validate): DRAFT-BASE the base of an action is this mission's draft, never another mission's
-        logger.info(
-            "[VALIDATE DRAFT-BASE] %s reads %s (draft %s, held_by_other_mission %s)",
+        logger.debug(
+            "Setup %s has a draft: its %s version is used (held by another mission: %s)",
             setup.id,
             target.target,
-            target.draft_id,
             target.held_by_other_mission,
-            extra=ids,
+            extra=None if self.context is None else self.context.session.current_ids(),
         )
         return version, target
 
@@ -302,8 +296,6 @@ class RegistryActionCtx(BaseActionCtx):
             Where the write landed.
         """
         draft = target.target == "draft"
-        # TODO(validate): DRAFT-WRITE with a draft open every write lands in it (draft, never current, its id)
-        logger.info("[VALIDATE DRAFT-WRITE] %s: write targets %s", setup_id, target.target)
         write = await self.setup.write_revision({
             "setup_id": setup_id,
             "name": name,
@@ -345,13 +337,16 @@ class RegistryActionCtx(BaseActionCtx):
         try:
             schema = await self.context.get_module_config_schema(module_id)
         except Exception as error:
-            logger.warning("content validation skipped (schema fetch failed for %s): %s", module_id, error)
+            logger.warning(
+                "Configuration not checked before the write: the schema of module %s could not be read: %s",
+                module_id,
+                type(error).__name__,
+                extra=self.context.session.current_ids(),
+            )
+            DebugValue.tell_failure(error)
             return
         declared = schema.get("properties") or {}
         kept = {key for key, value in content.items() if key not in declared and key in stored and stored[key] == value}
-        if kept:
-            # TODO(validate): SETUP-HIDDEN-FIELD-KEPT an rdf-kg/storage setup updated with its own content is accepted
-            logger.info("[VALIDATE SETUP-HIDDEN-FIELD-KEPT] %s keeps hidden keys %s as stored", module_id, sorted(kept))
         SetupContentValidator.validate({key: value for key, value in content.items() if key not in kept}, schema)
 
     async def ensure_kind(self, setup_id: str, *, orphan_ok: bool = False, key: str | None = None) -> SetupData:
@@ -387,11 +382,10 @@ class RegistryActionCtx(BaseActionCtx):
         except SetupServiceError as error:
             if not key:
                 raise
-            # TODO(validate): KEYED-READ-KIND-FIRST a keyed load of a foreign setup answers the kind refusal, any key
-            logger.info(
-                "[VALIDATE KEYED-READ-KIND-FIRST] keyed read of %s refused (%s): kind checked on the whole setup",
+            logger.debug(
+                "Keyed read of setup %s refused, its whole configuration is read instead: %s",
                 setup_id,
-                error,
+                type(error).__name__,
             )
             setup = await self.ensure_kind(setup_id, orphan_ok=orphan_ok)
             version = setup.current_setup_version
@@ -399,12 +393,8 @@ class RegistryActionCtx(BaseActionCtx):
             found = JsonStructure.resolve(version.content, [path])
             if not found:
                 # The model reads one "not found" whatever answered: never the setup service's raw gRPC refusal.
-                # TODO(validate): KEYED-READ-NOT-FOUND a load of a missing key answers "no path", never the gRPC text
-                logger.info("[VALIDATE KEYED-READ-NOT-FOUND] keyed read of %s: %s not found", setup_id, key)
                 msg = f"setup_id = {setup_id}: no path {key} in the configuration"
                 raise SetupNotFoundError(msg) from error
-            # TODO(validate): KEYED-READ-LOCAL a keyed read the setup service refuses is resolved on the whole setup
-            logger.info("[VALIDATE KEYED-READ-LOCAL] keyed read of %s: %s resolved locally as %s", setup_id, key, path)
             return setup.model_copy(
                 update={"current_setup_version": version.model_copy(update={"content": {key: found[path]}})}
             )
@@ -425,7 +415,11 @@ class RegistryActionCtx(BaseActionCtx):
                 # never destroyed because the registry blinked.
                 if not orphan_ok:
                     raise
-                logger.warning("%s: %s has no resolvable module; allowing delete", type(self).__name__, setup_id)
+                logger.warning(
+                    "Kind of setup %s not checked before its deletion: the registry does not know its module %s",
+                    setup_id,
+                    setup.module_id,
+                )
                 return setup
             if len(self.kinds) >= 512:  # ruff: ignore[magic-value-comparison] - one use: bound the process cache
                 del self.kinds[next(iter(self.kinds))]
@@ -596,6 +590,8 @@ class RegistryObjectToolKit(DkToolkit):
             )
         except ValidationError as error:
             errors = error.errors()
+            logger.debug("Call of %s refused: its arguments do not validate (%d errors)", self._name, len(errors))
+            DebugValue.tell_failure(error)
             if all(item["type"] == "value_error" for item in errors):
                 reason = "; ".join(
                     f"{'.'.join(str(p) for p in item['loc'][1:])}: {item['msg'].removeprefix('Value error, ')}"
@@ -603,8 +599,6 @@ class RegistryObjectToolKit(DkToolkit):
                     else item["msg"].removeprefix("Value error, ")
                     for item in errors
                 )
-                # TODO(validate): REFUSAL-CLEAN-REASON a refused action answers "refused: <reason>"
-                logger.info("[VALIDATE REFUSAL-CLEAN-REASON] %s refused: %s", self._name, reason)
                 return self._fail(f"refused: {reason}", tool=self._name)
             detail = "; ".join(f"{'.'.join(str(p) for p in item['loc'])}: {item['msg']}" for item in errors)
             return self._fail(f"invalid action: {detail}", tool=self._name)
@@ -627,23 +621,26 @@ class RegistryObjectToolKit(DkToolkit):
             # The interceptor writes "[<rpc>] <the service's reason>": the reason is what the model can act on.
             # The server's text reaches the model: masked as any failure text, though Horizon's are fixed today.
             reason = ToolError.redact(str(error).partition("] ")[2] or str(error))
-            # TODO(validate): GUARD-DENIAL-REASON a refused change of visibility tells the model why
-            logger.info("[VALIDATE GUARD-DENIAL-REASON] %s: %s denied: %s", type(self).__name__, op, reason)
             return False, self._fail(f"permission denied: {op}: {reason}", tool=op)
         except (SetupServiceError, RegistryServiceError, ServerError, ValueError) as error:
-            logger.warning("%s: %s failed: %s", type(self).__name__, op, error)
+            # The service told its own failure; a ValueError is the model's mistake, answered to it.
+            logger.debug("Action %s of %s not done: %s", op, self._name, type(error).__name__)
+            DebugValue.tell_failure(error)
             text = str(error)
             if isinstance(error, ServerError):
                 # The setup service names the draft that blocks a write, whichever mission holds it.
-                text, hidden = re.subn(r"setup_versions:(?:⟨[^⟩]*⟩|[\w-]+)", "<hidden>", text)
-                if hidden:
-                    # TODO(validate): DRAFT-REFUSAL-HIDES-ID a write another mission's draft refuses never names it
-                    logger.info("[VALIDATE DRAFT-REFUSAL-HIDES-ID] %s refused, version id hidden", op)
+                text = re.sub(r"setup_versions:(?:⟨[^⟩]*⟩|[\w-]+)", "<hidden>", text)
             return False, self._fail(text, tool=op)
         except Exception as error:
             # Backend contract surprises (KeyError, TypeError, ...) must not
             # raise into the agent loop either.
-            logger.exception("%s: %s failed unexpectedly", type(self).__name__, op)
+            logger.error(
+                "Action %s of %s failed on an unexpected error",
+                op,
+                self._name,
+                exc_info=ToolError.bare_exception(error),
+                extra=None if self._ctx is None else self._ctx.session.current_ids(),
+            )
             return False, self._fail(f"{op} failed: {type(error).__name__}: {error}", tool=op)
 
     async def _invalidate(self) -> None:
@@ -658,8 +655,13 @@ class RegistryObjectToolKit(DkToolkit):
             return
         try:
             invalidate()
-        except Exception:
-            logger.exception("%s: setup-cache invalidation failed", type(self).__name__)
+        except Exception as error:
+            logger.error(
+                "Setup cache not cleared after a write by %s: the old version may still be served",
+                self._name,
+                exc_info=ToolError.bare_exception(error),
+                extra=self._ctx.session.current_ids(),
+            )
 
     @staticmethod
     def _jsonable(value: Any) -> Any:
@@ -692,7 +694,6 @@ class RegistryObjectToolKit(DkToolkit):
             # Rendering it would put the feature on their surface.
             version = data.get("current_setup_version")
             if isinstance(version, dict) and "structure" in version and version["structure"] is None:
-                logger.info("uncarried structure omitted: setup_id=%s", data.get("id"))
                 del version["structure"]
             return data
         if isinstance(value, ProtoMessage):
@@ -731,5 +732,10 @@ class RegistryObjectToolKit(DkToolkit):
                 ),
             )
         except Exception as error:
-            logger.exception("%s: action dispatch failed unexpectedly", type(self).__name__)
+            logger.error(
+                "Answer of an action of %s could not be built",
+                self._name,
+                exc_info=ToolError.bare_exception(error),
+                extra=None if self._ctx is None else self._ctx.session.current_ids(),
+            )
             return self._fail(f"action failed: {type(error).__name__}: {error}", tool="dispatch")

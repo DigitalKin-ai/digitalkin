@@ -182,23 +182,26 @@ class TestRetryPolicy:
         assert str(error.value) == "[gRPC-client:ProbeService] RPC method 'Missing' not found on stub"
         assert script.attempts == {}
 
-    @pytest.mark.parametrize(("code", "level"), [("NOT_FOUND", None), ("UNKNOWN", logging.ERROR)])
-    async def test_a_miss_is_not_logged_as_an_error(
+    @pytest.mark.parametrize(
+        ("code", "level"),
+        [("NOT_FOUND", logging.DEBUG), ("RESOURCE_EXHAUSTED", logging.WARNING), ("UNKNOWN", logging.ERROR)],
+    )
+    async def test_only_a_failure_of_the_service_is_logged_as_an_error(
         self,
         scripted: tuple[_Scripted, ProbeClient],
         monkeypatch: pytest.MonkeyPatch,
         caplog: pytest.LogCaptureFixture,
         code: str,
-        level: int | None,
+        level: int,
     ) -> None:
         script, client = scripted
         monkeypatch.setattr(logging.getLogger("digitalkin"), "propagate", True)
 
-        with caplog.at_level(logging.INFO, logger="digitalkin"), pytest.raises(ServerError):
+        with caplog.at_level(logging.DEBUG, logger="digitalkin"), pytest.raises(ServerError):
             await client.exec_grpc_query("Fail", script.request("r", code))
 
-        failed = {r.levelno for r in caplog.records if r.getMessage().startswith("gRPC call failed: ProbeService.Fail")}
-        assert failed == ({level} if level else set())
+        failed = {r.levelno for r in caplog.records if r.getMessage().startswith("gRPC call ProbeService.Fail failed")}
+        assert failed == {level}
 
 
 @pytest.mark.contract
@@ -256,24 +259,6 @@ class TestBreakerAccounting:
         assert CircuitBreaker.get_or_create("ProbeService").state == CBState.CLOSED
         assert answered["attempt"] == 1
         assert script.attempts == {**{f"quota{index}": 1 for index in range(5)}, "next": 1}
-
-    @pytest.mark.parametrize(("code", "marked"), [("RESOURCE_EXHAUSTED", True), ("NOT_FOUND", False)])
-    async def test_only_a_quota_refusal_carries_the_quota_marker(
-        self,
-        scripted: tuple[_Scripted, ProbeClient],
-        monkeypatch: pytest.MonkeyPatch,
-        caplog: pytest.LogCaptureFixture,
-        code: str,
-        marked: bool,
-    ) -> None:
-        """A NOT_FOUND on an absent read is an ordinary answer, not a quota refusal."""
-        script, client = scripted
-        monkeypatch.setattr(logging.getLogger("digitalkin"), "propagate", True)
-
-        with caplog.at_level(logging.DEBUG, logger="digitalkin"), pytest.raises(ServerError):
-            await client.exec_grpc_query("Fail", script.request("r", code))
-
-        assert any("[VALIDATE QUOTA-NOT-BREAKER-FAILURE]" in r.getMessage() for r in caplog.records) is marked
 
     async def test_three_attempts_of_one_call_are_one_failure(self, scripted: tuple[_Scripted, ProbeClient]) -> None:
         script, client = scripted
